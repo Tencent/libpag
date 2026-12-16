@@ -26,6 +26,7 @@
 #include <iterator>
 #include <set>
 #include "cli/CommandVerify.h"
+#include "pagx/FontConfig.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
@@ -130,6 +131,71 @@ static pagx::SVGExportOptions NativeTextOptions() {
 }
 using namespace tgfx;
 
+static bool ContainsPrivateUseCharacter(const std::string& text) {
+  for (size_t index = 0; index < text.size();) {
+    auto lead = static_cast<unsigned char>(text[index]);
+    uint32_t codePoint = 0;
+    if (lead < 0x80) {
+      codePoint = lead;
+      index += 1;
+    } else if ((lead & 0xE0) == 0xC0 && index + 1 < text.size()) {
+      codePoint = ((lead & 0x1Fu) << 6) | (static_cast<unsigned char>(text[index + 1]) & 0x3Fu);
+      index += 2;
+    } else if ((lead & 0xF0) == 0xE0 && index + 2 < text.size()) {
+      codePoint = ((lead & 0x0Fu) << 12) |
+                  ((static_cast<unsigned char>(text[index + 1]) & 0x3Fu) << 6) |
+                  (static_cast<unsigned char>(text[index + 2]) & 0x3Fu);
+      index += 3;
+    } else if ((lead & 0xF8) == 0xF0 && index + 3 < text.size()) {
+      codePoint = ((lead & 0x07u) << 18) |
+                  ((static_cast<unsigned char>(text[index + 1]) & 0x3Fu) << 12) |
+                  ((static_cast<unsigned char>(text[index + 2]) & 0x3Fu) << 6) |
+                  (static_cast<unsigned char>(text[index + 3]) & 0x3Fu);
+      index += 4;
+    } else {
+      index += 1;
+      continue;
+    }
+    if ((codePoint >= 0xE000u && codePoint <= 0xF8FFu) ||
+        (codePoint >= 0xF0000u && codePoint <= 0xFFFFDu) ||
+        (codePoint >= 0x100000u && codePoint <= 0x10FFFDu)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static std::string SvgTextContentFromMarkup(const std::string& markup) {
+  std::string content = {};
+  for (size_t index = 0; index < markup.size();) {
+    if (markup[index] == '<') {
+      auto end = markup.find('>', index);
+      if (end == std::string::npos) {
+        break;
+      }
+      index = end + 1;
+      continue;
+    }
+    content += markup[index++];
+  }
+  return content;
+}
+
+static std::vector<std::string> CollectSvgTextContents(const std::string& svg);
+
+static std::vector<pagx::Font*> CollectImportedFonts(pagx::PAGXDocument* document) {
+  std::vector<pagx::Font*> fonts = {};
+  if (document == nullptr) {
+    return fonts;
+  }
+  for (const auto& node : document->nodes) {
+    if (node != nullptr && node->nodeType() == pagx::NodeType::Font) {
+      fonts.push_back(static_cast<pagx::Font*>(node.get()));
+    }
+  }
+  return fonts;
+}
+
 static std::string SaveFile(const std::string& content, const std::string& key) {
   auto outPath = ProjectPath::Absolute("test/out/" + key);
   auto dirPath = std::filesystem::path(outPath).parent_path();
@@ -188,7 +254,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_InternalProvenanceIsOptIn) {
 
   auto plain = pagx::SVGExporter::ToSVG(*doc);
   ASSERT_FALSE(plain.empty());
-  EXPECT_EQ(plain.find("data-pagx-draw-id"), std::string::npos) << plain;
+  EXPECT_EQ(plain.find("data-pagx"), std::string::npos) << plain;
   EXPECT_EQ(plain.find("prepared_leaf_"), std::string::npos) << plain;
 
   pagx::SVGExportOptions options = {};
@@ -4036,11 +4102,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_LayerMatrix3D) {
 // These tests cover SVGExporter's WOFF2 / @font-face emission path introduced together with
 // SVGExportOptions::embedFontsAsWoff2. The pre-pass in ToSVG generates a WOFF2 byte stream from
 // each embedded vector Font and base64-embeds it as a `data:font/woff2;base64,...` URI inside a
-// <style>@font-face{...}</style> declaration in <defs>. Text nodes whose GlyphRun references a
-// participating Font are emitted as a real <text> element with PUA Unicode characters mapped
-// 1:1 to glyph IDs (0xE000 + (gid-1)). The path output is reserved for cases the <text> element
-// cannot losslessly express: embedFontsAsWoff2=false, bitmap fonts, runs
-// with per-glyph scales/skews, and gradient fills.
+// <style>@font-face{...}</style> declaration in <defs>. Text nodes with a verified Unicode mapping
+// emit real readable <text> content (multi-run GlyphRuns use per-run <tspan> children carrying
+// standard CSS text attributes and no data-pagx-* metadata); conflicting or missing mappings fall
+// back to baked glyph outlines without PUA placeholder text. embedFontsAsWoff2=false, bitmap fonts,
+// and per-glyph scales/skews also use the outline path.
 
 // Builds a minimal vector Font with two square-ish glyph paths plus a Text containing a single
 // GlyphRun that references it. Returns the doc so each test can tweak options independently.
@@ -4066,6 +4132,7 @@ static std::shared_ptr<pagx::PAGXDocument> MakeVectorGlyphRunDocSVG() {
   auto* group = doc->makeNode<pagx::Group>();
   auto* text = doc->makeNode<pagx::Text>();
   text->fontSize = 50;
+  text->text = "AB";
 
   auto* run = doc->makeNode<pagx::GlyphRun>();
   run->font = font;
@@ -4104,6 +4171,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_Default) {
   EXPECT_NE(svg.find("font-family=\"pagx-font-"), std::string::npos);
   EXPECT_EQ(svg.find("&apos;"), std::string::npos);
   EXPECT_NE(svg.find("format('woff2')"), std::string::npos);
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  EXPECT_NE(svg.find(">AB</text>"), std::string::npos) << svg;
+  EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
   EXPECT_EQ(svg.find("<path"), std::string::npos);
   SaveFile(svg, "PAGXSVGTest/svg_export_embed_fonts_woff2_default.svg");
 }
@@ -4296,9 +4366,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_MultipleFontsUnique) {
   auto* fontB = buildFont(800);
 
   auto* layer = doc->makeNode<pagx::Layer>();
-  auto buildText = [&](pagx::Font* font, float y) {
+  auto buildText = [&](pagx::Font* font, const std::string& content, float y) {
     auto* text = doc->makeNode<pagx::Text>();
     text->fontSize = 50;
+    text->text = content;
     auto* run = doc->makeNode<pagx::GlyphRun>();
     run->font = font;
     run->fontSize = 50;
@@ -4308,8 +4379,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_MultipleFontsUnique) {
     text->glyphRuns.push_back(run);
     layer->contents.push_back(text);
   };
-  buildText(fontA, 50);
-  buildText(fontB, 50);
+  buildText(fontA, "A", 50);
+  buildText(fontB, "B", 50);
   layer->contents.push_back(MakeSolidFillSVG(doc.get(), 0.1f, 0.1f, 0.1f));
   doc->layers.push_back(layer);
 
@@ -4330,8 +4401,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_MultipleFontsUnique) {
   EXPECT_NE(svg.find("pagx-font-f0"), std::string::npos);
   EXPECT_NE(svg.find("pagx-font-f1"), std::string::npos);
   // Each generated <text> must carry one of the two family-names so glyph-to-font wiring is
-  // intact. A regression that emitted both <text> blocks under the same family would leave one
-  // of them visually empty (the wrong cmap returns GID 0 for the PUA codepoints).
+  // intact. A regression that emitted both <text> blocks under the same family would reshape one
+  // of them with the wrong cmap and drop its glyphs.
   size_t textCount = 0;
   std::set<std::string> textFamilies;
   for (size_t pos = svg.find("<text"); pos != std::string::npos; pos = svg.find("<text", pos + 1)) {
@@ -4362,6 +4433,10 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_MultipleFontsUnique) {
   // unused — the textCount + fontFaceCount + substring presence checks above would all still
   // pass.
   EXPECT_EQ(textFamilies.size(), 2u);
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  EXPECT_NE(svg.find(">A</text>"), std::string::npos) << svg;
+  EXPECT_NE(svg.find(">B</text>"), std::string::npos) << svg;
+  EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
   SaveFile(svg, "PAGXSVGTest/svg_export_embed_fonts_woff2_multiple_unique.svg");
 }
 
@@ -4388,6 +4463,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_TextBoxPaddingOffset) {
 
   auto* text = doc->makeNode<pagx::Text>();
   text->fontSize = 50;
+  text->text = "A";
   auto* run = doc->makeNode<pagx::GlyphRun>();
   run->font = font;
   run->fontSize = 50;
@@ -4901,6 +4977,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MultipleGlyphRunFontSizesKeepPerRunText) {
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* text = doc->makeNode<pagx::Text>();
   text->fontSize = 24;
+  text->text = "AA";
   auto* run1 = doc->makeNode<pagx::GlyphRun>();
   run1->font = font;
   run1->fontSize = 12;
@@ -4922,8 +4999,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_MultipleGlyphRunFontSizesKeepPerRunText) {
   pagx::SVGExporter::Options opts;
   opts.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
-  // One host per run keeps both authored sizes; a single host would squash one of them.
-  EXPECT_NE(svg.find("<text"), std::string::npos);
+  // One host carries both authored sizes through per-run <tspan> children; a single host size
+  // would squash one of them.
+  EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<tspan"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  auto textContents = CollectSvgTextContents(svg);
+  ASSERT_EQ(textContents.size(), 1u) << svg;
+  EXPECT_EQ(SvgTextContentFromMarkup(textContents[0]), "AA") << svg;
   EXPECT_NE(svg.find("font-size=\"12\""), std::string::npos) << svg;
   EXPECT_NE(svg.find("font-size=\"24\""), std::string::npos) << svg;
   EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
@@ -5192,6 +5275,21 @@ static void AttachTimeline(pagx::Layer* layer, const std::string& animationId,
   layer->timelines.push_back(std::move(timeline));
 }
 
+// A hosted SolidColor animation routes prepared leaf emission through SVGAnimationWriter instead
+// of compiled primitive tracks, so geometry channels exercise the writer's native paths directly.
+static void AttachSolidColorHostAnimation(pagx::PAGXDocument* doc, pagx::Animation* animation,
+                                          const std::string& targetId) {
+  auto* object = MakeAnimationObject(doc, animation, targetId);
+  auto* channel = MakeChannel<pagx::Color>(doc, object, "color");
+  channel->keyframes.push_back(
+      {0, pagx::Color{1.0f, 0.0f, 0.0f, 1.0f}, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({animation->duration,
+                                pagx::Color{0.0f, 0.0f, 1.0f, 1.0f},
+                                pagx::KeyframeInterpolationType::Linear,
+                                {},
+                                {}});
+}
+
 // Collects the values attribute of every animate element carrying `marker`. A track may be emitted
 // as one compact animate or as a clock host plus gated intervals, so consumers must scan all of
 // them instead of assuming the first match holds the whole track.
@@ -5226,6 +5324,51 @@ static std::string JoinAnimateValues(const std::vector<std::string>& values) {
       result += ';';
     }
     result += value;
+  }
+  return result;
+}
+
+static std::string FindSvgOpenTag(const std::string& svg, const std::string& tag,
+                                  const std::string& required, const std::string& excluded = {}) {
+  auto prefix = "<" + tag + " ";
+  size_t position = 0;
+  while ((position = svg.find(prefix, position)) != std::string::npos) {
+    auto end = svg.find('>', position);
+    if (end == std::string::npos) {
+      return {};
+    }
+    auto openTag = svg.substr(position, end - position + 1);
+    if (openTag.find(required) != std::string::npos &&
+        (excluded.empty() || openTag.find(excluded) == std::string::npos)) {
+      return openTag;
+    }
+    position = end + 1;
+  }
+  return {};
+}
+
+static std::string SvgOpenTagAttribute(const std::string& openTag, const std::string& name) {
+  auto prefix = " " + name + "=\"";
+  auto start = openTag.find(prefix);
+  if (start == std::string::npos) {
+    return {};
+  }
+  start += prefix.size();
+  auto end = openTag.find('"', start);
+  return end == std::string::npos ? std::string() : openTag.substr(start, end - start);
+}
+
+static std::vector<std::string> SplitSvgSemicolonList(const std::string& value) {
+  std::vector<std::string> result = {};
+  size_t start = 0;
+  while (start <= value.size()) {
+    auto end = value.find(';', start);
+    result.push_back(
+        value.substr(start, end == std::string::npos ? value.size() - start : end - start));
+    if (end == std::string::npos) {
+      break;
+    }
+    start = end + 1;
   }
   return result;
 }
@@ -6242,9 +6385,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPathPointHoldIsDiscrete) {
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("<set attributeName=\"d\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("to=\"M10 10L60 10L10 60Z\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find("to=\"M10 50L60 10L10 60Z\""), std::string::npos) << svg;
+  auto trackTag = FindSvgOpenTag(svg, "animate", "attributeName=\"d\"");
+  ASSERT_FALSE(trackTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "values"), "M10 10L60 10L10 60Z;M10 50L60 10L10 60Z");
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "keyTimes"), "0;1");
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "calcMode"), "discrete");
 }
 
 // M5.2: Text.x / Text.y translate the shaped run through a wrapping <g> without reshaping it.
@@ -6647,7 +6792,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTrimPathRebakesData) {
   ASSERT_NE(values.find(';'), std::string::npos) << values;
   // Trim topology changes split the track into gated records; within one continuous representation
   // the d track keeps many interpolated keys instead of becoming one discrete key per frame.
-  EXPECT_EQ(svg.find("calcMode=\"discrete\""), std::string::npos) << svg;
+  auto dTag = FindSvgOpenTag(svg, "animate", "attributeName=\"d\"");
+  ASSERT_FALSE(dTag.empty()) << svg;
+  EXPECT_NE(SvgOpenTagAttribute(dTag, "calcMode"), "discrete") << dTag;
   EXPECT_NE(values.find(';', values.find(';') + 1), std::string::npos) << values;
   EXPECT_NE(values.substr(0, values.find(';')), values.substr(values.rfind(';') + 1)) << values;
 }
@@ -7145,7 +7292,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarPointCountIsDiscrete) {
   // A pointCount change swaps the vertex list, so each integer branch is its own vector scope with
   // a continuous d track and a real visibility boundary instead of one interpolated path.
   ASSERT_NE(strictSvg.find("attributeName=\"d\""), std::string::npos) << strictSvg;
-  EXPECT_EQ(strictSvg.find("calcMode=\"discrete\""), std::string::npos) << strictSvg;
+  auto dTag = FindSvgOpenTag(strictSvg, "animate", "attributeName=\"d\"");
+  ASSERT_FALSE(dTag.empty()) << strictSvg;
+  EXPECT_NE(SvgOpenTagAttribute(dTag, "calcMode"), "discrete") << dTag;
   EXPECT_NE(strictSvg.find("attributeName=\"visibility\""), std::string::npos) << strictSvg;
   size_t pathCount = 0;
   for (auto pos = strictSvg.find("<path"); pos != std::string::npos;
@@ -7307,11 +7456,16 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimLayerVisibility) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("attributeName=\"visibility\""), std::string::npos);
-  // Discrete values are carried as mutually exclusive half-open gates.
-  EXPECT_NE(svg.find("<set attributeName=\"visibility\" to=\"visible\""), std::string::npos);
-  auto hidden = svg.find("<set attributeName=\"visibility\" to=\"hidden\"");
-  ASSERT_NE(hidden, std::string::npos);
-  EXPECT_NE(svg.find("+0.5s", hidden), std::string::npos);
+  // Discrete values collapse into one compact discrete key list instead of clock-gated sets.
+  auto visibilityTag = FindSvgOpenTag(svg, "animate", "attributeName=\"visibility\"");
+  ASSERT_FALSE(visibilityTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(visibilityTag, "values"), "visible;hidden;hidden");
+  EXPECT_EQ(SvgOpenTagAttribute(visibilityTag, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SvgOpenTagAttribute(visibilityTag, "calcMode"), "discrete");
+  EXPECT_EQ(SvgOpenTagAttribute(visibilityTag, "dur"), "1s");
+  EXPECT_EQ(SvgOpenTagAttribute(visibilityTag, "repeatCount"), "indefinite");
+  EXPECT_EQ(SvgOpenTagAttribute(visibilityTag, "fill"), "freeze");
+  EXPECT_EQ(svg.find("<set attributeName=\"visibility\""), std::string::npos) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimFillColor) {
@@ -7427,13 +7581,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_LayerMatrixSuppressesPositionChannels) {
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   EXPECT_NE(svg.find("type=\"scale\""), std::string::npos);
-  // The transform chain keeps a constant translate part, but the animated x channel is suppressed
-  // by the matrix pose, so that part never leaves zero.
-  auto translatePos = svg.find("type=\"translate\"");
-  ASSERT_NE(translatePos, std::string::npos);
-  auto valuesPos = svg.find("values=\"", translatePos);
-  ASSERT_NE(valuesPos, std::string::npos);
-  EXPECT_EQ(svg.compare(valuesPos, 16, "values=\"0 0;0 0\""), 0);
+  EXPECT_NE(svg.find("values=\"1 1;2 2\""), std::string::npos);
+  // The animated x channel is suppressed by the matrix pose, so the constant identity translate
+  // is omitted and only the animated scale remains.
+  EXPECT_EQ(svg.find("type=\"translate\""), std::string::npos);
+  EXPECT_EQ(svg.find("values=\"0 0;0 0\""), std::string::npos);
 }
 
 // The full-time affine projection of a 3D rotation is a supported sampled track: the y scale
@@ -7582,6 +7734,343 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimCircleRadius) {
   EXPECT_NE(svg.find("attributeName=\"rx\""), std::string::npos) << svg;
   EXPECT_NE(svg.find("attributeName=\"ry\""), std::string::npos) << svg;
   EXPECT_NE(svg.find("values=\"40;60\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectWidthFastPath) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 80};
+  rect->size = {100, 40};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* color = doc->makeNode<pagx::SolidColor>("fillColor");
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = color;
+  layer->contents = {rect, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+  auto* width = MakeChannel<float>(doc.get(), object, "size.width");
+  width->keyframes.push_back(
+      {0, 100.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {}});
+  width->keyframes.push_back(
+      {30, 120.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
+  width->keyframes.push_back(
+      {60, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
+  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto widthTag = FindSvgOpenTag(svg, "animate", "attributeName=\"width\"");
+  auto xTag = FindSvgOpenTag(svg, "animate", "attributeName=\"x\"");
+  ASSERT_FALSE(widthTag.empty()) << svg;
+  ASSERT_FALSE(xTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(widthTag, "values"), "100;120;100");
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(widthTag, "values")).size(), 3u);
+  EXPECT_EQ(SvgOpenTagAttribute(widthTag, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SvgOpenTagAttribute(widthTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(widthTag, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(SvgOpenTagAttribute(xTag, "values"), "50;40;50");
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(xTag, "values")).size(), 3u);
+  EXPECT_EQ(SvgOpenTagAttribute(xTag, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SvgOpenTagAttribute(xTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(xTag, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(CountOccurrences(svg, "attributeName=\"width\""), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "attributeName=\"x\""), 1u) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"y\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"height\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectPositionXFastPath) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {120, 80};
+  rect->size = {80, 40};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* color = doc->makeNode<pagx::SolidColor>("fillColor");
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = color;
+  layer->contents = {rect, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+  auto* position = MakeChannel<float>(doc.get(), object, "position.x");
+  position->keyframes.push_back(
+      {0, 100.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {}});
+  position->keyframes.push_back(
+      {30, 140.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
+  position->keyframes.push_back(
+      {60, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
+  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto xTag = FindSvgOpenTag(svg, "animate", "attributeName=\"x\"");
+  ASSERT_FALSE(xTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(xTag, "values"), "60;100;60");
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(xTag, "values")).size(), 3u);
+  EXPECT_EQ(SvgOpenTagAttribute(xTag, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SvgOpenTagAttribute(xTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(xTag, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(CountOccurrences(svg, "attributeName=\"x\""), 1u) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"width\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"y\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"height\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectRoundnessFastPath) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 80};
+  rect->size = {100, 60};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* color = doc->makeNode<pagx::SolidColor>("fillColor");
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = color;
+  layer->contents = {rect, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+  auto* roundness = MakeChannel<float>(doc.get(), object, "roundness");
+  roundness->keyframes.push_back(
+      {0, 0.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {}});
+  roundness->keyframes.push_back(
+      {30, 10.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
+  roundness->keyframes.push_back(
+      {60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
+  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto rxTag = FindSvgOpenTag(svg, "animate", "attributeName=\"rx\"");
+  auto ryTag = FindSvgOpenTag(svg, "animate", "attributeName=\"ry\"");
+  ASSERT_FALSE(rxTag.empty()) << svg;
+  ASSERT_FALSE(ryTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(rxTag, "values"), "0;10;20");
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(rxTag, "values")).size(), 3u);
+  EXPECT_EQ(SvgOpenTagAttribute(rxTag, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SvgOpenTagAttribute(rxTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(rxTag, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(SvgOpenTagAttribute(ryTag, "values"), "0;10;20");
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(ryTag, "values")).size(), 3u);
+  EXPECT_EQ(SvgOpenTagAttribute(ryTag, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SvgOpenTagAttribute(ryTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(ryTag, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(CountOccurrences(svg, "attributeName=\"rx\""), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "attributeName=\"ry\""), 1u) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"width\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"height\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimEllipseWidthFastPath) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* ellipse = doc->makeNode<pagx::Ellipse>("ellipse");
+  ellipse->position = {110, 70};
+  ellipse->size = {80, 40};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* color = doc->makeNode<pagx::SolidColor>("fillColor");
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = color;
+  layer->contents = {ellipse, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "ellipse");
+  auto* width = MakeChannel<float>(doc.get(), object, "size.width");
+  width->keyframes.push_back({0, 80.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {}});
+  width->keyframes.push_back(
+      {30, 120.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
+  width->keyframes.push_back(
+      {60, 80.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
+  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find("<ellipse"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<circle"), std::string::npos) << svg;
+  auto rxTag = FindSvgOpenTag(svg, "animate", "attributeName=\"rx\"");
+  ASSERT_FALSE(rxTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(rxTag, "values"), "40;60;40");
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(rxTag, "values")).size(), 3u);
+  EXPECT_EQ(SvgOpenTagAttribute(rxTag, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SvgOpenTagAttribute(rxTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(rxTag, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(CountOccurrences(svg, "attributeName=\"rx\""), 1u) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"ry\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"cx\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"cy\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"r\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimEllipseHeightFastPath) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* ellipse = doc->makeNode<pagx::Ellipse>("ellipse");
+  ellipse->position = {110, 70};
+  ellipse->size = {80, 40};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* color = doc->makeNode<pagx::SolidColor>("fillColor");
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = color;
+  layer->contents = {ellipse, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "ellipse");
+  auto* height = MakeChannel<float>(doc.get(), object, "size.height");
+  height->keyframes.push_back(
+      {0, 40.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {}});
+  height->keyframes.push_back(
+      {30, 80.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
+  height->keyframes.push_back(
+      {60, 40.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
+  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find("<ellipse"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<circle"), std::string::npos) << svg;
+  auto ryTag = FindSvgOpenTag(svg, "animate", "attributeName=\"ry\"");
+  ASSERT_FALSE(ryTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(ryTag, "values"), "20;40;20");
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(ryTag, "values")).size(), 3u);
+  EXPECT_EQ(SvgOpenTagAttribute(ryTag, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SvgOpenTagAttribute(ryTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(ryTag, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(CountOccurrences(svg, "attributeName=\"ry\""), 1u) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"rx\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"cx\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"cy\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"r\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectMultiBindingFallbackSampled) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 80};
+  rect->size = {100, 40};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* color = doc->makeNode<pagx::SolidColor>("fillColor");
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = color;
+  layer->contents = {rect, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+  auto* width = MakeChannel<float>(doc.get(), object, "size.width");
+  width->keyframes.push_back(
+      {0, 100.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {}});
+  width->keyframes.push_back(
+      {30, 120.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
+  width->keyframes.push_back(
+      {60, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
+  auto* height = MakeChannel<float>(doc.get(), object, "size.height");
+  height->keyframes.push_back(
+      {0, 40.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {}});
+  height->keyframes.push_back(
+      {30, 60.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
+  height->keyframes.push_back(
+      {60, 40.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
+  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto xTag = FindSvgOpenTag(svg, "animate", "attributeName=\"x\"");
+  auto yTag = FindSvgOpenTag(svg, "animate", "attributeName=\"y\"");
+  auto widthTag = FindSvgOpenTag(svg, "animate", "attributeName=\"width\"");
+  auto heightTag = FindSvgOpenTag(svg, "animate", "attributeName=\"height\"");
+  ASSERT_FALSE(xTag.empty()) << svg;
+  ASSERT_FALSE(yTag.empty()) << svg;
+  ASSERT_FALSE(widthTag.empty()) << svg;
+  ASSERT_FALSE(heightTag.empty()) << svg;
+  auto sampled = [](const std::string& tag) {
+    return SplitSvgSemicolonList(SvgOpenTagAttribute(tag, "values")).size() > 3u;
+  };
+  EXPECT_TRUE(sampled(xTag)) << xTag;
+  EXPECT_TRUE(sampled(yTag)) << yTag;
+  EXPECT_TRUE(sampled(widthTag)) << widthTag;
+  EXPECT_TRUE(sampled(heightTag)) << heightTag;
+  EXPECT_EQ(SvgOpenTagAttribute(widthTag, "calcMode"), "linear") << widthTag;
+  EXPECT_EQ(SvgOpenTagAttribute(widthTag, "keySplines"), "") << widthTag;
+  EXPECT_EQ(SvgOpenTagAttribute(xTag, "calcMode"), "linear") << xTag;
+  EXPECT_EQ(SvgOpenTagAttribute(xTag, "keySplines"), "") << xTag;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimGeometryInsetSourceKeysFastPath) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {120, 80};
+  rect->size = {80, 40};
+  auto* fill = doc->makeNode<pagx::Fill>("fill");
+  auto* color = doc->makeNode<pagx::SolidColor>("fillColor");
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = color;
+  layer->contents = {rect, fill};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 120, pagx::LoopMode::Loop);
+  auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+  auto* position = MakeChannel<float>(doc.get(), object, "position.x");
+  position->keyframes.push_back(
+      {30, 80.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {}});
+  position->keyframes.push_back(
+      {60, 120.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
+  position->keyframes.push_back(
+      {90, 80.0f, pagx::KeyframeInterpolationType::Hold, {}, {0.2f, 1.0f}});
+  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "id=\"pagx_key_clock_"), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "id=\"pagx_key_track_"), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "id=\"pagx_key_prelude_"), 1u) << svg;
+
+  auto clockTag = FindSvgOpenTag(svg, "animate", "id=\"pagx_key_clock_");
+  ASSERT_FALSE(clockTag.empty()) << svg;
+  auto clockId = SvgOpenTagAttribute(clockTag, "id");
+  ASSERT_EQ(clockId.rfind("pagx_key_clock_", 0), 0u) << clockId;
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "href"), "#" + clockId);
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "attributeName"), "visibility");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "values"), "visible;visible");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "begin"), "0s;" + clockId + ".end");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "dur"), "2s");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "fill"), "freeze");
+
+  auto trackTag = FindSvgOpenTag(svg, "animate", "id=\"pagx_key_track_");
+  ASSERT_FALSE(trackTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "attributeName"), "x");
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "values"), "40;80;40");
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(trackTag, "values")).size(), 3u);
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "begin"), clockId + ".begin+0.5s");
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "dur"), "1s");
+  EXPECT_EQ(SvgOpenTagAttribute(trackTag, "fill"), "freeze");
+
+  auto preludeTag = FindSvgOpenTag(svg, "set", "id=\"pagx_key_prelude_");
+  ASSERT_FALSE(preludeTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "attributeName"), "x");
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "to"), "40");
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "begin"), clockId + ".begin");
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "dur"), "0.5s");
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "fill"), "remove");
 }
 
 //==============================================================================
@@ -9053,6 +9542,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FontPathAdvancesGlyphsWithoutPositions) {
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* text = doc->makeNode<pagx::Text>("run");
   text->fontSize = 1000;
+  text->text = "AB";
   auto* run = doc->makeNode<pagx::GlyphRun>();
   run->font = font;
   run->fontSize = 1000;
@@ -9068,8 +9558,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FontPathAdvancesGlyphsWithoutPositions) {
   EXPECT_NE(svg.find("x=\"0 700\""), std::string::npos);
 }
 
-// ST9: one <text> can only name one family, so runs built from different Fonts must fall back to
-// per-glyph outlines instead of rendering the second font with the first font's family.
+// ST9: a multi-run <text> host names one font only, so runs built from different Fonts carry their
+// own <tspan> family instead of rendering the second font with the first font's family.
 PAGX_TEST(PAGXSVGTest, SVGExport_FontPathRequiresSingleFont) {
   auto doc = pagx::PAGXDocument::Make(400, 100);
   auto buildFont = [&]() {
@@ -9088,6 +9578,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FontPathRequiresSingleFont) {
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* text = doc->makeNode<pagx::Text>("run");
   text->fontSize = 50;
+  text->text = "AB";
   for (auto* font : {fontA, fontB}) {
     auto* run = doc->makeNode<pagx::GlyphRun>();
     run->font = font;
@@ -9098,15 +9589,24 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FontPathRequiresSingleFont) {
   layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
   doc->layers.push_back(layer);
 
-  // ST9: one <text> names one family, so runs of different Fonts keep one host each rather than
-  // collapsing to a single family or falling back to outlines. GlyphRun-only text has no authored
-  // string for Native to re-typeset, so request the embedded glyph face explicitly.
   pagx::SVGExportOptions options = {};
   options.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
   auto firstText = svg.find("<text");
   ASSERT_NE(firstText, std::string::npos) << svg;
-  EXPECT_NE(svg.find("<text", firstText + 1), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<text", firstText + 1), std::string::npos) << svg;
+  auto firstTspan = svg.find("<tspan", firstText);
+  ASSERT_NE(firstTspan, std::string::npos) << svg;
+  auto secondTspan = svg.find("<tspan", firstTspan + 1);
+  ASSERT_NE(secondTspan, std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<tspan", secondTspan + 1), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  auto textContents = CollectSvgTextContents(svg);
+  ASSERT_EQ(textContents.size(), 1u) << svg;
+  EXPECT_EQ(SvgTextContentFromMarkup(textContents[0]), "AB") << svg;
+  EXPECT_NE(svg.find("font-family=\"pagx-font-f0\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("font-family=\"pagx-font-f1\""), std::string::npos) << svg;
   EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
 }
 
@@ -9170,6 +9670,371 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GlyphOutlinesCarryGroupAlpha) {
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("<path"), std::string::npos);
   EXPECT_NE(svg.find("fill-opacity=\"0.5\""), std::string::npos);
+}
+
+// Sums line contours by signed area so tests can check winding orientation and hole cancellation.
+static std::vector<float> LineContourSignedAreas(const pagx::PathData& data) {
+  std::vector<float> areas = {};
+  const auto& points = data.points();
+  size_t pointIndex = 0;
+  bool active = false;
+  bool closed = false;
+  pagx::Point start = {};
+  pagx::Point previous = {};
+  float twiceArea = 0;
+  for (auto verb : data.verbs()) {
+    auto count = static_cast<size_t>(pagx::PathData::PointsPerVerb(verb));
+    if (pointIndex + count > points.size()) {
+      break;
+    }
+    const auto* pts = points.data() + pointIndex;
+    pointIndex += count;
+    if (verb == pagx::PathVerb::Move) {
+      if (active) {
+        if (!closed) {
+          twiceArea += previous.x * start.y - start.x * previous.y;
+        }
+        areas.push_back(twiceArea * 0.5f);
+      }
+      active = true;
+      closed = false;
+      start = pts[0];
+      previous = start;
+      twiceArea = 0;
+    } else if (verb == pagx::PathVerb::Line) {
+      twiceArea += previous.x * pts[0].y - pts[0].x * previous.y;
+      previous = pts[0];
+    } else if (verb == pagx::PathVerb::Close && !closed) {
+      twiceArea += previous.x * start.y - start.x * previous.y;
+      closed = true;
+    }
+  }
+  if (active) {
+    if (!closed) {
+      twiceArea += previous.x * start.y - start.x * previous.y;
+    }
+    areas.push_back(twiceArea * 0.5f);
+  }
+  return areas;
+}
+
+// outlineTextAsLayer merges every glyph of one static Fidelity text draw into one compound path.
+PAGX_TEST(PAGXSVGTest, SVGExport_OutlineTextAsLayerCombinesStaticGlyphs) {
+  auto doc = MakeVectorGlyphRunDocSVG();
+  doc->layers[0]->alpha = 0.8f;
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = false;
+  options.outlineTextAsLayer = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 1u) << svg;
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<rect"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill-rule=\"nonzero\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill-opacity=\"1\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("opacity=\"0.8\""), std::string::npos) << svg;
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr) << svg;
+  pagx::PAGXOptimizer::Optimize(imported.get());
+  std::vector<pagx::Element*> paths = {};
+  std::vector<pagx::Element*> rects = {};
+  for (auto* layer : imported->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Path, paths);
+    CollectElementsByType(layer, pagx::NodeType::Rectangle, rects);
+  }
+  ASSERT_EQ(paths.size(), 1u) << svg;
+  EXPECT_TRUE(rects.empty()) << svg;
+}
+
+// Multi-run and multi-size glyphs share the same compound path; holes stay contours and spaces add
+// no contour to the output.
+PAGX_TEST(PAGXSVGTest, SVGExport_OutlineTextAsLayerKeepsHolesAndSkipsSpaces) {
+  auto doc = MakeVectorGlyphRunDocSVG();
+  pagx::Font* font = nullptr;
+  pagx::Text* text = nullptr;
+  pagx::GlyphRun* firstRun = nullptr;
+  for (auto& nodePtr : doc->nodes) {
+    if (nodePtr->nodeType() == pagx::NodeType::Font) {
+      font = static_cast<pagx::Font*>(nodePtr.get());
+    } else if (nodePtr->nodeType() == pagx::NodeType::Text) {
+      text = static_cast<pagx::Text*>(nodePtr.get());
+    } else if (nodePtr->nodeType() == pagx::NodeType::GlyphRun && firstRun == nullptr) {
+      firstRun = static_cast<pagx::GlyphRun*>(nodePtr.get());
+    }
+  }
+  ASSERT_NE(font, nullptr);
+  ASSERT_NE(text, nullptr);
+  ASSERT_NE(firstRun, nullptr);
+  ASSERT_GE(font->glyphs.size(), 2u);
+
+  auto* holeGlyph = doc->makeNode<pagx::Glyph>();
+  holeGlyph->path = doc->makeNode<pagx::PathData>();
+  *holeGlyph->path = pagx::PathDataFromSVGString(
+      "M 100,0 L 700,0 L 700,-800 L 100,-800 Z M 250,-200 L 250,-600 L 550,-600 L 550,-200 Z");
+  holeGlyph->advance = 700;
+  font->glyphs.push_back(holeGlyph);
+  auto* spaceGlyph = doc->makeNode<pagx::Glyph>();
+  spaceGlyph->advance = 300;
+  font->glyphs.push_back(spaceGlyph);
+
+  firstRun->glyphs = {1, 4, 3};
+  firstRun->fontSize = 50;
+  firstRun->xOffsets = {10, 40, 70};
+  firstRun->y = 60;
+  auto* secondRun = doc->makeNode<pagx::GlyphRun>();
+  secondRun->font = font;
+  secondRun->fontSize = 25;
+  secondRun->glyphs = {3, 1};
+  secondRun->xOffsets = {20, 100};
+  secondRun->y = 90;
+  text->glyphRuns.push_back(secondRun);
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = false;
+  options.outlineTextAsLayer = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 1u) << svg;
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<rect"), std::string::npos) << svg;
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr) << svg;
+  pagx::PAGXOptimizer::Optimize(imported.get());
+  std::vector<pagx::Element*> paths = {};
+  std::vector<pagx::Element*> rects = {};
+  for (auto* layer : imported->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Path, paths);
+    CollectElementsByType(layer, pagx::NodeType::Rectangle, rects);
+  }
+  ASSERT_EQ(paths.size(), 1u) << svg;
+  EXPECT_TRUE(rects.empty()) << svg;
+  auto* path = static_cast<pagx::Path*>(paths[0]);
+  ASSERT_NE(path->data, nullptr);
+  size_t contourCount = 0;
+  for (auto verb : path->data->verbs()) {
+    if (verb == pagx::PathVerb::Move) {
+      contourCount++;
+    }
+  }
+  EXPECT_EQ(contourCount, 6u) << svg;
+  EXPECT_NE(svg.find("fill-rule=\"nonzero\""), std::string::npos) << svg;
+  auto areas = LineContourSignedAreas(*path->data);
+  ASSERT_EQ(areas.size(), 6u) << svg;
+  for (size_t index = 0; index < areas.size(); index++) {
+    EXPECT_NE(areas[index], 0.0f) << svg;
+  }
+  EXPECT_GT(areas[0] * areas[1], 0.0f) << svg;
+  EXPECT_LT(areas[0] * areas[2], 0.0f) << svg;
+  EXPECT_GT(areas[0] * areas[3], 0.0f) << svg;
+  EXPECT_LT(areas[0] * areas[4], 0.0f) << svg;
+  EXPECT_GT(areas[0] * areas[5], 0.0f) << svg;
+  const auto bounds = path->data->getBounds();
+  EXPECT_NEAR(bounds.x, 10.0f, 0.1f) << svg;
+  EXPECT_NEAR(bounds.y, 20.0f, 0.1f) << svg;
+  EXPECT_NEAR(bounds.width, 107.5f, 0.1f) << svg;
+  EXPECT_NEAR(bounds.height, 70.0f, 0.1f) << svg;
+}
+
+// Consecutive same-color Text draws and their multiple GlyphRuns share one compound path.
+PAGX_TEST(PAGXSVGTest, SVGExport_OutlineTextAsLayerMergesConsecutiveTextDraws) {
+  auto doc = MakeVectorGlyphRunDocSVG();
+  ASSERT_EQ(doc->layers.size(), 1u);
+  ASSERT_FALSE(doc->layers[0]->contents.empty());
+  auto* group = static_cast<pagx::Group*>(doc->layers[0]->contents[0]);
+  ASSERT_NE(group, nullptr);
+  ASSERT_FALSE(group->elements.empty());
+  ASSERT_EQ(group->elements[0]->nodeType(), pagx::NodeType::Text);
+  auto* firstText = static_cast<pagx::Text*>(group->elements[0]);
+  ASSERT_EQ(firstText->glyphRuns.size(), 1u);
+  auto* firstRun = firstText->glyphRuns[0];
+  ASSERT_NE(firstRun, nullptr);
+  auto* font = firstRun->font;
+  ASSERT_NE(font, nullptr);
+
+  auto* secondRun = doc->makeNode<pagx::GlyphRun>();
+  secondRun->font = font;
+  secondRun->fontSize = 50;
+  secondRun->glyphs = {2};
+  secondRun->xOffsets = {20};
+  secondRun->y = 90;
+  firstText->glyphRuns.push_back(secondRun);
+
+  auto* secondText = doc->makeNode<pagx::Text>();
+  secondText->fontSize = 50;
+  auto* thirdRun = doc->makeNode<pagx::GlyphRun>();
+  thirdRun->font = font;
+  thirdRun->fontSize = 50;
+  thirdRun->glyphs = {1, 2};
+  thirdRun->xOffsets = {10, 60};
+  thirdRun->y = 120;
+  secondText->glyphRuns.push_back(thirdRun);
+  group->elements.insert(group->elements.begin() + 1, secondText);
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = false;
+  options.outlineTextAsLayer = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 1u) << svg;
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill-rule=\"nonzero\""), std::string::npos) << svg;
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr) << svg;
+  pagx::PAGXOptimizer::Optimize(imported.get());
+  std::vector<pagx::Element*> paths = {};
+  for (auto* layer : imported->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Path, paths);
+  }
+  ASSERT_EQ(paths.size(), 1u) << svg;
+  auto* path = static_cast<pagx::Path*>(paths[0]);
+  ASSERT_NE(path->data, nullptr);
+  auto areas = LineContourSignedAreas(*path->data);
+  ASSERT_EQ(areas.size(), 5u) << svg;
+  for (size_t index = 0; index < areas.size(); index++) {
+    EXPECT_LT(areas[index], 0.0f) << svg;
+  }
+  const auto bounds = path->data->getBounds();
+  EXPECT_NEAR(bounds.x, 10.0f, 0.1f) << svg;
+  EXPECT_NEAR(bounds.y, 20.0f, 0.1f) << svg;
+  EXPECT_NEAR(bounds.width, 85.0f, 0.1f) << svg;
+  EXPECT_NEAR(bounds.height, 100.0f, 0.1f) << svg;
+}
+
+// A following draw still exports when an earlier outline-text batch is all spaces.
+PAGX_TEST(PAGXSVGTest, SVGExport_OutlineTextAsLayerAllSpacesKeepsFollowingDraws) {
+  auto doc = MakeVectorGlyphRunDocSVG();
+  auto* group = static_cast<pagx::Group*>(doc->layers[0]->contents[0]);
+  ASSERT_NE(group, nullptr);
+  auto* text = static_cast<pagx::Text*>(group->elements[0]);
+  ASSERT_NE(text, nullptr);
+  ASSERT_FALSE(text->glyphRuns.empty());
+  auto* run = text->glyphRuns[0];
+  ASSERT_NE(run, nullptr);
+  auto* font = run->font;
+  ASSERT_NE(font, nullptr);
+  auto* blankGlyph = doc->makeNode<pagx::Glyph>();
+  blankGlyph->advance = 300;
+  font->glyphs.push_back(blankGlyph);
+  run->glyphs = {static_cast<uint16_t>(font->glyphs.size())};
+  run->xOffsets = {10};
+
+  auto* secondGroup = doc->makeNode<pagx::Group>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {40, 40};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {1, 0, 0, 1};
+  fill->color = solid;
+  secondGroup->elements = {rect, fill};
+  doc->layers[0]->contents.push_back(secondGroup);
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = false;
+  options.outlineTextAsLayer = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+}
+
+// The default and an explicit false keep one outline path per glyph.
+PAGX_TEST(PAGXSVGTest, SVGExport_OutlineTextAsLayerDefaultsToPerGlyphPaths) {
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = false;
+  EXPECT_FALSE(options.outlineTextAsLayer);
+  auto defaultDoc = MakeVectorGlyphRunDocSVG();
+  auto defaultSvg = pagx::SVGExporter::ToSVG(*defaultDoc, options);
+  EXPECT_EQ(CountOccurrences(defaultSvg, "<path"), 2u) << defaultSvg;
+  EXPECT_EQ(defaultSvg.find("<text"), std::string::npos) << defaultSvg;
+
+  options.outlineTextAsLayer = false;
+  auto disabledDoc = MakeVectorGlyphRunDocSVG();
+  auto disabledSvg = pagx::SVGExporter::ToSVG(*disabledDoc, options);
+  EXPECT_EQ(CountOccurrences(disabledSvg, "<path"), 2u) << disabledSvg;
+}
+
+// Unsupported paints keep the per-glyph output instead of merging a partial path.
+PAGX_TEST(PAGXSVGTest, SVGExport_OutlineTextAsLayerFallsBackForUnsupportedPaints) {
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = false;
+  options.outlineTextAsLayer = true;
+
+  auto strokeDoc = MakeVectorGlyphRunDocSVG();
+  pagx::Group* group = nullptr;
+  for (auto& nodePtr : strokeDoc->nodes) {
+    if (nodePtr->nodeType() == pagx::NodeType::Group) {
+      group = static_cast<pagx::Group*>(nodePtr.get());
+      break;
+    }
+  }
+  ASSERT_NE(group, nullptr);
+  size_t fillIndex = group->elements.size();
+  for (size_t index = 0; index < group->elements.size(); index++) {
+    if (group->elements[index] != nullptr &&
+        group->elements[index]->nodeType() == pagx::NodeType::Fill) {
+      fillIndex = index;
+      break;
+    }
+  }
+  ASSERT_LT(fillIndex, group->elements.size());
+  auto* stroke = strokeDoc->makeNode<pagx::Stroke>();
+  auto* strokeColor = strokeDoc->makeNode<pagx::SolidColor>();
+  strokeColor->color = {0.1f, 0.1f, 0.1f, 1.0f};
+  stroke->color = strokeColor;
+  stroke->width = 2.0f;
+  group->elements[fillIndex] = stroke;
+  auto strokeSvg = pagx::SVGExporter::ToSVG(*strokeDoc, options);
+  EXPECT_EQ(CountOccurrences(strokeSvg, "<path"), 2u) << strokeSvg;
+  EXPECT_NE(strokeSvg.find("stroke-width=\"2\""), std::string::npos) << strokeSvg;
+
+  auto alphaDoc = MakeVectorGlyphRunDocSVG();
+  for (auto& nodePtr : alphaDoc->nodes) {
+    if (nodePtr->nodeType() == pagx::NodeType::SolidColor) {
+      static_cast<pagx::SolidColor*>(nodePtr.get())->color.a = 0.5f;
+      break;
+    }
+  }
+  auto alphaSvg = pagx::SVGExporter::ToSVG(*alphaDoc, options);
+  EXPECT_GT(CountOccurrences(alphaSvg, "<path"), 1u) << alphaSvg;
+
+  auto colorDoc = MakeVectorGlyphRunDocSVG();
+  auto* baseGroup = static_cast<pagx::Group*>(colorDoc->layers[0]->contents[0]);
+  ASSERT_NE(baseGroup, nullptr);
+  auto* baseText = static_cast<pagx::Text*>(baseGroup->elements[0]);
+  ASSERT_NE(baseText, nullptr);
+  ASSERT_FALSE(baseText->glyphRuns.empty());
+  auto* baseRun = baseText->glyphRuns[0];
+  ASSERT_NE(baseRun, nullptr);
+  auto* baseFont = baseRun->font;
+  ASSERT_NE(baseFont, nullptr);
+  auto* secondGroup = colorDoc->makeNode<pagx::Group>();
+  auto* secondText = colorDoc->makeNode<pagx::Text>();
+  secondText->fontSize = 50;
+  auto* secondRun = colorDoc->makeNode<pagx::GlyphRun>();
+  secondRun->font = baseFont;
+  secondRun->fontSize = 50;
+  secondRun->glyphs = {1};
+  secondRun->xOffsets = {10};
+  secondRun->y = 120;
+  secondText->glyphRuns.push_back(secondRun);
+  auto* secondFill = colorDoc->makeNode<pagx::Fill>();
+  auto* redColor = colorDoc->makeNode<pagx::SolidColor>();
+  redColor->color = {1, 0, 0, 1};
+  secondFill->color = redColor;
+  secondGroup->elements = {secondText, secondFill};
+  colorDoc->layers[0]->contents.push_back(secondGroup);
+  auto colorSvg = pagx::SVGExporter::ToSVG(*colorDoc, options);
+  EXPECT_EQ(CountOccurrences(colorSvg, "<path"), 2u) << colorSvg;
+  EXPECT_NE(colorSvg.find("#FF0000"), std::string::npos) << colorSvg;
 }
 
 // ST29: overflow="hidden" discards every line that does not fit. With no fitting line left the
@@ -9281,6 +10146,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbeddedFontCarriesFauxStyle) {
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* text = doc->makeNode<pagx::Text>("run");
   text->fontSize = 50;
+  text->text = "A";
   text->fauxBold = true;
   text->fauxItalic = true;
   auto* run = doc->makeNode<pagx::GlyphRun>();
@@ -9291,14 +10157,20 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbeddedFontCarriesFauxStyle) {
   layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
   doc->layers.push_back(layer);
 
-  // A GlyphRun-only Text has no authored string for Native to re-typeset; the embedded WOFF2 face
-  // is the only host that can carry the faux style.
+  // The embedded WOFF2 face carries the regular style only; the readable <text> host must keep
+  // the authored faux flags as CSS weight and style.
   pagx::SVGExportOptions options = {};
   options.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
-  EXPECT_NE(svg.find("<text"), std::string::npos);
+  EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_NE(svg.find(">A</text>"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
   EXPECT_NE(svg.find("font-weight=\"bold\""), std::string::npos);
   EXPECT_NE(svg.find("font-style=\"italic\""), std::string::npos);
+  // Faux emphasis travels only as CSS on the text host, never as @font-face descriptors.
+  EXPECT_EQ(svg.find(";font-weight:"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find(";font-style:"), std::string::npos) << svg;
+  EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
 }
 
 // ST18: native <text> has no glyph runs to inspect, so the same faux flags must be emitted from
@@ -9321,6 +10193,128 @@ PAGX_TEST(PAGXSVGTest, SVGExport_NativeTextCarriesFauxStyle) {
   EXPECT_NE(svg.find("font-style=\"italic\""), std::string::npos);
 }
 
+// Native <text> keeps the authored real face weight; faux bold only fills in a regular face, and
+// the repository fallback keeps the layout independent of a system-installed Inter.
+PAGX_TEST(PAGXSVGTest, SVGExport_NativeTextKeepsRealFontWeight) {
+  struct WeightCase {
+    const char* fontStyle;
+    bool fauxBold;
+    const char* expectedWeight;
+  };
+  const WeightCase cases[] = {
+      {"Black", false, "font-weight=\"900\""},   {"SemiBold", false, "font-weight=\"600\""},
+      {"Bold", false, "font-weight=\"bold\""},   {"Regular", false, nullptr},
+      {"Regular", true, "font-weight=\"bold\""},
+  };
+  pagx::FontConfig fontConfig;
+  fontConfig.addFallbackFont(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"), 0);
+  for (const auto& weightCase : cases) {
+    auto doc = pagx::PAGXDocument::Make(200, 100);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* text = doc->makeNode<pagx::Text>("run");
+    text->text = "Hi";
+    text->fontFamily = "Inter";
+    text->fontStyle = weightCase.fontStyle;
+    text->fontSize = 20;
+    text->fauxBold = weightCase.fauxBold;
+    layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
+    doc->layers.push_back(layer);
+
+    auto options = NativeTextOptions();
+    options.fontConfig = &fontConfig;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_NE(svg.find("<text"), std::string::npos) << weightCase.fontStyle << svg;
+    EXPECT_NE(svg.find("font-family=\"Inter\""), std::string::npos) << weightCase.fontStyle << svg;
+    if (weightCase.expectedWeight == nullptr) {
+      EXPECT_EQ(svg.find("font-weight="), std::string::npos) << weightCase.fontStyle << svg;
+    } else {
+      EXPECT_NE(svg.find(weightCase.expectedWeight), std::string::npos)
+          << weightCase.fontStyle << svg;
+    }
+  }
+}
+
+// A same-source glyph fill and stroke share one <text> host that carries both paint attribute sets,
+// so the stroke keeps the authored width on centered SVG strokes instead of baking a band path.
+PAGX_TEST(PAGXSVGTest, SVGExport_NativeTextNonCenterStrokeStaysText) {
+  auto doc = MakeVectorGlyphRunDocSVG();
+  auto* group = static_cast<pagx::Group*>(doc->layers[0]->contents[0]);
+  ASSERT_NE(group, nullptr);
+  auto* text = static_cast<pagx::Text*>(group->elements[0]);
+  ASSERT_NE(text, nullptr);
+  text->text = "HI";
+  text->fontFamily = "Inter";
+  for (auto& nodePtr : doc->nodes) {
+    if (nodePtr->nodeType() == pagx::NodeType::SolidColor) {
+      static_cast<pagx::SolidColor*>(nodePtr.get())->color = {1.0f, 1.0f, 1.0f, 0.7f};
+      break;
+    }
+  }
+  auto* stroke = doc->makeNode<pagx::Stroke>();
+  stroke->width = 2;
+  stroke->align = pagx::StrokeAlign::Outside;
+  auto* strokeColor = doc->makeNode<pagx::SolidColor>();
+  strokeColor->color = {1, 0, 0, 1};
+  stroke->color = strokeColor;
+  group->elements.push_back(stroke);
+
+  pagx::SVGExportOptions options = NativeTextOptions();
+  options.embedFontsAsWoff2 = false;
+  auto outside = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(outside.empty()) << outside;
+  EXPECT_EQ(CountOccurrences(outside, "<text"), 1u) << outside;
+  EXPECT_NE(outside.find(">HI<"), std::string::npos) << outside;
+  EXPECT_NE(outside.find("fill=\"#FFFFFF\""), std::string::npos) << outside;
+  EXPECT_NE(outside.find("fill-opacity=\"0.7\""), std::string::npos) << outside;
+  EXPECT_NE(outside.find("stroke=\"#FF0000\""), std::string::npos) << outside;
+  EXPECT_NE(outside.find("stroke-opacity=\"1\""), std::string::npos) << outside;
+  EXPECT_NE(outside.find("stroke-width=\"2\""), std::string::npos) << outside;
+  EXPECT_NE(outside.find("stroke-linejoin=\"miter\""), std::string::npos) << outside;
+  EXPECT_EQ(outside.find("fill=\"none\""), std::string::npos) << outside;
+  EXPECT_EQ(outside.find("fill-rule=\"evenodd\""), std::string::npos) << outside;
+  EXPECT_EQ(outside.find("<path"), std::string::npos) << outside;
+  EXPECT_EQ(CountOccurrences(outside, "fill=\""), 1u) << outside;
+  EXPECT_EQ(CountOccurrences(outside, "stroke=\""), 1u) << outside;
+
+  stroke->align = pagx::StrokeAlign::Center;
+  auto centered = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(centered.empty()) << centered;
+  EXPECT_EQ(CountOccurrences(centered, "<text"), 1u) << centered;
+  EXPECT_NE(centered.find("fill=\"#FFFFFF\""), std::string::npos) << centered;
+  EXPECT_NE(centered.find("fill-opacity=\"0.7\""), std::string::npos) << centered;
+  EXPECT_NE(centered.find("stroke=\"#FF0000\""), std::string::npos) << centered;
+  EXPECT_NE(centered.find("stroke-width=\"2\""), std::string::npos) << centered;
+  EXPECT_EQ(centered.find("fill=\"none\""), std::string::npos) << centered;
+  EXPECT_EQ(centered.find("<path"), std::string::npos) << centered;
+
+  stroke->align = pagx::StrokeAlign::Outside;
+  stroke->width = 0.5f;
+  auto thin = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(thin.empty()) << thin;
+  EXPECT_EQ(CountOccurrences(thin, "<text"), 1u) << thin;
+  EXPECT_NE(thin.find("fill=\"#FFFFFF\""), std::string::npos) << thin;
+  EXPECT_NE(thin.find("fill-opacity=\"0.7\""), std::string::npos) << thin;
+  EXPECT_NE(thin.find("stroke=\"#FF0000\""), std::string::npos) << thin;
+  EXPECT_NE(thin.find("stroke-width=\"0.5\""), std::string::npos) << thin;
+  EXPECT_EQ(thin.find("fill=\"none\""), std::string::npos) << thin;
+  EXPECT_EQ(thin.find("fill-rule=\"evenodd\""), std::string::npos) << thin;
+  EXPECT_EQ(thin.find("<path"), std::string::npos) << thin;
+
+  auto fillOnlyDoc = MakeVectorGlyphRunDocSVG();
+  auto* fillOnlyGroup = static_cast<pagx::Group*>(fillOnlyDoc->layers[0]->contents[0]);
+  ASSERT_NE(fillOnlyGroup, nullptr);
+  auto* fillOnlyText = static_cast<pagx::Text*>(fillOnlyGroup->elements[0]);
+  ASSERT_NE(fillOnlyText, nullptr);
+  fillOnlyText->text = "HI";
+  fillOnlyText->fontFamily = "Inter";
+  auto fillOnly = pagx::SVGExporter::ToSVG(*fillOnlyDoc, options);
+  ASSERT_FALSE(fillOnly.empty()) << fillOnly;
+  EXPECT_EQ(CountOccurrences(fillOnly, "<text"), 1u) << fillOnly;
+  EXPECT_NE(fillOnly.find(">HI<"), std::string::npos) << fillOnly;
+  EXPECT_EQ(fillOnly.find("stroke=\""), std::string::npos) << fillOnly;
+  EXPECT_EQ(fillOnly.find("<path"), std::string::npos) << fillOnly;
+}
+
 // ST20: a TextModifier whose channels fit GlyphRun can be baked by the resolver, so the layer keeps
 // vector output instead of being rasterized into a PNG patch.
 PAGX_TEST(PAGXSVGTest, SVGExport_TextModifierBakesIntoGlyphRuns) {
@@ -9338,6 +10332,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModifierBakesIntoGlyphRuns) {
   auto* layer = doc->makeNode<pagx::Layer>("layer");
   auto* text = doc->makeNode<pagx::Text>("run");
   text->fontSize = 1000;
+  text->text = "AB";
   auto* run = doc->makeNode<pagx::GlyphRun>();
   run->font = font;
   run->fontSize = 1000;
@@ -9356,13 +10351,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextModifierBakesIntoGlyphRuns) {
   layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 0), modifier};
   doc->layers.push_back(layer);
 
-  // GlyphRun-only text has no authored string for Native to re-typeset; Fidelity keeps the baked
-  // modifier positions on the embedded face.
+  // Fidelity keeps the baked modifier positions on the embedded face instead of re-typesetting.
   pagx::SVGExportOptions options = {};
   options.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   EXPECT_NE(svg.find("<text"), std::string::npos);
-  EXPECT_NE(svg.find("y=\"-100 0\""), std::string::npos);
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  EXPECT_NE(svg.find(">AB</text>"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("y=\"-100 0\""), std::string::npos) << svg;
   EXPECT_EQ(svg.find("data:image/png"), std::string::npos);
 }
 
@@ -9994,6 +10990,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathEmitsPlacedGlyphs) {
   auto* text = doc->makeNode<pagx::Text>();
   text->position = {0, 40};
   text->fontSize = 100;
+  text->text = "AAA";
   auto* run = doc->makeNode<pagx::GlyphRun>();
   run->font = font;
   run->fontSize = 100;
@@ -10009,8 +11006,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathEmitsPlacedGlyphs) {
   layer->contents = {text, textPath, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
   doc->layers.push_back(layer);
 
-  // Pre-shaped glyph runs have no authored string; Fidelity is the mode that owns their final
-  // placed positions and the embedded face.
+  // Fidelity owns the final placed positions and the embedded face for the pre-shaped run.
   pagx::SVGExportOptions options = {};
   options.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
@@ -10018,6 +11014,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathEmitsPlacedGlyphs) {
   // Fidelity keeps the final glyph run: the three placed glyphs become one anchored <text> whose
   // x list carries the TextPath margins instead of three separate outlines.
   EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  EXPECT_NE(svg.find(">AAA</text>"), std::string::npos) << svg;
   EXPECT_NE(svg.find("x=\"10 30 50"), std::string::npos) << svg;
   EXPECT_NE(svg.find("font-family=\"pagx-font-"), std::string::npos) << svg;
 }
@@ -10327,6 +11325,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedsFontsFromExternalDocument) {
   auto external = pagx::PAGXDocument::Make(100, 100);
   auto* externalFont = MakeSquareGlyphFont(external.get());
   auto* externalText = MakeSquareGlyphText(external.get(), externalFont, {20, 40});
+  externalText->text = "A";
   auto* externalLayer = external->makeNode<pagx::Layer>();
   externalLayer->contents = {externalText, MakeSolidFillSVG(external.get(), 1, 0, 0)};
   external->layers.push_back(externalLayer);
@@ -10343,12 +11342,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedsFontsFromExternalDocument) {
 
   pagx::SVGExportOptions options = {};
   options.embedFontsAsWoff2 = true;
-  // The external Text is a pre-shaped GlyphRun: Native has no authored string to keep, so the WOFF2
-  // pre-scan and <text> output only run in Fidelity mode.
+  // Fidelity keeps the pre-shaped glyph run and its embedded WOFF2 face.
   options.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*root, options);
-  EXPECT_NE(svg.find("@font-face"), std::string::npos);
-  EXPECT_NE(svg.find("<text"), std::string::npos);
+  EXPECT_NE(svg.find("@font-face"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  EXPECT_NE(svg.find(">A</text>"), std::string::npos) << svg;
 }
 
 // ST30: native text must preserve authored whitespace instead of letting SVG collapse it.
@@ -11327,6 +12327,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathForceSpansTexts) {
   auto* font = MakeSquareGlyphFont(doc.get());
   auto* first = MakeSquareGlyphText(doc.get(), font, {0, 40});
   auto* second = MakeSquareGlyphText(doc.get(), font, {0, 40});
+  first->text = "A";
+  second->text = "A";
   auto* textPath = doc->makeNode<pagx::TextPath>();
   textPath->path = doc->makeNode<pagx::PathData>();
   *textPath->path = pagx::PathDataFromSVGString("M0 0 L100 0");
@@ -15535,6 +16537,1870 @@ PAGX_TEST(PAGXSVGTest, SVGImport_MultiNoiseIgnoresLuminanceMatrixAlpha) {
   auto* noise = static_cast<pagx::NoiseFilter*>(filtered->filters[0]);
   EXPECT_EQ(noise->mode, pagx::NoiseMode::Multi);
   EXPECT_FLOAT_EQ(noise->opacity, 0.4f);
+}
+
+static pagx::AnimationObject* FindAnimationObjectForTarget(pagx::Animation* animation,
+                                                           const std::string& target) {
+  if (animation == nullptr) {
+    return nullptr;
+  }
+  for (auto* object : animation->objects) {
+    if (object != nullptr && object->target == target) {
+      return object;
+    }
+  }
+  return nullptr;
+}
+
+static pagx::TypedChannel<pagx::Matrix>* FindMatrixChannelOnTarget(pagx::Animation* animation,
+                                                                   const std::string& target) {
+  auto* object = FindAnimationObjectForTarget(animation, target);
+  if (object == nullptr) {
+    return nullptr;
+  }
+  for (auto* channel : object->channels) {
+    if (channel != nullptr && channel->name == "matrix" &&
+        channel->valueType() == pagx::ChannelValueType::Matrix) {
+      return static_cast<pagx::TypedChannel<pagx::Matrix>*>(channel);
+    }
+  }
+  return nullptr;
+}
+
+static pagx::TypedChannel<float>* FindFloatChannelOnTarget(pagx::Animation* animation,
+                                                           const std::string& target,
+                                                           const std::string& name) {
+  auto* object = FindAnimationObjectForTarget(animation, target);
+  if (object == nullptr) {
+    return nullptr;
+  }
+  for (auto* channel : object->channels) {
+    if (channel != nullptr && channel->name == name &&
+        channel->valueType() == pagx::ChannelValueType::Float) {
+      return static_cast<pagx::TypedChannel<float>*>(channel);
+    }
+  }
+  return nullptr;
+}
+
+// Exported exact translate keys and the compact opacity spline round-trip through SMIL import
+// with their source frame times, Bezier handles and loop period.
+PAGX_TEST(PAGXSVGTest, SVGExport_ExactTranslateAndOpacityRoundTrip) {
+  auto doc = MakeRectDocument();
+  auto* layer = doc->layers[0];
+  layer->anchor = {179.5f, 22.0f};
+  layer->x = 10;
+  auto* animation = MakeAnimation(doc.get(), 441, pagx::LoopMode::Loop);
+  auto* object = MakeAnimationObject(doc.get(), animation, "layer");
+  auto* y = MakeChannel<float>(doc.get(), object, "y");
+  y->keyframes.push_back({38, 14.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  y->keyframes.push_back({106, 14.0f, pagx::KeyframeInterpolationType::Bezier, {0.0f, 0.0f}, {}});
+  y->keyframes.push_back({258, 0.0f, pagx::KeyframeInterpolationType::Hold, {}, {0.58f, 1.0f}});
+  y->keyframes.push_back({300, 0.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  y->keyframes.push_back({398, 0.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  auto* alpha = MakeChannel<float>(doc.get(), object, "alpha");
+  alpha->keyframes.push_back({38, 0.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  alpha->keyframes.push_back(
+      {106, 0.0f, pagx::KeyframeInterpolationType::Bezier, {0.0f, 0.0f}, {}});
+  alpha->keyframes.push_back(
+      {258, 1.0f, pagx::KeyframeInterpolationType::Bezier, {0.0f, 0.0f}, {0.58f, 1.0f}});
+  alpha->keyframes.push_back({300, 0.0f, pagx::KeyframeInterpolationType::Hold, {}, {0.58f, 1.0f}});
+  alpha->keyframes.push_back({398, 0.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_NE(svg.find("type=\"translate\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("additive=\"sum\""), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "id=\"pagx_key_clock_"), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "id=\"pagx_key_track_"), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "id=\"pagx_key_prelude_"), 2u) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+
+  auto transformTag = FindSvgOpenTag(svg, "animateTransform", "attributeName=\"transform\"",
+                                     "id=\"pagx_key_prelude_\"");
+  ASSERT_FALSE(transformTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(transformTag, "id").rfind("pagx_key_track_", 0), 0u);
+  EXPECT_EQ(SvgOpenTagAttribute(transformTag, "type"), "translate");
+  EXPECT_EQ(SvgOpenTagAttribute(transformTag, "additive"), "replace");
+  EXPECT_EQ(SvgOpenTagAttribute(transformTag, "values"), "10 14;10 14;10 0;10 0;10 0");
+  EXPECT_EQ(SvgOpenTagAttribute(transformTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(transformTag, "keySplines"), "0 0 1 1;0 0 0.58 1;0 0 1 1;0 0 1 1");
+  EXPECT_EQ(SvgOpenTagAttribute(transformTag, "dur"), "6s");
+  EXPECT_EQ(SvgOpenTagAttribute(transformTag, "fill"), "freeze");
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(transformTag, "values")).size(), 5u);
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(transformTag, "keySplines")).size(), 4u);
+
+  auto opacityTag =
+      FindSvgOpenTag(svg, "animate", "attributeName=\"opacity\"", "id=\"pagx_key_prelude_\"");
+  ASSERT_FALSE(opacityTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(opacityTag, "id").rfind("pagx_key_track_", 0), 0u);
+  EXPECT_EQ(SvgOpenTagAttribute(opacityTag, "values"), "0;0;1;0;0");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityTag, "keySplines"), "0 0 1 1;0 0 0.58 1;0 0 0.58 1;0 0 1 1");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityTag, "dur"), "6s");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityTag, "fill"), "freeze");
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(opacityTag, "values")).size(), 5u);
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(opacityTag, "keySplines")).size(), 4u);
+
+  auto transformBegin = SvgOpenTagAttribute(transformTag, "begin");
+  auto transformDot = transformBegin.find(".begin");
+  ASSERT_NE(transformDot, std::string::npos) << transformBegin;
+  auto transformClockId = transformBegin.substr(0, transformDot);
+  EXPECT_EQ(transformClockId.rfind("pagx_key_clock_", 0), 0u) << transformClockId;
+  EXPECT_EQ(transformBegin.substr(transformDot), ".begin+0.633333s");
+  auto transformClockTag = FindSvgOpenTag(svg, "animate", "id=\"" + transformClockId + "\"");
+  ASSERT_FALSE(transformClockTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(transformClockTag, "id"), transformClockId);
+  EXPECT_EQ(SvgOpenTagAttribute(transformClockTag, "href"), "#" + transformClockId);
+  EXPECT_EQ(SvgOpenTagAttribute(transformClockTag, "attributeName"), "visibility");
+  EXPECT_EQ(SvgOpenTagAttribute(transformClockTag, "values"), "visible;visible");
+  EXPECT_EQ(SvgOpenTagAttribute(transformClockTag, "begin"), "0s;" + transformClockId + ".end");
+  EXPECT_EQ(SvgOpenTagAttribute(transformClockTag, "dur"), "7.35s");
+  EXPECT_EQ(SvgOpenTagAttribute(transformClockTag, "fill"), "freeze");
+  EXPECT_EQ(SvgOpenTagAttribute(transformClockTag, "from"), "");
+  EXPECT_EQ(SvgOpenTagAttribute(transformClockTag, "to"), "");
+  EXPECT_EQ(SvgOpenTagAttribute(transformClockTag, "keyTimes"), "");
+
+  auto opacityBegin = SvgOpenTagAttribute(opacityTag, "begin");
+  auto opacityDot = opacityBegin.find(".begin");
+  ASSERT_NE(opacityDot, std::string::npos) << opacityBegin;
+  auto opacityClockId = opacityBegin.substr(0, opacityDot);
+  EXPECT_EQ(opacityClockId.rfind("pagx_key_clock_", 0), 0u) << opacityClockId;
+  EXPECT_EQ(opacityBegin.substr(opacityDot), ".begin+0.633333s");
+  auto opacityClockTag = FindSvgOpenTag(svg, "animate", "id=\"" + opacityClockId + "\"");
+  ASSERT_FALSE(opacityClockTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(opacityClockTag, "id"), opacityClockId);
+  EXPECT_EQ(SvgOpenTagAttribute(opacityClockTag, "href"), "#" + opacityClockId);
+  EXPECT_EQ(SvgOpenTagAttribute(opacityClockTag, "attributeName"), "visibility");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityClockTag, "values"), "visible;visible");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityClockTag, "begin"), "0s;" + opacityClockId + ".end");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityClockTag, "dur"), "7.35s");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityClockTag, "fill"), "freeze");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityClockTag, "from"), "");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityClockTag, "to"), "");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityClockTag, "keyTimes"), "");
+
+  auto transformPreludeTag = FindSvgOpenTag(svg, "animateTransform", "id=\"pagx_key_prelude_\"");
+  ASSERT_FALSE(transformPreludeTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "id").rfind("pagx_key_prelude_", 0), 0u);
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "attributeName"), "transform");
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "type"), "translate");
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "additive"), "replace");
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "from"), "10 14");
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "to"), "10 14");
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "begin"), transformClockId + ".begin");
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "dur"), "0.633333s");
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "fill"), "remove");
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "values"), "");
+  EXPECT_EQ(SvgOpenTagAttribute(transformPreludeTag, "keyTimes"), "");
+
+  auto opacityPreludeTag = FindSvgOpenTag(svg, "set", "id=\"pagx_key_prelude_\"");
+  ASSERT_FALSE(opacityPreludeTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(opacityPreludeTag, "id").rfind("pagx_key_prelude_", 0), 0u);
+  EXPECT_EQ(SvgOpenTagAttribute(opacityPreludeTag, "attributeName"), "opacity");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityPreludeTag, "to"), "0");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityPreludeTag, "begin"), opacityClockId + ".begin");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityPreludeTag, "dur"), "0.633333s");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityPreludeTag, "fill"), "remove");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityPreludeTag, "values"), "");
+  EXPECT_EQ(SvgOpenTagAttribute(opacityPreludeTag, "keyTimes"), "");
+
+  const double frames[] = {38, 106, 258, 300, 398};
+  const std::string tags[] = {transformTag, opacityTag};
+  for (const auto& tag : tags) {
+    auto keyTimes = SvgOpenTagAttribute(tag, "keyTimes");
+    EXPECT_EQ(keyTimes.find_first_of("eE"), std::string::npos) << keyTimes;
+    auto split = SplitSvgSemicolonList(keyTimes);
+    ASSERT_EQ(split.size(), 5u) << keyTimes;
+    EXPECT_EQ(split.front(), "0");
+    EXPECT_EQ(split.back(), "1");
+    for (size_t i = 0; i < split.size(); ++i) {
+      EXPECT_EQ(split[i].find_first_of("eE"), std::string::npos) << split[i];
+      EXPECT_NEAR(std::strtod(split[i].c_str(), nullptr),
+                  (frames[i] - frames[0]) / (frames[4] - frames[0]), 1e-9)
+          << keyTimes;
+    }
+  }
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr) << svg;
+  ASSERT_EQ(imported->animations.size(), 1u);
+  auto* importedAnim = static_cast<pagx::Animation*>(imported->animations[0]);
+  EXPECT_EQ(importedAnim->loop, pagx::LoopMode::Loop);
+  EXPECT_EQ(importedAnim->duration, 441);
+  auto* matrix = FindMatrixChannelOnTarget(importedAnim, "layer");
+  ASSERT_NE(matrix, nullptr) << svg;
+  const pagx::Frame expectedTimes[] = {38, 106, 258, 300, 398};
+  ASSERT_EQ(matrix->keyframes.size(), 5u);
+  for (size_t i = 0; i < matrix->keyframes.size(); ++i) {
+    EXPECT_EQ(matrix->keyframes[i].time, expectedTimes[i]);
+    EXPECT_NE(matrix->keyframes[i].time, 0);
+    EXPECT_NE(matrix->keyframes[i].time, 441);
+  }
+  EXPECT_NEAR(matrix->keyframes[0].value.tx, 10.0f, 1e-3f);
+  EXPECT_NEAR(matrix->keyframes[0].value.ty, 14.0f, 1e-3f);
+  EXPECT_NEAR(matrix->keyframes[1].value.ty, 14.0f, 1e-3f);
+  EXPECT_NEAR(matrix->keyframes[2].value.ty, 0.0f, 1e-3f);
+  EXPECT_NEAR(matrix->keyframes[4].value.ty, 0.0f, 1e-3f);
+  EXPECT_EQ(matrix->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_FLOAT_EQ(matrix->keyframes[1].bezierOut.x, 0.0f);
+  EXPECT_FLOAT_EQ(matrix->keyframes[1].bezierOut.y, 0.0f);
+  EXPECT_FLOAT_EQ(matrix->keyframes[2].bezierIn.x, 0.58f);
+  EXPECT_FLOAT_EQ(matrix->keyframes[2].bezierIn.y, 1.0f);
+  EXPECT_EQ(matrix->keyframes[4].interpolation, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_NEAR(std::get<pagx::Matrix>(matrix->evaluateAt(330)).ty, 0.0f, 1e-3f);
+
+  auto* importedAlpha = FindFloatChannelOnTarget(importedAnim, "layer", "alpha");
+  ASSERT_NE(importedAlpha, nullptr) << svg;
+  ASSERT_EQ(importedAlpha->keyframes.size(), 5u);
+  for (size_t i = 0; i < importedAlpha->keyframes.size(); ++i) {
+    EXPECT_EQ(importedAlpha->keyframes[i].time, expectedTimes[i]);
+    EXPECT_NE(importedAlpha->keyframes[i].time, 0);
+    EXPECT_NE(importedAlpha->keyframes[i].time, 441);
+  }
+  EXPECT_NEAR(importedAlpha->keyframes[0].value, 0.0f, 1e-4f);
+  EXPECT_NEAR(importedAlpha->keyframes[1].value, 0.0f, 1e-4f);
+  EXPECT_NEAR(importedAlpha->keyframes[2].value, 1.0f, 1e-4f);
+  EXPECT_NEAR(importedAlpha->keyframes[3].value, 0.0f, 1e-4f);
+  EXPECT_NEAR(importedAlpha->keyframes[4].value, 0.0f, 1e-4f);
+  EXPECT_EQ(importedAlpha->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[1].bezierOut.x, 0.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[1].bezierOut.y, 0.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[2].bezierIn.x, 0.58f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[2].bezierIn.y, 1.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[3].bezierOut.x, 0.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[3].bezierOut.y, 0.0f);
+  EXPECT_EQ(importedAlpha->keyframes[4].interpolation, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_NEAR(std::get<float>(importedAlpha->evaluateAt(330)), 0.0f, 1e-4f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_RoundTripTimingFixtureKeepsLoopAndMixedSemantics) {
+  auto doc = pagx::SVGImporter::Parse(
+      ProjectPath::Absolute("resources/svg/animation/roundtrip_timing.svg"));
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* anim = static_cast<pagx::Animation*>(doc->animations[0]);
+  EXPECT_EQ(anim->loop, pagx::LoopMode::Loop);
+  EXPECT_EQ(anim->duration, 441);
+
+  auto* motion = FindMatrixChannelOnTarget(anim, "loopMotion");
+  ASSERT_NE(motion, nullptr);
+  const pagx::Frame motionTimes[] = {0, 3, 33, 441};
+  ASSERT_EQ(motion->keyframes.size(), 4u);
+  for (size_t i = 0; i < motion->keyframes.size(); ++i) {
+    EXPECT_EQ(motion->keyframes[i].time, motionTimes[i]);
+    EXPECT_LE(motion->keyframes[i].time, 441);
+  }
+  EXPECT_NEAR(motion->keyframes[0].value.ty, 14.0f, 1e-4f);
+  EXPECT_NEAR(motion->keyframes[1].value.ty, 14.0f, 1e-4f);
+  EXPECT_NEAR(motion->keyframes[2].value.ty, 0.0f, 1e-4f);
+  EXPECT_EQ(motion->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_FLOAT_EQ(motion->keyframes[1].bezierOut.x, 0.0f);
+  EXPECT_FLOAT_EQ(motion->keyframes[1].bezierOut.y, 0.0f);
+  EXPECT_FLOAT_EQ(motion->keyframes[2].bezierIn.x, 0.58f);
+  EXPECT_FLOAT_EQ(motion->keyframes[2].bezierIn.y, 1.0f);
+
+  auto* tail = FindMatrixChannelOnTarget(anim, "loopTail");
+  ASSERT_NE(tail, nullptr);
+  ASSERT_GE(tail->keyframes.size(), 2u);
+  EXPECT_EQ(tail->keyframes.back().time, 441);
+  for (const auto& key : tail->keyframes) {
+    EXPECT_LE(key.time, 441);
+    EXPECT_NE(key.time, 442);
+  }
+
+  auto* mixed = FindFloatChannelOnTarget(anim, "mixedFade", "alpha");
+  ASSERT_NE(mixed, nullptr);
+  ASSERT_EQ(mixed->keyframes.size(), 3u);
+  EXPECT_EQ(mixed->keyframes[0].time, 0);
+  EXPECT_NEAR(mixed->keyframes[0].value, 0.25f, 1e-4f);
+  EXPECT_EQ(mixed->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Hold);
+  EXPECT_EQ(mixed->keyframes[1].time, 60);
+  EXPECT_NEAR(mixed->keyframes[1].value, 0.0f, 1e-4f);
+  EXPECT_EQ(mixed->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_FLOAT_EQ(mixed->keyframes[1].bezierOut.x, 0.42f);
+  EXPECT_FLOAT_EQ(mixed->keyframes[1].bezierOut.y, 0.0f);
+  EXPECT_EQ(mixed->keyframes[2].time, 120);
+  EXPECT_NEAR(mixed->keyframes[2].value, 1.0f, 1e-4f);
+  EXPECT_FLOAT_EQ(mixed->keyframes[2].bezierIn.x, 0.58f);
+  EXPECT_FLOAT_EQ(mixed->keyframes[2].bezierIn.y, 1.0f);
+  EXPECT_NEAR(std::get<float>(mixed->evaluateAt(30)), 0.25f, 1e-4f);
+  EXPECT_NEAR(std::get<float>(mixed->evaluateAt(60)), 0.0f, 1e-4f);
+  EXPECT_NEAR(std::get<float>(mixed->evaluateAt(90)), 0.5f, 1e-3f);
+  EXPECT_NEAR(std::get<float>(mixed->evaluateAt(120)), 1.0f, 1e-4f);
+  EXPECT_NEAR(std::get<float>(mixed->evaluateAt(200)), 1.0f, 1e-4f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_IndefiniteConstantTransformFoldsStaticBase) {
+  std::string svg =
+      "<svg width=\"100\" height=\"100\" viewBox=\"0 0 100 100\">"
+      "<g id=\"held\" transform=\"translate(10 20)\">"
+      "<rect width=\"10\" height=\"10\" fill=\"red\"/>"
+      "<animateTransform attributeName=\"transform\" type=\"translate\" values=\"5 0\" "
+      "dur=\"indefinite\" additive=\"sum\"/>"
+      "</g>"
+      "<rect id=\"pacing\" x=\"30\" width=\"10\" height=\"10\" fill=\"blue\">"
+      "<animate attributeName=\"opacity\" values=\"1;1\" dur=\"1s\"/>"
+      "</rect></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* anim = static_cast<pagx::Animation*>(doc->animations[0]);
+  EXPECT_EQ(anim->duration, 60);
+  auto* matrix = FindMatrixChannelOnTarget(anim, "held");
+  ASSERT_NE(matrix, nullptr);
+  ASSERT_FALSE(matrix->keyframes.empty());
+  EXPECT_NEAR(matrix->keyframes.front().value.tx, 15.0f, 1e-3f);
+  EXPECT_NEAR(matrix->keyframes.front().value.ty, 20.0f, 1e-3f);
+  EXPECT_NEAR(std::get<pagx::Matrix>(matrix->evaluateAt(0)).tx, 15.0f, 1e-3f);
+  EXPECT_NEAR(std::get<pagx::Matrix>(matrix->evaluateAt(60)).tx, 15.0f, 1e-3f);
+  EXPECT_NEAR(std::get<pagx::Matrix>(matrix->evaluateAt(60)).ty, 20.0f, 1e-3f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_LaterReplaceOverridesIndefiniteSum) {
+  std::string svg =
+      "<svg width=\"100\" height=\"100\" viewBox=\"0 0 100 100\">"
+      "<g id=\"replaced\" transform=\"translate(30 40)\">"
+      "<rect width=\"10\" height=\"10\" fill=\"red\"/>"
+      "<animateTransform attributeName=\"transform\" type=\"translate\" values=\"179.5 22\" "
+      "dur=\"indefinite\" additive=\"sum\"/>"
+      "<animateTransform attributeName=\"transform\" type=\"translate\" values=\"0 0;0 0\" "
+      "begin=\"1s\" dur=\"1s\" fill=\"freeze\"/>"
+      "</g></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* anim = static_cast<pagx::Animation*>(doc->animations[0]);
+  auto* matrix = FindMatrixChannelOnTarget(anim, "replaced");
+  ASSERT_NE(matrix, nullptr);
+  auto start = std::get<pagx::Matrix>(matrix->evaluateAt(0));
+  EXPECT_NEAR(start.tx, 209.5f, 1e-2f);
+  EXPECT_NEAR(start.ty, 62.0f, 1e-2f);
+  auto beforeReplace = std::get<pagx::Matrix>(matrix->evaluateAt(30));
+  EXPECT_NEAR(beforeReplace.tx, 209.5f, 1e-2f);
+  EXPECT_NEAR(beforeReplace.ty, 62.0f, 1e-2f);
+  auto afterReplace = std::get<pagx::Matrix>(matrix->evaluateAt(60));
+  EXPECT_NEAR(afterReplace.tx, 0.0f, 1e-3f);
+  EXPECT_NEAR(afterReplace.ty, 0.0f, 1e-3f);
+  auto held = std::get<pagx::Matrix>(matrix->evaluateAt(120));
+  EXPECT_NEAR(held.tx, 0.0f, 1e-3f);
+  EXPECT_NEAR(held.ty, 0.0f, 1e-3f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_AnimateThenSetOpacityKeepsBezierOverride) {
+  std::string svg =
+      "<svg width=\"100\" height=\"100\" viewBox=\"0 0 100 100\">"
+      "<rect id=\"fade\" width=\"10\" height=\"10\" fill=\"red\" opacity=\"0\">"
+      "<animate attributeName=\"opacity\" values=\"0;1\" keyTimes=\"0;1\" calcMode=\"spline\" "
+      "keySplines=\"0.42 0 0.58 1\" dur=\"1s\" fill=\"freeze\"/>"
+      "<set attributeName=\"opacity\" to=\"0.25\" begin=\"2s\" fill=\"freeze\"/>"
+      "</rect></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* anim = static_cast<pagx::Animation*>(doc->animations[0]);
+  auto* ch = FindFloatChannelOnTarget(anim, "fade", "alpha");
+  ASSERT_NE(ch, nullptr);
+  ASSERT_EQ(ch->keyframes.size(), 3u);
+  EXPECT_EQ(ch->keyframes[0].time, 0);
+  EXPECT_EQ(ch->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_FLOAT_EQ(ch->keyframes[0].bezierOut.x, 0.42f);
+  EXPECT_FLOAT_EQ(ch->keyframes[0].bezierOut.y, 0.0f);
+  EXPECT_EQ(ch->keyframes[1].time, 60);
+  EXPECT_FLOAT_EQ(ch->keyframes[1].bezierIn.x, 0.58f);
+  EXPECT_FLOAT_EQ(ch->keyframes[1].bezierIn.y, 1.0f);
+  EXPECT_NEAR(ch->keyframes[1].value, 1.0f, 1e-4f);
+  EXPECT_EQ(ch->keyframes[2].time, 120);
+  EXPECT_NEAR(ch->keyframes[2].value, 0.25f, 1e-4f);
+  EXPECT_NEAR(std::get<float>(ch->evaluateAt(30)), 0.5f, 1e-3f);
+  EXPECT_NEAR(std::get<float>(ch->evaluateAt(60)), 1.0f, 1e-4f);
+  EXPECT_NEAR(std::get<float>(ch->evaluateAt(90)), 1.0f, 1e-4f);
+  EXPECT_NEAR(std::get<float>(ch->evaluateAt(120)), 0.25f, 1e-4f);
+  EXPECT_NEAR(std::get<float>(ch->evaluateAt(150)), 0.25f, 1e-4f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_SubFrameSegmentsKeepEffectiveFrameValue) {
+  std::string svg =
+      "<svg width=\"100\" height=\"100\" viewBox=\"0 0 100 100\">"
+      "<rect id=\"short\" width=\"10\" height=\"10\" fill=\"red\" opacity=\"0\">"
+      "<animate attributeName=\"opacity\" values=\"0;1\" dur=\"1s\" fill=\"freeze\"/>"
+      "<animate attributeName=\"opacity\" values=\"0.25;0.25\" begin=\"0.5s\" "
+      "dur=\"0.000001s\" fill=\"remove\"/>"
+      "<animate attributeName=\"opacity\" values=\"0.75;0.75\" begin=\"0.500002s\" "
+      "dur=\"0.000001s\" fill=\"remove\"/>"
+      "</rect></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* anim = static_cast<pagx::Animation*>(doc->animations[0]);
+  EXPECT_EQ(anim->duration, 60);
+  auto* ch = FindFloatChannelOnTarget(anim, "short", "alpha");
+  ASSERT_NE(ch, nullptr);
+  EXPECT_NEAR(std::get<float>(ch->evaluateAt(29)), 29.0f / 60.0f, 1e-3f);
+  EXPECT_NEAR(std::get<float>(ch->evaluateAt(30)), 0.25f, 1e-3f);
+  EXPECT_NEAR(std::get<float>(ch->evaluateAt(31)), 31.0f / 60.0f, 1e-3f);
+  bool foundFrame30 = false;
+  for (const auto& key : ch->keyframes) {
+    if (key.time == 30) {
+      foundFrame30 = true;
+      EXPECT_NEAR(key.value, 0.25f, 1e-3f);
+    }
+  }
+  EXPECT_TRUE(foundFrame30);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_OneShotRemoveAndFreezeKeepEndpointSemantics) {
+  std::string svg =
+      "<svg width=\"100\" height=\"100\" viewBox=\"0 0 100 100\">"
+      "<rect id=\"removed\" width=\"10\" height=\"10\" fill=\"red\" opacity=\"0.25\">"
+      "<animate attributeName=\"opacity\" values=\"0;1\" dur=\"1s\" fill=\"remove\"/>"
+      "</rect>"
+      "<rect id=\"frozen\" x=\"20\" width=\"10\" height=\"10\" fill=\"blue\" opacity=\"0.25\">"
+      "<animate attributeName=\"opacity\" values=\"0;1\" dur=\"1s\" fill=\"freeze\"/>"
+      "</rect></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* anim = static_cast<pagx::Animation*>(doc->animations[0]);
+  EXPECT_EQ(anim->loop, pagx::LoopMode::Once);
+  EXPECT_EQ(anim->duration, 60);
+  auto* removed = FindFloatChannelOnTarget(anim, "removed", "alpha");
+  ASSERT_NE(removed, nullptr);
+  ASSERT_GE(removed->keyframes.size(), 3u);
+  EXPECT_NEAR(std::get<float>(removed->evaluateAt(30)), 0.5f, 1e-4f);
+  EXPECT_NEAR(std::get<float>(removed->evaluateAt(60)), 1.0f, 1e-4f);
+  EXPECT_NEAR(std::get<float>(removed->evaluateAt(61)), 0.25f, 1e-4f);
+  auto* frozen = FindFloatChannelOnTarget(anim, "frozen", "alpha");
+  ASSERT_NE(frozen, nullptr);
+  ASSERT_GE(frozen->keyframes.size(), 2u);
+  EXPECT_NEAR(std::get<float>(frozen->evaluateAt(60)), 1.0f, 1e-4f);
+  EXPECT_NEAR(std::get<float>(frozen->evaluateAt(120)), 1.0f, 1e-4f);
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeSoftLightInnerShadowDocument(
+    pagx::BlendMode firstBlend, pagx::BlendMode secondBlend) {
+  auto doc = pagx::PAGXDocument::Make(240, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("Ground");
+  layer->matrix = pagx::Matrix::Translate(12, 8);
+  layer->passThroughBackground = true;
+
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {70, 80};
+  rect->size = {90, 70};
+  auto* rectGroup = doc->makeNode<pagx::Group>();
+  rectGroup->elements = {rect, MakeSolidFillSVG(doc.get(), 0.85f, 0.75f, 0.55f)};
+
+  auto* path = doc->makeNode<pagx::Path>();
+  auto* pathData = doc->makeNode<pagx::PathData>();
+  *pathData = pagx::PathDataFromSVGString("M95 140 L160 140 L130 55 Z");
+  path->data = pathData;
+  path->position = {6, 4};
+  auto* pathGroup = doc->makeNode<pagx::Group>();
+  pathGroup->elements = {path, MakeSolidFillSVG(doc.get(), 0.25f, 0.55f, 0.8f)};
+
+  layer->contents = {rectGroup, pathGroup};
+
+  auto* first = doc->makeNode<pagx::InnerShadowStyle>();
+  first->offsetX = 5;
+  first->offsetY = -7;
+  first->blurX = 12;
+  first->blurY = 18;
+  first->spread = 0;
+  first->color = {0.25f, 0.5f, 0.75f, 0.5f};
+  first->blendMode = firstBlend;
+  first->excludeChildEffects = true;
+
+  auto* second = doc->makeNode<pagx::InnerShadowStyle>();
+  second->offsetX = 0;
+  second->offsetY = 0;
+  second->blurX = 35;
+  second->blurY = 35;
+  second->spread = 0;
+  second->color = {0.1f, 0.1f, 0.1f, 0.8f};
+  second->blendMode = secondBlend;
+  second->excludeChildEffects = true;
+
+  layer->styles = {first, second};
+  doc->layers.push_back(layer);
+  return doc;
+}
+
+static void CollectInnerShadowStyles(pagx::Layer* layer,
+                                     std::vector<pagx::InnerShadowStyle*>& out) {
+  if (layer == nullptr) {
+    return;
+  }
+  for (auto* style : layer->styles) {
+    if (style != nullptr && style->nodeType() == pagx::NodeType::InnerShadowStyle) {
+      out.push_back(static_cast<pagx::InnerShadowStyle*>(style));
+    }
+  }
+  for (auto* child : layer->children) {
+    CollectInnerShadowStyles(child, out);
+  }
+}
+
+static size_t CountInnerShadowStyles(pagx::PAGXDocument* doc) {
+  std::vector<pagx::InnerShadowStyle*> styles = {};
+  for (auto* layer : doc->layers) {
+    CollectInnerShadowStyles(layer, styles);
+  }
+  return styles.size();
+}
+
+static std::string ReplaceFirstSvgText(const std::string& text, const std::string& from,
+                                       const std::string& to) {
+  auto position = text.find(from);
+  if (position == std::string::npos) {
+    return text;
+  }
+  return text.substr(0, position) + to + text.substr(position + from.size());
+}
+
+static void ExpectMalformedSoftLightSvgRejected(const std::string& mutated) {
+  auto imported = pagx::SVGImporter::ParseString(mutated);
+  ASSERT_NE(imported, nullptr);
+  EXPECT_EQ(CountInnerShadowStyles(imported.get()), 0u) << mutated;
+  EXPECT_FALSE(imported->layers.empty()) << mutated;
+  std::vector<pagx::Element*> fills = {};
+  for (auto* layer : imported->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Fill, fills);
+  }
+  EXPECT_FALSE(fills.empty()) << mutated;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_SoftLightInnerShadowVectorRoundTrip) {
+  auto doc =
+      MakeSoftLightInnerShadowDocument(pagx::BlendMode::SoftLight, pagx::BlendMode::SoftLight);
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(CountOccurrences(svg, "<g "), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<g id=\"softLightSource"), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<use "), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "mix-blend-mode:soft-light"), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<filter "), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<feMerge"), 0u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<feGaussianBlur"), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<feOffset"), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<feComposite"), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<feColorMatrix"), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "innerShadow0"), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "innerShadow1"), 1u) << svg;
+  EXPECT_EQ(svg.find("SourceGraphic"), std::string::npos) << svg;
+
+  auto roundTrip = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(roundTrip, nullptr);
+  pagx::PAGXOptimizer::Optimize(roundTrip.get());
+  ASSERT_EQ(roundTrip->layers.size(), 1u);
+  auto* restored = roundTrip->layers[0];
+  EXPECT_EQ(restored->id, "Ground");
+  EXPECT_TRUE(restored->children.empty());
+  EXPECT_FLOAT_EQ(restored->matrix.tx, 12.0f);
+  EXPECT_FLOAT_EQ(restored->matrix.ty, 8.0f);
+  EXPECT_TRUE(restored->passThroughBackground);
+  EXPECT_TRUE(restored->filters.empty());
+  ASSERT_EQ(restored->styles.size(), 2u);
+  ASSERT_EQ(restored->styles[0]->nodeType(), pagx::NodeType::InnerShadowStyle);
+  ASSERT_EQ(restored->styles[1]->nodeType(), pagx::NodeType::InnerShadowStyle);
+  auto* first = static_cast<pagx::InnerShadowStyle*>(restored->styles[0]);
+  auto* second = static_cast<pagx::InnerShadowStyle*>(restored->styles[1]);
+  EXPECT_FLOAT_EQ(first->offsetX, 5.0f);
+  EXPECT_FLOAT_EQ(first->offsetY, -7.0f);
+  EXPECT_FLOAT_EQ(first->blurX, 12.0f);
+  EXPECT_FLOAT_EQ(first->blurY, 18.0f);
+  EXPECT_FLOAT_EQ(first->spread, 0.0f);
+  EXPECT_NEAR(first->color.red, 0.25f, 1e-5f);
+  EXPECT_NEAR(first->color.green, 0.5f, 1e-5f);
+  EXPECT_NEAR(first->color.blue, 0.75f, 1e-5f);
+  EXPECT_NEAR(first->color.alpha, 0.5f, 1e-5f);
+  EXPECT_EQ(first->blendMode, pagx::BlendMode::SoftLight);
+  EXPECT_TRUE(first->excludeChildEffects);
+  EXPECT_FLOAT_EQ(second->offsetX, 0.0f);
+  EXPECT_FLOAT_EQ(second->offsetY, 0.0f);
+  EXPECT_FLOAT_EQ(second->blurX, 35.0f);
+  EXPECT_FLOAT_EQ(second->blurY, 35.0f);
+  EXPECT_FLOAT_EQ(second->spread, 0.0f);
+  EXPECT_NEAR(second->color.red, 0.1f, 1e-5f);
+  EXPECT_NEAR(second->color.green, 0.1f, 1e-5f);
+  EXPECT_NEAR(second->color.blue, 0.1f, 1e-5f);
+  EXPECT_NEAR(second->color.alpha, 0.8f, 1e-5f);
+  EXPECT_EQ(second->blendMode, pagx::BlendMode::SoftLight);
+  EXPECT_TRUE(second->excludeChildEffects);
+
+  std::vector<pagx::Element*> rects = {};
+  std::vector<pagx::Element*> paths = {};
+  std::vector<pagx::Element*> fills = {};
+  CollectElementsByType(restored, pagx::NodeType::Rectangle, rects);
+  CollectElementsByType(restored, pagx::NodeType::Path, paths);
+  CollectElementsByType(restored, pagx::NodeType::Fill, fills);
+  EXPECT_EQ(rects.size(), 1u);
+  EXPECT_EQ(paths.size(), 1u);
+  EXPECT_EQ(fills.size(), 2u);
+
+  auto withData =
+      ReplaceFirstSvgText(svg, "<g id=\"Ground\"", "<g id=\"Ground\" data-role=\"layer\"");
+  auto sourceOpenStart = withData.find("<g id=\"softLightSource");
+  ASSERT_NE(sourceOpenStart, std::string::npos);
+  auto sourceOpenEnd = withData.find('>', sourceOpenStart);
+  ASSERT_NE(sourceOpenEnd, std::string::npos);
+  auto sourceOpen = withData.substr(sourceOpenStart, sourceOpenEnd - sourceOpenStart);
+  withData = ReplaceFirstSvgText(withData, sourceOpen, sourceOpen + " data-source=\"source\"");
+  auto dataRoundTrip = pagx::SVGImporter::ParseString(withData);
+  ASSERT_NE(dataRoundTrip, nullptr);
+  pagx::PAGXOptimizer::Optimize(dataRoundTrip.get());
+  ASSERT_EQ(dataRoundTrip->layers.size(), 1u);
+  EXPECT_EQ(dataRoundTrip->layers[0]->customData["role"], "layer");
+  EXPECT_EQ(dataRoundTrip->layers[0]->customData["source"], "source");
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_NormalInnerShadowStyleKeepsLegacyOutput) {
+  auto doc = MakeSoftLightInnerShadowDocument(pagx::BlendMode::Normal, pagx::BlendMode::Normal);
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_NE(svg.find("<feMerge"), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<filter "), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<use "), 0u) << svg;
+  EXPECT_EQ(svg.find("mix-blend-mode:soft-light"), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_SoftLightInnerShadowFallsBackWhenUnsupported) {
+  auto mixedDoc =
+      MakeSoftLightInnerShadowDocument(pagx::BlendMode::SoftLight, pagx::BlendMode::Normal);
+  auto mixedSvg = pagx::SVGExporter::ToSVG(*mixedDoc);
+  ASSERT_FALSE(mixedSvg.empty());
+  EXPECT_NE(mixedSvg.find("<feMerge"), std::string::npos) << mixedSvg;
+  EXPECT_EQ(CountOccurrences(mixedSvg, "<use "), 0u) << mixedSvg;
+
+  auto childDoc =
+      MakeSoftLightInnerShadowDocument(pagx::BlendMode::SoftLight, pagx::BlendMode::SoftLight);
+  auto* child = childDoc->makeNode<pagx::Layer>("child");
+  auto* childRect = childDoc->makeNode<pagx::Rectangle>();
+  childRect->position = {30, 30};
+  childRect->size = {20, 20};
+  child->contents = {childRect, MakeSolidFillSVG(childDoc.get(), 0.5f, 0.5f, 0.5f)};
+  childDoc->layers[0]->children.push_back(child);
+  auto childSvg = pagx::SVGExporter::ToSVG(*childDoc);
+  ASSERT_FALSE(childSvg.empty());
+  EXPECT_NE(childSvg.find("<feMerge"), std::string::npos) << childSvg;
+  EXPECT_EQ(CountOccurrences(childSvg, "<use "), 0u) << childSvg;
+
+  auto isolationDoc =
+      MakeSoftLightInnerShadowDocument(pagx::BlendMode::SoftLight, pagx::BlendMode::SoftLight);
+  isolationDoc->layers[0]->passThroughBackground = false;
+  auto isolationSvg = pagx::SVGExporter::ToSVG(*isolationDoc);
+  ASSERT_FALSE(isolationSvg.empty());
+  EXPECT_NE(isolationSvg.find("<feMerge"), std::string::npos) << isolationSvg;
+  EXPECT_EQ(CountOccurrences(isolationSvg, "<use "), 0u) << isolationSvg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_SoftLightInnerShadowRejectsMalformedStructure) {
+  auto doc =
+      MakeSoftLightInnerShadowDocument(pagx::BlendMode::SoftLight, pagx::BlendMode::SoftLight);
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+
+  auto wrongHref = ReplaceFirstSvgText(svg, "href=\"#", "href=\"#missing");
+  ExpectMalformedSoftLightSvgRejected(wrongHref);
+
+  auto secondUse = svg.find("<use ", svg.find("<use ") + 1);
+  ASSERT_NE(secondUse, std::string::npos);
+  auto secondUseEnd = svg.find("/>", secondUse);
+  ASSERT_NE(secondUseEnd, std::string::npos);
+  auto missingUse = svg.substr(0, secondUse) + svg.substr(secondUseEnd + 2);
+  ExpectMalformedSoftLightSvgRejected(missingUse);
+
+  auto filterEnd = svg.find("</filter>");
+  ASSERT_NE(filterEnd, std::string::npos);
+  auto withMerge = svg.substr(0, filterEnd) +
+                   "<feMerge><feMergeNode in=\"innerShadow0\"/></feMerge>" + svg.substr(filterEnd);
+  ExpectMalformedSoftLightSvgRejected(withMerge);
+
+  auto wrongK1 = ReplaceFirstSvgText(svg, "k1=\"-1\"", "k1=\"-0.5\"");
+  ASSERT_NE(wrongK1, svg);
+  ExpectMalformedSoftLightSvgRejected(wrongK1);
+
+  auto wrongMatrix = ReplaceFirstSvgText(svg, "values=\"0 0 0 0 0.25", "values=\"0 0 0 1 0.25");
+  ASSERT_NE(wrongMatrix, svg);
+  ExpectMalformedSoftLightSvgRejected(wrongMatrix);
+}
+
+static std::vector<std::string> CollectSvgAttributeValues(const std::string& svg,
+                                                          const std::string& prefix) {
+  std::vector<std::string> values = {};
+  size_t pos = 0;
+  while ((pos = svg.find(prefix, pos)) != std::string::npos) {
+    auto start = pos + prefix.size();
+    auto end = svg.find('"', start);
+    if (end == std::string::npos) {
+      break;
+    }
+    values.push_back(svg.substr(start, end - start));
+    pos = end + 1;
+  }
+  return values;
+}
+
+static std::vector<std::string> CollectSvgUrlReferences(const std::string& svg) {
+  std::vector<std::string> references = {};
+  size_t pos = 0;
+  while ((pos = svg.find("url(#", pos)) != std::string::npos) {
+    auto start = pos + 5;
+    auto end = svg.find(')', start);
+    if (end == std::string::npos) {
+      break;
+    }
+    references.push_back(svg.substr(start, end - start));
+    pos = end + 1;
+  }
+  return references;
+}
+
+static std::vector<std::string> CollectSvgTextContents(const std::string& svg) {
+  std::vector<std::string> contents = {};
+  size_t pos = 0;
+  while ((pos = svg.find("<text", pos)) != std::string::npos) {
+    auto openEnd = svg.find('>', pos);
+    if (openEnd == std::string::npos) {
+      break;
+    }
+    auto closeStart = svg.find("</text>", openEnd);
+    if (closeStart == std::string::npos) {
+      break;
+    }
+    contents.push_back(svg.substr(openEnd + 1, closeStart - openEnd - 1));
+    pos = closeStart + 7;
+  }
+  return contents;
+}
+
+static bool IsLegalSvgIdentifier(const std::string& value) {
+  if (value.empty()) {
+    return false;
+  }
+  auto first = static_cast<unsigned char>(value.front());
+  if (first == '.' || first == '-' || (first >= '0' && first <= '9')) {
+    return false;
+  }
+  for (auto byte : value) {
+    auto ch = static_cast<unsigned char>(byte);
+    if (ch <= 0x20 || ch == '"' || ch == '\'') {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void ExpectLegalUniqueIdsAndResolvedReferences(const std::string& svg) {
+  auto ids = CollectSvgAttributeValues(svg, " id=\"");
+  EXPECT_FALSE(ids.empty()) << svg;
+  std::set<std::string> idSet = {};
+  for (const auto& id : ids) {
+    EXPECT_TRUE(IsLegalSvgIdentifier(id)) << id << "\n" << svg;
+    EXPECT_TRUE(idSet.insert(id).second) << id << "\n" << svg;
+  }
+  for (const auto& reference : CollectSvgUrlReferences(svg)) {
+    EXPECT_EQ(idSet.count(reference), 1u) << reference << "\n" << svg;
+  }
+  for (const auto& reference : CollectSvgAttributeValues(svg, "href=\"#")) {
+    EXPECT_EQ(idSet.count(reference), 1u) << reference << "\n" << svg;
+  }
+}
+
+static void CollectAllLayersSVG(pagx::Layer* layer, std::vector<pagx::Layer*>& layers) {
+  if (layer == nullptr) {
+    return;
+  }
+  layers.push_back(layer);
+  for (auto* child : layer->children) {
+    CollectAllLayersSVG(child, layers);
+  }
+  if (layer->mask != nullptr) {
+    CollectAllLayersSVG(layer->mask, layers);
+  }
+}
+
+// Illegal authored ids map to one stable XML-name form, deduplicate per instance, and every def
+// reference follows the same mapping while legal ids stay unchanged.
+PAGX_TEST(PAGXSVGTest, SVGExport_IllegalIdsNormalizeAndReferencesResolve) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* maskLayer = doc->makeNode<pagx::Layer>("2:86mask");
+  auto* maskRect = doc->makeNode<pagx::Rectangle>();
+  maskRect->position = {100, 100};
+  maskRect->size = {80, 80};
+  auto* maskFill = doc->makeNode<pagx::Fill>();
+  auto* maskSolid = doc->makeNode<pagx::SolidColor>();
+  maskSolid->color = {1, 1, 1, 1};
+  maskFill->color = maskSolid;
+  maskLayer->contents = {maskRect, maskFill};
+
+  auto* owner = doc->makeNode<pagx::Layer>("2:86");
+  owner->mask = maskLayer;
+  owner->maskType = pagx::MaskType::Alpha;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {120, 120};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* gradient = doc->makeNode<pagx::LinearGradient>();
+  gradient->startPoint = {40, 100};
+  gradient->endPoint = {160, 100};
+  auto* startStop = doc->makeNode<pagx::ColorStop>();
+  startStop->offset = 0;
+  startStop->color = {1, 0, 0, 1};
+  gradient->colorStops.push_back(startStop);
+  auto* endStop = doc->makeNode<pagx::ColorStop>();
+  endStop->offset = 1;
+  endStop->color = {0, 0, 1, 1};
+  gradient->colorStops.push_back(endStop);
+  fill->color = gradient;
+  owner->contents = {rect, fill};
+  owner->children.push_back(maskLayer);
+
+  auto* legalChild = doc->makeNode<pagx::Layer>("abc");
+  auto* legalRect = doc->makeNode<pagx::Rectangle>();
+  legalRect->position = {60, 60};
+  legalRect->size = {20, 20};
+  legalChild->contents = {legalRect, MakeSolidFillSVG(doc.get(), 0, 1, 0)};
+  owner->children.push_back(legalChild);
+
+  auto* duplicateChild = doc->makeNode<pagx::Layer>("2:86");
+  auto* duplicateRect = doc->makeNode<pagx::Rectangle>();
+  duplicateRect->position = {140, 140};
+  duplicateRect->size = {20, 20};
+  duplicateChild->contents = {duplicateRect, MakeSolidFillSVG(doc.get(), 1, 1, 0)};
+  owner->children.push_back(duplicateChild);
+  doc->layers.push_back(owner);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  ExpectLegalUniqueIdsAndResolvedReferences(svg);
+  auto ids = CollectSvgAttributeValues(svg, " id=\"");
+  std::set<std::string> idSet(ids.begin(), ids.end());
+  EXPECT_EQ(idSet.count("pagx_id_323a3836"), 1u) << svg;
+  EXPECT_EQ(idSet.count("pagx_id_323a3836_1"), 1u) << svg;
+  EXPECT_EQ(idSet.count("abc"), 1u) << svg;
+  EXPECT_EQ(svg.find("id=\"2:86\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("mask=\"url(#"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill=\"url(#"), std::string::npos) << svg;
+  auto maskPrefix = std::string("mask=\"url(#");
+  auto maskRefPos = svg.find(maskPrefix);
+  ASSERT_NE(maskRefPos, std::string::npos) << svg;
+  auto maskRefStart = maskRefPos + maskPrefix.size();
+  auto maskRefEnd = svg.find(')', maskRefStart);
+  ASSERT_NE(maskRefEnd, std::string::npos) << svg;
+  auto maskId = svg.substr(maskRefStart, maskRefEnd - maskRefStart);
+  EXPECT_EQ(maskId.find("pagx_id_"), 0u) << maskId;
+
+  auto softLightDoc =
+      MakeSoftLightInnerShadowDocument(pagx::BlendMode::SoftLight, pagx::BlendMode::SoftLight);
+  ASSERT_EQ(softLightDoc->layers.size(), 1u);
+  softLightDoc->layers[0]->id = "2:86";
+  auto softLightSvg = pagx::SVGExporter::ToSVG(*softLightDoc);
+  ASSERT_FALSE(softLightSvg.empty());
+  ExpectLegalUniqueIdsAndResolvedReferences(softLightSvg);
+  EXPECT_NE(softLightSvg.find("id=\"pagx_id_323a3836\""), std::string::npos) << softLightSvg;
+  EXPECT_FALSE(CollectSvgAttributeValues(softLightSvg, "href=\"#").empty()) << softLightSvg;
+}
+
+// A directly mapped embedded font carries real Unicode text and rebuilds its font resource and
+// glyph runs from the embedded WOFF2 on import while preserving per-glyph positions.
+PAGX_TEST(PAGXSVGTest, SVGExport_Woff2TextKeepsReadableTextAndGlyphPositions) {
+  auto doc = MakeVectorGlyphRunDocSVG();
+  pagx::Text* text = nullptr;
+  pagx::GlyphRun* run = nullptr;
+  for (auto& nodePtr : doc->nodes) {
+    if (nodePtr->nodeType() == pagx::NodeType::Text) {
+      text = static_cast<pagx::Text*>(nodePtr.get());
+    } else if (nodePtr->nodeType() == pagx::NodeType::GlyphRun) {
+      run = static_cast<pagx::GlyphRun*>(nodePtr.get());
+    }
+  }
+  ASSERT_NE(text, nullptr);
+  ASSERT_NE(run, nullptr);
+  text->text = "AB";
+  text->fontFamily = "VectorFont";
+  text->fontStyle = "Regular";
+  run->glyphs = {1, 2};
+  run->xOffsets = {10, 60};
+  run->y = 60;
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_NE(svg.find("@font-face"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("data:font/woff2;base64,"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  auto textContents = CollectSvgTextContents(svg);
+  ASSERT_EQ(textContents.size(), 1u) << svg;
+  EXPECT_EQ(SvgTextContentFromMarkup(textContents[0]), "AB") << svg;
+  auto textOpen = FindSvgOpenTag(svg, "text", "font-family=\"pagx-font-f0, VectorFont\"");
+  ASSERT_FALSE(textOpen.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(textOpen, "font-size"), "50") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(textOpen, "x"), "10 60") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(textOpen, "y"), "60 60") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(textOpen, "font-weight"), "") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(textOpen, "font-style"), "") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(textOpen, "text-anchor"), "") << svg;
+  // Regular/upright is CSS default, so the @font-face rule omits both descriptors.
+  EXPECT_EQ(svg.find(";font-weight:"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find(";font-style:"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("\xEE\x80\x80"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("\xEE\x80\x81"), std::string::npos) << svg;
+  EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr) << svg;
+  std::vector<pagx::Element*> texts = {};
+  for (auto* layer : imported->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Text, texts);
+  }
+  ASSERT_EQ(texts.size(), 1u) << svg;
+  auto* importedText = static_cast<pagx::Text*>(texts[0]);
+  EXPECT_EQ(importedText->text, "AB");
+  EXPECT_EQ(importedText->fontFamily, "VectorFont");
+  EXPECT_TRUE(importedText->fontStyle.empty()) << svg;
+  EXPECT_FALSE(importedText->fauxBold) << svg;
+  EXPECT_FALSE(importedText->fauxItalic) << svg;
+  EXPECT_FLOAT_EQ(importedText->fontSize, 50.0f);
+  EXPECT_NEAR(importedText->position.x, 10.0f, 1e-3f) << svg;
+  EXPECT_NEAR(importedText->position.y, 60.0f, 1e-3f) << svg;
+  EXPECT_EQ(importedText->customData.count("pagx-glyph-x"), 0u) << svg;
+  EXPECT_EQ(importedText->customData.count("pagx-glyph-y"), 0u) << svg;
+
+  auto fonts = CollectImportedFonts(imported.get());
+  ASSERT_EQ(fonts.size(), 1u) << svg;
+  ASSERT_EQ(importedText->glyphRuns.size(), 1u) << svg;
+  auto* importedRun = importedText->glyphRuns[0];
+  ASSERT_NE(importedRun, nullptr) << svg;
+  EXPECT_EQ(importedRun->font, fonts[0]) << svg;
+  EXPECT_EQ(importedRun->glyphs, (std::vector<uint16_t>{1, 2})) << svg;
+  EXPECT_FLOAT_EQ(importedRun->fontSize, 50.0f) << svg;
+  ASSERT_EQ(importedRun->positions.size(), 2u) << svg;
+  EXPECT_NEAR(importedText->position.x + importedRun->x + importedRun->positions[0].x, 10.0f, 1e-2f)
+      << svg;
+  EXPECT_NEAR(importedText->position.y + importedRun->y + importedRun->positions[0].y, 60.0f, 1e-2f)
+      << svg;
+  EXPECT_NEAR(importedText->position.x + importedRun->x + importedRun->positions[1].x, 60.0f, 1e-2f)
+      << svg;
+  EXPECT_NEAR(importedText->position.y + importedRun->y + importedRun->positions[1].y, 60.0f, 1e-2f)
+      << svg;
+
+  auto* importedFont = fonts[0];
+  EXPECT_EQ(importedFont->unitsPerEm, 1000);
+  ASSERT_EQ(importedFont->glyphs.size(), 2u) << svg;
+  for (const auto* glyph : importedFont->glyphs) {
+    ASSERT_NE(glyph, nullptr) << svg;
+    ASSERT_NE(glyph->path, nullptr) << svg;
+    EXPECT_FALSE(glyph->path->isEmpty()) << svg;
+    EXPECT_NEAR(glyph->advance, 700.0f, 0.5f) << svg;
+  }
+}
+
+// Conflicting glyph mappings discard the shared Unicode map, so no readable <text> can be emitted;
+// the texts fall back to glyph outline paths without PUA placeholders or data-pagx metadata.
+// Ordinary SVG text without metadata keeps its DOM content.
+PAGX_TEST(PAGXSVGTest, SVGExport_Woff2ConflictingTextMappingKeepsOriginalText) {
+  auto doc = MakeVectorGlyphRunDocSVG();
+  pagx::Text* firstText = nullptr;
+  pagx::GlyphRun* firstRun = nullptr;
+  for (auto& nodePtr : doc->nodes) {
+    if (nodePtr->nodeType() == pagx::NodeType::Text) {
+      firstText = static_cast<pagx::Text*>(nodePtr.get());
+    } else if (nodePtr->nodeType() == pagx::NodeType::GlyphRun) {
+      firstRun = static_cast<pagx::GlyphRun*>(nodePtr.get());
+    }
+  }
+  ASSERT_NE(firstText, nullptr);
+  ASSERT_NE(firstRun, nullptr);
+  ASSERT_NE(firstRun->font, nullptr);
+  firstText->text = "AB";
+  firstText->fontFamily = "VectorFont";
+  firstText->fontStyle = "Regular";
+  firstRun->glyphs = {1, 2};
+  firstRun->xOffsets = {10, 60};
+  firstRun->y = 60;
+
+  auto* secondLayer = doc->makeNode<pagx::Layer>("secondLayer");
+  auto* secondGroup = doc->makeNode<pagx::Group>();
+  auto* secondText = doc->makeNode<pagx::Text>();
+  secondText->text = "BA";
+  secondText->fontFamily = "VectorFont";
+  secondText->fontStyle = "Regular";
+  secondText->fontSize = 50;
+  auto* secondRun = doc->makeNode<pagx::GlyphRun>();
+  secondRun->font = firstRun->font;
+  secondRun->fontSize = 50;
+  secondRun->glyphs = {1, 2};
+  secondRun->xOffsets = {10, 60};
+  secondRun->y = 120;
+  secondText->glyphRuns.push_back(secondRun);
+  secondGroup->elements = {secondText, MakeSolidFillSVG(doc.get(), 0.1f, 0.1f, 0.1f)};
+  secondLayer->contents = {secondGroup};
+  doc->layers.push_back(secondLayer);
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find("@font-face"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<text"), 0u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 4u) << svg;
+  EXPECT_EQ(svg.find("\xEE\x80\x80\xEE\x80\x81"), std::string::npos) << svg;
+  EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr) << svg;
+  std::vector<pagx::Element*> texts = {};
+  std::vector<pagx::Element*> paths = {};
+  for (auto* layer : imported->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Text, texts);
+    CollectElementsByType(layer, pagx::NodeType::Path, paths);
+  }
+  EXPECT_TRUE(texts.empty()) << svg;
+  EXPECT_EQ(paths.size(), 4u) << svg;
+
+  const std::string plainSvg =
+      "<svg width=\"240\" height=\"100\" viewBox=\"0 0 240 100\">"
+      "<text x=\"10\" y=\"40\" font-size=\"20\" font-family=\"Arial\">Plain</text></svg>";
+  auto plainDoc = pagx::SVGImporter::ParseString(plainSvg);
+  ASSERT_NE(plainDoc, nullptr) << plainSvg;
+  std::vector<pagx::Element*> plainTexts = {};
+  for (auto* layer : plainDoc->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Text, plainTexts);
+  }
+  ASSERT_EQ(plainTexts.size(), 1u) << plainSvg;
+  auto* plainText = static_cast<pagx::Text*>(plainTexts[0]);
+  EXPECT_EQ(plainText->text, "Plain");
+  EXPECT_EQ(plainText->customData.count("pagx-glyph-x"), 0u);
+  EXPECT_EQ(plainText->customData.count("pagx-glyph-y"), 0u);
+}
+
+// A multi-run Text with two embedded fonts and independent space runs round-trips through one host
+// <text> whose per-run <tspan> children concatenate back to the authored string.
+PAGX_TEST(PAGXSVGTest, SVGExport_Woff2MultiRunRoundTripRestoresRunsAndSpaces) {
+  const std::string authoredText = "You have 3 tasks";
+  auto doc = pagx::PAGXDocument::Make(400, 120);
+  auto* wordFont = doc->makeNode<pagx::Font>("wordFont");
+  wordFont->unitsPerEm = 1000;
+  const std::string wordChars = "Youhave3tsk";
+  for (size_t index = 0; index < wordChars.size(); index++) {
+    auto* glyph = doc->makeNode<pagx::Glyph>();
+    glyph->path = doc->makeNode<pagx::PathData>();
+    *glyph->path = pagx::PathDataFromSVGString("M 0,0 L 600,0 L 600,-800 L 0,-800 Z");
+    glyph->advance = 600;
+    wordFont->glyphs.push_back(glyph);
+  }
+  auto glyphFor = [&](char ch) -> uint16_t {
+    auto position = wordChars.find(ch);
+    return position == std::string::npos ? 0 : static_cast<uint16_t>(position + 1);
+  };
+  auto* spaceFont = doc->makeNode<pagx::Font>("spaceFont");
+  spaceFont->unitsPerEm = 1000;
+  auto* spaceGlyph = doc->makeNode<pagx::Glyph>();
+  spaceGlyph->advance = 250;
+  spaceFont->glyphs.push_back(spaceGlyph);
+
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* text = doc->makeNode<pagx::Text>("text");
+  text->text = authoredText;
+  text->fontFamily = "MixedFont";
+  text->fontStyle = "SemiBold";
+  text->fontSize = 24;
+  text->letterSpacing = 1.5f;
+  text->fauxBold = true;
+  text->baseline = pagx::TextBaseline::Alphabetic;
+  text->position = {0, 0};
+  auto addRun = [&](pagx::Font* font, float fontSize, std::vector<uint16_t> glyphs, float x,
+                    float y, std::vector<float> xOffsets, std::vector<pagx::Point> positions) {
+    auto* run = doc->makeNode<pagx::GlyphRun>();
+    run->font = font;
+    run->fontSize = fontSize;
+    run->glyphs = std::move(glyphs);
+    run->x = x;
+    run->y = y;
+    run->xOffsets = std::move(xOffsets);
+    run->positions = std::move(positions);
+    text->glyphRuns.push_back(run);
+  };
+  addRun(wordFont, 20, {glyphFor('Y'), glyphFor('o'), glyphFor('u')}, 10, 60, {0, 12, 24}, {});
+  addRun(spaceFont, 20, {1}, 10, 60, {}, {{38, 0}});
+  addRun(wordFont, 18, {glyphFor('h'), glyphFor('a'), glyphFor('v'), glyphFor('e')}, 0, 60, {},
+         {{58, 0}, {70, 0}, {82, 0}, {94, 0}});
+  addRun(spaceFont, 20, {1}, 0, 60, {}, {{108, 0}});
+  addRun(wordFont, 20, {glyphFor('3')}, 120, 56, {}, {});
+  addRun(spaceFont, 20, {1}, 0, 56, {}, {{136, 0}});
+  addRun(wordFont, 20, {glyphFor('t'), glyphFor('a'), glyphFor('s'), glyphFor('k'), glyphFor('s')},
+         0, 60, {}, {{146, 0}, {158, 0}, {170, 0}, {182, 0}, {194, 0}});
+  layer->contents = {text, MakeSolidFillSVG(doc.get(), 0.1f, 0.1f, 0.1f)};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "@font-face"), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "data:font/woff2;base64,"), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<text"), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<tspan"), 7u) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("font-size=\"18\""), std::string::npos) << svg;
+  // Both reachable Texts share SemiBold, so each embedded face declares weight 600 and no slant.
+  EXPECT_EQ(CountOccurrences(svg, ";font-weight:600"), 2u) << svg;
+  EXPECT_EQ(svg.find(";font-style:"), std::string::npos) << svg;
+  EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
+  auto textContents = CollectSvgTextContents(svg);
+  ASSERT_EQ(textContents.size(), 1u) << svg;
+  EXPECT_EQ(SvgTextContentFromMarkup(textContents[0]), authoredText) << svg;
+  auto hostTag = FindSvgOpenTag(svg, "text", "font-family=\"pagx-font-f0, MixedFont\"");
+  ASSERT_FALSE(hostTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(hostTag, "font-family"), "pagx-font-f0, MixedFont") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(hostTag, "font-size"), "20") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(hostTag, "font-weight"), "600") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(hostTag, "font-style"), "") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(hostTag, "letter-spacing"), "1.5") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(hostTag, "text-anchor"), "") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(hostTag, "xml:space"), "preserve") << svg;
+  EXPECT_NE(svg.find("font-family=\"pagx-font-f1\""), std::string::npos) << svg;
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr) << svg;
+  std::vector<pagx::Element*> texts = {};
+  for (auto* importedLayer : imported->layers) {
+    CollectElementsByType(importedLayer, pagx::NodeType::Text, texts);
+  }
+  ASSERT_EQ(texts.size(), 1u) << svg;
+  auto* importedText = static_cast<pagx::Text*>(texts[0]);
+  EXPECT_EQ(importedText->text, authoredText);
+  EXPECT_EQ(importedText->fontFamily, "MixedFont");
+  EXPECT_EQ(importedText->fontStyle, "SemiBold");
+  EXPECT_FLOAT_EQ(importedText->fontSize, 20.0f);
+  EXPECT_FLOAT_EQ(importedText->letterSpacing, 1.5f);
+  EXPECT_FALSE(importedText->fauxBold);
+  EXPECT_FALSE(importedText->fauxItalic);
+  EXPECT_EQ(importedText->customData.count("pagx-glyph-x"), 0u) << svg;
+  EXPECT_EQ(importedText->customData.count("pagx-glyph-y"), 0u) << svg;
+  EXPECT_NEAR(importedText->position.x, 10.0f, 1e-3f) << svg;
+  EXPECT_NEAR(importedText->position.y, 60.0f, 1e-3f) << svg;
+
+  auto fonts = CollectImportedFonts(imported.get());
+  ASSERT_EQ(fonts.size(), 2u) << svg;
+  const std::vector<std::vector<uint16_t>> expectedGlyphs = {{1, 2, 3}, {1}, {4, 5, 6, 7},      {1},
+                                                             {8},       {1}, {9, 5, 10, 11, 10}};
+  const std::vector<float> expectedFontSizes = {20.0f, 20.0f, 18.0f, 20.0f, 20.0f, 20.0f, 20.0f};
+  const std::vector<std::vector<float>> expectedXs = {
+      {10, 22, 34}, {48}, {58, 70, 82, 94}, {108}, {120}, {136}, {146, 158, 170, 182, 194}};
+  const std::vector<std::vector<float>> expectedYs = {{60, 60, 60}, {60}, {60, 60, 60, 60},    {60},
+                                                      {56},         {56}, {60, 60, 60, 60, 60}};
+  ASSERT_EQ(importedText->glyphRuns.size(), expectedGlyphs.size()) << svg;
+  auto* wordFontPtr = importedText->glyphRuns[0]->font;
+  auto* spaceFontPtr = importedText->glyphRuns[1]->font;
+  ASSERT_NE(wordFontPtr, nullptr) << svg;
+  ASSERT_NE(spaceFontPtr, nullptr) << svg;
+  EXPECT_NE(wordFontPtr, spaceFontPtr) << svg;
+  for (size_t runIndex = 0; runIndex < importedText->glyphRuns.size(); runIndex++) {
+    auto* importedRun = importedText->glyphRuns[runIndex];
+    ASSERT_NE(importedRun, nullptr) << svg;
+    EXPECT_EQ(importedRun->font, (runIndex % 2 == 0) ? wordFontPtr : spaceFontPtr) << runIndex;
+    EXPECT_EQ(importedRun->glyphs, expectedGlyphs[runIndex]) << runIndex;
+    EXPECT_FLOAT_EQ(importedRun->fontSize, expectedFontSizes[runIndex]) << runIndex;
+    ASSERT_EQ(importedRun->positions.size(), expectedXs[runIndex].size()) << runIndex;
+    for (size_t glyphIndex = 0; glyphIndex < importedRun->positions.size(); glyphIndex++) {
+      auto absoluteX =
+          importedText->position.x + importedRun->x + importedRun->positions[glyphIndex].x;
+      auto absoluteY =
+          importedText->position.y + importedRun->y + importedRun->positions[glyphIndex].y;
+      EXPECT_NEAR(absoluteX, expectedXs[runIndex][glyphIndex], 1e-2f) << runIndex << glyphIndex;
+      EXPECT_NEAR(absoluteY, expectedYs[runIndex][glyphIndex], 1e-2f) << runIndex << glyphIndex;
+    }
+  }
+  EXPECT_EQ(wordFontPtr->unitsPerEm, 1000);
+  ASSERT_EQ(wordFontPtr->glyphs.size(), wordChars.size()) << svg;
+  for (const auto* glyph : wordFontPtr->glyphs) {
+    ASSERT_NE(glyph, nullptr) << svg;
+    ASSERT_NE(glyph->path, nullptr) << svg;
+    EXPECT_FALSE(glyph->path->isEmpty()) << svg;
+    EXPECT_NEAR(glyph->advance, 600.0f, 0.5f) << svg;
+  }
+  EXPECT_EQ(spaceFontPtr->unitsPerEm, 1000);
+  ASSERT_EQ(spaceFontPtr->glyphs.size(), 1u) << svg;
+  ASSERT_NE(spaceFontPtr->glyphs[0], nullptr) << svg;
+  EXPECT_NEAR(spaceFontPtr->glyphs[0]->advance, 250.0f, 0.5f) << svg;
+}
+
+// Unmappable or PUA-authored text must never emit PUA output; the configured bake path produces
+// glyph outlines instead.
+PAGX_TEST(PAGXSVGTest, SVGExport_Woff2UnmappedTextBakesWithoutPUA) {
+  auto makeDoc = [](const std::string& content, const std::vector<uint16_t>& glyphs) {
+    auto doc = MakeVectorGlyphRunDocSVG();
+    pagx::Text* text = nullptr;
+    pagx::GlyphRun* run = nullptr;
+    for (auto& nodePtr : doc->nodes) {
+      if (nodePtr->nodeType() == pagx::NodeType::Text) {
+        text = static_cast<pagx::Text*>(nodePtr.get());
+      } else if (nodePtr->nodeType() == pagx::NodeType::GlyphRun) {
+        run = static_cast<pagx::GlyphRun*>(nodePtr.get());
+      }
+    }
+    text->text = content;
+    run->glyphs = glyphs;
+    return doc;
+  };
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = true;
+
+  {
+    auto doc = makeDoc("ABC", {1, 2});
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<text"), 0u) << svg;
+    EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<path"), 2u) << svg;
+    EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
+  }
+  {
+    auto doc = makeDoc(std::string("A") + "\xEE\x80\x80", {1, 2});
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<text"), 0u) << svg;
+    EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<path"), 2u) << svg;
+    EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
+  }
+  {
+    auto doc = makeDoc("", {1, 2});
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<text"), 0u) << svg;
+    EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<path"), 2u) << svg;
+    EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
+  }
+  {
+    auto doc = makeDoc("AB", {1, 2});
+    auto disabled = options;
+    disabled.embedFontsAsWoff2 = false;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, disabled);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(svg.find("@font-face"), std::string::npos) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<text"), 0u) << svg;
+    EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<path"), 2u) << svg;
+    EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
+  }
+  {
+    auto doc = makeDoc("AB", {1, 2});
+    auto outlined = options;
+    outlined.outlineTextAsLayer = true;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, outlined);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<text"), 0u) << svg;
+    EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<path"), 1u) << svg;
+    EXPECT_FALSE(ContainsPrivateUseCharacter(svg)) << svg;
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_PlainTextWithoutWoff2StaysDomText) {
+  const std::string plainSvg =
+      "<svg width=\"240\" height=\"100\" viewBox=\"0 0 240 100\">"
+      "<text x=\"10\" y=\"40\" font-size=\"20\" font-family=\"Arial\">Plain</text></svg>";
+  auto imported = pagx::SVGImporter::ParseString(plainSvg);
+  ASSERT_NE(imported, nullptr) << plainSvg;
+  std::vector<pagx::Element*> texts = {};
+  for (auto* layer : imported->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Text, texts);
+  }
+  ASSERT_EQ(texts.size(), 1u) << plainSvg;
+  auto* text = static_cast<pagx::Text*>(texts[0]);
+  EXPECT_EQ(text->text, "Plain");
+  EXPECT_EQ(text->fontFamily, "Arial");
+  EXPECT_FLOAT_EQ(text->fontSize, 20.0f);
+  EXPECT_NEAR(text->position.x, 10.0f, 1e-3f);
+  EXPECT_NEAR(text->position.y, 40.0f, 1e-3f);
+  EXPECT_TRUE(text->glyphRuns.empty()) << plainSvg;
+  EXPECT_EQ(text->customData.count("pagx-glyph-x"), 0u) << plainSvg;
+  EXPECT_EQ(text->customData.count("pagx-glyph-y"), 0u) << plainSvg;
+  EXPECT_TRUE(CollectImportedFonts(imported.get()).empty()) << plainSvg;
+}
+
+static pagx::Layer* FindSvgLayerById(const std::vector<pagx::Layer*>& layers,
+                                     const std::string& id) {
+  for (auto* layer : layers) {
+    if (layer != nullptr && layer->id == id) {
+      return layer;
+    }
+  }
+  return nullptr;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_InsetSourceKeysEmitClockPreludeAndRoundTrip) {
+  auto doc = MakeRectDocument();
+  auto* layer = doc->layers[0];
+  auto* animation = MakeAnimation(doc.get(), 420, pagx::LoopMode::Loop);
+  auto* object = MakeAnimationObject(doc.get(), animation, "layer");
+  auto* alpha = MakeChannel<float>(doc.get(), object, "alpha");
+  alpha->keyframes.push_back({30, 0.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  alpha->keyframes.push_back({90, 0.0f, pagx::KeyframeInterpolationType::Bezier, {0.0f, 0.0f}, {}});
+  alpha->keyframes.push_back(
+      {210, 1.0f, pagx::KeyframeInterpolationType::Bezier, {0.0f, 0.0f}, {0.58f, 1.0f}});
+  alpha->keyframes.push_back(
+      {270, 0.5f, pagx::KeyframeInterpolationType::Bezier, {0.42f, 0.0f}, {0.58f, 1.0f}});
+  alpha->keyframes.push_back(
+      {390, 0.25f, pagx::KeyframeInterpolationType::Hold, {}, {0.58f, 1.0f}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(CountOccurrences(svg, "id=\"pagx_key_clock_"), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "id=\"pagx_key_track_"), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "id=\"pagx_key_prelude_"), 1u) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+
+  auto clockTag = FindSvgOpenTag(svg, "animate", "id=\"pagx_key_clock_");
+  ASSERT_FALSE(clockTag.empty()) << svg;
+  auto clockId = SvgOpenTagAttribute(clockTag, "id");
+  ASSERT_FALSE(clockId.empty()) << svg;
+  EXPECT_EQ(clockId.rfind("pagx_key_clock_", 0), 0u) << clockId;
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "href"), "#" + clockId);
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "attributeName"), "visibility");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "values"), "visible;visible");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "begin"), "0s;" + clockId + ".end");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "dur"), "7s");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "fill"), "freeze");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "from"), "");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "to"), "");
+  EXPECT_EQ(SvgOpenTagAttribute(clockTag, "keyTimes"), "");
+
+  auto mainTag = FindSvgOpenTag(svg, "animate", "id=\"pagx_key_track_");
+  ASSERT_FALSE(mainTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(mainTag, "attributeName"), "opacity");
+  EXPECT_EQ(SvgOpenTagAttribute(mainTag, "values"), "0;0;1;0.5;0.25");
+  EXPECT_EQ(SvgOpenTagAttribute(mainTag, "calcMode"), "spline");
+  EXPECT_EQ(SvgOpenTagAttribute(mainTag, "keySplines"),
+            "0 0 1 1;0 0 0.58 1;0 0 0.58 1;0.42 0 0.58 1");
+  EXPECT_EQ(SvgOpenTagAttribute(mainTag, "begin"), clockId + ".begin+0.5s");
+  EXPECT_EQ(SvgOpenTagAttribute(mainTag, "dur"), "6s");
+  EXPECT_EQ(SvgOpenTagAttribute(mainTag, "fill"), "freeze");
+  auto values = SplitSvgSemicolonList(SvgOpenTagAttribute(mainTag, "values"));
+  ASSERT_EQ(values.size(), 5u) << svg;
+  auto keyTimes = SplitSvgSemicolonList(SvgOpenTagAttribute(mainTag, "keyTimes"));
+  ASSERT_EQ(keyTimes.size(), 5u) << svg;
+  EXPECT_EQ(keyTimes.front(), "0");
+  EXPECT_EQ(keyTimes.back(), "1");
+  const double frames[] = {30, 90, 210, 270, 390};
+  for (size_t i = 0; i < keyTimes.size(); ++i) {
+    EXPECT_EQ(keyTimes[i].find_first_of("eE"), std::string::npos) << keyTimes[i];
+    EXPECT_NEAR(std::strtod(keyTimes[i].c_str(), nullptr),
+                (frames[i] - frames[0]) / (frames[4] - frames[0]), 1e-9)
+        << svg;
+  }
+  EXPECT_EQ(SplitSvgSemicolonList(SvgOpenTagAttribute(mainTag, "keySplines")).size(), 4u);
+
+  auto preludeTag = FindSvgOpenTag(svg, "set", "id=\"pagx_key_prelude_");
+  ASSERT_FALSE(preludeTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "id").rfind("pagx_key_prelude_", 0), 0u);
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "attributeName"), "opacity");
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "to"), "0");
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "begin"), clockId + ".begin");
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "dur"), "0.5s");
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "fill"), "remove");
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "values"), "");
+  EXPECT_EQ(SvgOpenTagAttribute(preludeTag, "keyTimes"), "");
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr) << svg;
+  ASSERT_EQ(imported->animations.size(), 1u);
+  auto* importedAnim = static_cast<pagx::Animation*>(imported->animations[0]);
+  EXPECT_EQ(importedAnim->loop, pagx::LoopMode::Loop);
+  EXPECT_EQ(importedAnim->duration, 420);
+  auto* importedAlpha = FindFloatChannelOnTarget(importedAnim, "layer", "alpha");
+  ASSERT_NE(importedAlpha, nullptr) << svg;
+  const pagx::Frame expectedTimes[] = {30, 90, 210, 270, 390};
+  ASSERT_EQ(importedAlpha->keyframes.size(), 5u);
+  for (size_t i = 0; i < importedAlpha->keyframes.size(); ++i) {
+    EXPECT_EQ(importedAlpha->keyframes[i].time, expectedTimes[i]);
+    EXPECT_NE(importedAlpha->keyframes[i].time, 0);
+    EXPECT_NE(importedAlpha->keyframes[i].time, 420);
+  }
+  EXPECT_NEAR(importedAlpha->keyframes[0].value, 0.0f, 1e-4f);
+  EXPECT_NEAR(importedAlpha->keyframes[1].value, 0.0f, 1e-4f);
+  EXPECT_NEAR(importedAlpha->keyframes[2].value, 1.0f, 1e-4f);
+  EXPECT_NEAR(importedAlpha->keyframes[3].value, 0.5f, 1e-4f);
+  EXPECT_NEAR(importedAlpha->keyframes[4].value, 0.25f, 1e-4f);
+  EXPECT_EQ(importedAlpha->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[1].bezierOut.x, 0.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[1].bezierOut.y, 0.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[2].bezierIn.x, 0.58f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[2].bezierIn.y, 1.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[2].bezierOut.x, 0.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[2].bezierOut.y, 0.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[3].bezierIn.x, 0.58f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[3].bezierIn.y, 1.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[3].bezierOut.x, 0.42f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[3].bezierOut.y, 0.0f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[4].bezierIn.x, 0.58f);
+  EXPECT_FLOAT_EQ(importedAlpha->keyframes[4].bezierIn.y, 1.0f);
+  EXPECT_EQ(importedAlpha->keyframes[4].interpolation, pagx::KeyframeInterpolationType::Bezier);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_PlainExplicitKeyTimesKeepZeroAndEndKeys) {
+  std::string svg =
+      "<svg width=\"60\" height=\"60\" viewBox=\"0 0 60 60\">"
+      "<rect id=\"external\" x=\"10\" y=\"10\" width=\"20\" height=\"20\" fill=\"red\">"
+      "<animate attributeName=\"opacity\" values=\"0;0.5;1\" keyTimes=\"0;0.5;1\" "
+      "dur=\"7.35s\" repeatCount=\"indefinite\" fill=\"freeze\"/>"
+      "</rect></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* anim = static_cast<pagx::Animation*>(doc->animations[0]);
+  EXPECT_EQ(anim->duration, 441);
+  EXPECT_EQ(anim->loop, pagx::LoopMode::Loop);
+  auto* alpha = FindFloatChannelOnTarget(anim, "external", "alpha");
+  ASSERT_NE(alpha, nullptr);
+  ASSERT_EQ(alpha->keyframes.size(), 3u);
+  EXPECT_EQ(alpha->keyframes[0].time, 0);
+  EXPECT_GT(alpha->keyframes[1].time, 0);
+  EXPECT_LT(alpha->keyframes[1].time, 441);
+  EXPECT_EQ(alpha->keyframes[2].time, 441);
+  EXPECT_NEAR(alpha->keyframes[0].value, 0.0f, 1e-4f);
+  EXPECT_NEAR(alpha->keyframes[1].value, 0.5f, 1e-4f);
+  EXPECT_NEAR(alpha->keyframes[2].value, 1.0f, 1e-4f);
+}
+
+// A sized transparent Frame emits a standard nested <svg> viewport carrying its authored dimensions
+// and round-trips them without any data-pagx-* metadata; unsized pass-through groups stay plain
+// containers without a viewport, and a sized single-shape layer keeps its <svg> wrapper instead of
+// folding the id onto the shape.
+PAGX_TEST(PAGXSVGTest, SVGExport_FrameLayerSizeNestedSvgRoundTrip) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* frame = doc->makeNode<pagx::Layer>("frame");
+  frame->width = 200;
+  frame->height = 100;
+  auto* child = doc->makeNode<pagx::Layer>("child");
+  auto* childRect = doc->makeNode<pagx::Rectangle>("childRect");
+  childRect->position = {50, 50};
+  childRect->size = {40, 30};
+  child->contents = {childRect, MakeSolidFillSVG(doc.get(), 0.2f, 0.4f, 0.6f)};
+  frame->children.push_back(child);
+  doc->layers.push_back(frame);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  auto frameOpen = FindSvgOpenTag(svg, "svg", "id=\"frame\"");
+  ASSERT_FALSE(frameOpen.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "width"), "200") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "height"), "100") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "overflow"), "visible") << svg;
+  EXPECT_TRUE(FindSvgOpenTag(svg, "g", "id=\"frame\"").empty()) << svg;
+
+  auto loaded = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(loaded, nullptr) << svg;
+  std::vector<pagx::Layer*> layers = {};
+  for (auto* root : loaded->layers) {
+    CollectAllLayersSVG(root, layers);
+  }
+  auto* restoredFrame = FindSvgLayerById(layers, "frame");
+  ASSERT_NE(restoredFrame, nullptr) << svg;
+  EXPECT_NEAR(restoredFrame->width, 200.0f, 1e-3f);
+  EXPECT_NEAR(restoredFrame->height, 100.0f, 1e-3f);
+  EXPECT_EQ(restoredFrame->customData.count("pagx-width"), 0u);
+  EXPECT_EQ(restoredFrame->customData.count("pagx-height"), 0u);
+
+  auto plainDoc = pagx::PAGXDocument::Make(120, 80);
+  auto* plain = plainDoc->makeNode<pagx::Layer>("plain");
+  auto* plainChild = plainDoc->makeNode<pagx::Layer>("plainChild");
+  auto* plainRect = plainDoc->makeNode<pagx::Rectangle>("plainRect");
+  plainRect->position = {20, 20};
+  plainRect->size = {30, 30};
+  plainChild->contents = {plainRect, MakeSolidFillSVG(plainDoc.get(), 0.8f, 0.2f, 0.2f)};
+  plain->children.push_back(plainChild);
+  plainDoc->layers.push_back(plain);
+  auto plainSvg = pagx::SVGExporter::ToSVG(*plainDoc);
+  ASSERT_FALSE(plainSvg.empty());
+  EXPECT_EQ(plainSvg.find("data-pagx"), std::string::npos) << plainSvg;
+  EXPECT_EQ(CountOccurrences(plainSvg, "<svg"), 1u) << plainSvg;
+  EXPECT_EQ(plainSvg.find("<g"), std::string::npos) << plainSvg;
+  EXPECT_EQ(plainSvg.find("id=\"plain\""), std::string::npos) << plainSvg;
+
+  auto foldedDoc = pagx::PAGXDocument::Make(200, 100);
+  auto* folded = foldedDoc->makeNode<pagx::Layer>("folded");
+  folded->width = 200;
+  folded->height = 100;
+  auto* foldedRect = foldedDoc->makeNode<pagx::Rectangle>("foldedRect");
+  foldedRect->position = {60, 50};
+  foldedRect->size = {40, 30};
+  folded->contents = {foldedRect, MakeSolidFillSVG(foldedDoc.get(), 0.9f, 0.6f, 0.1f)};
+  foldedDoc->layers.push_back(folded);
+  auto foldedSvg = pagx::SVGExporter::ToSVG(*foldedDoc);
+  ASSERT_FALSE(foldedSvg.empty());
+  EXPECT_EQ(foldedSvg.find("data-pagx"), std::string::npos) << foldedSvg;
+  EXPECT_EQ(foldedSvg.find("<g id=\"folded\""), std::string::npos) << foldedSvg;
+  auto foldedOpen = FindSvgOpenTag(foldedSvg, "svg", "id=\"folded\"");
+  ASSERT_FALSE(foldedOpen.empty()) << foldedSvg;
+  EXPECT_EQ(SvgOpenTagAttribute(foldedOpen, "width"), "200") << foldedSvg;
+  EXPECT_EQ(SvgOpenTagAttribute(foldedOpen, "height"), "100") << foldedSvg;
+  EXPECT_EQ(SvgOpenTagAttribute(foldedOpen, "overflow"), "visible") << foldedSvg;
+  EXPECT_TRUE(FindSvgOpenTag(foldedSvg, "rect", "id=\"folded\"").empty()) << foldedSvg;
+  EXPECT_NE(foldedSvg.find("<rect"), std::string::npos) << foldedSvg;
+
+  auto foldedLoaded = pagx::SVGImporter::ParseString(foldedSvg);
+  ASSERT_NE(foldedLoaded, nullptr) << foldedSvg;
+  std::vector<pagx::Layer*> foldedLayers = {};
+  for (auto* root : foldedLoaded->layers) {
+    CollectAllLayersSVG(root, foldedLayers);
+  }
+  auto* restoredFolded = FindSvgLayerById(foldedLayers, "folded");
+  ASSERT_NE(restoredFolded, nullptr) << foldedSvg;
+  EXPECT_NEAR(restoredFolded->width, 200.0f, 1e-3f);
+  EXPECT_NEAR(restoredFolded->height, 100.0f, 1e-3f);
+  EXPECT_EQ(restoredFolded->customData.count("pagx-width"), 0u);
+  EXPECT_EQ(restoredFolded->customData.count("pagx-height"), 0u);
+}
+
+// Standard CSS text attributes and @font-face descriptors replace data-pagx-* metadata: real face
+// styles map to CSS weight/slant on <text> and to matching descriptors, conflicting axes are
+// omitted, prepared text never writes text-anchor, and faux emphasis stays out of the descriptors.
+PAGX_TEST(PAGXSVGTest, SVGExport_StandardTextAttributesAndFontFaceDescriptors) {
+  auto doc = pagx::PAGXDocument::Make(240, 160);
+  auto makeFont = [&]() {
+    auto* font = doc->makeNode<pagx::Font>();
+    font->unitsPerEm = 1000;
+    auto* glyph = doc->makeNode<pagx::Glyph>();
+    glyph->path = doc->makeNode<pagx::PathData>();
+    *glyph->path = pagx::PathDataFromSVGString("M 0,0 L 700,0 L 700,-800 L 0,-800 Z");
+    glyph->advance = 700;
+    font->glyphs.push_back(glyph);
+    return font;
+  };
+  auto addTextLayer = [&](pagx::Font* font, const std::string& family, const std::string& style,
+                          bool fauxBold, bool fauxItalic, float letterSpacing = 0.0f,
+                          pagx::TextAnchor anchor = pagx::TextAnchor::Start) {
+    auto* text = doc->makeNode<pagx::Text>();
+    text->text = "A";
+    text->fontFamily = family;
+    text->fontStyle = style;
+    text->fontSize = 50;
+    text->fauxBold = fauxBold;
+    text->fauxItalic = fauxItalic;
+    text->letterSpacing = letterSpacing;
+    text->textAnchor = anchor;
+    auto* run = doc->makeNode<pagx::GlyphRun>();
+    run->font = font;
+    run->fontSize = 50;
+    run->glyphs = {1};
+    run->x = 10;
+    run->y = 60;
+    run->xOffsets = {0};
+    text->glyphRuns.push_back(run);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    layer->contents = {text, MakeSolidFillSVG(doc.get(), 0.1f, 0.1f, 0.1f)};
+    doc->layers.push_back(layer);
+  };
+
+  auto* boldFont = makeFont();
+  auto* semiBoldFont = makeFont();
+  auto* blackFont = makeFont();
+  auto* italicFont = makeFont();
+  auto* boldItalicFont = makeFont();
+  auto* conflictFont = makeFont();
+  addTextLayer(boldFont, "AuthorBold", "Bold", false, false, 2.0f, pagx::TextAnchor::Center);
+  addTextLayer(semiBoldFont, "AuthorSemiBold", "SemiBold", false, false);
+  addTextLayer(blackFont, "AuthorBlack", "Black", false, false);
+  addTextLayer(italicFont, "AuthorItalic", "Italic", false, false);
+  addTextLayer(boldItalicFont, "AuthorBoldItalic", "Bold Italic", false, false);
+  addTextLayer(conflictFont, "AuthorConflictBold", "Bold", false, false);
+  addTextLayer(conflictFont, "AuthorConflictRegular", "Regular", false, false);
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "@font-face"), 6u) << svg;
+  auto hostFor = [&](const std::string& family) {
+    return FindSvgOpenTag(svg, "text", ", " + family + "\"");
+  };
+  auto generatedFamilyFor = [&](const std::string& openTag) {
+    auto family = SvgOpenTagAttribute(openTag, "font-family");
+    auto comma = family.find(',');
+    return comma == std::string::npos ? std::string() : family.substr(0, comma);
+  };
+  auto fontFaceRuleFor = [&](const std::string& generatedFamily) {
+    auto marker = "font-family:'" + generatedFamily + "'";
+    size_t start = 0;
+    while ((start = svg.find("@font-face", start)) != std::string::npos) {
+      auto end = svg.find('}', start);
+      if (end == std::string::npos) {
+        break;
+      }
+      auto rule = svg.substr(start, end - start + 1);
+      if (rule.find(marker) != std::string::npos) {
+        return rule;
+      }
+      start = end + 1;
+    }
+    return std::string();
+  };
+
+  auto boldHost = hostFor("AuthorBold");
+  ASSERT_FALSE(boldHost.empty()) << svg;
+  EXPECT_NE(SvgOpenTagAttribute(boldHost, "font-family").find("pagx-font-"), std::string::npos)
+      << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(boldHost, "font-size"), "50") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(boldHost, "font-weight"), "bold") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(boldHost, "font-style"), "") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(boldHost, "letter-spacing"), "2") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(boldHost, "font-kerning"), "none") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(boldHost, "font-variant-ligatures"), "none") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(boldHost, "text-anchor"), "") << svg;
+  auto boldRule = fontFaceRuleFor(generatedFamilyFor(boldHost));
+  ASSERT_FALSE(boldRule.empty()) << svg;
+  EXPECT_NE(boldRule.find(";font-weight:bold"), std::string::npos) << boldRule;
+  EXPECT_EQ(boldRule.find(";font-style:"), std::string::npos) << boldRule;
+
+  auto semiBoldHost = hostFor("AuthorSemiBold");
+  ASSERT_FALSE(semiBoldHost.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(semiBoldHost, "font-weight"), "600") << svg;
+  auto semiBoldRule = fontFaceRuleFor(generatedFamilyFor(semiBoldHost));
+  ASSERT_FALSE(semiBoldRule.empty()) << svg;
+  EXPECT_NE(semiBoldRule.find(";font-weight:600"), std::string::npos) << semiBoldRule;
+  EXPECT_EQ(semiBoldRule.find(";font-style:"), std::string::npos) << semiBoldRule;
+
+  auto blackHost = hostFor("AuthorBlack");
+  ASSERT_FALSE(blackHost.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(blackHost, "font-weight"), "900") << svg;
+  auto blackRule = fontFaceRuleFor(generatedFamilyFor(blackHost));
+  ASSERT_FALSE(blackRule.empty()) << svg;
+  EXPECT_NE(blackRule.find(";font-weight:900"), std::string::npos) << blackRule;
+
+  auto italicHost = hostFor("AuthorItalic");
+  ASSERT_FALSE(italicHost.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(italicHost, "font-weight"), "") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(italicHost, "font-style"), "italic") << svg;
+  auto italicRule = fontFaceRuleFor(generatedFamilyFor(italicHost));
+  ASSERT_FALSE(italicRule.empty()) << svg;
+  EXPECT_EQ(italicRule.find(";font-weight:"), std::string::npos) << italicRule;
+  EXPECT_NE(italicRule.find(";font-style:italic"), std::string::npos) << italicRule;
+
+  auto boldItalicHost = hostFor("AuthorBoldItalic");
+  ASSERT_FALSE(boldItalicHost.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(boldItalicHost, "font-weight"), "bold") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(boldItalicHost, "font-style"), "italic") << svg;
+  auto boldItalicRule = fontFaceRuleFor(generatedFamilyFor(boldItalicHost));
+  ASSERT_FALSE(boldItalicRule.empty()) << svg;
+  EXPECT_NE(boldItalicRule.find(";font-weight:bold"), std::string::npos) << boldItalicRule;
+  EXPECT_NE(boldItalicRule.find(";font-style:italic"), std::string::npos) << boldItalicRule;
+
+  auto conflictBoldHost = hostFor("AuthorConflictBold");
+  auto conflictRegularHost = hostFor("AuthorConflictRegular");
+  ASSERT_FALSE(conflictBoldHost.empty()) << svg;
+  ASSERT_FALSE(conflictRegularHost.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(conflictBoldHost, "font-weight"), "bold") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(conflictRegularHost, "font-weight"), "") << svg;
+  auto conflictFamily = generatedFamilyFor(conflictBoldHost);
+  EXPECT_EQ(conflictFamily, generatedFamilyFor(conflictRegularHost)) << svg;
+  auto conflictRule = fontFaceRuleFor(conflictFamily);
+  ASSERT_FALSE(conflictRule.empty()) << svg;
+  EXPECT_EQ(conflictRule.find(";font-weight:"), std::string::npos) << conflictRule;
+  EXPECT_EQ(conflictRule.find(";font-style:"), std::string::npos) << conflictRule;
+}
+
+// A bare pass-through container only carrying an id no longer emits a <g>: a single-shape layer
+// folds its id onto the shape, nested wrappers vanish, while visual attributes, masks and
+// animations still keep their container.
+PAGX_TEST(PAGXSVGTest, SVGExport_PureContainerLayersOmitEmptyGroups) {
+  auto singleDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* wrapper = singleDoc->makeNode<pagx::Layer>("wrapper");
+  auto* wrapperRect = singleDoc->makeNode<pagx::Rectangle>("wrapperRect");
+  wrapperRect->position = {50, 50};
+  wrapperRect->size = {40, 40};
+  wrapper->contents = {wrapperRect, MakeSolidFillSVG(singleDoc.get(), 0.2f, 0.6f, 0.9f)};
+  singleDoc->layers.push_back(wrapper);
+  auto singleSvg = pagx::SVGExporter::ToSVG(*singleDoc);
+  ASSERT_FALSE(singleSvg.empty());
+  EXPECT_EQ(singleSvg.find("data-pagx"), std::string::npos) << singleSvg;
+  EXPECT_EQ(singleSvg.find("<g"), std::string::npos) << singleSvg;
+  EXPECT_FALSE(FindSvgOpenTag(singleSvg, "rect", "id=\"wrapper\"").empty()) << singleSvg;
+
+  auto nestedDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* outer = nestedDoc->makeNode<pagx::Layer>("outer");
+  auto* inner = nestedDoc->makeNode<pagx::Layer>("inner");
+  auto* innerRect = nestedDoc->makeNode<pagx::Rectangle>("innerRect");
+  innerRect->position = {50, 50};
+  innerRect->size = {30, 30};
+  inner->contents = {innerRect, MakeSolidFillSVG(nestedDoc.get(), 0.8f, 0.3f, 0.1f)};
+  outer->children.push_back(inner);
+  nestedDoc->layers.push_back(outer);
+  auto nestedSvg = pagx::SVGExporter::ToSVG(*nestedDoc);
+  ASSERT_FALSE(nestedSvg.empty());
+  EXPECT_EQ(nestedSvg.find("<g"), std::string::npos) << nestedSvg;
+  EXPECT_EQ(nestedSvg.find("id=\"outer\""), std::string::npos) << nestedSvg;
+  EXPECT_FALSE(FindSvgOpenTag(nestedSvg, "rect", "id=\"inner\"").empty()) << nestedSvg;
+
+  auto alphaDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* translucent = alphaDoc->makeNode<pagx::Layer>("translucent");
+  translucent->alpha = 0.5f;
+  auto* translucentRect = alphaDoc->makeNode<pagx::Rectangle>("translucentRect");
+  translucentRect->position = {50, 50};
+  translucentRect->size = {40, 40};
+  translucent->contents = {translucentRect, MakeSolidFillSVG(alphaDoc.get(), 0.3f, 0.5f, 0.7f)};
+  alphaDoc->layers.push_back(translucent);
+  auto alphaSvg = pagx::SVGExporter::ToSVG(*alphaDoc);
+  ASSERT_FALSE(alphaSvg.empty());
+  auto translucentOpen = FindSvgOpenTag(alphaSvg, "g", "id=\"translucent\"");
+  ASSERT_FALSE(translucentOpen.empty()) << alphaSvg;
+  EXPECT_EQ(SvgOpenTagAttribute(translucentOpen, "opacity"), "0.5") << alphaSvg;
+
+  auto transformDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* moved = transformDoc->makeNode<pagx::Layer>("moved");
+  moved->x = 10;
+  moved->y = 20;
+  auto* movedChild = transformDoc->makeNode<pagx::Layer>("movedChild");
+  auto* movedRect = transformDoc->makeNode<pagx::Rectangle>("movedRect");
+  movedRect->position = {50, 50};
+  movedRect->size = {30, 30};
+  movedChild->contents = {movedRect, MakeSolidFillSVG(transformDoc.get(), 0.4f, 0.2f, 0.8f)};
+  moved->children.push_back(movedChild);
+  transformDoc->layers.push_back(moved);
+  auto transformSvg = pagx::SVGExporter::ToSVG(*transformDoc);
+  ASSERT_FALSE(transformSvg.empty());
+  auto movedOpen = FindSvgOpenTag(transformSvg, "g", "id=\"moved\"");
+  ASSERT_FALSE(movedOpen.empty()) << transformSvg;
+  EXPECT_FALSE(SvgOpenTagAttribute(movedOpen, "transform").empty()) << transformSvg;
+
+  auto maskDoc = pagx::PAGXDocument::Make(200, 200);
+  auto* maskSource = maskDoc->makeNode<pagx::Layer>("maskSource");
+  maskSource->width = 80;
+  maskSource->height = 80;
+  auto* maskRect = maskDoc->makeNode<pagx::Rectangle>("maskRect");
+  maskRect->position = {100, 100};
+  maskRect->size = {80, 80};
+  maskSource->contents = {maskRect, MakeSolidFillSVG(maskDoc.get(), 1, 1, 1)};
+  auto* masked = maskDoc->makeNode<pagx::Layer>("masked");
+  masked->mask = maskSource;
+  masked->maskType = pagx::MaskType::Alpha;
+  auto* maskedRect = maskDoc->makeNode<pagx::Rectangle>("maskedRect");
+  maskedRect->position = {100, 100};
+  maskedRect->size = {120, 120};
+  masked->contents = {maskedRect, MakeSolidFillSVG(maskDoc.get(), 0.2f, 0.4f, 0.6f)};
+  maskDoc->layers.push_back(maskSource);
+  maskDoc->layers.push_back(masked);
+  auto maskSvg = pagx::SVGExporter::ToSVG(*maskDoc);
+  ASSERT_FALSE(maskSvg.empty());
+  // A sized mask definition body stays a plain container instead of a nested <svg> viewport.
+  EXPECT_EQ(CountOccurrences(maskSvg, "<svg"), 1u) << maskSvg;
+  auto maskedOpen = FindSvgOpenTag(maskSvg, "g", "id=\"masked\"");
+  ASSERT_FALSE(maskedOpen.empty()) << maskSvg;
+  EXPECT_EQ(SvgOpenTagAttribute(maskedOpen, "mask"), "url(#maskSource_a)") << maskSvg;
+  EXPECT_FALSE(FindSvgOpenTag(maskSvg, "mask", "id=\"maskSource_a\"").empty()) << maskSvg;
+
+  auto animDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* animated = animDoc->makeNode<pagx::Layer>("animated");
+  auto* animatedRect = animDoc->makeNode<pagx::Rectangle>("animatedRect");
+  animatedRect->position = {50, 50};
+  animatedRect->size = {40, 40};
+  animated->contents = {animatedRect, MakeSolidFillSVG(animDoc.get(), 0.9f, 0.5f, 0.2f)};
+  auto* animation = MakeAnimation(animDoc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(animDoc.get(), animation, "animated");
+  auto* alpha = MakeChannel<float>(animDoc.get(), object, "alpha");
+  alpha->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  alpha->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(animated, "anim");
+  animDoc->layers.push_back(animated);
+  auto animSvg = pagx::SVGExporter::ToSVG(*animDoc);
+  ASSERT_FALSE(animSvg.empty());
+  auto animatedOpen = FindSvgOpenTag(animSvg, "g", "id=\"animated\"");
+  ASSERT_FALSE(animatedOpen.empty()) << animSvg;
+  EXPECT_NE(animSvg.find("<animate"), std::string::npos) << animSvg;
+}
+
+// A default export combining multi-run text, a sized frame and inset source keyframes carries no
+// data-pagx-* metadata at all; its standard structure still preserves the text, viewport and
+// source-key ids.
+PAGX_TEST(PAGXSVGTest, SVGExport_DefaultOutputHasNoPagxMetadata) {
+  auto doc = pagx::PAGXDocument::Make(320, 200);
+  auto makeGlyphFont = [&](size_t glyphCount, float advance, bool withPath) {
+    auto* font = doc->makeNode<pagx::Font>();
+    font->unitsPerEm = 1000;
+    for (size_t index = 0; index < glyphCount; index++) {
+      auto* glyph = doc->makeNode<pagx::Glyph>();
+      if (withPath) {
+        glyph->path = doc->makeNode<pagx::PathData>();
+        *glyph->path = pagx::PathDataFromSVGString("M 0,0 L 600,0 L 600,-800 L 0,-800 Z");
+      }
+      glyph->advance = advance;
+      font->glyphs.push_back(glyph);
+    }
+    return font;
+  };
+  auto* wordFont = makeGlyphFont(2, 600, true);
+  auto* spaceFont = makeGlyphFont(1, 250, false);
+  auto* frame = doc->makeNode<pagx::Layer>("frame");
+  frame->width = 320;
+  frame->height = 200;
+  auto* text = doc->makeNode<pagx::Text>("text");
+  text->text = "A B";
+  text->fontFamily = "MixedDefault";
+  text->fontStyle = "Regular";
+  text->fontSize = 24;
+  auto addRun = [&](pagx::Font* font, std::vector<uint16_t> glyphs, float x, float y,
+                    std::vector<float> xOffsets, std::vector<pagx::Point> positions) {
+    auto* run = doc->makeNode<pagx::GlyphRun>();
+    run->font = font;
+    run->fontSize = 24;
+    run->glyphs = std::move(glyphs);
+    run->x = x;
+    run->y = y;
+    run->xOffsets = std::move(xOffsets);
+    run->positions = std::move(positions);
+    text->glyphRuns.push_back(run);
+  };
+  addRun(wordFont, {1}, 10, 60, {0}, {});
+  addRun(spaceFont, {1}, 10, 60, {}, {{20, 0}});
+  addRun(wordFont, {2}, 10, 60, {}, {{32, 0}});
+  frame->contents = {text, MakeSolidFillSVG(doc.get(), 0.1f, 0.1f, 0.1f)};
+
+  auto* animation = MakeAnimation(doc.get(), 420, pagx::LoopMode::Loop);
+  auto* object = MakeAnimationObject(doc.get(), animation, "frame");
+  auto* alpha = MakeChannel<float>(doc.get(), object, "alpha");
+  alpha->keyframes.push_back({30, 0.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  alpha->keyframes.push_back({90, 0.0f, pagx::KeyframeInterpolationType::Bezier, {0.0f, 0.0f}, {}});
+  alpha->keyframes.push_back(
+      {210, 1.0f, pagx::KeyframeInterpolationType::Bezier, {0.0f, 0.0f}, {0.58f, 1.0f}});
+  alpha->keyframes.push_back(
+      {270, 0.5f, pagx::KeyframeInterpolationType::Bezier, {0.42f, 0.0f}, {0.58f, 1.0f}});
+  alpha->keyframes.push_back(
+      {390, 0.25f, pagx::KeyframeInterpolationType::Hold, {}, {0.58f, 1.0f}});
+  AttachTimeline(frame, "anim");
+  doc->layers.push_back(frame);
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = true;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
+  auto frameOpen = FindSvgOpenTag(svg, "svg", "id=\"frame\"");
+  ASSERT_FALSE(frameOpen.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "width"), "320") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "height"), "200") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "overflow"), "visible") << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<tspan"), 3u) << svg;
+  auto textContents = CollectSvgTextContents(svg);
+  ASSERT_EQ(textContents.size(), 1u) << svg;
+  EXPECT_EQ(SvgTextContentFromMarkup(textContents[0]), "A B") << svg;
+  EXPECT_NE(svg.find("id=\"pagx_key_clock_"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("id=\"pagx_key_track_"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("id=\"pagx_key_prelude_"), std::string::npos) << svg;
 }
 
 }  // namespace pag

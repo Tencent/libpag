@@ -49,7 +49,13 @@
 #include "pagx/svg/SMILAnimationParser.h"
 #include "pagx/xml/XMLDOM.h"
 
+namespace tgfx {
+class Typeface;
+}
+
 namespace pagx {
+
+class Font;
 
 static constexpr int MAX_SVG_RECURSION_DEPTH = 128;
 
@@ -135,6 +141,25 @@ class SVGParserContext {
   Element* convertPolygon(const std::shared_ptr<DOMNode>& element);
   Element* convertPath(const std::shared_ptr<DOMNode>& element);
   Group* convertText(const std::shared_ptr<DOMNode>& element, const InheritedStyle& inheritedStyle);
+  // Decoded @font-face typeface keyed by normalized CSS family name.
+  struct Woff2FontFace {
+    std::shared_ptr<tgfx::Typeface> typeface = {};
+  };
+  // Scans the document's <style> text for @font-face WOFF2 data URIs and decodes them.
+  void collectWoff2FontFaces(const std::shared_ptr<DOMNode>& root);
+  // True when the <text> element or one of its direct <tspan> children lists a decoded family in
+  // its CSS font-family fallback chain.
+  bool hasWoff2TextFont(const std::shared_ptr<DOMNode>& element,
+                        const InheritedStyle& inheritedStyle);
+  // Returns the normalized key of the first family in a CSS font-family list that names a decoded
+  // @font-face, or an empty string when none matches.
+  std::string findWoff2FamilyKey(const std::string& fontFamilyList) const;
+  // Rebuilds a <text> (single run or <tspan> runs) as one Text with pre-shaped GlyphRuns.
+  // Returns nullptr when the element cannot be represented this way so the legacy path runs.
+  Group* convertWoff2Text(const std::shared_ptr<DOMNode>& element,
+                          const InheritedStyle& inheritedStyle);
+  // Returns the PAGX Font resource for a decoded family, building its glyphs on first use.
+  Font* getOrCreateWoff2Font(const std::string& familyKey);
   // One positioned line of text collected while walking a <text> element's children.
   struct TextLine {
     float startX = 0;
@@ -214,6 +239,11 @@ class SVGParserContext {
   // Like parseLength, but uses the given fontSize for em/rem unit conversion instead of the
   // default 16px. Returns 0 if value is empty.
   float parseLengthEm(const std::string& value, float containerSize, float fontSize);
+  // Parses one explicit SVG dimension attribute into `result`. Percentages resolve against
+  // `containerSize`; absent, auto, malformed, non-finite or negative values return false.
+  bool parseExplicitDimension(const std::string& value, float containerSize, float* result);
+  // Parses explicit width/height on a nested <svg> into the layer's authored dimensions.
+  void parseNestedSvgDimensions(const std::shared_ptr<DOMNode>& element, Layer* layer);
   std::vector<float> parseViewBox(const std::string& value);
   PathData parsePoints(const std::string& value, bool closed);
   std::string resolveUrl(const std::string& url);
@@ -337,6 +367,10 @@ class SVGParserContext {
   int _maskInstanceSeq = 0;
   std::unordered_map<std::string, Image*> _imageSourceToId =
       {};                                             // Maps image source to resource node.
+  // Decoded WOFF2 faces keyed by normalized font-family; PAGX Fonts are built lazily per family.
+  std::unordered_map<std::string, Woff2FontFace> _woff2FontFaces = {};
+  std::unordered_map<std::string, Font*> _woff2PAGXFonts = {};
+  std::unordered_set<std::string> _woff2FailedFamilies = {};
   std::unordered_set<std::string> _existingIds = {};  // All IDs found in SVG to avoid conflicts.
   std::unordered_set<std::string> _useStack =
       {};  // Tracks <use> references being resolved to detect cycles.

@@ -20,10 +20,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <set>
+#include <type_traits>
 #include <unordered_set>
 #include "pagx/DocumentAccess.h"
 #include "pagx/nodes/BlurFilter.h"
@@ -49,6 +51,9 @@ static constexpr int kMaxRotationSteps = 10000;
 // Tiling an indefinite loop up to a far begin time would otherwise expand into millions of
 // keyframes; stop well before that and let the tail hold the last value.
 static constexpr size_t kMaxTiledKeyframes = 200000;
+// Internal parse resolution: one output frame is split into this many ticks so sub-frame SMIL
+// segments stay distinct until composition is quantized to the output clock.
+static constexpr double kSubFrameTicks = 1048576.0;
 
 // Two keyframes on the same frame describe an instantaneous jump (opacity 1 -> 0 -> 1 within one
 // frame). Marking the earlier key as Hold is not enough: tracks keyed by frame deduplicate by
@@ -528,71 +533,6 @@ static void ApplyEndTimeLimitTo(TypedChannel<T>* channel, Frame endFrame) {
   key.value = value;
   key.interpolation = KeyframeInterpolationType::Hold;
   channel->keyframes.push_back(key);
-}
-
-template <typename T>
-static bool KeyframeTimeLess(const Keyframe<T>& a, const Keyframe<T>& b) {
-  return a.time < b.time;
-}
-
-// Appends the later segment's own keys (`from` = its first animated frame). The segment also
-// carries a synthesized "state before begin" hold at frame 0; appending it would put a second key
-// on an existing timestamp, and that hold would then become the left endpoint for the frames the
-// earlier segment still owns.
-template <typename T>
-static void AppendTypedKeyframes(TypedChannel<T>* base, const TypedChannel<T>* extra, Frame from) {
-  if (base == nullptr || extra == nullptr) {
-    return;
-  }
-  for (const auto& key : extra->keyframes) {
-    if (key.time < from) {
-      continue;
-    }
-    base->keyframes.push_back(key);
-  }
-  // The appended segment may start later than keys already in the base track; a track keyed by
-  // timestamp has to stay ordered, otherwise evaluation stops at the first out-of-order pair.
-  std::stable_sort(base->keyframes.begin(), base->keyframes.end(), KeyframeTimeLess<T>);
-}
-
-// Returns the first keyframe that actually animates. A leading hold key at frame 0 is the
-// synthesized "static state before begin" entry: treating it as the animation start makes a
-// begin>0 segment look like it starts at 0, and the handover logic then drops the earlier segment.
-template <typename T>
-static Frame FirstAnimatedFrame(const TypedChannel<T>* channel) {
-  if (channel == nullptr || channel->keyframes.empty()) {
-    return 0;
-  }
-  for (const auto& keyframe : channel->keyframes) {
-    if (keyframe.time <= 0 && keyframe.interpolation == KeyframeInterpolationType::Hold &&
-        &keyframe != &channel->keyframes.back()) {
-      continue;
-    }
-    return keyframe.time;
-  }
-  return channel->keyframes.front().time;
-}
-
-static Frame ChannelStartFrame(const Channel* channel) {
-  if (channel == nullptr) {
-    return 0;
-  }
-  switch (channel->valueType()) {
-    case ChannelValueType::Float: {
-      return FirstAnimatedFrame(static_cast<const TypedChannel<float>*>(channel));
-    }
-    case ChannelValueType::Color: {
-      return FirstAnimatedFrame(static_cast<const TypedChannel<Color>*>(channel));
-    }
-    case ChannelValueType::Matrix: {
-      return FirstAnimatedFrame(static_cast<const TypedChannel<Matrix>*>(channel));
-    }
-    case ChannelValueType::Bool: {
-      return FirstAnimatedFrame(static_cast<const TypedChannel<bool>*>(channel));
-    }
-    default:
-      return 0;
-  }
 }
 
 // One authored key mapped into the wrapped phase domain. `sourceTime` keeps the original
@@ -1241,134 +1181,6 @@ static bool ComputePacedKeyTimes(const std::vector<KeyValue>& values, ChannelVal
   return true;
 }
 
-// A channel paired with its source SMIL element's additive flag, used by MergeAdditiveChannels
-// to precompute additive="sum" overlays into a single keyframe sequence per channel name.
-struct ChannelWithAdditive {
-  Channel* channel = nullptr;
-  bool additive = false;
-};
-
-// Maps keyframe time to its index so the additive merge resolves neighbours in O(1). Scanning the
-// keyframe vector once per union time made the merge O(n^2), which shows up on rotation tracks
-// split into 20-degree steps.
-template <typename T>
-static std::unordered_map<Frame, size_t> BuildKeyframeTimeIndex(const TypedChannel<T>& channel) {
-  std::unordered_map<Frame, size_t> index = {};
-  index.reserve(channel.keyframes.size());
-  for (size_t i = 0; i < channel.keyframes.size(); ++i) {
-    index.emplace(channel.keyframes[i].time, i);
-  }
-  return index;
-}
-
-// Merges one additive channel into the base channel for float-typed channels. Collects the union
-// of keyframe times from both channels, samples each at every time point, and replaces base's
-// keyframes with the summed values. Interpolation mode and bezier handles at a given time are
-// taken from whichever channel already has a keyframe there (base takes priority).
-static void MergeAdditiveFloat(Channel* base, const Channel* additive) {
-  auto* baseCh = static_cast<TypedChannel<float>*>(base);
-  auto* additiveCh = static_cast<const TypedChannel<float>*>(additive);
-  if (baseCh->keyframes.empty() || additiveCh->keyframes.empty()) {
-    return;
-  }
-
-  std::set<Frame> allTimes = {};
-  for (const auto& key : baseCh->keyframes) {
-    allTimes.insert(key.time);
-  }
-  for (const auto& key : additiveCh->keyframes) {
-    allTimes.insert(key.time);
-  }
-
-  const auto baseTimes = BuildKeyframeTimeIndex(*baseCh);
-  const auto additiveTimes = BuildKeyframeTimeIndex(*additiveCh);
-  std::vector<Keyframe<float>> merged = {};
-  for (Frame time : allTimes) {
-    float baseVal = std::get<float>(base->evaluateAt(time));
-    // Before the additive track begins, SMIL adds the identity value rather than the track's
-    // first keyframe, otherwise the base value would be summed with itself during the lead-in.
-    float additiveVal = 0.0f;
-    if (time >= additiveCh->keyframes.front().time) {
-      additiveVal = std::get<float>(additive->evaluateAt(time));
-    }
-    Keyframe<float> key = {};
-    key.time = time;
-    key.value = baseVal + additiveVal;
-    // Prefer base's interpolation/bezier when the time matches a base keyframe; otherwise take
-    // additive's. Times present in neither (shouldn't happen) default to Linear.
-    auto baseIt = baseTimes.find(time);
-    if (baseIt != baseTimes.end()) {
-      const auto& src = baseCh->keyframes[baseIt->second];
-      key.interpolation = src.interpolation;
-      key.bezierOut = src.bezierOut;
-      key.bezierIn = src.bezierIn;
-    } else {
-      auto addIt = additiveTimes.find(time);
-      if (addIt != additiveTimes.end()) {
-        const auto& src = additiveCh->keyframes[addIt->second];
-        key.interpolation = src.interpolation;
-        key.bezierOut = src.bezierOut;
-        key.bezierIn = src.bezierIn;
-      }
-    }
-    merged.push_back(key);
-  }
-  baseCh->keyframes = std::move(merged);
-}
-
-// Merges one additive channel into the base channel for Color-typed channels. Each RGBA component
-// is summed independently, mirroring the float merge logic.
-static void MergeAdditiveColor(Channel* base, const Channel* additive) {
-  auto* baseCh = static_cast<TypedChannel<Color>*>(base);
-  auto* additiveCh = static_cast<const TypedChannel<Color>*>(additive);
-  if (baseCh->keyframes.empty() || additiveCh->keyframes.empty()) {
-    return;
-  }
-
-  std::set<Frame> allTimes = {};
-  for (const auto& key : baseCh->keyframes) {
-    allTimes.insert(key.time);
-  }
-  for (const auto& key : additiveCh->keyframes) {
-    allTimes.insert(key.time);
-  }
-
-  const auto baseTimes = BuildKeyframeTimeIndex(*baseCh);
-  const auto additiveTimes = BuildKeyframeTimeIndex(*additiveCh);
-  std::vector<Keyframe<Color>> merged = {};
-  for (Frame time : allTimes) {
-    Color baseVal = std::get<Color>(base->evaluateAt(time));
-    // Same identity rule as the float merge: no add before the additive track begins.
-    Color additiveVal = {0, 0, 0, 0};
-    if (time >= additiveCh->keyframes.front().time) {
-      additiveVal = std::get<Color>(additive->evaluateAt(time));
-    }
-    Keyframe<Color> key = {};
-    key.time = time;
-    key.value.red = baseVal.red + additiveVal.red;
-    key.value.green = baseVal.green + additiveVal.green;
-    key.value.blue = baseVal.blue + additiveVal.blue;
-    key.value.alpha = baseVal.alpha + additiveVal.alpha;
-    auto baseIt = baseTimes.find(time);
-    if (baseIt != baseTimes.end()) {
-      const auto& src = baseCh->keyframes[baseIt->second];
-      key.interpolation = src.interpolation;
-      key.bezierOut = src.bezierOut;
-      key.bezierIn = src.bezierIn;
-    } else {
-      auto addIt = additiveTimes.find(time);
-      if (addIt != additiveTimes.end()) {
-        const auto& src = additiveCh->keyframes[addIt->second];
-        key.interpolation = src.interpolation;
-        key.bezierOut = src.bezierOut;
-        key.bezierIn = src.bezierIn;
-      }
-    }
-    merged.push_back(key);
-  }
-  baseCh->keyframes = std::move(merged);
-}
-
 // Builds a Matrix from one animateTransform keyframe's parameter list. type selects the transform
 // kind; params carries the numeric arguments as parsed by ParseFloatParams:
 //   translate tx [ty]         -> Translate(tx, ty ?: tx)
@@ -1413,168 +1225,24 @@ static Matrix TransformParamsToMatrix(const std::string& type, const std::vector
   return Matrix::Identity();
 }
 
-// Merges one additive="sum" matrix channel into the base matrix channel by composing both at the
-// union of their keyframe times. Matrix additive composition is multiplication (base * additive),
-// matching how SVG layers consecutive additive transforms. Mirrors MergeAdditiveFloat/Color.
-static void MergeAdditiveMatrix(Channel* base, const Channel* additive) {
-  auto* baseCh = static_cast<TypedChannel<Matrix>*>(base);
-  auto* additiveCh = static_cast<const TypedChannel<Matrix>*>(additive);
-  if (baseCh->keyframes.empty() || additiveCh->keyframes.empty()) {
-    return;
+static bool SameTransformParams(const std::vector<std::vector<float>>& paramSets) {
+  if (paramSets.empty() || paramSets.front().empty()) {
+    return false;
   }
-  std::set<Frame> allTimes = {};
-  for (const auto& key : baseCh->keyframes) {
-    allTimes.insert(key.time);
-  }
-  for (const auto& key : additiveCh->keyframes) {
-    allTimes.insert(key.time);
-  }
-  const auto baseTimes = BuildKeyframeTimeIndex(*baseCh);
-  const auto additiveTimes = BuildKeyframeTimeIndex(*additiveCh);
-  std::vector<Keyframe<Matrix>> merged = {};
-  for (Frame time : allTimes) {
-    Matrix baseVal = std::get<Matrix>(base->evaluateAt(time));
-    Matrix additiveVal = std::get<Matrix>(additive->evaluateAt(time));
-    Keyframe<Matrix> key = {};
-    key.time = time;
-    key.value = baseVal * additiveVal;
-    auto baseIt = baseTimes.find(time);
-    if (baseIt != baseTimes.end()) {
-      const auto& src = baseCh->keyframes[baseIt->second];
-      key.interpolation = src.interpolation;
-      key.bezierOut = src.bezierOut;
-      key.bezierIn = src.bezierIn;
-    } else {
-      auto addIt = additiveTimes.find(time);
-      if (addIt != additiveTimes.end()) {
-        const auto& src = additiveCh->keyframes[addIt->second];
-        key.interpolation = src.interpolation;
-        key.bezierOut = src.bezierOut;
-        key.bezierIn = src.bezierIn;
+  const auto& first = paramSets.front();
+  for (size_t i = 1; i < paramSets.size(); ++i) {
+    const auto& set = paramSets[i];
+    if (set.size() != first.size()) {
+      return false;
+    }
+    for (size_t j = 0; j < set.size(); ++j) {
+      const float scale = std::max(1.0f, std::fabs(first[j]));
+      if (std::fabs(set[j] - first[j]) > scale * 1e-5f) {
+        return false;
       }
     }
-    merged.push_back(key);
   }
-  baseCh->keyframes = std::move(merged);
-}
-
-// Merges additive="sum" Bool channels by logical OR at each keyframe time. SMIL does not define
-// arithmetic addition for booleans; the common interpretation (and the one that matches SVG's
-// `display`/`visibility` accumulation) is that the element stays visible if any contributing
-// animation says so. Mirrors MergeAdditiveFloat/Color/Matrix's union-of-times approach.
-static void MergeAdditiveBool(Channel* base, const Channel* additive) {
-  auto* baseCh = static_cast<TypedChannel<bool>*>(base);
-  auto* additiveCh = static_cast<const TypedChannel<bool>*>(additive);
-  if (baseCh->keyframes.empty() || additiveCh->keyframes.empty()) {
-    return;
-  }
-  std::set<Frame> allTimes = {};
-  for (const auto& key : baseCh->keyframes) {
-    allTimes.insert(key.time);
-  }
-  for (const auto& key : additiveCh->keyframes) {
-    allTimes.insert(key.time);
-  }
-  const auto baseTimes = BuildKeyframeTimeIndex(*baseCh);
-  const auto additiveTimes = BuildKeyframeTimeIndex(*additiveCh);
-  std::vector<Keyframe<bool>> merged = {};
-  for (Frame time : allTimes) {
-    bool baseVal = std::get<bool>(base->evaluateAt(time));
-    bool additiveVal = std::get<bool>(additive->evaluateAt(time));
-    Keyframe<bool> key = {};
-    key.time = time;
-    key.value = baseVal || additiveVal;
-    auto baseIt = baseTimes.find(time);
-    if (baseIt != baseTimes.end()) {
-      key.interpolation = baseCh->keyframes[baseIt->second].interpolation;
-    } else {
-      auto addIt = additiveTimes.find(time);
-      if (addIt != additiveTimes.end()) {
-        key.interpolation = additiveCh->keyframes[addIt->second].interpolation;
-      }
-    }
-    merged.push_back(key);
-  }
-  baseCh->keyframes = std::move(merged);
-}
-
-// Merges additive="sum" channels into their preceding base (replace) channel. Channels sharing
-// the same name are grouped; within each group, the first channel is the base and subsequent
-// additive="sum" channels are sampled and summed into it. A subsequent additive="replace"
-// channel resets the base. Returns the deduplicated channel list (one entry per name).
-static std::vector<Channel*> MergeAdditiveChannels(std::vector<ChannelWithAdditive>* channels) {
-  if (channels->empty()) {
-    return {};
-  }
-  // Group channels by name, preserving document order within each group.
-  std::unordered_map<std::string, std::vector<size_t>> nameToIndices = {};
-  for (size_t i = 0; i < channels->size(); ++i) {
-    nameToIndices[(*channels)[i].channel->name].push_back(i);
-  }
-
-  std::vector<Channel*> result = {};
-  // Track which indices have been consumed by a merge so we skip them in the output.
-  std::vector<bool> consumed(channels->size(), false);
-  for (size_t i = 0; i < channels->size(); ++i) {
-    if (consumed[i]) {
-      continue;
-    }
-    auto& indices = nameToIndices[(*channels)[i].channel->name];
-    Channel* base = (*channels)[i].channel;
-    for (size_t j = 1; j < indices.size(); ++j) {
-      size_t idx = indices[j];
-      consumed[idx] = true;
-      if ((*channels)[idx].additive) {
-        // additive="sum": merge into base. Only float and Color are supported; other types
-        // fall through (the additive channel is dropped, matching replace-on-incompatible).
-        if (base->valueType() == ChannelValueType::Float) {
-          MergeAdditiveFloat(base, (*channels)[idx].channel);
-        } else if (base->valueType() == ChannelValueType::Color) {
-          MergeAdditiveColor(base, (*channels)[idx].channel);
-        } else if (base->valueType() == ChannelValueType::Matrix) {
-          MergeAdditiveMatrix(base, (*channels)[idx].channel);
-        } else if (base->valueType() == ChannelValueType::Bool) {
-          MergeAdditiveBool(base, (*channels)[idx].channel);
-        }
-      } else {
-        // additive="replace": the previous segment stays active until the new one starts. Truncate
-        // the old track at the handover and append the new keys so both halves survive instead of
-        // the earlier segment disappearing.
-        auto* next = (*channels)[idx].channel;
-        Frame handover = ChannelStartFrame(next);
-        if (handover <= ChannelStartFrame(base)) {
-          // Both segments start at the same time, so the later one simply replaces the earlier.
-          base = next;
-          continue;
-        }
-        // The earlier segment owns everything up to the frame before the handover; the later one
-        // starts exactly on it, so the two halves never share a timestamp.
-        ApplyEndTimeLimit(base, base->valueType(), handover - 1);
-        switch (base->valueType()) {
-          case ChannelValueType::Float:
-            AppendTypedKeyframes(static_cast<TypedChannel<float>*>(base),
-                                 static_cast<TypedChannel<float>*>(next), handover);
-            break;
-          case ChannelValueType::Color:
-            AppendTypedKeyframes(static_cast<TypedChannel<Color>*>(base),
-                                 static_cast<TypedChannel<Color>*>(next), handover);
-            break;
-          case ChannelValueType::Matrix:
-            AppendTypedKeyframes(static_cast<TypedChannel<Matrix>*>(base),
-                                 static_cast<TypedChannel<Matrix>*>(next), handover);
-            break;
-          case ChannelValueType::Bool:
-            AppendTypedKeyframes(static_cast<TypedChannel<bool>*>(base),
-                                 static_cast<TypedChannel<bool>*>(next), handover);
-            break;
-          default:
-            break;
-        }
-      }
-    }
-    result.push_back(base);
-  }
-  return result;
+  return true;
 }
 
 // Reads the static (base) value of a Layer-level or content-node channel from the PAGX node tree.
@@ -1832,12 +1500,50 @@ static bool IsIndefiniteRepeat(const std::shared_ptr<DOMNode>& element) {
   return repeatDur != nullptr && *repeatDur == "indefinite";
 }
 
+static bool BaseValueMatchesFirstKey(Channel* channel, ChannelValueType valueType,
+                                     const KeyValue& baseValue) {
+  if (channel == nullptr) {
+    return false;
+  }
+  switch (valueType) {
+    case ChannelValueType::Float: {
+      const auto* base = std::get_if<float>(&baseValue);
+      const auto* typed = static_cast<const TypedChannel<float>*>(channel);
+      return base != nullptr && !typed->keyframes.empty() &&
+             typed->keyframes.front().value == *base;
+    }
+    case ChannelValueType::Color: {
+      const auto* base = std::get_if<Color>(&baseValue);
+      const auto* typed = static_cast<const TypedChannel<Color>*>(channel);
+      return base != nullptr && !typed->keyframes.empty() &&
+             typed->keyframes.front().value == *base;
+    }
+    case ChannelValueType::Bool: {
+      const auto* base = std::get_if<bool>(&baseValue);
+      const auto* typed = static_cast<const TypedChannel<bool>*>(channel);
+      return base != nullptr && !typed->keyframes.empty() &&
+             typed->keyframes.front().value == *base;
+    }
+    case ChannelValueType::Matrix: {
+      const auto* base = std::get_if<Matrix>(&baseValue);
+      const auto* typed = static_cast<const TypedChannel<Matrix>*>(channel);
+      return base != nullptr && !typed->keyframes.empty() &&
+             typed->keyframes.front().value == *base;
+    }
+    default:
+      return false;
+  }
+}
+
 static void AddBaseValueKeyframes(Channel* channel, ChannelValueType valueType, KeyValue baseValue,
                                   Frame beginFrames, Frame endFrame, bool fillFreeze,
-                                  bool additive = false) {
+                                  bool additive = false, bool skipBeginBase = false,
+                                  bool matchFirstKey = false) {
   // An additive channel has no meaningful pre-begin value of its own: its frame-0 base key would
   // become part of the additive segment and shift the merge window back to 0.
-  if (beginFrames > 0 && !additive) {
+  bool redundantBeginBase =
+      skipBeginBase || (matchFirstKey && BaseValueMatchesFirstKey(channel, valueType, baseValue));
+  if (beginFrames > 0 && !additive && !redundantBeginBase) {
     AppendKeyframe(channel, valueType, 0, baseValue, KeyframeInterpolationType::Hold, {}, {});
   }
   if (!fillFreeze && endFrame > 0) {
@@ -2561,10 +2267,12 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
     Frame time = beginFrames + static_cast<Frame>(std::round(keyTimes[i] * durFrames));
     Point bezierOut = {};
     Point bezierIn = {};
-    if (interpolation == KeyframeInterpolationType::Bezier && i < keyValues.size() - 1) {
-      if (i < splines.size()) {
+    if (interpolation == KeyframeInterpolationType::Bezier) {
+      if (i < keyValues.size() - 1 && i < splines.size()) {
         bezierOut = {static_cast<float>(splines[i].p1x), static_cast<float>(splines[i].p1y)};
-        bezierIn = {static_cast<float>(splines[i].p2x), static_cast<float>(splines[i].p2y)};
+      }
+      if (i > 0 && i - 1 < splines.size()) {
+        bezierIn = {static_cast<float>(splines[i - 1].p2x), static_cast<float>(splines[i - 1].p2y)};
       }
     }
     AppendKeyframe(primaryChannel, target.valueType, time, keyValues[i], interpolation, bezierOut,
@@ -2671,22 +2379,6 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
     }
   }
 
-  // Add base-value keyframes for begin-offset and fill="remove" semantics.
-  // SMIL default fill is "remove" (element reverts to static state after animation ends).
-  // fill="freeze" keeps the last animated value, which is PAGX's natural post-endframe behavior.
-  auto fillStr = ctx.getAttribute(animElement, "fill");
-  bool fillFreeze = (fillStr == "freeze") || IsIndefiniteRepeat(animElement);
-  const bool additiveTrack = IsAdditiveDeltaTrack(ctx, animElement);
-  for (auto* ch : channels) {
-    // One attribute can drive several channels whose static values differ: stdDeviation feeds
-    // blurX and blurY, `r` feeds both axes. Re-read the base per channel, otherwise the companion
-    // channel reverts to the primary one's value before the animation starts and after it ends.
-    ChannelTarget channelTarget = target;
-    channelTarget.channelName = ch->name;
-    AddBaseValueKeyframes(ch, target.valueType, ReadBaseValue(channelTarget), beginFrames,
-                          outEndFrame, fillFreeze, additiveTrack);
-  }
-
   AppendSizeAnchorChannel(doc, nodeInfo, attributeName, channels);
   return channels;
 }
@@ -2746,15 +2438,12 @@ std::vector<Channel*> SMILAnimationParser::parseSet(SVGParserContext& ctx, PAGXD
   // set the element reverts to base value after begin+dur. When dur is absent the <set> effect
   // is permanent (treated as freeze), matching SMIL semantics for indefinite-duration <set>.
   Frame endFrame = beginFrames;
-  bool fillFreeze = (durSeconds <= 0.0) || (ctx.getAttribute(setElement, "fill") == "freeze") ||
-                    IsIndefiniteRepeat(setElement);
   if (durSeconds > 0.0) {
     endFrame = beginFrames + static_cast<Frame>(std::round(durSeconds * frameRate));
   } else if (timing.endSeconds >= 0.0 && timing.endSeconds > timing.beginSeconds) {
     // A <set> without dur is indefinite, but a finite end still bounds its active duration; with
     // the default fill="remove" the value must revert after that end instead of holding forever.
     endFrame = static_cast<Frame>(std::round(timing.endSeconds * frameRate));
-    fillFreeze = false;
   }
   // end limits the active duration: the set value holds until end, then remove reverts.
   // endSeconds < 0 means "no end constraint" (see ResolvedTiming). Comparing it directly against a
@@ -2767,16 +2456,6 @@ std::vector<Channel*> SMILAnimationParser::parseSet(SVGParserContext& ctx, PAGXD
     }
   }
   outEndFrame = endFrame;
-
-  // Add base-value keyframes for begin-offset and fill="remove" semantics. The base is read per
-  // channel: an attribute like `r` drives several channels with different static values.
-  const bool setAdditive = IsAdditiveDeltaTrack(ctx, setElement);
-  for (auto* setChannel : setChannels) {
-    ChannelTarget channelTarget = target;
-    channelTarget.channelName = setChannel->name;
-    AddBaseValueKeyframes(setChannel, target.valueType, ReadBaseValue(channelTarget), beginFrames,
-                          endFrame, fillFreeze, setAdditive);
-  }
 
   AppendSizeAnchorChannel(doc, nodeInfo, attributeName, setChannels);
 
@@ -2799,8 +2478,8 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
   // for shape elements as well as <g> elements. This matches SMIL additive="replace" (default)
   // semantics: the baked matrix replaces the layer's static transform. For additive="sum" each
   // keyframe is pre-composed with the layer's static matrix (static * animated) so the animation
-  // adds on top of it. Multiple animateTransform elements with additive="sum" are composed by
-  // MergeAdditiveMatrix in buildAnimation. Known limitation: matrix decomposition interpolation
+  // adds on top of it. Multiple animateTransform elements with additive="sum" are composed as a
+  // matrix product during buildAnimation. Known limitation: matrix decomposition interpolation
   // cannot recover multi-turn rotation (rotate 0->720 collapses to the shortest arc).
   auto type = ctx.getAttribute(animElement, "type");
   if (type.empty()) {
@@ -2825,15 +2504,39 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
     return channels;
   }
 
-  if (paramSets.size() < 2) {
-    return channels;
-  }
-
   // Parse timing attributes (same logic as parseAnimate, inlined to keep this method
   // self-contained and avoid exposing internal timing structs in the header).
   auto durStr = ctx.getAttribute(animElement, "dur");
   double durSeconds = parseSMILClockValue(durStr);
-  if (!std::isfinite(durSeconds) || durSeconds <= 0.0) {
+  bool additive = (ctx.getAttribute(animElement, "additive") == "sum");
+  if (!std::isfinite(durSeconds)) {
+    return channels;
+  }
+  if (durStr == "indefinite") {
+    if (!SameTransformParams(paramSets)) {
+      return channels;
+    }
+    Matrix m = TransformParamsToMatrix(type, paramSets.front());
+    if (!additive && ctx.contentMatrixLayer() == nodeInfo.targetLayer) {
+      m = ctx.getContentMatrix() * m;
+    }
+    auto* constant = CreateChannelForType(doc, ChannelValueType::Matrix, "matrix");
+    if (constant == nullptr) {
+      return channels;
+    }
+    constant->pivotInterpolation = true;
+    Frame beginTicks = static_cast<Frame>(std::round(timing.beginSeconds * frameRate));
+    Frame endTicks = beginTicks;
+    if (timing.endSeconds >= 0.0 && timing.endSeconds > timing.beginSeconds) {
+      endTicks = static_cast<Frame>(std::round(timing.endSeconds * frameRate));
+    }
+    AppendKeyframe(constant, ChannelValueType::Matrix, beginTicks, m,
+                   KeyframeInterpolationType::Hold, {}, {});
+    channels.push_back(constant);
+    outEndFrame = endTicks;
+    return channels;
+  }
+  if (durSeconds <= 0.0 || paramSets.size() < 2) {
     return channels;
   }
   if (durSeconds > kMaxDurationSeconds) {
@@ -2955,8 +2658,6 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
   // targeting the Layer. The runtime evaluates Matrix keyframes with decomposition interpolation
   // (LerpKeyframeValue<Matrix>) and applies keySplines bezier easing through the same
   // EvaluateKeyframeSequence path as scalar channels.
-  bool additive = (ctx.getAttribute(animElement, "additive") == "sum");
-  const auto& staticMatrix = nodeInfo.targetLayer->matrix;
   auto* ch = CreateChannelForType(doc, ChannelValueType::Matrix, "matrix");
   // SVG transform animations rotate and scale about the element's anchor, so the transient
   // translation must keep that fixed point. CSS-style matrix animations keep the linear spelling;
@@ -3011,12 +2712,6 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
     }
   }
 
-  // Base value is the layer's static matrix so fill="remove" reverts to the pre-animation
-  // transform and begin-offset holds the static state before the animation starts.
-  auto fillStr = ctx.getAttribute(animElement, "fill");
-  bool fillFreeze = (fillStr == "freeze") || IsIndefiniteRepeat(animElement);
-  AddBaseValueKeyframes(ch, ChannelValueType::Matrix, staticMatrix, beginFrames, outEndFrame,
-                        fillFreeze, additive);
   return channels;
 }
 
@@ -3327,10 +3022,6 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateMotion(
       outEndFrame = endLimit;
     }
   }
-  auto fillStr = ctx.getAttribute(animElement, "fill");
-  bool fillFreeze = (fillStr == "freeze") || IsIndefiniteRepeat(animElement);
-  AddBaseValueKeyframes(ch, ChannelValueType::Matrix, staticMatrix, beginFrames, outEndFrame,
-                        fillFreeze, additive);
   return channels;
 }
 
@@ -3391,6 +3082,1129 @@ static void TileChannelKeyframes(Channel* channel, Frame period, Frame maxEnd) {
   }
 }
 
+namespace {
+
+enum class SmilElementKind { Animate, Set, AnimateTransform, AnimateMotion };
+
+struct SmilContributionTiming {
+  Frame beginTick = 0;
+  Frame activeEndTick = 0;
+  Frame timelineEndTick = 0;
+  Frame periodTick = 0;
+  Frame priorityBeginTick = 0;
+  Frame durationTick = 0;
+  double repeatCount = 1.0;
+  bool repeatIndefinite = false;
+  bool infiniteActive = false;
+  bool fillFreeze = false;
+  bool sourceKeyTrack = false;
+};
+
+struct SmilChannelContribution {
+  Channel* channel = nullptr;
+  SmilContributionTiming timing = {};
+  int documentOrder = 0;
+  bool additive = false;
+  std::string targetId = {};
+};
+
+struct OrderedSmilElement {
+  SmilElementKind kind = SmilElementKind::Animate;
+  std::shared_ptr<DOMNode> node = nullptr;
+};
+
+struct SmilTimingAttributes {
+  std::string dur = {};
+  std::string repeatCount = {};
+  std::string repeatDur = {};
+  std::string fill = {};
+};
+
+template <typename T>
+struct SmilValueTraits;
+template <>
+struct SmilValueTraits<float> {
+  static float Identity() {
+    return 0.0f;
+  }
+};
+template <>
+struct SmilValueTraits<Color> {
+  static Color Identity() {
+    return Color{0.0f, 0.0f, 0.0f, 0.0f};
+  }
+};
+template <>
+struct SmilValueTraits<bool> {
+  static bool Identity() {
+    return false;
+  }
+};
+template <>
+struct SmilValueTraits<Matrix> {
+  static Matrix Identity() {
+    return Matrix::Identity();
+  }
+};
+
+static float SmilCombineSum(float base, float sum) {
+  return base + sum;
+}
+
+static Color SmilCombineSum(const Color& base, const Color& sum) {
+  Color result = {base.red + sum.red, base.green + sum.green, base.blue + sum.blue,
+                  base.alpha + sum.alpha};
+  return result;
+}
+
+static bool SmilCombineSum(bool base, bool sum) {
+  return base || sum;
+}
+
+static Matrix SmilCombineSum(const Matrix& base, const Matrix& sum) {
+  return base * sum;
+}
+
+static bool SmilNearlyEqual(float a, float b) {
+  const float scale = std::max(1.0f, std::max(std::fabs(a), std::fabs(b)));
+  return std::fabs(a - b) <= scale * 1e-4f;
+}
+
+static bool SmilNearlyEqual(const Color& a, const Color& b) {
+  return SmilNearlyEqual(a.red, b.red) && SmilNearlyEqual(a.green, b.green) &&
+         SmilNearlyEqual(a.blue, b.blue) && SmilNearlyEqual(a.alpha, b.alpha);
+}
+
+static bool SmilNearlyEqual(bool a, bool b) {
+  return a == b;
+}
+
+static bool SmilNearlyEqual(const Matrix& a, const Matrix& b) {
+  return SmilNearlyEqual(a.a, b.a) && SmilNearlyEqual(a.b, b.b) && SmilNearlyEqual(a.c, b.c) &&
+         SmilNearlyEqual(a.d, b.d) && SmilNearlyEqual(a.tx, b.tx) && SmilNearlyEqual(a.ty, b.ty);
+}
+
+static bool IsPureTranslationMatrix(const Matrix& m) {
+  return std::fabs(m.a - 1.0f) <= 1e-4f && std::fabs(m.b) <= 1e-4f && std::fabs(m.c) <= 1e-4f &&
+         std::fabs(m.d - 1.0f) <= 1e-4f;
+}
+
+template <typename T>
+static T EvaluateChannelAtTick(const TypedChannel<T>* channel, double tick) {
+  const Frame frame = static_cast<Frame>(std::llround(tick));
+  return std::get<T>(channel->evaluateAt(frame));
+}
+
+static SmilContributionTiming ComputeContributionTiming(const std::shared_ptr<DOMNode>& element,
+                                                        const ResolvedTiming& timing,
+                                                        float parseRate, SmilElementKind kind,
+                                                        const SmilTimingAttributes& attrs) {
+  SmilContributionTiming result = {};
+  if (element == nullptr) {
+    return result;
+  }
+  result.priorityBeginTick = static_cast<Frame>(std::round(timing.beginSeconds * parseRate));
+  const std::string& durStr = attrs.dur;
+  const double durSeconds = SMILAnimationParser::parseSMILClockValue(durStr);
+  if (kind == SmilElementKind::Set) {
+    const Frame beginTick = static_cast<Frame>(std::round(timing.beginSeconds * parseRate));
+    result.beginTick = beginTick;
+    if (durSeconds > 0.0) {
+      Frame durTicks = static_cast<Frame>(std::round(durSeconds * parseRate));
+      if (durTicks < 1) {
+        durTicks = 1;
+      }
+      double repeatCount = ResolveRepeatCount(attrs.repeatCount, attrs.repeatDur, durSeconds);
+      repeatCount = BoundRepeatCountByEnd(repeatCount, timing, durSeconds);
+      const bool repeatIndefinite = repeatCount < 0.0;
+      Frame endTick = beginTick + durTicks;
+      if (repeatCount > 1.0) {
+        endTick = beginTick + static_cast<Frame>(static_cast<double>(durTicks) * repeatCount);
+      } else if (repeatCount > 0.0 && repeatCount < 1.0) {
+        endTick =
+            beginTick + static_cast<Frame>(std::round(repeatCount * static_cast<double>(durTicks)));
+      }
+      if (timing.endSeconds >= 0.0 && timing.endSeconds > timing.beginSeconds) {
+        const Frame endLimit = static_cast<Frame>(std::round(timing.endSeconds * parseRate));
+        if (endLimit < endTick) {
+          endTick = endLimit;
+        }
+      }
+      result.activeEndTick = endTick;
+      result.timelineEndTick = endTick;
+      result.durationTick = durTicks;
+      result.repeatCount = repeatCount;
+      result.repeatIndefinite = repeatIndefinite;
+      if (repeatIndefinite) {
+        result.periodTick = durTicks;
+      }
+      result.fillFreeze = (attrs.fill == "freeze") || IsIndefiniteRepeat(element);
+    } else if (timing.endSeconds >= 0.0 && timing.endSeconds > timing.beginSeconds) {
+      const Frame endTick = static_cast<Frame>(std::round(timing.endSeconds * parseRate));
+      result.activeEndTick = endTick;
+      result.timelineEndTick = endTick;
+      result.fillFreeze = false;
+    } else {
+      result.infiniteActive = true;
+      result.fillFreeze = true;
+      result.activeEndTick = beginTick;
+      result.timelineEndTick = beginTick;
+    }
+    return result;
+  }
+  if (durStr == "indefinite") {
+    if (kind != SmilElementKind::AnimateTransform) {
+      return result;
+    }
+    const Frame beginTick = static_cast<Frame>(std::round(timing.beginSeconds * parseRate));
+    result.beginTick = beginTick;
+    if (timing.endSeconds >= 0.0 && timing.endSeconds > timing.beginSeconds) {
+      const Frame endTick = static_cast<Frame>(std::round(timing.endSeconds * parseRate));
+      result.activeEndTick = endTick;
+      result.timelineEndTick = endTick;
+      result.fillFreeze = attrs.fill == "freeze";
+    } else {
+      result.infiniteActive = true;
+      result.fillFreeze = true;
+      result.activeEndTick = beginTick;
+      result.timelineEndTick = beginTick;
+    }
+    return result;
+  }
+  if (!std::isfinite(durSeconds) || durSeconds <= 0.0) {
+    return result;
+  }
+  const double effectiveDur = durSeconds > kMaxDurationSeconds ? kMaxDurationSeconds : durSeconds;
+  Frame durTicks = static_cast<Frame>(std::round(effectiveDur * parseRate));
+  if (durTicks < 1) {
+    durTicks = 1;
+  }
+  Frame beginTick = static_cast<Frame>(std::round(timing.beginSeconds * parseRate));
+  if (beginTick < 0 && IsIndefiniteRepeat(element)) {
+    beginTick = 0;
+  }
+  result.beginTick = beginTick;
+  double repeatCount = ResolveRepeatCount(attrs.repeatCount, attrs.repeatDur, effectiveDur);
+  repeatCount = BoundRepeatCountByEnd(repeatCount, timing, effectiveDur);
+  const bool repeatIndefinite = repeatCount < 0.0;
+  Frame outEnd = beginTick + durTicks;
+  if (repeatCount > 1.0) {
+    outEnd = beginTick + static_cast<Frame>(static_cast<double>(durTicks) * repeatCount);
+  } else if (repeatCount > 0.0 && repeatCount < 1.0) {
+    outEnd =
+        beginTick + static_cast<Frame>(std::round(repeatCount * static_cast<double>(durTicks)));
+  }
+  if (timing.endSeconds >= 0.0 && timing.endSeconds > timing.beginSeconds) {
+    const Frame endLimit = static_cast<Frame>(std::round(timing.endSeconds * parseRate));
+    if (endLimit < outEnd) {
+      outEnd = endLimit;
+    }
+  }
+  result.timelineEndTick = outEnd;
+  result.activeEndTick = outEnd;
+  result.repeatIndefinite = repeatIndefinite;
+  result.durationTick = durTicks;
+  result.repeatCount = repeatCount;
+  result.fillFreeze = (attrs.fill == "freeze") || IsIndefiniteRepeat(element);
+  if (repeatIndefinite) {
+    result.periodTick = durTicks;
+    result.fillFreeze = true;
+  }
+  return result;
+}
+
+template <typename T>
+static bool EvaluateContributionAt(const SmilChannelContribution* contribution, double tick,
+                                   bool inclusiveEnd, T* value) {
+  if (contribution == nullptr || contribution->channel == nullptr || value == nullptr) {
+    return false;
+  }
+  const auto* channel = static_cast<const TypedChannel<T>*>(contribution->channel);
+  const auto& timing = contribution->timing;
+  if (timing.repeatIndefinite) {
+    if (timing.periodTick <= 0 || tick < static_cast<double>(timing.beginTick)) {
+      return false;
+    }
+    const double period = static_cast<double>(timing.periodTick);
+    const double local = tick - static_cast<double>(timing.beginTick);
+    const double laps = std::floor(local / period);
+    double wrapped = local - laps * period;
+    if (wrapped < 0.0) {
+      wrapped = 0.0;
+    }
+    const double sample = static_cast<double>(timing.beginTick) + wrapped;
+    *value = EvaluateChannelAtTick(channel, sample);
+    return true;
+  }
+  if (tick < static_cast<double>(timing.beginTick)) {
+    return false;
+  }
+  if (timing.infiniteActive) {
+    *value = EvaluateChannelAtTick(channel, tick);
+    return true;
+  }
+  const double endTick = static_cast<double>(timing.activeEndTick);
+  if (tick < endTick) {
+    *value = EvaluateChannelAtTick(channel, tick);
+    return true;
+  }
+  if (tick == endTick) {
+    if (timing.fillFreeze || inclusiveEnd) {
+      *value = EvaluateChannelAtTick(channel, endTick);
+      return true;
+    }
+    return false;
+  }
+  if (timing.fillFreeze) {
+    *value = EvaluateChannelAtTick(channel, endTick);
+    return true;
+  }
+  return false;
+}
+
+template <typename T>
+struct ActiveEffectValue {
+  const SmilChannelContribution* contribution = nullptr;
+  T value = {};
+  Frame priorityBeginTick = 0;
+};
+
+template <typename T>
+struct CompositeState {
+  std::vector<ActiveEffectValue<T>> active = {};
+  const SmilChannelContribution* replaceContribution = nullptr;
+};
+
+// SMIL sandwich priority uses the begin time of the iteration in effect, not the first begin.
+static Frame EffectivePriorityBeginTick(const SmilChannelContribution* contribution, double tick) {
+  const auto& timing = contribution->timing;
+  const Frame tickValue = static_cast<Frame>(std::llround(tick));
+  if (timing.repeatIndefinite && timing.periodTick > 0) {
+    if (tickValue <= timing.priorityBeginTick) {
+      return timing.priorityBeginTick;
+    }
+    const Frame lap = (tickValue - timing.priorityBeginTick) / timing.periodTick;
+    return timing.priorityBeginTick + lap * timing.periodTick;
+  }
+  if (timing.durationTick > 0 && timing.repeatCount > 1.0 + 1e-9) {
+    if (tickValue <= timing.priorityBeginTick) {
+      return timing.priorityBeginTick;
+    }
+    Frame lap = (tickValue - timing.priorityBeginTick) / timing.durationTick;
+    Frame maxLap = static_cast<Frame>(std::ceil(timing.repeatCount)) - 1;
+    if (maxLap < 0) {
+      maxLap = 0;
+    }
+    if (lap > maxLap) {
+      lap = maxLap;
+    }
+    return timing.priorityBeginTick + lap * timing.durationTick;
+  }
+  return timing.priorityBeginTick;
+}
+
+template <typename T>
+static void CollectCompositeState(const std::vector<SmilChannelContribution*>& contributions,
+                                  double tick, bool inclusiveEnd, CompositeState<T>* state) {
+  state->active.clear();
+  state->replaceContribution = nullptr;
+  for (auto* contribution : contributions) {
+    if (contribution == nullptr) {
+      continue;
+    }
+    T value = {};
+    if (!EvaluateContributionAt<T>(contribution, tick, inclusiveEnd, &value)) {
+      continue;
+    }
+    if (inclusiveEnd && contribution->additive && !contribution->timing.fillFreeze &&
+        !contribution->timing.infiniteActive && !contribution->timing.repeatIndefinite &&
+        tick == static_cast<double>(contribution->timing.activeEndTick)) {
+      bool otherActiveSum = false;
+      for (auto* other : contributions) {
+        if (other == nullptr || other == contribution || !other->additive) {
+          continue;
+        }
+        T otherValue = {};
+        if (EvaluateContributionAt<T>(other, tick, false, &otherValue)) {
+          otherActiveSum = true;
+          break;
+        }
+      }
+      if (otherActiveSum) {
+        continue;
+      }
+    }
+    ActiveEffectValue<T> entry = {};
+    entry.contribution = contribution;
+    entry.value = value;
+    entry.priorityBeginTick = EffectivePriorityBeginTick(contribution, tick);
+    size_t position = state->active.size();
+    while (position > 0) {
+      const auto& previous = state->active[position - 1];
+      const bool previousBefore =
+          previous.priorityBeginTick < entry.priorityBeginTick ||
+          (previous.priorityBeginTick == entry.priorityBeginTick &&
+           previous.contribution->documentOrder < contribution->documentOrder);
+      if (previousBefore) {
+        break;
+      }
+      --position;
+    }
+    state->active.insert(state->active.begin() + static_cast<std::ptrdiff_t>(position), entry);
+  }
+  for (size_t i = state->active.size(); i > 0; --i) {
+    if (!state->active[i - 1].contribution->additive) {
+      state->replaceContribution = state->active[i - 1].contribution;
+      break;
+    }
+  }
+}
+
+template <typename T>
+static size_t EffectiveActiveStart(const CompositeState<T>& state) {
+  for (size_t i = state.active.size(); i > 0; --i) {
+    if (!state.active[i - 1].contribution->additive) {
+      return i - 1;
+    }
+  }
+  return 0;
+}
+
+template <typename T>
+static T CombineStateValue(const CompositeState<T>& state, const T& baseValue, bool hasReplace) {
+  T result = hasReplace ? baseValue : SmilValueTraits<T>::Identity();
+  for (const auto& entry : state.active) {
+    if (entry.contribution->additive) {
+      result = SmilCombineSum(result, entry.value);
+    } else {
+      result = entry.value;
+    }
+  }
+  return result;
+}
+
+template <typename T>
+static T EvaluateCompositeAt(const std::vector<SmilChannelContribution*>& contributions,
+                             const T& baseValue, bool hasReplace, double tick, bool inclusiveEnd) {
+  CompositeState<T> state = {};
+  CollectCompositeState<T>(contributions, tick, inclusiveEnd, &state);
+  return CombineStateValue(state, baseValue, hasReplace);
+}
+
+template <typename T>
+struct SmilSegmentInfo {
+  bool valid = false;
+  KeyframeInterpolationType interpolation = KeyframeInterpolationType::Hold;
+  Frame leftTime = 0;
+  Frame rightTime = 0;
+  T leftValue = {};
+  T rightValue = {};
+  Point bezierOut = {};
+  Point bezierIn = {};
+};
+
+template <typename T>
+static SmilSegmentInfo<T> FindSegmentInfo(const TypedChannel<T>* channel, double tick) {
+  SmilSegmentInfo<T> info = {};
+  if (channel == nullptr || channel->keyframes.empty()) {
+    return info;
+  }
+  const auto& keys = channel->keyframes;
+  size_t right = 0;
+  while (right < keys.size() && static_cast<double>(keys[right].time) <= tick) {
+    ++right;
+  }
+  if (right == 0 || right >= keys.size()) {
+    return info;
+  }
+  const size_t left = right - 1;
+  if (keys[right].time <= keys[left].time) {
+    return info;
+  }
+  info.valid = true;
+  info.interpolation = keys[left].interpolation;
+  info.leftTime = keys[left].time;
+  info.rightTime = keys[right].time;
+  info.leftValue = keys[left].value;
+  info.rightValue = keys[right].value;
+  info.bezierOut = keys[left].bezierOut;
+  info.bezierIn = keys[right].bezierIn;
+  return info;
+}
+
+template <typename T>
+static bool SegmentIsConstant(const SmilSegmentInfo<T>& segment) {
+  if (!segment.valid || segment.interpolation == KeyframeInterpolationType::Hold ||
+      segment.interpolation == KeyframeInterpolationType::None) {
+    return true;
+  }
+  if (segment.interpolation == KeyframeInterpolationType::Bezier) {
+    return SmilNearlyEqual(segment.leftValue, segment.rightValue);
+  }
+  return false;
+}
+
+template <typename T>
+static SmilSegmentInfo<T> ContributionSegmentInfo(const SmilChannelContribution* contribution,
+                                                  double tick) {
+  const auto* channel = static_cast<const TypedChannel<T>*>(contribution->channel);
+  return FindSegmentInfo<T>(channel, tick);
+}
+
+template <typename T>
+static bool StateHasChangingBezier(const CompositeState<T>& state, double tick) {
+  const size_t start = EffectiveActiveStart(state);
+  for (size_t i = start; i < state.active.size(); ++i) {
+    const auto segment = ContributionSegmentInfo<T>(state.active[i].contribution, tick);
+    if (segment.valid && segment.interpolation == KeyframeInterpolationType::Bezier &&
+        !SmilNearlyEqual(segment.leftValue, segment.rightValue)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <typename T>
+static bool TryMapSingleContribution(PAGXDocument* doc, const SmilChannelContribution* contribution,
+                                     const std::string& channelName, const KeyValue& baseValue,
+                                     ChannelValueType valueType, double ticksPerFrame,
+                                     TypedChannel<T>** outChannel) {
+  *outChannel = nullptr;
+  const auto* source = static_cast<const TypedChannel<T>*>(contribution->channel);
+  if (source == nullptr || source->keyframes.empty()) {
+    return false;
+  }
+  std::vector<Keyframe<T>> mapped = {};
+  mapped.reserve(source->keyframes.size());
+  for (size_t i = 0; i < source->keyframes.size(); ++i) {
+    const auto& key = source->keyframes[i];
+    Frame targetFrame =
+        static_cast<Frame>(std::llround(static_cast<double>(key.time) / ticksPerFrame));
+    if (!mapped.empty()) {
+      if (targetFrame < mapped.back().time) {
+        return false;
+      }
+      if (targetFrame == mapped.back().time) {
+        const Frame previousTick = source->keyframes[i - 1].time;
+        const bool sameTick = key.time == previousTick;
+        if (!sameTick) {
+          const Frame tickGap = key.time - previousTick;
+          const bool microShift = tickGap > 0 && tickGap <= 2;
+          const bool isLast = (i + 1 == source->keyframes.size());
+          if (!microShift && !isLast) {
+            return false;
+          }
+          targetFrame = mapped.back().time + 1;
+        }
+      }
+    }
+    Keyframe<T> mappedKey = key;
+    mappedKey.time = targetFrame;
+    mapped.push_back(mappedKey);
+  }
+  auto* dest = doc->makeNode<TypedChannel<T>>();
+  if (dest == nullptr) {
+    return false;
+  }
+  dest->name = channelName;
+  dest->pivotInterpolation = source->pivotInterpolation;
+  dest->keyframes = std::move(mapped);
+  const Frame beginFrame = static_cast<Frame>(
+      std::llround(static_cast<double>(contribution->timing.beginTick) / ticksPerFrame));
+  const Frame endFrame = static_cast<Frame>(
+      std::llround(static_cast<double>(contribution->timing.activeEndTick) / ticksPerFrame));
+  if (contribution->additive && !contribution->timing.sourceKeyTrack && !dest->keyframes.empty() &&
+      dest->keyframes.front().time > 0) {
+    Keyframe<T> head = {};
+    head.time = 0;
+    head.value = SmilValueTraits<T>::Identity();
+    head.interpolation = KeyframeInterpolationType::Hold;
+    dest->keyframes.insert(dest->keyframes.begin(), head);
+  }
+  KeyValue effectiveBase = baseValue;
+  if (contribution->timing.sourceKeyTrack && !dest->keyframes.empty()) {
+    effectiveBase = dest->keyframes.front().value;
+  }
+  AddBaseValueKeyframes(dest, valueType, effectiveBase, beginFrame, endFrame,
+                        contribution->timing.fillFreeze, contribution->additive, false,
+                        contribution->timing.sourceKeyTrack);
+  *outChannel = dest;
+  return true;
+}
+
+static bool TryTickToFrame(Frame tick, double ticksPerFrame, double epsilon, Frame* frame) {
+  const double value = static_cast<double>(tick) / ticksPerFrame;
+  const double rounded = std::round(value);
+  if (std::fabs(value - rounded) > epsilon) {
+    return false;
+  }
+  *frame = static_cast<Frame>(rounded);
+  return true;
+}
+
+static Frame CeilFrameFromTicks(Frame tick, double ticksPerFrame) {
+  const double value = static_cast<double>(tick) / ticksPerFrame;
+  const double rounded = std::round(value);
+  if (std::fabs(value - rounded) <= 1e-5) {
+    return static_cast<Frame>(rounded);
+  }
+  return static_cast<Frame>(std::ceil(value));
+}
+
+template <typename T>
+static bool CollectAlignedFrames(const std::vector<SmilChannelContribution*>& contributions,
+                                 double ticksPerFrame, std::vector<Frame>* frames) {
+  constexpr double kFrameEpsilon = 1e-5;
+  for (auto* contribution : contributions) {
+    if (contribution == nullptr || contribution->channel == nullptr) {
+      return false;
+    }
+    const auto& timing = contribution->timing;
+    if (timing.repeatIndefinite) {
+      return false;
+    }
+    Frame beginFrame = 0;
+    if (!TryTickToFrame(timing.beginTick, ticksPerFrame, kFrameEpsilon, &beginFrame)) {
+      return false;
+    }
+    frames->push_back(beginFrame);
+    if (!timing.infiniteActive) {
+      Frame endFrame = 0;
+      if (!TryTickToFrame(timing.activeEndTick, ticksPerFrame, kFrameEpsilon, &endFrame)) {
+        return false;
+      }
+      frames->push_back(endFrame);
+    }
+    const auto* channel = static_cast<const TypedChannel<T>*>(contribution->channel);
+    bool hasKeyFrame = false;
+    Frame previousFrame = 0;
+    for (const auto& key : channel->keyframes) {
+      Frame frame = 0;
+      if (!TryTickToFrame(key.time, ticksPerFrame, kFrameEpsilon, &frame)) {
+        return false;
+      }
+      if (hasKeyFrame && frame <= previousFrame) {
+        return false;
+      }
+      hasKeyFrame = true;
+      previousFrame = frame;
+      frames->push_back(frame);
+    }
+  }
+  return !frames->empty();
+}
+
+template <typename T>
+static TypedChannel<T>* TryComposeAlignedChannel(
+    PAGXDocument* doc, const std::string& channelName,
+    const std::vector<SmilChannelContribution*>& contributions, const T& baseValue, bool hasReplace,
+    double ticksPerFrame) {
+  std::vector<Frame> frames = {};
+  if (!CollectAlignedFrames<T>(contributions, ticksPerFrame, &frames)) {
+    return nullptr;
+  }
+  std::sort(frames.begin(), frames.end());
+  frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+  if (frames.front() > 0) {
+    frames.insert(frames.begin(), 0);
+  }
+  std::vector<Frame> revertFrames = {};
+  for (auto* contribution : contributions) {
+    if (contribution == nullptr || contribution->timing.repeatIndefinite ||
+        contribution->timing.infiniteActive || contribution->timing.fillFreeze) {
+      continue;
+    }
+    Frame endFrame = 0;
+    if (!TryTickToFrame(contribution->timing.activeEndTick, ticksPerFrame, 1e-5, &endFrame)) {
+      continue;
+    }
+    const double endTick = static_cast<double>(endFrame) * ticksPerFrame;
+    const double nextTick = static_cast<double>(endFrame + 1) * ticksPerFrame;
+    if (!contribution->additive) {
+      CompositeState<T> state = {};
+      CollectCompositeState<T>(contributions, endTick, true, &state);
+      if (state.replaceContribution != contribution) {
+        continue;
+      }
+      const T atEnd = CombineStateValue(state, baseValue, hasReplace);
+      const T atNext = EvaluateCompositeAt<T>(contributions, baseValue, hasReplace, nextTick, true);
+      if (!SmilNearlyEqual(atEnd, atNext)) {
+        revertFrames.push_back(endFrame + 1);
+      }
+      continue;
+    }
+    bool anotherSumStarts = false;
+    for (auto* other : contributions) {
+      if (other == nullptr || other == contribution || !other->additive) {
+        continue;
+      }
+      if (other->timing.beginTick == contribution->timing.activeEndTick) {
+        anotherSumStarts = true;
+        break;
+      }
+    }
+    if (anotherSumStarts) {
+      continue;
+    }
+    const T atEnd = EvaluateCompositeAt<T>(contributions, baseValue, hasReplace, endTick, true);
+    const T atNext = EvaluateCompositeAt<T>(contributions, baseValue, hasReplace, nextTick, true);
+    if (!SmilNearlyEqual(atEnd, atNext)) {
+      revertFrames.push_back(endFrame + 1);
+    }
+  }
+  frames.insert(frames.end(), revertFrames.begin(), revertFrames.end());
+  std::sort(frames.begin(), frames.end());
+  frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+  const std::vector<Frame> baseFrames = frames;
+  std::vector<Frame> extraFrames = {};
+  std::vector<Frame> forcedHoldFrames = {};
+  for (size_t i = 1; i < baseFrames.size(); ++i) {
+    const Frame frame = baseFrames[i];
+    const double tick = static_cast<double>(frame) * ticksPerFrame;
+    const T leftLimit =
+        EvaluateCompositeAt<T>(contributions, baseValue, hasReplace, tick - 1.0, false);
+    const T rightValue = EvaluateCompositeAt<T>(contributions, baseValue, hasReplace, tick, true);
+    if (SmilNearlyEqual(leftLimit, rightValue)) {
+      continue;
+    }
+    const T earlierValue =
+        EvaluateCompositeAt<T>(contributions, baseValue, hasReplace, tick - ticksPerFrame, false);
+    if (SmilNearlyEqual(earlierValue, leftLimit)) {
+      continue;
+    }
+    CompositeState<T> leftState = {};
+    CollectCompositeState<T>(contributions, tick - 0.5 * ticksPerFrame, false, &leftState);
+    if (StateHasChangingBezier<T>(leftState, tick - 0.5 * ticksPerFrame)) {
+      return nullptr;
+    }
+    extraFrames.push_back(frame - 1);
+    forcedHoldFrames.push_back(frame - 1);
+  }
+  frames.insert(frames.end(), extraFrames.begin(), extraFrames.end());
+  std::sort(frames.begin(), frames.end());
+  frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+  const Frame lastFrame = frames.back();
+  const T lastValue = EvaluateCompositeAt<T>(contributions, baseValue, hasReplace,
+                                             static_cast<double>(lastFrame) * ticksPerFrame, true);
+  const T afterValue =
+      EvaluateCompositeAt<T>(contributions, baseValue, hasReplace,
+                             static_cast<double>(lastFrame + 1) * ticksPerFrame, false);
+  if (!SmilNearlyEqual(lastValue, afterValue)) {
+    frames.push_back(lastFrame + 1);
+  }
+  std::vector<Keyframe<T>> keys(frames.size());
+  for (size_t i = 0; i < frames.size(); ++i) {
+    keys[i].time = frames[i];
+    keys[i].value = EvaluateCompositeAt<T>(contributions, baseValue, hasReplace,
+                                           static_cast<double>(frames[i]) * ticksPerFrame, true);
+    keys[i].interpolation = KeyframeInterpolationType::Linear;
+  }
+  for (size_t i = 0; i + 1 < frames.size(); ++i) {
+    const Frame frame = frames[i];
+    bool forcedHold = false;
+    for (Frame forced : forcedHoldFrames) {
+      if (forced == frame) {
+        forcedHold = true;
+        break;
+      }
+    }
+    if (forcedHold) {
+      keys[i].interpolation = KeyframeInterpolationType::Hold;
+      continue;
+    }
+    const Frame nextFrame = frames[i + 1];
+    if (nextFrame <= frame) {
+      keys[i].interpolation = KeyframeInterpolationType::Hold;
+      continue;
+    }
+    const double midTick =
+        (static_cast<double>(frame) + static_cast<double>(nextFrame - frame) * 0.5) * ticksPerFrame;
+    CompositeState<T> state = {};
+    CollectCompositeState<T>(contributions, midTick, false, &state);
+    if (state.active.empty()) {
+      keys[i].interpolation = KeyframeInterpolationType::Hold;
+      continue;
+    }
+    const size_t activeStart = EffectiveActiveStart(state);
+    bool anyBezierChanging = false;
+    bool anyLinearChanging = false;
+    int changingCount = 0;
+    const SmilChannelContribution* bezierContribution = nullptr;
+    SmilSegmentInfo<T> bezierSegment = {};
+    for (size_t activeIndex = activeStart; activeIndex < state.active.size(); ++activeIndex) {
+      const auto& effect = state.active[activeIndex];
+      const SmilSegmentInfo<T> segment = ContributionSegmentInfo<T>(effect.contribution, midTick);
+      if (SegmentIsConstant(segment)) {
+        continue;
+      }
+      ++changingCount;
+      if (segment.interpolation == KeyframeInterpolationType::Bezier) {
+        anyBezierChanging = true;
+        bezierContribution = effect.contribution;
+        bezierSegment = segment;
+      } else if (segment.interpolation == KeyframeInterpolationType::Linear) {
+        anyLinearChanging = true;
+      }
+    }
+    if (anyBezierChanging) {
+      if (changingCount != 1 || bezierContribution == nullptr) {
+        return nullptr;
+      }
+      if constexpr (std::is_same<T, bool>::value) {
+        return nullptr;
+      } else if constexpr (std::is_same<T, Matrix>::value) {
+        if (!IsPureTranslationMatrix(bezierSegment.leftValue) ||
+            !IsPureTranslationMatrix(bezierSegment.rightValue)) {
+          return nullptr;
+        }
+        for (size_t activeIndex = activeStart; activeIndex < state.active.size(); ++activeIndex) {
+          const auto& effect = state.active[activeIndex];
+          if (effect.contribution == bezierContribution || !effect.contribution->additive) {
+            continue;
+          }
+          if (!IsPureTranslationMatrix(effect.value)) {
+            return nullptr;
+          }
+        }
+      }
+      Frame leftFrame = 0;
+      Frame rightFrame = 0;
+      if (!TryTickToFrame(bezierSegment.leftTime, ticksPerFrame, 1e-5, &leftFrame) ||
+          !TryTickToFrame(bezierSegment.rightTime, ticksPerFrame, 1e-5, &rightFrame) ||
+          leftFrame != frame || rightFrame != nextFrame) {
+        return nullptr;
+      }
+      keys[i].interpolation = KeyframeInterpolationType::Bezier;
+      keys[i].bezierOut = bezierSegment.bezierOut;
+      keys[i + 1].bezierIn = bezierSegment.bezierIn;
+      continue;
+    }
+    if constexpr (std::is_same<T, bool>::value) {
+      keys[i].interpolation = KeyframeInterpolationType::Hold;
+    } else {
+      keys[i].interpolation =
+          anyLinearChanging ? KeyframeInterpolationType::Linear : KeyframeInterpolationType::Hold;
+    }
+  }
+  auto* out = doc->makeNode<TypedChannel<T>>();
+  if (out == nullptr) {
+    return nullptr;
+  }
+  out->name = channelName;
+  for (const auto* contribution : contributions) {
+    if (contribution->channel != nullptr && contribution->channel->pivotInterpolation) {
+      out->pivotInterpolation = true;
+      break;
+    }
+  }
+  out->keyframes = std::move(keys);
+  return out;
+}
+
+template <typename T>
+static TypedChannel<T>* ComposeSampledChannel(
+    PAGXDocument* doc, const std::string& channelName,
+    const std::vector<SmilChannelContribution*>& contributions, const T& baseValue, bool hasReplace,
+    double ticksPerFrame) {
+  bool hasBounds = false;
+  Frame minTick = 0;
+  Frame maxTick = 0;
+  for (auto* contribution : contributions) {
+    if (contribution == nullptr || contribution->channel == nullptr) {
+      continue;
+    }
+    const auto& timing = contribution->timing;
+    const Frame candidates[4] = {timing.beginTick, timing.activeEndTick, timing.timelineEndTick,
+                                 timing.beginTick + timing.periodTick};
+    for (Frame candidate : candidates) {
+      if (!hasBounds || candidate < minTick) {
+        minTick = candidate;
+      }
+      if (!hasBounds || candidate > maxTick) {
+        maxTick = candidate;
+      }
+      hasBounds = true;
+    }
+    const auto* channel = static_cast<const TypedChannel<T>*>(contribution->channel);
+    for (const auto& key : channel->keyframes) {
+      if (!hasBounds || key.time < minTick) {
+        minTick = key.time;
+      }
+      if (!hasBounds || key.time > maxTick) {
+        maxTick = key.time;
+      }
+      hasBounds = true;
+    }
+  }
+  if (!hasBounds) {
+    return nullptr;
+  }
+  Frame startFrame = 0;
+  if (minTick <= 0) {
+    const double startValue = static_cast<double>(minTick) / ticksPerFrame;
+    startFrame = static_cast<Frame>(std::floor(startValue + 1e-6));
+  }
+  Frame endFrame = CeilFrameFromTicks(maxTick, ticksPerFrame);
+  if (endFrame < startFrame) {
+    endFrame = startFrame;
+  }
+  auto* out = doc->makeNode<TypedChannel<T>>();
+  if (out == nullptr) {
+    return nullptr;
+  }
+  out->name = channelName;
+  for (const auto* contribution : contributions) {
+    if (contribution->channel != nullptr && contribution->channel->pivotInterpolation) {
+      out->pivotInterpolation = true;
+      break;
+    }
+  }
+  const Frame frameCount = endFrame - startFrame + 1;
+  if (frameCount > 0) {
+    const size_t reserveCount =
+        static_cast<size_t>(std::min<Frame>(frameCount, static_cast<Frame>(kMaxTiledKeyframes)));
+    out->keyframes.reserve(reserveCount);
+  }
+  // Keep dense fallback tracks within the existing keyframe budget.
+  Frame sampleStep = 1;
+  if (frameCount > static_cast<Frame>(kMaxTiledKeyframes)) {
+    sampleStep = (frameCount + static_cast<Frame>(kMaxTiledKeyframes) - 1) /
+                 static_cast<Frame>(kMaxTiledKeyframes);
+  }
+  for (Frame frame = startFrame; frame <= endFrame;) {
+    Keyframe<T> key = {};
+    key.time = frame;
+    key.value = EvaluateCompositeAt<T>(contributions, baseValue, hasReplace,
+                                       static_cast<double>(frame) * ticksPerFrame, true);
+    key.interpolation = KeyframeInterpolationType::Linear;
+    out->keyframes.push_back(key);
+    if (frame == endFrame || sampleStep > endFrame - frame) {
+      break;
+    }
+    frame += sampleStep;
+  }
+  if (!out->keyframes.empty() && out->keyframes.back().time != endFrame) {
+    Keyframe<T> key = {};
+    key.time = endFrame;
+    key.value = EvaluateCompositeAt<T>(contributions, baseValue, hasReplace,
+                                       static_cast<double>(endFrame) * ticksPerFrame, true);
+    key.interpolation = KeyframeInterpolationType::Linear;
+    out->keyframes.push_back(key);
+  }
+  const T lastValue = EvaluateCompositeAt<T>(contributions, baseValue, hasReplace,
+                                             static_cast<double>(endFrame) * ticksPerFrame, true);
+  const T afterValue =
+      EvaluateCompositeAt<T>(contributions, baseValue, hasReplace,
+                             static_cast<double>(endFrame + 1) * ticksPerFrame, false);
+  if (!SmilNearlyEqual(lastValue, afterValue)) {
+    Keyframe<T> tail = {};
+    tail.time = endFrame + 1;
+    tail.value = afterValue;
+    tail.interpolation = KeyframeInterpolationType::Hold;
+    out->keyframes.push_back(tail);
+  }
+  return out;
+}
+
+template <typename T>
+static TypedChannel<T>* ComposeTypedChannel(
+    PAGXDocument* doc, const std::string& channelName,
+    const std::vector<SmilChannelContribution*>& contributions, const KeyValue& baseValue,
+    bool hasReplace, double ticksPerFrame, ChannelValueType valueType) {
+  if (contributions.size() == 1) {
+    TypedChannel<T>* direct = nullptr;
+    if (TryMapSingleContribution<T>(doc, contributions.front(), channelName, baseValue, valueType,
+                                    ticksPerFrame, &direct)) {
+      return direct;
+    }
+  }
+  const T& base = std::get<T>(baseValue);
+  TypedChannel<T>* aligned =
+      TryComposeAlignedChannel<T>(doc, channelName, contributions, base, hasReplace, ticksPerFrame);
+  if (aligned != nullptr) {
+    return aligned;
+  }
+  return ComposeSampledChannel<T>(doc, channelName, contributions, base, hasReplace, ticksPerFrame);
+}
+
+static Channel* ComposeChannelGroup(PAGXDocument* doc, const std::string& channelName,
+                                    const std::vector<SmilChannelContribution*>& contributions,
+                                    float frameRate, float parseRate, bool* outHasReplace) {
+  if (outHasReplace != nullptr) {
+    *outHasReplace = false;
+  }
+  if (contributions.empty() || contributions.front()->channel == nullptr) {
+    return nullptr;
+  }
+  const ChannelValueType valueType = contributions.front()->channel->valueType();
+  bool hasReplace = false;
+  for (const auto* contribution : contributions) {
+    if (contribution != nullptr && !contribution->additive) {
+      hasReplace = true;
+      break;
+    }
+  }
+  if (outHasReplace != nullptr) {
+    *outHasReplace = hasReplace;
+  }
+  const std::string targetId = contributions.front()->targetId;
+  Node* targetNode = doc->findNode(targetId);
+  KeyValue baseValue = {};
+  if (valueType == ChannelValueType::Matrix) {
+    Matrix matrix = Matrix::Identity();
+    if (targetNode != nullptr && targetNode->nodeType() == NodeType::Layer) {
+      matrix = static_cast<Layer*>(targetNode)->matrix;
+    }
+    baseValue = matrix;
+  } else if (targetNode != nullptr) {
+    ChannelTarget target = {};
+    target.node = targetNode;
+    target.nodeId = targetId;
+    target.channelName = channelName;
+    target.valueType = valueType;
+    baseValue = ReadBaseValue(target);
+  } else if (valueType == ChannelValueType::Color) {
+    baseValue = Color{0.0f, 0.0f, 0.0f, 1.0f};
+  } else if (valueType == ChannelValueType::Bool) {
+    baseValue = false;
+  } else {
+    baseValue = 0.0f;
+  }
+  const double ticksPerFrame = static_cast<double>(parseRate) / static_cast<double>(frameRate);
+  switch (valueType) {
+    case ChannelValueType::Float:
+      return ComposeTypedChannel<float>(doc, channelName, contributions, baseValue, hasReplace,
+                                        ticksPerFrame, valueType);
+    case ChannelValueType::Color:
+      return ComposeTypedChannel<Color>(doc, channelName, contributions, baseValue, hasReplace,
+                                        ticksPerFrame, valueType);
+    case ChannelValueType::Bool:
+      return ComposeTypedChannel<bool>(doc, channelName, contributions, baseValue, hasReplace,
+                                       ticksPerFrame, valueType);
+    case ChannelValueType::Matrix:
+      return ComposeTypedChannel<Matrix>(doc, channelName, contributions, baseValue, hasReplace,
+                                         ticksPerFrame, valueType);
+    default:
+      return nullptr;
+  }
+}
+
+static bool ContainsDomNode(const std::vector<std::shared_ptr<DOMNode>>& list,
+                            const DOMNode* node) {
+  for (const auto& item : list) {
+    if (item.get() == node) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool OrderedContainsNode(const std::vector<OrderedSmilElement>& items, const DOMNode* node) {
+  for (const auto& item : items) {
+    if (item.node.get() == node) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static std::vector<OrderedSmilElement> CollectOrderedSmilElements(
+    const SMILAnimationGroup& group, const std::shared_ptr<DOMNode>& parent) {
+  std::vector<OrderedSmilElement> result = {};
+  if (parent != nullptr) {
+    for (auto child = parent->getFirstChild(); child; child = child->getNextSibling()) {
+      SmilElementKind kind = SmilElementKind::Animate;
+      bool matched = false;
+      if (ContainsDomNode(group.animates, child.get())) {
+        kind = SmilElementKind::Animate;
+        matched = true;
+      } else if (ContainsDomNode(group.sets, child.get())) {
+        kind = SmilElementKind::Set;
+        matched = true;
+      } else if (ContainsDomNode(group.animateTransforms, child.get())) {
+        kind = SmilElementKind::AnimateTransform;
+        matched = true;
+      } else if (ContainsDomNode(group.animateMotions, child.get())) {
+        kind = SmilElementKind::AnimateMotion;
+        matched = true;
+      }
+      if (matched) {
+        OrderedSmilElement item = {};
+        item.kind = kind;
+        item.node = child;
+        result.push_back(std::move(item));
+      }
+    }
+  }
+  for (const auto& element : group.animates) {
+    if (!OrderedContainsNode(result, element.get())) {
+      OrderedSmilElement item = {};
+      item.kind = SmilElementKind::Animate;
+      item.node = element;
+      result.push_back(std::move(item));
+    }
+  }
+  for (const auto& element : group.sets) {
+    if (!OrderedContainsNode(result, element.get())) {
+      OrderedSmilElement item = {};
+      item.kind = SmilElementKind::Set;
+      item.node = element;
+      result.push_back(std::move(item));
+    }
+  }
+  for (const auto& element : group.animateTransforms) {
+    if (!OrderedContainsNode(result, element.get())) {
+      OrderedSmilElement item = {};
+      item.kind = SmilElementKind::AnimateTransform;
+      item.node = element;
+      result.push_back(std::move(item));
+    }
+  }
+  for (const auto& element : group.animateMotions) {
+    if (!OrderedContainsNode(result, element.get())) {
+      OrderedSmilElement item = {};
+      item.kind = SmilElementKind::AnimateMotion;
+      item.node = element;
+      result.push_back(std::move(item));
+    }
+  }
+  return result;
+}
+
+template <typename T>
+static void TrimTypedChannelAfterFrame(TypedChannel<T>* channel, Frame maxFrame) {
+  if (channel == nullptr) {
+    return;
+  }
+  while (!channel->keyframes.empty() && channel->keyframes.back().time > maxFrame) {
+    channel->keyframes.pop_back();
+  }
+}
+
+static void TrimChannelAfterFrame(Channel* channel, Frame maxFrame) {
+  if (channel == nullptr) {
+    return;
+  }
+  switch (channel->valueType()) {
+    case ChannelValueType::Float:
+      TrimTypedChannelAfterFrame(static_cast<TypedChannel<float>*>(channel), maxFrame);
+      break;
+    case ChannelValueType::Color:
+      TrimTypedChannelAfterFrame(static_cast<TypedChannel<Color>*>(channel), maxFrame);
+      break;
+    case ChannelValueType::Bool:
+      TrimTypedChannelAfterFrame(static_cast<TypedChannel<bool>*>(channel), maxFrame);
+      break;
+    case ChannelValueType::Matrix:
+      TrimTypedChannelAfterFrame(static_cast<TypedChannel<Matrix>*>(channel), maxFrame);
+      break;
+    default:
+      break;
+  }
+}
+
+}  // namespace
+
 Frame SMILAnimationParser::RepeatPeriodFrames(SVGParserContext& ctx,
                                               const std::shared_ptr<DOMNode>& element,
                                               float frameRate) {
@@ -3419,6 +4233,103 @@ struct AnimatedEntryLess {
   }
 };
 
+// Reserved id prefixes shared with SVGAnimationWriter for inset source-key sequences. The clock
+// host is a self-targeted no-op animation; track and prelude ids mark the animated and fill roles.
+static constexpr char SourceKeyClockIdPrefix[] = "pagx_key_clock_";
+static constexpr char SourceKeyTrackIdPrefix[] = "pagx_key_track_";
+static constexpr char SourceKeyPreludeIdPrefix[] = "pagx_key_prelude_";
+
+static bool IdHasPrefix(const std::string& id, const char* prefix) {
+  if (prefix == nullptr) {
+    return false;
+  }
+  const size_t prefixLength = std::strlen(prefix);
+  return id.size() >= prefixLength && id.compare(0, prefixLength, prefix) == 0;
+}
+
+static std::string ElementAttribute(const std::shared_ptr<DOMNode>& element, const char* name) {
+  if (element == nullptr || name == nullptr) {
+    return {};
+  }
+  const auto* value = element->findAttribute(name);
+  return value != nullptr ? *value : std::string();
+}
+
+static bool ElementIdHasPrefix(const std::shared_ptr<DOMNode>& element, const char* prefix) {
+  return IdHasPrefix(ElementAttribute(element, "id"), prefix);
+}
+
+static bool BeginReferencesSourceKeyClock(const std::shared_ptr<DOMNode>& element,
+                                          bool requireZeroOffset) {
+  auto tokens = SplitSemicolons(ElementAttribute(element, "begin"));
+  for (const auto& token : tokens) {
+    SyncBaseRef ref = ParseSyncBase(token);
+    if (ref.valid && ref.eventKind == 0 && (!requireZeroOffset || ref.offsetSeconds == 0.0) &&
+        IdHasPrefix(ref.targetId, SourceKeyClockIdPrefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool IsSourceKeyClockHostElement(const std::shared_ptr<DOMNode>& element) {
+  return ElementIdHasPrefix(element, SourceKeyClockIdPrefix);
+}
+
+static bool ClockRestartsOnSelfEnd(const std::shared_ptr<DOMNode>& element) {
+  const std::string id = ElementAttribute(element, "id");
+  if (id.empty()) {
+    return false;
+  }
+  auto tokens = SplitSemicolons(ElementAttribute(element, "begin"));
+  for (const auto& token : tokens) {
+    SyncBaseRef ref = ParseSyncBase(token);
+    if (ref.valid && ref.eventKind == 1 && ref.targetId == id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool IsSourceKeyTrackElement(const std::shared_ptr<DOMNode>& element) {
+  if (element == nullptr) {
+    return false;
+  }
+  if (ElementIdHasPrefix(element, SourceKeyTrackIdPrefix)) {
+    return true;
+  }
+  if (IsSourceKeyClockHostElement(element) ||
+      ElementIdHasPrefix(element, SourceKeyPreludeIdPrefix)) {
+    return false;
+  }
+  const auto* values = element->findAttribute("values");
+  if (values == nullptr || values->empty()) {
+    return false;
+  }
+  return BeginReferencesSourceKeyClock(element, false);
+}
+
+static bool IsSourceKeyPreludeElement(SmilElementKind kind,
+                                      const std::shared_ptr<DOMNode>& element) {
+  if (element == nullptr) {
+    return false;
+  }
+  if (ElementIdHasPrefix(element, SourceKeyPreludeIdPrefix)) {
+    return true;
+  }
+  if (kind != SmilElementKind::Set && kind != SmilElementKind::AnimateTransform) {
+    return false;
+  }
+  if (ElementAttribute(element, "fill") != "remove") {
+    return false;
+  }
+  if (element->findAttribute("values") != nullptr ||
+      element->findAttribute("keyTimes") != nullptr) {
+    return false;
+  }
+  return BeginReferencesSourceKeyClock(element, true);
+}
+
 Animation* SMILAnimationParser::buildAnimation(
     SVGParserContext& ctx, PAGXDocument* doc,
     const std::unordered_map<const DOMNode*, SMILAnimationGroup>& smilAnimations,
@@ -3440,6 +4351,8 @@ Animation* SMILAnimationParser::buildAnimation(
     Frame period = 0;
   };
   std::vector<InfiniteObjectEntry> infiniteObjects = {};
+  const float parseRate = frameRate * static_cast<float>(kSubFrameTicks);
+  const double ticksPerFrame = static_cast<double>(parseRate) / static_cast<double>(frameRate);
 
   // Solve begin/end timing for every SMIL element up front (syncbase references like
   // begin="id.end" need cross-element dependency resolution before any parsing).
@@ -3473,108 +4386,106 @@ Animation* SMILAnimationParser::buildAnimation(
     for (const auto& nodeInfo : pair.second) {
       bool elementIndefinite = false;
 
-      // Collect <animate>/<set> channels grouped by their actual target node id. A single SVG
-      // element may carry animations that drive different PAGX nodes (e.g. opacity → Layer,
-      // stroke-dashoffset → Stroke), so we must create one AnimationObject per target.
-      struct ChannelEntry {
-        Channel* channel = nullptr;
-        bool additive = false;
-        std::string targetId = {};
-      };
-      std::vector<ChannelEntry> layerEntries = {};
+      std::vector<SmilChannelContribution> layerEntries = {};
       Frame layerEndFrame = 0;
       Frame indefinitePeriod = 0;
 
-      for (const auto& animEl : group.animates) {
+      const auto orderedElements = CollectOrderedSmilElements(group, nodeInfo.domElement);
+      for (size_t order = 0; order < orderedElements.size(); ++order) {
+        const auto& item = orderedElements[order];
+        if (item.node == nullptr) {
+          continue;
+        }
+        const ResolvedTiming elementTiming =
+            timings.count(item.node.get()) ? timings[item.node.get()] : defaultTiming;
+        if (IsSourceKeyClockHostElement(item.node)) {
+          const Frame period = RepeatPeriodFrames(ctx, item.node, frameRate);
+          if (period > maxEndFrame) {
+            maxEndFrame = period;
+          }
+          if (elementTiming.cyclic || IsIndefiniteRepeat(item.node) ||
+              ClockRestartsOnSelfEnd(item.node)) {
+            hasIndefiniteLoop = true;
+          }
+          continue;
+        }
+        if (IsSourceKeyPreludeElement(item.kind, item.node)) {
+          continue;
+        }
         Frame endFrame = 0;
-        bool additive = IsAdditiveDeltaTrack(ctx, animEl);
-        std::string targetId;
-        auto parsedChannels =
-            parseAnimate(ctx, doc, animEl, nodeInfo, frameRate,
-                         timings.count(animEl.get()) ? timings[animEl.get()] : defaultTiming,
-                         endFrame, targetId);
-        for (auto* ch : parsedChannels) {
-          layerEntries.push_back({ch, additive, targetId});
+        std::string targetId = nodeInfo.targetId;
+        bool additive = false;
+        std::vector<Channel*> parsedChannels = {};
+        if (item.kind == SmilElementKind::Animate) {
+          additive = IsAdditiveDeltaTrack(ctx, item.node);
+          parsedChannels = parseAnimate(ctx, doc, item.node, nodeInfo, parseRate, elementTiming,
+                                        endFrame, targetId);
+        } else if (item.kind == SmilElementKind::Set) {
+          additive = IsAdditiveDeltaTrack(ctx, item.node);
+          parsedChannels =
+              parseSet(ctx, doc, item.node, nodeInfo, parseRate, elementTiming, endFrame, targetId);
+        } else {
+          if (nodeInfo.targetLayer == nullptr) {
+            continue;
+          }
+          additive = ctx.getAttribute(item.node, "additive") == "sum";
+          targetId = nodeInfo.targetId;
+          if (item.kind == SmilElementKind::AnimateTransform) {
+            parsedChannels = parseAnimateTransform(ctx, doc, item.node, nodeInfo, parseRate,
+                                                   elementTiming, endFrame);
+          } else {
+            parsedChannels = parseAnimateMotion(ctx, doc, item.node, nodeInfo, parseRate,
+                                                elementTiming, endFrame);
+          }
         }
-        if (endFrame > layerEndFrame) {
-          layerEndFrame = endFrame;
+        if (!parsedChannels.empty()) {
+          SmilTimingAttributes attributes = {};
+          attributes.dur = ctx.getAttribute(item.node, "dur");
+          attributes.repeatCount = ctx.getAttribute(item.node, "repeatCount");
+          attributes.repeatDur = ctx.getAttribute(item.node, "repeatDur");
+          attributes.fill = ctx.getAttribute(item.node, "fill");
+          SmilContributionTiming contributionTiming =
+              ComputeContributionTiming(item.node, elementTiming, parseRate, item.kind, attributes);
+          contributionTiming.sourceKeyTrack = IsSourceKeyTrackElement(item.node);
+          for (auto* channel : parsedChannels) {
+            if (channel == nullptr) {
+              continue;
+            }
+            SmilChannelContribution contribution = {};
+            contribution.channel = channel;
+            contribution.timing = contributionTiming;
+            contribution.documentOrder = static_cast<int>(order);
+            contribution.additive = additive;
+            contribution.targetId = targetId;
+            layerEntries.push_back(std::move(contribution));
+          }
+          const Frame timelineEndFrame = static_cast<Frame>(std::llround(
+              static_cast<double>(contributionTiming.timelineEndTick) / ticksPerFrame));
+          if (timelineEndFrame > layerEndFrame) {
+            layerEndFrame = timelineEndFrame;
+          }
         }
-        if (IsIndefiniteRepeat(animEl)) {
+        if (IsIndefiniteRepeat(item.node)) {
           hasIndefiniteLoop = true;
           elementIndefinite = true;
           if (indefinitePeriod <= 0) {
-            indefinitePeriod = RepeatPeriodFrames(ctx, animEl, frameRate);
-          }
-        }
-      }
-      for (const auto& setEl : group.sets) {
-        Frame endFrame = 0;
-        bool additive = IsAdditiveDeltaTrack(ctx, setEl);
-        std::string targetId;
-        auto parsedChannels = parseSet(
-            ctx, doc, setEl, nodeInfo, frameRate,
-            timings.count(setEl.get()) ? timings[setEl.get()] : defaultTiming, endFrame, targetId);
-        for (auto* ch : parsedChannels) {
-          layerEntries.push_back({ch, additive, targetId});
-        }
-        if (endFrame > layerEndFrame) {
-          layerEndFrame = endFrame;
-        }
-      }
-
-      // animateTransform/animateMotion bake Matrix keyframes onto the Layer's runtime "matrix"
-      // channel. Collect them into layerEntries so they share the Layer-targeted AnimationObject
-      // with <animate>/<set> channels (e.g. opacity), and MergeAdditiveChannels composes multiple
-      // additive matrix channels.
-      if (nodeInfo.targetLayer != nullptr &&
-          (!group.animateTransforms.empty() || !group.animateMotions.empty())) {
-        for (const auto& transformEl : group.animateTransforms) {
-          Frame endFrame = 0;
-          bool additive = (ctx.getAttribute(transformEl, "additive") == "sum");
-          auto parsedChannels = parseAnimateTransform(
-              ctx, doc, transformEl, nodeInfo, frameRate,
-              timings.count(transformEl.get()) ? timings[transformEl.get()] : defaultTiming,
-              endFrame);
-          for (auto* ch : parsedChannels) {
-            layerEntries.push_back({ch, additive, nodeInfo.targetId});
-          }
-          if (endFrame > layerEndFrame) {
-            layerEndFrame = endFrame;
-          }
-          if (IsIndefiniteRepeat(transformEl)) {
-            hasIndefiniteLoop = true;
-            elementIndefinite = true;
-            if (indefinitePeriod <= 0) {
-              indefinitePeriod = RepeatPeriodFrames(ctx, transformEl, frameRate);
-            }
-          }
-        }
-        for (const auto& motionEl : group.animateMotions) {
-          Frame endFrame = 0;
-          bool additive = (ctx.getAttribute(motionEl, "additive") == "sum");
-          auto parsedChannels = parseAnimateMotion(
-              ctx, doc, motionEl, nodeInfo, frameRate,
-              timings.count(motionEl.get()) ? timings[motionEl.get()] : defaultTiming, endFrame);
-          for (auto* ch : parsedChannels) {
-            layerEntries.push_back({ch, additive, nodeInfo.targetId});
-          }
-          if (endFrame > layerEndFrame) {
-            layerEndFrame = endFrame;
-          }
-          if (IsIndefiniteRepeat(motionEl)) {
-            hasIndefiniteLoop = true;
-            elementIndefinite = true;
-            if (indefinitePeriod <= 0) {
-              indefinitePeriod = RepeatPeriodFrames(ctx, motionEl, frameRate);
-            }
+            indefinitePeriod = RepeatPeriodFrames(ctx, item.node, frameRate);
           }
         }
       }
 
-      // Group channels by targetId and create one AnimationObject per target.
-      std::unordered_map<std::string, std::vector<ChannelWithAdditive>> groupedByTarget;
-      for (const auto& entry : layerEntries) {
-        groupedByTarget[entry.targetId].push_back({entry.channel, entry.additive});
+      struct TargetChannelGroup {
+        std::vector<std::string> channelOrder = {};
+        std::unordered_map<std::string, std::vector<SmilChannelContribution*>> channels = {};
+      };
+      std::unordered_map<std::string, TargetChannelGroup> groupedByTarget = {};
+      for (auto& contribution : layerEntries) {
+        auto& targetGroup = groupedByTarget[contribution.targetId];
+        const std::string& channelName = contribution.channel->name;
+        if (targetGroup.channels.find(channelName) == targetGroup.channels.end()) {
+          targetGroup.channelOrder.push_back(channelName);
+        }
+        targetGroup.channels[channelName].push_back(&contribution);
       }
       // Emit targets in id order so the AnimationObject list is reproducible; the iteration order of
       // an unordered_map would otherwise leak into the exported document.
@@ -3585,9 +4496,32 @@ Animation* SMILAnimationParser::buildAnimation(
       }
       std::sort(targetIds.begin(), targetIds.end());
       for (const auto& targetId : targetIds) {
-        auto& channels = groupedByTarget[targetId];
+        auto& targetGroup = groupedByTarget[targetId];
+        struct ComposedEntry {
+          Channel* channel = nullptr;
+          bool additive = false;
+        };
+        std::vector<ComposedEntry> channels = {};
+        for (const auto& channelName : targetGroup.channelOrder) {
+          auto& contributions = targetGroup.channels[channelName];
+          bool hasReplace = false;
+          Channel* composed = ComposeChannelGroup(doc, channelName, contributions, frameRate,
+                                                  parseRate, &hasReplace);
+          if (composed != nullptr) {
+            ComposedEntry entry = {};
+            entry.channel = composed;
+            entry.additive = !hasReplace;
+            channels.push_back(entry);
+          }
+        }
+        if (channels.empty()) {
+          continue;
+        }
         auto* obj = doc->makeNode<AnimationObject>();
         obj->target = targetId;
+        for (auto& entry : channels) {
+          obj->channels.push_back(entry.channel);
+        }
         // A sum chain composes as static * A1 * A2...; the tracks carry deltas only, so the static
         // pose is folded in exactly once here. A replace base track already defines the whole pose
         // and must not receive it — the decision depends on whether a replace segment exists at
@@ -3605,7 +4539,6 @@ Animation* SMILAnimationParser::buildAnimation(
             replaceNames.insert(entry.channel->name);
           }
         }
-        obj->channels = MergeAdditiveChannels(&channels);
         auto* targetNode = doc->findNode(targetId);
         if (hasMatrixChannel && replaceNames.count("matrix") == 0) {
           if (targetNode != nullptr && targetNode->nodeType() == NodeType::Layer) {
@@ -3658,6 +4591,13 @@ Animation* SMILAnimationParser::buildAnimation(
   }
   if (hasIndefiniteLoop) {
     animation->loop = LoopMode::Loop;
+  }
+  if (animation->loop == LoopMode::Loop) {
+    for (auto* object : animation->objects) {
+      for (auto* channel : object->channels) {
+        TrimChannelAfterFrame(channel, animation->duration);
+      }
+    }
   }
   return animation;
 }

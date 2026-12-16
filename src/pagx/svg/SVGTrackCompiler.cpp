@@ -275,6 +275,16 @@ ParameterCurve CurveBetween(const Keyframe<T>& left, const Keyframe<T>& right, d
               (end - static_cast<double>(left.time)) / span);
 }
 
+// x controls stay within [0,1] so time remains monotonic; y controls may overshoot the endpoints.
+bool ValidSplineControls(const std::array<double, 4>& spline) {
+  for (auto value : spline) {
+    if (!std::isfinite(value)) {
+      return false;
+    }
+  }
+  return spline[0] >= 0 && spline[0] <= 1 && spline[2] >= 0 && spline[2] <= 1;
+}
+
 bool NativeSpline(const ParameterCurve& curve, std::array<double, 4>* spline) {
   double dx = curve.x[3] - curve.x[0];
   double dy = curve.y[3] - curve.y[0];
@@ -283,12 +293,7 @@ bool NativeSpline(const ParameterCurve& curve, std::array<double, 4>* spline) {
   }
   *spline = {(curve.x[1] - curve.x[0]) / dx, (curve.y[1] - curve.y[0]) / dy,
              (curve.x[2] - curve.x[0]) / dx, (curve.y[2] - curve.y[0]) / dy};
-  for (auto value : *spline) {
-    if (!std::isfinite(value) || value < 0 || value > 1) {
-      return false;
-    }
-  }
-  return true;
+  return ValidSplineControls(*spline);
 }
 
 SVGInterval Hull(const std::array<double, 4>& values) {
@@ -305,12 +310,16 @@ SVGInterval Hull(const std::array<double, 4>& values) {
 }
 
 std::array<double, 4> ScalarControls(const ParameterCurve& curve, double start, double end,
-                                     double scale) {
+                                     double scale, double offset) {
   std::array<double, 4> values = {};
   for (size_t i = 0; i < 4; ++i) {
-    values[i] = (start + (end - start) * curve.y[i]) * scale;
+    values[i] = (start + (end - start) * curve.y[i]) * scale + offset;
   }
   return values;
+}
+
+float MapScalarValue(float value, float scale, float offset, float minValue, float maxValue) {
+  return std::clamp(value * scale + offset, minValue, maxValue);
 }
 
 SVGInterval CurveHull(const ParameterCurve& curve, const std::array<double, 4>& values) {
@@ -458,9 +467,9 @@ bool AppendSegment(SVGCompiledSegment segment, SVGErrorCertificate certificate,
 
 bool CompileScalarCurve(const ParameterCurve& curve, double sourceStart, double sourceEnd,
                         double sourceFrame, double sourceSpan, float scale, float minValue,
-                        float maxValue, bool allowNative, size_t depth, SVGTrackBudget* budget,
-                        SVGCompiledTrack* track) {
-  auto values = ScalarControls(curve, sourceStart, sourceEnd, scale);
+                        float maxValue, float offset, bool allowNative, size_t depth,
+                        SVGTrackBudget* budget, SVGCompiledTrack* track) {
+  auto values = ScalarControls(curve, sourceStart, sourceEnd, scale, offset);
   auto range = Hull(values);
   if (!std::isfinite(range.low) || !std::isfinite(range.high)) {
     budget->reject("non-finite scalar animation value");
@@ -499,9 +508,9 @@ bool CompileScalarCurve(const ParameterCurve& curve, double sourceStart, double 
     return false;
   }
   return CompileScalarCurve(left, sourceStart, sourceEnd, sourceFrame, sourceSpan, scale, minValue,
-                            maxValue, allowNative, depth + 1, budget, track) &&
+                            maxValue, offset, allowNative, depth + 1, budget, track) &&
          CompileScalarCurve(right, sourceStart, sourceEnd, sourceFrame, sourceSpan, scale, minValue,
-                            maxValue, allowNative, depth + 1, budget, track);
+                            maxValue, offset, allowNative, depth + 1, budget, track);
 }
 
 std::array<double, 4> ColorComponents(const Color& color) {
@@ -514,7 +523,7 @@ std::vector<SVGInterval> ColorRange(const ParameterCurve& curve, const Color& st
   auto b = ColorComponents(ConvertColorSpace(end, start.colorSpace));
   std::vector<SVGInterval> ranges;
   for (size_t i = 0; i < 4; ++i) {
-    auto range = CurveHull(curve, ScalarControls(curve, a[i], b[i], 1));
+    auto range = CurveHull(curve, ScalarControls(curve, a[i], b[i], 1, 0));
     ranges.push_back({std::clamp(range.low, 0.0, 1.0), std::clamp(range.high, 0.0, 1.0)});
   }
   if (start.colorSpace == ColorSpace::SRGB) {
@@ -557,7 +566,7 @@ bool CompileColorCurve(const ParameterCurve& curve, const Color& sourceStart,
   double error = 0;
   double q = 0;
   for (size_t i = 0; i < 4; ++i) {
-    auto controls = ScalarControls(curve, a[i], b[i], 1);
+    auto controls = ScalarControls(curve, a[i], b[i], 1, 0);
     auto range = Hull(controls);
     native = native && range.low >= -1e-12 && range.high <= 1 + 1e-12;
     q = std::max(q, Quantization(curve, controls));
@@ -722,7 +731,8 @@ void KeepSourceInterval(SVGCompiledTrack* track, size_t first, double start, dou
 }
 
 bool CompileFloat(const Channel* channel, const SVGTrackClock& clock, SVGTrackBudget* budget,
-                  SVGCompiledTrack* track, float scale, float minValue, float maxValue) {
+                  SVGCompiledTrack* track, float scale, float minValue, float maxValue,
+                  float offset) {
   const auto* typed = static_cast<const TypedChannel<float>*>(channel);
   std::vector<double> frames;
   if (!CollectTypedFrames<float>(channel, clock.endFrame(), &frames)) {
@@ -731,23 +741,21 @@ bool CompileFloat(const Channel* channel, const SVGTrackClock& clock, SVGTrackBu
   }
   AppendClockOrigin(clock, &frames);
   float initial = EvaluateKeyframeSequence(typed->keyframes, clock.contentFrame(0));
-  track->initialValue = std::clamp(initial * scale, minValue, maxValue);
+  track->initialValue = MapScalarValue(initial, scale, offset, minValue, maxValue);
   for (size_t i = 0; i + 1 < frames.size(); ++i) {
     const Keyframe<float>* right = nullptr;
     const auto* left = SegmentAt(typed, frames[i], &right);
-    float value = std::clamp(
-        EvaluateKeyframeSequence(typed->keyframes, std::nextafter(frames[i], frames[i + 1])) *
-            scale,
-        minValue, maxValue);
+    float value = MapScalarValue(
+        EvaluateKeyframeSequence(typed->keyframes, std::nextafter(frames[i], frames[i + 1])), scale,
+        offset, minValue, maxValue);
     track->events.push_back(
         {frames[i],
-         std::clamp(EvaluateKeyframeSequence(typed->keyframes, frames[i]) * scale, minValue,
-                    maxValue),
-         std::clamp(EvaluateKeyframeSequence(
-                        typed->keyframes,
-                        std::nextafter(frames[i], -std::numeric_limits<double>::infinity())) *
-                        scale,
-                    minValue, maxValue)});
+         MapScalarValue(EvaluateKeyframeSequence(typed->keyframes, frames[i]), scale, offset,
+                        minValue, maxValue),
+         MapScalarValue(EvaluateKeyframeSequence(
+                            typed->keyframes,
+                            std::nextafter(frames[i], -std::numeric_limits<double>::infinity())),
+                        scale, offset, minValue, maxValue)});
     if (left == nullptr || IsHold(left->interpolation)) {
       SVGCompiledSegment segment = {
           frames[i], frames[i + 1], value, value, SVGCompiledSegmentKind::Hold, {0, 0, 1, 1}};
@@ -760,22 +768,22 @@ bool CompileFloat(const Channel* channel, const SVGTrackClock& clock, SVGTrackBu
     }
     auto curve = CurveBetween(*left, *right, frames[i], frames[i + 1]);
     size_t first = track->segments.size();
-    if (!CompileScalarCurve(
-            curve, left->value, right->value, static_cast<double>(left->time),
-            static_cast<double>(right->time) - static_cast<double>(left->time), scale, minValue,
-            maxValue, left->interpolation == KeyframeInterpolationType::Bezier, 0, budget, track)) {
+    if (!CompileScalarCurve(curve, left->value, right->value, static_cast<double>(left->time),
+                            static_cast<double>(right->time) - static_cast<double>(left->time),
+                            scale, minValue, maxValue, offset,
+                            left->interpolation == KeyframeInterpolationType::Bezier, 0, budget,
+                            track)) {
       return false;
     }
     KeepSourceInterval(track, first, frames[i], frames[i + 1]);
   }
   track->events.push_back(
       {frames.back(),
-       std::clamp(EvaluateKeyframeSequence(typed->keyframes, frames.back()) * scale, minValue,
-                  maxValue),
-       std::clamp(EvaluateKeyframeSequence(typed->keyframes,
-                                           std::nextafter(frames.back(), frames.front())) *
-                      scale,
-                  minValue, maxValue)});
+       MapScalarValue(EvaluateKeyframeSequence(typed->keyframes, frames.back()), scale, offset,
+                      minValue, maxValue),
+       MapScalarValue(EvaluateKeyframeSequence(typed->keyframes,
+                                               std::nextafter(frames.back(), frames.front())),
+                      scale, offset, minValue, maxValue)});
   return true;
 }
 
@@ -865,7 +873,7 @@ bool TypedRange(const Channel* channel, double startFrame, double endFrame,
       ranges->push_back({value, value});
     } else {
       auto curve = CurveBetween(*left, *right, startFrame, endFrame);
-      auto controls = ScalarControls(curve, left->value, right->value, 1);
+      auto controls = ScalarControls(curve, left->value, right->value, 1, 0);
       auto range = CurveHull(curve, controls);
       double error = TimeMappingError(
           curve, controls, curve.solverPrecision + 256 * std::numeric_limits<double>::epsilon());
@@ -1331,13 +1339,9 @@ double SVGTrackCompiler::TransformError(const std::vector<SVGCompiledTransformPa
 
 bool SVGTrackCompiler::ClipSpline(const std::array<double, 4>& source, double start,
                                   std::array<double, 4>* clipped, double* progress) {
-  if (clipped == nullptr || progress == nullptr || start < 0 || start >= 1) {
+  if (clipped == nullptr || progress == nullptr || start < 0 || start >= 1 ||
+      !ValidSplineControls(source)) {
     return false;
-  }
-  for (auto value : source) {
-    if (!std::isfinite(value) || value < 0 || value > 1) {
-      return false;
-    }
   }
   ParameterCurve curve;
   curve.x = {0, source[0], source[2], 1};
@@ -1350,14 +1354,15 @@ bool SVGTrackCompiler::ClipSpline(const std::array<double, 4>& source, double st
 namespace {
 
 bool CompileHeldPose(const Channel* channel, const SVGTrackClock& clock, SVGTrackBudget* budget,
-                     SVGCompiledTrack* track, float scale, float minValue, float maxValue) {
+                     SVGCompiledTrack* track, float scale, float minValue, float maxValue,
+                     float offset) {
   auto value = SVGTrackCompiler::Evaluate(channel, clock.contentFrame(0));
   if (auto* number = std::get_if<float>(&value)) {
     if (!std::isfinite(*number)) {
       budget->reject("initial scalar pose is non-finite");
       return false;
     }
-    *number = std::clamp(*number * scale, minValue, maxValue);
+    *number = MapScalarValue(*number, scale, offset, minValue, maxValue);
     if (!std::isfinite(*number)) {
       budget->reject("initial scalar pose is non-finite");
       return false;
@@ -1385,14 +1390,14 @@ bool CompileHeldPose(const Channel* channel, const SVGTrackClock& clock, SVGTrac
 
 bool SVGTrackCompiler::Compile(const Channel* channel, const SVGTrackClock& clock,
                                SVGTrackBudget* budget, SVGCompiledTrack* track, float scale,
-                               float minValue, float maxValue) {
+                               float minValue, float maxValue, float offset) {
   if (budget == nullptr) {
     return false;
   }
   if (channel == nullptr || track == nullptr || clock.endFrame() <= 0 ||
       !std::isfinite(clock.frameRate) || clock.frameRate <= 0 || !std::isfinite(scale) ||
-      !std::isfinite(minValue) || !std::isfinite(maxValue) || minValue > maxValue ||
-      !std::isfinite(budget->tolerance) || budget->tolerance <= 0) {
+      !std::isfinite(offset) || !std::isfinite(minValue) || !std::isfinite(maxValue) ||
+      minValue > maxValue || !std::isfinite(budget->tolerance) || budget->tolerance <= 0) {
     budget->reject("invalid typed track input or content clock");
     return false;
   }
@@ -1401,17 +1406,21 @@ bool SVGTrackCompiler::Compile(const Channel* channel, const SVGTrackClock& cloc
     budget->reject(reason);
     return false;
   }
+  if (offset != 0.0f && channel->valueType() != ChannelValueType::Float) {
+    budget->reject("non-scalar channel cannot apply a scalar offset");
+    return false;
+  }
   *track = {};
   track->clock = clock;
   bool held =
       !clock.playing || (clock.loop == LoopMode::Once && clock.contentFrame(0) == clock.endFrame());
   if (held && channel->valueType() != ChannelValueType::Matrix3D &&
       channel->valueType() != ChannelValueType::PAGImage) {
-    return CompileHeldPose(channel, clock, budget, track, scale, minValue, maxValue);
+    return CompileHeldPose(channel, clock, budget, track, scale, minValue, maxValue, offset);
   }
   switch (channel->valueType()) {
     case ChannelValueType::Float:
-      return CompileFloat(channel, clock, budget, track, scale, minValue, maxValue);
+      return CompileFloat(channel, clock, budget, track, scale, minValue, maxValue, offset);
     case ChannelValueType::Color:
       track->metric = SVGErrorMetric::Color;
       return CompileColor(channel, clock, budget, track);
@@ -1539,7 +1548,7 @@ bool SVGTrackCompiler::Range(const Channel* channel, double startFrame, double e
     auto b = MatrixComponents(channel, static_cast<double>(right->time));
     auto curve = CurveBetween(*left, *right, startFrame, endFrame);
     for (size_t i = 0; i < a.size(); ++i) {
-      ranges->push_back(CurveHull(curve, ScalarControls(curve, a[i], b[i], 1)));
+      ranges->push_back(CurveHull(curve, ScalarControls(curve, a[i], b[i], 1, 0)));
     }
     return true;
   }
@@ -1562,7 +1571,7 @@ double SVGTrackCompiler::LinearResidual(const Channel* channel, double startFram
       return std::numeric_limits<double>::infinity();
     }
     auto curve = CurveBetween(*left, *right, startFrame, endFrame);
-    auto controls = ScalarControls(curve, left->value, right->value, 1);
+    auto controls = ScalarControls(curve, left->value, right->value, 1, 0);
     auto error = Residual(curve, controls, -std::numeric_limits<double>::infinity(),
                           std::numeric_limits<double>::infinity());
     return curve.solverPrecision > 0 ? Upper(error + Quantization(curve, controls)) : error;
@@ -1581,7 +1590,7 @@ double SVGTrackCompiler::LinearResidual(const Channel* channel, double startFram
     auto a = ColorComponents(left->value);
     auto b = ColorComponents(ConvertColorSpace(right->value, left->value.colorSpace));
     auto curve = CurveBetween(*left, *right, startFrame, endFrame);
-    auto controls = ScalarControls(curve, a[component], b[component], 1);
+    auto controls = ScalarControls(curve, a[component], b[component], 1, 0);
     auto error = Residual(curve, controls, 0, 1);
     return curve.solverPrecision > 0 ? Upper(error + Quantization(curve, controls)) : error;
   }
@@ -1598,7 +1607,7 @@ double SVGTrackCompiler::LinearResidual(const Channel* channel, double startFram
     auto a = MatrixComponents(channel, static_cast<double>(left->time));
     auto b = MatrixComponents(channel, static_cast<double>(right->time));
     auto curve = CurveBetween(*left, *right, startFrame, endFrame);
-    auto controls = ScalarControls(curve, a[component], b[component], 1);
+    auto controls = ScalarControls(curve, a[component], b[component], 1, 0);
     auto error = Residual(curve, controls, -std::numeric_limits<double>::infinity(),
                           std::numeric_limits<double>::infinity());
     return curve.solverPrecision > 0 ? Upper(error + Quantization(curve, controls)) : error;
@@ -2078,9 +2087,9 @@ ExpressionJet TypedKeyframeJet(const Channel* channel, size_t component, double 
     b = SVGTrackCompiler::MatrixComponents(channel, static_cast<double>(right->time))[component];
   }
   auto curve = CurveBetween(*left, *right, start, end);
-  result.roundoff = Upper(result.roundoff + Quantization(curve, ScalarControls(curve, a, b, 1)));
+  result.roundoff = Upper(result.roundoff + Quantization(curve, ScalarControls(curve, a, b, 1, 0)));
   if constexpr (std::is_same<T, Color>::value) {
-    auto raw = CurveHull(curve, ScalarControls(curve, a, b, 1));
+    auto raw = CurveHull(curve, ScalarControls(curve, a, b, 1, 0));
     if (raw.high <= 0 || raw.low >= 1) {
       return result;
     }

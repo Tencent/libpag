@@ -21,8 +21,10 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/svg/SVGAnimationPlan.h"
@@ -114,6 +116,25 @@ struct SVGShapeBakeContext {
   const std::vector<RoundCorner*>* corners = nullptr;
 };
 
+/** Authored keyframe times normalized to one source clock period for an inset key span. */
+struct SVGSourceKeySpan {
+  bool valid = false;
+  std::vector<double> times = {};
+};
+
+/** Simplified numeric transform operations that can be emitted inline or into independent hosts. */
+struct SVGTransformTrackPlan {
+  SVGCompiledNumericTrack track = {};
+  std::vector<SVGCompiledTransformPart> parts = {};
+  SVGSourceKeySpan sourceKeySpan = {};
+};
+
+/** Document id pools that generated SMIL clocks, tracks and preludes must avoid and reserve into. */
+struct SVGClockIdPool {
+  const std::unordered_set<std::string>* reserved = nullptr;
+  std::unordered_set<std::string>* used = nullptr;
+};
+
 /**
  * SVGAnimationWriter turns the channel bindings collected by SVGAnimationPlan into SMIL elements.
  * Every Write* method appends children to an element the caller has already opened, and returns
@@ -179,6 +200,13 @@ class SVGAnimationWriter {
   void ConfigureBudget(std::shared_ptr<SVGExportBudget> shared, double positionTolerance,
                        double alphaTolerance);
 
+  /** Shares the document's reserved and emitted ids so generated clocks never shadow user ids. */
+  void SetIdPools(const std::unordered_set<std::string>* reserved,
+                  std::unordered_set<std::string>* used) {
+    _clockIdPool.reserved = reserved;
+    _clockIdPool.used = used;
+  }
+
   /** Sets the geometry radius one layer transform error acts on, in document pixels. */
   void SetTransformExtent(double extent) {
     if (!std::isfinite(extent) || extent < 0) {
@@ -241,6 +269,8 @@ class SVGAnimationWriter {
    */
   const std::vector<SVGAnimationBinding>* BindingsFor(const Node* node) const;
 
+  ~SVGAnimationWriter();
+
   SVGAnimationWriter(const SVGAnimationWriter&) = delete;
   SVGAnimationWriter& operator=(const SVGAnimationWriter&) = delete;
 
@@ -259,6 +289,12 @@ class SVGAnimationWriter {
    * otherwise.
    */
   bool WriteLayerTransformAnimates(XMLBuilder& out, const Layer* layer);
+
+  /** Compiles the layer transform before its group attributes decide where the base matrix lives. */
+  bool PrepareLayerTransform(const Layer* layer, bool* hosted);
+
+  /** Opens independent transform hosts for a layer; the caller closes the reported open elements. */
+  bool WriteLayerTransformHosts(XMLBuilder& out, const Layer* layer, size_t* hostCount);
 
   /**
    * Writes the Fill / Stroke paint animations inside the geometry element that carries them.
@@ -306,6 +342,13 @@ class SVGAnimationWriter {
    */
   bool WriteElementTransformAnimates(XMLBuilder& out, const SVGGroupTransformStep* steps,
                                      size_t count, const Matrix& staticTransform);
+
+  /** Compiles flattened group steps into a reusable simplified transform plan. */
+  bool BuildElementTransformPlan(const SVGGroupTransformStep* steps, size_t count,
+                                 const Matrix& staticTransform, SVGTransformTrackPlan* plan);
+
+  /** Writes a transform plan with zero or one operation inside the already-open target element. */
+  bool WriteElementTransformPlan(XMLBuilder& out, const SVGTransformTrackPlan& plan);
 
   /**
    * Returns true when the gradient color stop owns an exportable offset or colour animation.
@@ -467,6 +510,28 @@ class SVGAnimationWriter {
   bool WriteWrapTransformAnimates(XMLBuilder& out, const Node* group, const Matrix& parent,
                                   const Matrix& staticMatrix);
 
+  /** Opens independent hosts for a wrapped transform; the caller closes the reported elements. */
+  bool WriteWrapTransformHosts(XMLBuilder& out, const Node* group, const Matrix& parent,
+                               const Matrix& staticMatrix, size_t* hostCount);
+
+  /** Opens one SVG host per proved transform operation and leaves them open for the caller. */
+  bool OpenTransformHosts(XMLBuilder& out, const SVGTransformTrackPlan& plan,
+                          const std::string& baseTransform, size_t* hostCount);
+
+  /** Opens transform hosts with stable ids so a descendant leaf can own their animations. */
+  bool OpenTransformHostElements(XMLBuilder& out, const SVGTransformTrackPlan& plan,
+                                 const std::string& baseTransform,
+                                 const std::vector<std::string>& hostIds);
+
+  /** Writes transform animations targeting the named host elements into the current element. */
+  bool WriteTransformHostAnimates(XMLBuilder& out, const SVGTransformTrackPlan& plan,
+                                  const std::vector<std::string>& hostIds);
+
+  /** Drops identity constants and merges provably equivalent adjacent transform operations. */
+  static bool SimplifyTransformTrack(const SVGCompiledNumericTrack& source,
+                                     const std::vector<SVGCompiledTransformPart>& parts,
+                                     SVGTransformTrackPlan* plan);
+
   /**
    * Emits a `d` track from geometry the exporter sampled by re-resolving the source's scope at
    * each frame. `keyTimes` are normalized to the animation duration.
@@ -602,6 +667,8 @@ class SVGAnimationWriter {
   float MaxChannelMagnitude(const Node* node, const char* channelName, float fallback) const;
 
  private:
+  struct LayerTransformPlan;
+
   const SVGAnimationPlan* _plan = nullptr;
   SVGExportSession* _frameOracle = nullptr;
   const Layer* _activeLayerSource = nullptr;
@@ -615,9 +682,11 @@ class SVGAnimationWriter {
   void* _imageHrefContext = nullptr;
   size_t _maxSamplesPerTrack = 4096;
   SVGTrackBudget _budget = {};
+  SVGClockIdPool _clockIdPool = {};
   bool _strict = true;
   double _transformExtent = 1.0;
   double _positionTolerance = 0.25;
+  std::unique_ptr<LayerTransformPlan> _pendingLayerTransform = nullptr;
 
   size_t MaxSamplesForTrack() const;
 
@@ -643,11 +712,15 @@ class SVGAnimationWriter {
                                   const SVGShapeFrame& end, int depth, std::vector<double>* frames,
                                   std::vector<SVGShapeFrame>* shapes);
 
-  bool WriteLayerComponentTransformAnimates(XMLBuilder& out, const Layer* layer);
+  bool BuildLayerTransformPlan(const Layer* layer, LayerTransformPlan* plan);
 
-  bool WriteLayerMatrixTransformAnimates(XMLBuilder& out, const Layer* layer);
+  bool BuildLayerComponentTransformPlan(const Layer* layer, LayerTransformPlan* plan);
 
-  bool WriteLayerOrderedTransformAnimates(XMLBuilder& out, const Layer* layer);
+  bool BuildLayerMatrixTransformPlan(const Layer* layer, LayerTransformPlan* plan);
+
+  bool BuildLayerOrderedTransformPlan(const Layer* layer, LayerTransformPlan* plan);
+
+  bool EmitLayerTransformHosts(XMLBuilder& out, const LayerTransformPlan& plan, size_t* hostCount);
 
   bool WriteVisibilityAnimate(XMLBuilder& out, const Node* target);
 

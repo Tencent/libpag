@@ -288,7 +288,7 @@ class SVGTrackCompiler {
 
   static bool Compile(const Channel* channel, const SVGTrackClock& clock, SVGTrackBudget* budget,
                       SVGCompiledTrack* track, float scale = 1, float minValue = -3.402823466e+38F,
-                      float maxValue = 3.402823466e+38F);
+                      float maxValue = 3.402823466e+38F, float offset = 0.0f);
 
   static bool CompileForTarget(const Node* target, const Channel* channel,
                                const SVGTrackClock& clock, SVGTrackBudget* budget,

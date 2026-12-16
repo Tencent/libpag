@@ -28,6 +28,7 @@
 #include "pagx/svg/SVGExportBudget.h"
 #include "pagx/types/LayerPlacement.h"
 #include "pagx/types/Matrix.h"
+#include "pagx/utils/CSSFontStyle.h"
 #include "pagx/utils/ImageFormatUtils.h"
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "tgfx/layers/VectorDraw.h"
@@ -49,8 +50,15 @@ struct SVGFrameSnapshot;
 struct SVGInstanceLayerSnapshot;
 struct SVGPreparedCompiledRecord;
 struct SVGGroupTransformStep;
+struct SVGTransformTrackPlan;
 struct SVGSampledDataTrack;
 struct TextGlyphParams;
+
+/** True when `value` is a legal XML Name that can be emitted as an SVG id. */
+bool IsValidSVGId(const std::string& value);
+
+/** Maps an authored id to a legal XML Name; legal names pass through unchanged. */
+std::string NormalizeSVGId(const std::string& value);
 
 /** Identifies one actual output leaf without collapsing glyph runs or repeated geometry copies. */
 struct SVGPreparedLeaf {
@@ -161,6 +169,37 @@ struct SVGPreparedTextScope {
   bool vertical = false;
 };
 
+/** Real face weight and slant parsed from a PAGX `fontStyle` label; synthetic emphasis is separate. */
+struct CSSFontFaceStyle {
+  int weight = 400;
+  bool italic = false;
+};
+
+/** Parses a PAGX `fontStyle` label into the real face weight and slant used by CSS output. */
+inline CSSFontFaceStyle ParseCSSFontFaceStyle(const std::string& fontStyle) {
+  const auto parsed = ParseFontStyleName(fontStyle);
+  CSSFontFaceStyle face = {};
+  face.weight = parsed.weight;
+  face.italic = parsed.italic;
+  return face;
+}
+
+/** Formats a real face weight as CSS; 400 is empty because CSS defaults to regular. */
+inline std::string FormatCSSFontWeight(int weight) {
+  if (weight == 400) {
+    return {};
+  }
+  if (weight == 700) {
+    return "bold";
+  }
+  return std::to_string(weight);
+}
+
+/** Formats a real face slant as CSS; upright is empty because CSS defaults to normal. */
+inline std::string FormatCSSFontStyle(bool italic) {
+  return italic ? std::string("italic") : std::string();
+}
+
 class SVGPreparedEmitter {
  public:
   /** Shares definitions, actors, raster context, and quota across every actual export leaf. */
@@ -180,6 +219,29 @@ class SVGPreparedEmitter {
   SVGPreparedEmitResult EmitDraw(XMLBuilder& out, const tgfx::VectorDrawOp& op,
                                  float layerAlphaMultiplier, LayerPlacement placement,
                                  size_t glyphOrdinal = std::numeric_limits<size_t>::max());
+
+  /**
+   * Emits one batch of consecutive static Fidelity text draws as a single compound path. Returns
+   * handled=false without consuming budgets or writing output when the batch cannot be merged
+   * equivalently, so the caller can replay every op through EmitDraw.
+   */
+  SVGPreparedEmitResult emitAggregatedTextOutlines(
+      XMLBuilder& out, const std::vector<const tgfx::VectorDrawOp*>& ops,
+      float layerAlphaMultiplier, LayerPlacement placement, bool* handled);
+
+  /** True when two text draws share the paint state required to join one compound path. */
+  bool sameAggregatedTextOutlinePaint(const tgfx::VectorDrawOp& first,
+                                      const tgfx::VectorDrawOp& second) const;
+
+  /**
+   * Emits a same-source Fill text draw and Stroke draw as one <text> per physical line. Returns
+   * handled=false without writing output or consuming budgets when the pair cannot be merged, so
+   * the caller can emit both draws independently.
+   */
+  SVGPreparedEmitResult EmitCombinedNativeText(XMLBuilder& out, const tgfx::VectorDrawOp& fillOp,
+                                               const tgfx::VectorDrawOp& strokeOp,
+                                               float layerAlphaMultiplier, LayerPlacement placement,
+                                               bool* handled);
 
   /** Emits an owned prototype with its proved geometry, paint, clock and stable source identity. */
   SVGPreparedEmitResult emitCompiledDraw(XMLBuilder& out, const SVGPreparedCompiledRecord& record,
@@ -231,7 +293,7 @@ class SVGPreparedEmitter {
 
   /** Layer id carried by the single element emitted when the caller opens no wrapping <g>. */
   void setFoldedLayerId(const std::string& id) {
-    foldedLayerId = id;
+    foldedLayerId = NormalizeSVGId(id);
   }
 
   /** Selects the frame that provides actual actor/font identities for this emission. */
@@ -376,11 +438,22 @@ class SVGPreparedEmitter {
     std::shared_ptr<tgfx::ImageCodec> codec = nullptr;
   };
 
+  struct TextRunSpan {
+    const Woff2FontResult* font = nullptr;
+    size_t blobRunIndex = 0;
+    std::string text = {};
+    std::vector<size_t> glyphIndices = {};
+    std::vector<float> glyphX = {};
+    std::vector<float> glyphY = {};
+    float fontSize = 0;
+    bool fauxBold = false;
+    bool fauxItalic = false;
+  };
+
   static bool FiniteMatrix(const tgfx::Matrix& matrix);
   static bool FiniteRect(const tgfx::Rect& bounds);
   static bool FiniteColor(const tgfx::Color& color);
   static std::string MatrixString(const tgfx::Matrix& matrix);
-  static std::string GlyphCharacter(tgfx::GlyphID glyph);
   static const char* BlendString(tgfx::BlendMode mode);
   static bool HasNativeSampling(const tgfx::VectorColorSnapshot& source);
 
@@ -454,23 +527,29 @@ class SVGPreparedEmitter {
                 const Geometry& geometry, float alpha);
   bool emitGlyphs(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                   size_t glyphIndex, float alpha);
+  bool canAggregateTextOutline(const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
+                               float alpha) const;
   bool canEmitTextRun(const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
                       const tgfx::GlyphRun& run) const;
+  bool buildTextRunSpans(const tgfx::TextBlob& blob, const std::string& text,
+                         std::vector<TextRunSpan>* spans) const;
+  bool emitTextHost(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
+                    size_t glyphIndex, float alpha, bool* emitted);
   bool canEmitNativeText(const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphIndex,
                          const tgfx::GlyphRun& run) const;
   bool emitNativeText(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                       size_t glyphIndex, const tgfx::GlyphRun& run, const Geometry& geometry,
                       const PaintValue& value, float alpha);
   bool emitTextRun(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
-                   size_t glyphIndex, const tgfx::GlyphRun& run, const Geometry& geometry,
-                   const PaintValue& value, float alpha);
+                   size_t glyphIndex, size_t blobRunIndex, const tgfx::GlyphRun& run,
+                   const Geometry& geometry, const PaintValue& value, float alpha, bool* emitted);
   bool emitBitmapGlyph(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                        size_t glyphIndex, const tgfx::GlyphRun& run, size_t runIndex,
                        const tgfx::Matrix& matrix, float alpha);
   bool emitWoff2Glyph(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
                       size_t glyphIndex, const tgfx::GlyphRun& run, size_t runIndex,
                       const tgfx::Matrix& matrix, const Geometry& geometry, const PaintValue& value,
-                      float alpha, const tgfx::Matrix& placement);
+                      float alpha, const tgfx::Matrix& placement, bool allowText);
   const Font* authorFont(const tgfx::Font& font) const;
   const Woff2FontResult* matchedFont(const tgfx::Font& font, tgfx::GlyphID glyph) const;
   void leafAttributes(XMLBuilder& out, const tgfx::VectorDrawOp& op, size_t paintIndex,
@@ -479,8 +558,17 @@ class SVGPreparedEmitter {
                             const char* textContent = nullptr);
   bool emitCompiledTracks(XMLBuilder& out, const std::string& targetId);
   bool emitTransformAnimates(XMLBuilder& out, const SVGPreparedLeafTransformTrack& track);
+  bool prepareLeafGroupTransformHosts(XMLBuilder& out, const tgfx::Matrix& placement,
+                                      SVGTransformTrackPlan* plan,
+                                      std::vector<std::string>* hostIds, bool* hosted);
   void paintAttributes(XMLBuilder& out, const tgfx::LayerPaint& paint, const PaintValue& value,
                        bool stroke, float alpha);
+  static void appendP3Style(std::string& style, const char* property, const PaintValue& value,
+                            float alpha);
+  void writeStrokeStyleAttributes(XMLBuilder& out, const tgfx::LayerPaint& paint);
+  void combinedPaintAttributes(XMLBuilder& out, const tgfx::LayerPaint& fillPaint,
+                               const PaintValue& fillValue, const tgfx::LayerPaint& strokePaint,
+                               const PaintValue& strokeValue, float fillAlpha, float strokeAlpha);
   std::string nextDefinition(const char* prefix);
 
   XMLBuilder* defs = nullptr;
@@ -529,6 +617,10 @@ class SVGPreparedEmitter {
   bool nativeFallbackReported = false;
   bool contourMode = false;
   bool clipPathContent = false;
+  bool suppressLeafTransform = false;
+  bool hostedCompiledTransform = false;
+  const SVGTransformTrackPlan* hostedCompiledTransformPlan = nullptr;
+  std::vector<std::string> hostedCompiledTransformIds = {};
   const SVGPreparedCompiledRecord* compiledRecord = nullptr;
   std::unordered_map<std::string, std::string> compiledOutputIds = {};
   // The clip/mask representation of a non-centered stroke needs a doubled vector width so the

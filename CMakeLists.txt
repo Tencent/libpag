@@ -460,7 +460,8 @@ if (PAG_BUILD_PAGX)
     list(FILTER HTML_EXPORTER_SOURCES EXCLUDE REGEX "src/pagx/html/importer/")
     list(APPEND PAG_FILES ${HTML_EXPORTER_SOURCES})
 
-    # woff2 encoder + brotli (for embedded font → WOFF2 conversion in HTML/SVG exporters)
+    # woff2 encoder + decoder + brotli (embedded font → WOFF2 in HTML/SVG exporters, WOFF2 reading
+    # in the SVG importer)
     set(WOFF2_DIR third_party/woff2)
     set(BROTLI_DIR ${WOFF2_DIR}/brotli)
     set(WOFF2_SOURCES
@@ -472,10 +473,13 @@ if (PAG_BUILD_PAGX)
             ${WOFF2_DIR}/src/variable_length.cc
             ${WOFF2_DIR}/src/woff2_common.cc
             ${WOFF2_DIR}/src/woff2_enc.cc
+            ${WOFF2_DIR}/src/woff2_dec.cc
             ${WOFF2_DIR}/src/woff2_out.cc)
     file(GLOB BROTLI_COMMON_SOURCES ${BROTLI_DIR}/c/common/*.c)
     file(GLOB BROTLI_ENC_SOURCES ${BROTLI_DIR}/c/enc/*.c)
-    set(WOFF2_ALL_SOURCES ${WOFF2_SOURCES} ${BROTLI_COMMON_SOURCES} ${BROTLI_ENC_SOURCES})
+    file(GLOB BROTLI_DEC_SOURCES ${BROTLI_DIR}/c/dec/*.c)
+    set(WOFF2_ALL_SOURCES ${WOFF2_SOURCES} ${BROTLI_COMMON_SOURCES} ${BROTLI_ENC_SOURCES}
+            ${BROTLI_DEC_SOURCES})
     list(APPEND PAG_FILES ${WOFF2_ALL_SOURCES})
     list(APPEND PAG_INCLUDES ${WOFF2_DIR}/include ${BROTLI_DIR}/c/include)
     # Suppress warnings for third-party woff2/brotli code that does not pass -Werror -Weffc++.
@@ -1409,17 +1413,13 @@ if (PAG_BUILD_TESTS)
     # Build minizip's reader into test binaries only, so archive-producing tests
     # validate the central directory, entry data, and CRCs by actually extracting.
     list(APPEND PAG_TEST_FILES ${SRC_FILES} ${CLI_TEST_FILES} ${MINIZIP_DIR}/unzip.c)
-    # woff2 decoder + brotli dec, test-only: lets font-export tests decompress the generated
-    # WOFF2 data and validate the embedded CFF structure (the pag library only embeds the encoder).
+    # woff2 decoder + brotli dec are compiled into the pag library for WOFF2 import in
+    # SVGImporter, so test binaries link them through pag instead of adding duplicate copies.
     if (PAG_BUILD_PAGX)
         # Selection resolution is host policy, but it is testable without emscripten. Link the
         # production resolver into tests so the climb-to-reference-layer behavior cannot regress.
         list(APPEND PAG_TEST_FILES playground/pagx-viewer/src/cpp/PAGXSelectionResolver.cpp
                 playground/pagx-viewer/src/cpp/PAGXPlaybackClock.cpp)
-        file(GLOB BROTLI_DEC_SOURCES ${BROTLI_DIR}/c/dec/*.c)
-        list(APPEND PAG_TEST_FILES ${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES})
-        set_source_files_properties(${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES}
-                PROPERTIES COMPILE_OPTIONS "-w")
         include(pagx/imagecorrection/ImageCorrectionSources.cmake)
         list(APPEND PAG_TEST_FILES ${PAGX_IMAGE_CORRECTION_SOURCES})
     endif ()

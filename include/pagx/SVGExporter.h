@@ -303,15 +303,30 @@ struct SVGExportOptions {
 
   /**
    * Whether to embed vector Font resources as WOFF2 @font-face rules with base64 data URIs and
-   * render their Text elements via &lt;text&gt; with PUA Unicode characters. When enabled, Text
-   * nodes whose GlyphRun references an embeddable vector Font become real &lt;text&gt; elements —
-   * selectable, searchable, and animatable per character — instead of opaque outline &lt;path&gt;
-   * elements. Bitmap (CBDT) fonts and GlyphRuns that carry per-glyph scales / skews remain on the
-   * outline path because plain SVG &lt;text&gt; cannot express them. When disabled, every Text
-   * with GlyphRun data is emitted as &lt;path&gt;. This is a glyph encoding preference only: it does
-   * not allow TextBox to bypass the authoritative layout glyphs. The default value is true.
+   * render their Text elements via &lt;text&gt; with real Unicode content (multi-run GlyphRuns
+   * use per-run &lt;tspan&gt; children carrying their own absolute glyph positions). When enabled,
+   * Text nodes whose GlyphRun references an embeddable vector Font become real &lt;text&gt;
+   * elements — selectable, searchable, and animatable per character — instead of opaque outline
+   * &lt;path&gt; elements. Bitmap (CBDT) fonts and GlyphRuns that carry per-glyph scales / skews
+   * remain on the outline path because plain SVG &lt;text&gt; cannot express them. Text whose
+   * glyphs cannot be mapped to real Unicode falls back to baked glyph outlines instead of
+   * placeholder characters. When disabled, every Text with GlyphRun data is emitted as
+   * &lt;path&gt;. This is a glyph encoding preference only: it does not allow TextBox to bypass
+   * the authoritative layout glyphs. The default value is true.
    */
   bool embedFontsAsWoff2 = true;
+
+  /**
+   * Whether static Fidelity text draws from one Text layer are emitted as a single compound
+   * &lt;path&gt; that appends every glyph outline at its final glyph placement, instead of one
+   * &lt;path&gt; per glyph. This option only affects static Fidelity output: Native text keeps
+   * its readable &lt;text&gt; form, and animated output keeps per-glyph leaves for its tracks.
+   * Any draw with unsupported glyph or paint state (bitmap or color glyphs, strokes, path
+   * effects, clipping, baking, multiple or non-opaque or non-solid paints, or any prepared track
+   * or compiled animation) falls back to the regular per-glyph outline output. The default value
+   * is false.
+   */
+  bool outlineTextAsLayer = false;
 
   /**
    * Whether to export PAGX animations as SVG SMIL elements. A document without animations produces

@@ -19,8 +19,10 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "pagx/utils/AllocationBudget.h"
 #include "tgfx/core/Path.h"
@@ -29,6 +31,8 @@ namespace pagx {
 
 class Font;
 class PathData;
+
+using Woff2UnicodeMap = std::map<uint32_t, uint16_t>;
 
 struct Woff2FontResult {
   std::vector<uint8_t> woff2Data;
@@ -39,13 +43,19 @@ struct Woff2FontResult {
   uint16_t unitsPerEm = 0;
   // Scale applied to PAGX font design values before writing them into the generated font.
   float designScale = 1.0f;
+  // Unicode mappings actually written to the generated cmap in addition to the PUA fallback.
+  std::unordered_map<uint32_t, uint16_t> unicodeToGlyph = {};
+  std::unordered_map<uint16_t, uint32_t> glyphToUnicode = {};
 };
 
 /**
  * Builds a WOFF2 font file from a PAGX Font node containing vector outlines or bitmap glyphs.
  * Returns an empty result if the font has no glyphs or contains incompatible glyph data.
+ * When `unicodeToGlyph` is supplied, its BMP entries are added to the cmap alongside the PUA
+ * fallback; invalid entries are ignored.
  */
-Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId);
+Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId,
+                                   const Woff2UnicodeMap* unicodeToGlyph = nullptr);
 
 /**
  * Resolves a winding-filled glyph path into a non-overlapping CFF outline. Returns std::nullopt
