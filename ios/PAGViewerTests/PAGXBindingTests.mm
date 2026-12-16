@@ -433,6 +433,61 @@ destinationBytesPerImage:width * height * 4];
   [target releaseTarget];
 }
 
+/**
+ * A snapshot taken before the target has a window builds and drops a GPU device of its own. The
+ * scene must not keep caches that belong to that device once it renders into another one, or the
+ * window and the snapshots after it come out empty.
+ */
+- (void)testSnapshotAfterDeviceChange {
+  // The first target runs a whole window cycle, so the second one reuses the allocations the
+  // first one left behind. Without it the second cycle keeps a cache that belongs to a device
+  // that is already gone only now and then.
+  [PAGXRenderTarget trimMemory];
+  auto warmUpScene = [self loadScene];
+  auto warmUpTarget = [[PAGXRenderTarget alloc] initWithScene:warmUpScene];
+  XCTAssertNotNil(warmUpTarget);
+  auto warmUpLayer = [self makeLayer:CGSizeMake(TestWidth, TestHeight)];
+  auto warmUpFrame = [self expectationWithDescription:@"warm up first frame"];
+  [warmUpTarget setFirstFrameHandler:^{
+    [warmUpFrame fulfill];
+  }];
+  [warmUpTarget attachMetalLayer:warmUpLayer];
+  [self waitForExpectations:@[warmUpFrame] timeout:5];
+  [self waitForDrawable:warmUpLayer width:TestWidth];
+  [warmUpTarget releaseTarget];
+
+  [PAGXRenderTarget trimMemory];
+  auto scene = [self loadScene];
+  auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  XCTAssertNotNil(target);
+  for (int i = 0; i < 6; i++) {
+    auto offscreen =
+        [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+    XCTAssertNotNil(offscreen);
+    [self assertPixels:offscreen width:TestWidth x:20 y:140 r:128 g:128 b:128 a:255];
+  }
+
+  auto layer = [self makeLayer:CGSizeMake(TestWidth, TestHeight)];
+  auto firstFrame = [self expectationWithDescription:@"first frame"];
+  [target setFirstFrameHandler:^{
+    [firstFrame fulfill];
+  }];
+  [target attachMetalLayer:layer];
+  [self waitForExpectations:@[firstFrame] timeout:5];
+  [self waitForDrawable:layer width:TestWidth];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  auto windowPixels = [self readPixels:layer];
+  XCTAssertNotNil(windowPixels);
+  [self assertPixels:windowPixels width:TestWidth x:20 y:140 r:128 g:128 b:128 a:255];
+
+  auto afterWindow =
+      [self snapshotPixels:[target snapshotWithSize:CGSizeMake(TestWidth, TestHeight)]];
+  XCTAssertNotNil(afterWindow);
+  [self assertPixels:afterWindow width:TestWidth x:20 y:140 r:128 g:128 b:128 a:255];
+  [self assertPixels:afterWindow actual:windowPixels width:TestWidth height:TestHeight];
+  [target releaseTarget];
+}
+
 - (void)testSystemFont {
   XCTAssertTrue([PAGXFonts registerSystemFamily:@"PingFang SC" style:@"Regular"]);
   XCTAssertFalse([PAGXFonts registerSystemFamily:@"No Such PAGX Family" style:@"Regular"]);

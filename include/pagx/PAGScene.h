@@ -344,6 +344,10 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
 
   std::unique_ptr<tgfx::DisplayList> displayList;
 
+  // The unique id of the device the display list last rendered into. The caches of a display list
+  // belong to the device that created them, so they are dropped when the device changes.
+  uint32_t lastRenderDeviceID = 0;
+
   std::unique_ptr<PAGDisplayOptions> displayOptions = nullptr;
 
   bool suppressNotify = false;

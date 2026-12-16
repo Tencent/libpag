@@ -527,6 +527,22 @@ bool PAGScene::renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Contex
   if (tgfxSurface == nullptr) {
     return false;
   }
+  // The caches of a display list hold surfaces that belong to the device that created them. The
+  // display list drops them when the context of the target surface changes, but it compares raw
+  // context pointers, and a context that was freed with its device can be allocated again at the
+  // same address, which keeps a cache whose GPU resources are gone and renders an empty frame.
+  // The device id never repeats, so it is what decides here. Switching the render mode is the
+  // public way to drop those caches: leaving a mode other than Direct resets them.
+  auto* renderDevice = context->device();
+  auto renderDeviceID = renderDevice != nullptr ? renderDevice->uniqueID() : 0u;
+  if (renderDeviceID != lastRenderDeviceID) {
+    auto mode = displayList->renderMode();
+    if (mode != tgfx::RenderMode::Direct) {
+      displayList->setRenderMode(tgfx::RenderMode::Direct);
+      displayList->setRenderMode(mode);
+    }
+    lastRenderDeviceID = renderDeviceID;
+  }
   displayList->render(tgfxSurface.get(), autoClear);
   clearAllViewModelsDirty();
   return true;
