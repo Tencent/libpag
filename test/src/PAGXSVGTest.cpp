@@ -6151,6 +6151,76 @@ PAGX_TEST(PAGXSVGTest, SVGImport_RepeatCountIndefinite) {
 }
 
 /**
+ * Test SVG import: skipping an unsupported indefinite TextureFilter animation must not change the
+ * loop mode of the timeline shared with supported animations.
+ */
+PAGX_TEST(PAGXSVGTest, SVGImport_UnsupportedTextureAnimationDoesNotLoopTimeline) {
+  const char* svg = R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+    <filter id="texture">
+      <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                    seed="1" result="noise">
+        <animate attributeName="baseFrequency" values="0.05;0.1" dur="1s"
+                 repeatCount="indefinite"/>
+      </feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                         xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <rect id="fade" x="20" y="20" width="60" height="60" filter="url(#texture)">
+      <animate attributeName="opacity" values="1;0.5" dur="1s"/>
+    </rect>
+  </svg>)SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_FALSE(doc->layers.empty());
+  ASSERT_FALSE(doc->layers.front()->filters.empty());
+  EXPECT_EQ(doc->layers.front()->filters.front()->nodeType(), pagx::NodeType::TextureFilter);
+  EXPECT_TRUE(std::any_of(doc->errors.begin(), doc->errors.end(), [](const std::string& error) {
+    return error.find("TextureFilter animation") != std::string::npos;
+  }));
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+  EXPECT_EQ(animation->loop, pagx::LoopMode::Once);
+  ASSERT_EQ(animation->objects.size(), 1u);
+  EXPECT_EQ(animation->objects.front()->target, "fade");
+}
+
+/**
+ * Test SVG import: a syncbase cycle formed only by rejected TextureFilter animations must not
+ * change the loop mode of the timeline shared with supported animations.
+ */
+PAGX_TEST(PAGXSVGTest, SVGImport_UnsupportedTextureSyncbaseCycleDoesNotLoopTimeline) {
+  const char* svg = R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+    <filter id="texture">
+      <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                    seed="1" result="noise">
+        <animate id="noiseIn" attributeName="baseFrequency" values="0.05;0.1" dur="1s"
+                 begin="noiseOut.end"/>
+        <animate id="noiseOut" attributeName="seed" values="1;2" dur="1s"
+                 begin="noiseIn.end"/>
+      </feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                         xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <rect id="fade" x="20" y="20" width="60" height="60" filter="url(#texture)">
+      <animate attributeName="opacity" values="1;0.5" dur="1s"/>
+    </rect>
+  </svg>)SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_FALSE(doc->layers.empty());
+  ASSERT_FALSE(doc->layers.front()->filters.empty());
+  EXPECT_EQ(doc->layers.front()->filters.front()->nodeType(), pagx::NodeType::TextureFilter);
+  EXPECT_TRUE(std::any_of(doc->errors.begin(), doc->errors.end(), [](const std::string& error) {
+    return error.find("TextureFilter animation") != std::string::npos;
+  }));
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+  EXPECT_EQ(animation->loop, pagx::LoopMode::Once);
+  ASSERT_EQ(animation->objects.size(), 1u);
+  EXPECT_EQ(animation->objects.front()->target, "fade");
+}
+
+/**
  * Test SVG import: <animateTransform type="rotate"> creates a Group and drives its rotation
  * channel. The AnimationObject targets the Group (not the Layer).
  */

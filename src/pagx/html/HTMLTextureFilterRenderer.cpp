@@ -578,7 +578,7 @@ void HTMLTextureFilterRenderer::RenderAll(
   if (buildResult.root == nullptr) {
     context->addWarning(
         "HTMLExporter: warning: failed to build the tgfx layer tree for TextureFilter "
-        "rasterization; using native approximation.");
+        "rasterization; using the HTML feTurbulence approximation.");
     return;
   }
 
