@@ -3633,6 +3633,59 @@ bool BuildShapeGeometryFastPath(bool isRectangle, const Stroke* stroke, const Po
   return MapShapeGeometryAttributes(isRectangle, channelName, position, size, path);
 }
 
+bool ResolveNativeShapeGeometryFastPath(const SVGAnimationWriter& writer, const Node* element,
+                                        const Stroke* stroke, ShapeGeometryFastPath* path) {
+  if (path == nullptr || element == nullptr) {
+    return false;
+  }
+  auto type = element->nodeType();
+  if (type != NodeType::Rectangle && type != NodeType::Ellipse) {
+    return false;
+  }
+  bool isRectangle = type == NodeType::Rectangle;
+  const char* const* names =
+      isRectangle ? RectangleGeometryChannelNames : EllipseGeometryChannelNames;
+  int count = isRectangle ? RectangleGeometryChannelCount : EllipseGeometryChannelCount;
+  const SVGAnimationBinding* primary = nullptr;
+  const char* primaryChannelName = nullptr;
+  const Animation* animation = nullptr;
+  size_t bindingCount = 0;
+  for (int i = 0; i < count; ++i) {
+    auto* binding = writer.FindBinding(element, names[i]);
+    if (binding == nullptr) {
+      continue;
+    }
+    if (binding->channel == nullptr || binding->animation == nullptr ||
+        binding->channel->valueType() != ChannelValueType::Float) {
+      return false;
+    }
+    std::string reason;
+    auto descriptor = DescribeSVGChannel(type, names[i]);
+    if (!ValidateAnimationChannel(element, binding->channel, &reason) ||
+        !ValidateSVGChannelOutput(descriptor, SVGChannelConsumer::Geometry,
+                                  SVGChannelRepresentation::Attribute,
+                                  binding->channel->valueType(), &reason)) {
+      return false;
+    }
+    if (animation != nullptr && animation != binding->animation) {
+      return false;
+    }
+    animation = binding->animation;
+    primary = binding;
+    primaryChannelName = names[i];
+    ++bindingCount;
+  }
+  if (primary == nullptr) {
+    return false;
+  }
+  const auto* rectangle = isRectangle ? static_cast<const Rectangle*>(element) : nullptr;
+  const auto* ellipse = isRectangle ? nullptr : static_cast<const Ellipse*>(element);
+  Point position = isRectangle ? rectangle->renderPosition() : ellipse->renderPosition();
+  Size size = isRectangle ? rectangle->renderSize() : ellipse->renderSize();
+  return BuildShapeGeometryFastPath(isRectangle, stroke, position, size, primary,
+                                    primaryChannelName, bindingCount, path);
+}
+
 bool WriteShapeGeometryFastPath(XMLBuilder& out, SVGTrackBudget* budget, SVGClockIdPool* clockIds,
                                 const ShapeGeometryFastPath& path) {
   if (budget == nullptr || clockIds == nullptr || path.binding == nullptr ||
@@ -3671,10 +3724,19 @@ bool WriteShapeGeometryFastPath(XMLBuilder& out, SVGTrackBudget* budget, SVGCloc
 
 }  // namespace
 
+bool SVGAnimationWriter::HasNativeShapeGeometryFastPath(const Node* element) const {
+  ShapeGeometryFastPath path = {};
+  return ResolveNativeShapeGeometryFastPath(*this, element, nullptr, &path);
+}
+
 bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node* element,
                                                     const Stroke* stroke) {
   if (!HasShapeGeometryAnimates(element)) {
     return false;
+  }
+  ShapeGeometryFastPath fastPath = {};
+  if (ResolveNativeShapeGeometryFastPath(*this, element, stroke, &fastPath)) {
+    return WriteShapeGeometryFastPath(out, &_budget, &_clockIdPool, fastPath);
   }
   bool isRectangle = element->nodeType() == NodeType::Rectangle;
   const char* const* names =
@@ -3683,8 +3745,6 @@ bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node*
 
   const Animation* animation = nullptr;
   const SVGAnimationBinding* primary = nullptr;
-  const char* primaryChannelName = nullptr;
-  size_t bindingCount = 0;
   ShapeTrackEvaluator evaluator = {};
   evaluator.channels.resize(5, nullptr);
   evaluator.stroke = stroke;
@@ -3704,8 +3764,6 @@ bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node*
     }
     animation = binding->animation;
     primary = binding;
-    primaryChannelName = names[i];
-    ++bindingCount;
   }
   if (animation == nullptr) {
     return false;
@@ -3714,11 +3772,6 @@ bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node*
   const auto* ellipse = isRectangle ? nullptr : static_cast<const Ellipse*>(element);
   Point position = isRectangle ? rectangle->renderPosition() : ellipse->renderPosition();
   Size size = isRectangle ? rectangle->renderSize() : ellipse->renderSize();
-  ShapeGeometryFastPath fastPath = {};
-  if (BuildShapeGeometryFastPath(isRectangle, stroke, position, size, primary, primaryChannelName,
-                                 bindingCount, &fastPath)) {
-    return WriteShapeGeometryFastPath(out, &_budget, &_clockIdPool, fastPath);
-  }
   evaluator.staticValues = {position.x, position.y, size.width, size.height,
                             isRectangle ? rectangle->roundness : 0};
   SVGCompiledNumericTrack compiled = {};

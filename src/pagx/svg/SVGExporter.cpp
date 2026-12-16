@@ -3593,6 +3593,49 @@ static bool HasStructureModifier(const std::vector<Element*>& elements) {
   return false;
 }
 
+struct ShapeGeometryFastPathRoute {
+  bool hasFastPath = false;
+  bool hasNonFastPathShapeAnimation = false;
+  bool hasInsetStroke = false;
+};
+
+// A single animated Rectangle/Ellipse can keep its native primitive keyframes, but a sibling shape
+// that needs sampled contours, an inset stroke or a structure modifier keeps the compiled route.
+static void InspectShapeGeometryFastPathRoute(const SVGAnimationWriter& writer,
+                                              const std::vector<Element*>& elements,
+                                              ShapeGeometryFastPathRoute* route) {
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    switch (element->nodeType()) {
+      case NodeType::Rectangle:
+      case NodeType::Ellipse:
+        if (writer.HasNativeShapeGeometryFastPath(element)) {
+          route->hasFastPath = true;
+        } else if (writer.HasShapeGeometryAnimates(element)) {
+          route->hasNonFastPathShapeAnimation = true;
+        }
+        break;
+      case NodeType::Stroke:
+        if (StrokeAlignInset(static_cast<const Stroke*>(element)) != 0.0f) {
+          route->hasInsetStroke = true;
+        }
+        break;
+      case NodeType::Group:
+        InspectShapeGeometryFastPathRoute(writer, static_cast<const Group*>(element)->elements,
+                                          route);
+        break;
+      case NodeType::TextBox:
+        InspectShapeGeometryFastPathRoute(writer, static_cast<const TextBox*>(element)->elements,
+                                          route);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 static bool CanEmitPreparedPathElements(const std::vector<Element*>& elements) {
   for (const auto* element : elements) {
     if (element == nullptr) {
@@ -6719,9 +6762,19 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
   }
   emitter.setPrimitiveExclusions(&_primitiveExclusions);
   bool emitted = false;
-  if (_preparedGroupSteps == nullptr && HasContentAnimation(_animWriter, layer) &&
+  const bool compiledTrackCandidate =
+      _preparedGroupSteps == nullptr && HasContentAnimation(_animWriter, layer) &&
       CanUseCompiledTracks(layer->contents) &&
-      !HasHostedColorAnimation(_animWriter, layer->contents) && _context->session != nullptr) {
+      !HasHostedColorAnimation(_animWriter, layer->contents) && _context->session != nullptr;
+  bool useNativeShapeGeometryFastPath = false;
+  if (compiledTrackCandidate) {
+    ShapeGeometryFastPathRoute route = {};
+    InspectShapeGeometryFastPathRoute(_animWriter, layer->contents, &route);
+    useNativeShapeGeometryFastPath =
+        route.hasFastPath && !route.hasNonFastPathShapeAnimation && !route.hasInsetStroke &&
+        !HasStructureModifier(layer->contents) && canEmitPreparedContents(layer);
+  }
+  if (compiledTrackCandidate && !useNativeShapeGeometryFastPath) {
     auto probe = std::make_shared<SVGExportBudget>(_exportOptions.budget);
     std::vector<std::string> trialWarnings = {};
     SVGPreparedTrackPlan plan = {};

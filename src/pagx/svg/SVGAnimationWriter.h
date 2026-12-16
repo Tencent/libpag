@@ -560,6 +560,12 @@ class SVGAnimationWriter {
   bool HasShapeGeometryAnimates(const Node* element) const;
 
   /**
+   * Returns true when the Rectangle or Ellipse can emit its geometry animation as direct native
+   * keyframes on the primitive host instead of a sampled contour track.
+   */
+  bool HasNativeShapeGeometryFastPath(const Node* element) const;
+
+  /**
    * Returns the union of an ellipse's static bounds and the extents covered by its animated
    * position / size channels, so clip and mask rects can cover every sampled frame.
    */
