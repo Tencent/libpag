@@ -699,8 +699,7 @@ PAGX_TEST(PAGXImporterValidationTest, PhysicalSpringRejectsBounce) {
  * Test case: physical spring attributes without a physical springModel report an error.
  */
 PAGX_TEST(PAGXImporterValidationTest, NormalizedSpringRejectsPhysicalAttributes) {
-  auto doc =
-      MakeSpringKey("interpolation=\"spring\" springBounce=\"0.2\" springStiffness=\"100\"");
+  auto doc = MakeSpringKey("interpolation=\"spring\" springBounce=\"0.2\" springStiffness=\"100\"");
   ASSERT_TRUE(doc != nullptr);
   EXPECT_TRUE(HasError(doc, "require springModel=\"physical-v1\""));
 }

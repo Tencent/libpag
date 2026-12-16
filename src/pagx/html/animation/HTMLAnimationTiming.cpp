@@ -163,8 +163,7 @@ void ExtractChannelTimesAndEasing(const Channel* ch, ChannelTimingExtraction& ou
       CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<ImageRef>*>(ch)->keyframes, out);
       break;
     case ChannelValueType::Matrix3D:
-      CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<Matrix3D>*>(ch)->keyframes,
-                                    out);
+      CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<Matrix3D>*>(ch)->keyframes, out);
       break;
     case ChannelValueType::PAGImage:
       // An image reference has no CSS animation channel.
@@ -540,8 +539,8 @@ std::vector<Frame> ValueCrossingFrames(const BundleChannelSet& chSet, const Chan
     }
     Frame low = t0;
     Frame high = windowEnd;
-    if (high < low || !PassesValueBoundary(chSet, channel, high, boundary, ascending,
-                                           static_cast<float>(v0))) {
+    if (high < low ||
+        !PassesValueBoundary(chSet, channel, high, boundary, ascending, static_cast<float>(v0))) {
       continue;
     }
     while (low < high) {

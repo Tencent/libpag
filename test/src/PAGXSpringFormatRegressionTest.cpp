@@ -235,11 +235,10 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, SpringAttributesUseStrictDecimalParsin
   ASSERT_NE(longOutOfRange, nullptr);
   EXPECT_TRUE(HasSpringError(longOutOfRange, "springBounce must be within [-0.5, 1]"));
 
-  auto longNegativeOutOfRange = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
-      "interpolation=\"spring\" springBounce=\"-0.50000000000000001\""));
+  auto longNegativeOutOfRange = pagx::PAGXImporter::FromXML(
+      MakeSpringKeyDocument("interpolation=\"spring\" springBounce=\"-0.50000000000000001\""));
   ASSERT_NE(longNegativeOutOfRange, nullptr);
-  EXPECT_TRUE(
-      HasSpringError(longNegativeOutOfRange, "springBounce must be within [-0.5, 1]"));
+  EXPECT_TRUE(HasSpringError(longNegativeOutOfRange, "springBounce must be within [-0.5, 1]"));
 
   auto longTrailingZeros = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
       "interpolation=\"spring\" springBounce=\"0.500000000000000000000000000000000000000000\""));
@@ -256,22 +255,22 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, SpringAttributesUseStrictDecimalParsin
   EXPECT_TRUE(HasSpringError(
       hugeBounce, "Invalid value '" + hugeBounceText + "' for 'springBounce' attribute."));
 
-  auto overflow = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
-      "interpolation=\"spring\" springModel=\"physical-v1\" "
-      "springStiffness=\"999999999999999999999999999999999999999999\" "
-      "springDamping=\"10\" springMass=\"1\""));
+  auto overflow = pagx::PAGXImporter::FromXML(
+      MakeSpringKeyDocument("interpolation=\"spring\" springModel=\"physical-v1\" "
+                            "springStiffness=\"999999999999999999999999999999999999999999\" "
+                            "springDamping=\"10\" springMass=\"1\""));
   ASSERT_NE(overflow, nullptr);
-  EXPECT_TRUE(HasSpringError(
-      overflow, "Invalid value '999999999999999999999999999999999999999999' for "
-                "'springStiffness' attribute."));
+  EXPECT_TRUE(HasSpringError(overflow,
+                             "Invalid value '999999999999999999999999999999999999999999' for "
+                             "'springStiffness' attribute."));
 
   const std::string underflowText = "0." + std::string(320, '0') + "1";
   auto underflow = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
       "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"" + underflowText +
       "\" springDamping=\"10\" springMass=\"1\""));
   ASSERT_NE(underflow, nullptr);
-  EXPECT_TRUE(HasSpringError(underflow, "Invalid value '" + underflowText +
-                                            "' for 'springStiffness' attribute."));
+  EXPECT_TRUE(HasSpringError(
+      underflow, "Invalid value '" + underflowText + "' for 'springStiffness' attribute."));
 
   const float subnormal = std::numeric_limits<float>::denorm_min();
   const std::string subnormalText = pagx::FloatToString(subnormal);

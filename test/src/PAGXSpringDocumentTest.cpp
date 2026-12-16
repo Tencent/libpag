@@ -284,8 +284,8 @@ PAGX_TEST(PAGXSpringDocumentTest, ModifiedInvalidSpringExportsEditedFields) {
  * reloading reports the same error.
  */
 PAGX_TEST(PAGXSpringDocumentTest, InvalidTransitionSpringDeclarationSurvivesExport) {
-  auto doc = pagx::PAGXImporter::FromXML(MakeSpringTransitionDocument(
-      "interpolation=\"spring\" springBounce=\"1.5\""));
+  auto doc = pagx::PAGXImporter::FromXML(
+      MakeSpringTransitionDocument("interpolation=\"spring\" springBounce=\"1.5\""));
   ASSERT_NE(doc, nullptr);
   EXPECT_TRUE(HasSpringError(doc, "springBounce must be within [-0.5, 1]"));
   const auto* transition = FirstStateTransition(doc);

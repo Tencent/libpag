@@ -16,9 +16,9 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include "pagx/runtime/EasingMath.h"
 #include <cmath>
 #include <limits>
-#include "pagx/runtime/EasingMath.h"
 
 namespace pagx {
 
@@ -218,8 +218,7 @@ std::optional<double> EvaluatePhysicalSpring(const SpringParameters& spring,
   }
   double zeta = 0.0;
   double omega = 0.0;
-  if (!ComputeSpringDampingRatio(spring, &zeta) ||
-      !ComputeSpringNaturalFrequency(spring, &omega)) {
+  if (!ComputeSpringDampingRatio(spring, &zeta) || !ComputeSpringNaturalFrequency(spring, &omega)) {
     return std::nullopt;
   }
   double value = SpringStepResponse(zeta, omega, elapsedSeconds);

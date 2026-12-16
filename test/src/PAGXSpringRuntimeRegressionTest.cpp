@@ -135,7 +135,8 @@ PAGX_TEST(PAGXSpringRuntimeRegressionTest, ChannelCanSuppressTrailingSpringTail)
   perspectiveEnd.value = 400.0f;
   perspective->keyframes.push_back(perspectiveEnd);
   float perspectiveWithTail = std::get<float>(perspective->evaluateAtTime(1'500'000, 60.0f));
-  float perspectiveWithoutTail = std::get<float>(perspective->evaluateAtTime(1'500'000, 60.0f, false));
+  float perspectiveWithoutTail =
+      std::get<float>(perspective->evaluateAtTime(1'500'000, 60.0f, false));
   EXPECT_FLOAT_EQ(perspectiveWithoutTail, 400.0f);
   EXPECT_GT(std::fabs(perspectiveWithTail - perspectiveWithoutTail), 1.0f);
 }

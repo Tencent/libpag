@@ -57,8 +57,7 @@ KeyValue TypedChannel<T>::onEvaluateAtFrame(Frame frame, float frameRate,
 template <typename T>
 KeyValue TypedChannel<T>::onEvaluateAtMicros(int64_t microseconds, float frameRate,
                                              bool includeTrailingSpringTail) const {
-  double framePosition =
-      static_cast<double>(microseconds) * static_cast<double>(frameRate) / 1.0e6;
+  double framePosition = static_cast<double>(microseconds) * static_cast<double>(frameRate) / 1.0e6;
   return EvaluateChannel(keyframes, framePosition, name, pivotInterpolation, frameRate,
                          includeTrailingSpringTail);
 }

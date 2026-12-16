@@ -66,8 +66,11 @@ PAGX_TEST(PAGXWriterClampRegressionTest, ClampUnitHandlesNaNAndInfinity) {
       {0, std::numeric_limits<float>::quiet_NaN(), pagx::KeyframeInterpolationType::Hold, {}, {}});
   channel->keyframes.push_back(
       {10, std::numeric_limits<float>::infinity(), pagx::KeyframeInterpolationType::Hold, {}, {}});
-  channel->keyframes.push_back(
-      {20, -std::numeric_limits<float>::infinity(), pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({20,
+                                -std::numeric_limits<float>::infinity(),
+                                pagx::KeyframeInterpolationType::Linear,
+                                {},
+                                {}});
   object->channels.push_back(channel);
 
   auto scene = pagx::PAGScene::Make(doc);
@@ -122,8 +125,11 @@ PAGX_TEST(PAGXWriterClampRegressionTest, ClampNonNegativeMapsNonFiniteToZero) {
       {0, std::numeric_limits<float>::quiet_NaN(), pagx::KeyframeInterpolationType::Hold, {}, {}});
   channel->keyframes.push_back(
       {10, std::numeric_limits<float>::infinity(), pagx::KeyframeInterpolationType::Hold, {}, {}});
-  channel->keyframes.push_back(
-      {20, std::numeric_limits<float>::infinity(), pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({20,
+                                std::numeric_limits<float>::infinity(),
+                                pagx::KeyframeInterpolationType::Linear,
+                                {},
+                                {}});
   object->channels.push_back(channel);
 
   auto scene = pagx::PAGScene::Make(doc);
@@ -155,16 +161,22 @@ static pagx::AnimationObject* AddNoiseChannels(pagx::PAGXDocument* doc, pagx::An
   auto* size = doc->makeNode<pagx::TypedChannel<float>>();
   size->name = "size";
   size->keyframes.push_back({0, -5.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
-  size->keyframes.push_back(
-      {30, std::numeric_limits<float>::quiet_NaN(), pagx::KeyframeInterpolationType::Linear, {}, {}});
+  size->keyframes.push_back({30,
+                             std::numeric_limits<float>::quiet_NaN(),
+                             pagx::KeyframeInterpolationType::Linear,
+                             {},
+                             {}});
   object->channels.push_back(size);
 
   auto* density = doc->makeNode<pagx::TypedChannel<float>>();
   density->name = "density";
   density->keyframes.push_back(
       {0, std::numeric_limits<float>::quiet_NaN(), pagx::KeyframeInterpolationType::Hold, {}, {}});
-  density->keyframes.push_back(
-      {30, std::numeric_limits<float>::infinity(), pagx::KeyframeInterpolationType::Linear, {}, {}});
+  density->keyframes.push_back({30,
+                                std::numeric_limits<float>::infinity(),
+                                pagx::KeyframeInterpolationType::Linear,
+                                {},
+                                {}});
   object->channels.push_back(density);
   return object;
 }

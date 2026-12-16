@@ -78,8 +78,7 @@ double SolveSpringEasing(const SpringEasing& spring, double progress,
   if (progress >= 1.0) {
     return 1.0;
   }
-  double zeta =
-      std::max(1.0 - ClampBounce(spring.bounce), MIN_NORMALIZED_SPRING_DAMPING_RATIO);
+  double zeta = std::max(1.0 - ClampBounce(spring.bounce), MIN_NORMALIZED_SPRING_DAMPING_RATIO);
   // Unit stiffness and mass with damping 2 * zeta evaluate the normalized model for this ratio.
   SpringParameters parameters = {1.0, 2.0 * zeta, 1.0};
   auto value = EvaluateTimeSpring(parameters, progress);

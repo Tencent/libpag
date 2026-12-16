@@ -40,14 +40,11 @@ namespace {
 RepeaterValues EvaluateRepeaterValues(const BundleChannelSet& chSet, Frame t, const Repeater* rep) {
   RepeaterValues values = RepeaterValuesFrom(rep);
   values.rotation = EvalFloatChannel(chSet, chSet.repeaterRotationCh, t, rep->rotation);
-  values.startAlpha =
-      EvalFloatChannel(chSet, chSet.repeaterStartAlphaCh, t, rep->startAlpha);
+  values.startAlpha = EvalFloatChannel(chSet, chSet.repeaterStartAlphaCh, t, rep->startAlpha);
   values.endAlpha = EvalFloatChannel(chSet, chSet.repeaterEndAlphaCh, t, rep->endAlpha);
   values.offset = EvalFloatChannel(chSet, chSet.repeaterOffsetCh, t, rep->offset);
-  values.positionX =
-      EvalFloatChannel(chSet, chSet.repeaterPositionXCh, t, rep->position.x);
-  values.positionY =
-      EvalFloatChannel(chSet, chSet.repeaterPositionYCh, t, rep->position.y);
+  values.positionX = EvalFloatChannel(chSet, chSet.repeaterPositionXCh, t, rep->position.x);
+  values.positionY = EvalFloatChannel(chSet, chSet.repeaterPositionYCh, t, rep->position.y);
   values.scaleX = EvalFloatChannel(chSet, chSet.repeaterScaleXCh, t, rep->scale.x);
   values.scaleY = EvalFloatChannel(chSet, chSet.repeaterScaleYCh, t, rep->scale.y);
   values.anchorX = EvalFloatChannel(chSet, chSet.repeaterAnchorXCh, t, rep->anchor.x);

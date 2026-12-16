@@ -148,8 +148,7 @@ void EmitRoundCornerPathCss(const BundleChannelSet& chSet, Frame t, std::string&
   }
   PathData raw = PathDataFromSVGString("");
   GeoToPathData(chSet.roundCornerShape, shapeType, raw, &overrides);
-  float radius =
-      EvalFloatChannel(chSet, chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
+  float radius = EvalFloatChannel(chSet, chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
   // A zero radius keeps the sharp outline - all line segments - while a rounded one emits cubics,
   // and CSS only interpolates `d` between paths of the same segment structure. A radius animation
   // starting at 0 therefore stepped from sharp to fully rounded instead of easing; a sub-pixel

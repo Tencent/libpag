@@ -256,8 +256,8 @@ void AppendSvgStroke(std::string& decls, const RangeSelectorGlyph& glyph,
                      const BundleChannelSet& chSet, Frame t, float absF) {
   const TextModifier* modifier = glyph.modifier;
   if (chSet.modStrokeColorCh != nullptr && glyph.hasBaseStrokeColor) {
-    Color tint = EvalColorChannel(chSet, chSet.modStrokeColorCh, t,
-                                  modifier->strokeColor.value_or(Color()));
+    Color tint =
+        EvalColorChannel(chSet, chSet.modStrokeColorCh, t, modifier->strokeColor.value_or(Color()));
     // The glyph keeps its own outline and the modifier colour is mixed in by the selector factor:
     // scaling the alpha instead measured 0.917 against 0.971 for the mix.
     Color painted = (glyph.hasBaseStrokeColor && absF > 0.0f)
@@ -266,8 +266,8 @@ void AppendSvgStroke(std::string& decls, const RangeSelectorGlyph& glyph,
     AppendCssDecl(decls, "stroke", ColorToSVGHex(painted));
   }
   if (chSet.modStrokeWidthCh != nullptr && glyph.hasBaseStrokeWidth) {
-    float width = EvalFloatChannel(chSet, chSet.modStrokeWidthCh, t,
-                                   modifier->strokeWidth.value_or(0.0f));
+    float width =
+        EvalFloatChannel(chSet, chSet.modStrokeWidthCh, t, modifier->strokeWidth.value_or(0.0f));
     // Same mix, against the text's own stroke width rather than zero.
     width = glyph.baseStrokeWidth + (width - glyph.baseStrokeWidth) * absF;
     // A negative width is not a valid CSS length: the declaration would be dropped and the tag's

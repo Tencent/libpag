@@ -43,8 +43,7 @@ double EvalChannelFloatAt(const BundleChannelSet& chSet, const Channel* ch, doub
   if (keys.empty()) {
     return fallback;
   }
-  const bool includeTrailingSpringTail =
-      !ShouldSuppressTrailingSpringTail(chSet, t);
+  const bool includeTrailingSpringTail = !ShouldSuppressTrailingSpringTail(chSet, t);
   return EvaluateKeyframeSequence<float>(keys, t, false, chSet.frameRate,
                                          includeTrailingSpringTail);
 }

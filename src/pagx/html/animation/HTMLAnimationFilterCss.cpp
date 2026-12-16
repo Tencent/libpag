@@ -52,9 +52,8 @@ void EmitShadowStyleCssAtFrame(const DomTargetBundle& bundle, const BundleChanne
     AppendCssDecl(decls, "border-radius", CssFloatToString(box.radius + spread) + "px");
   }
   if (chSet.shadowColorCh != nullptr) {
-    AppendCssDecl(
-        decls, "background-color",
-        ColorToRGBA(EvalColorChannel(chSet, chSet.shadowColorCh, t, style->color)));
+    AppendCssDecl(decls, "background-color",
+                  ColorToRGBA(EvalColorChannel(chSet, chSet.shadowColorCh, t, style->color)));
   }
 }
 
