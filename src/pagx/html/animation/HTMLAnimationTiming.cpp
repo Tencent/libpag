@@ -36,23 +36,42 @@ bool IsHoldInterpolation(KeyframeInterpolationType type) {
 namespace {
 
 template <typename T>
-void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::set<Frame>& timesOut,
-                                   std::unordered_map<Frame, SegmentEasing>& easingOut,
-                                   std::set<Frame>& mixedOut, std::set<Frame>& holdPinOut,
-                                   std::unordered_map<Frame, std::set<Frame>>& holdEndsByStart,
-                                   std::unordered_map<Frame, Frame>& segmentEndOut) {
+void CollectKeyframeTimesAndEasing(
+    const std::vector<Keyframe<T>>& keys, std::set<Frame>& timesOut,
+    std::unordered_map<Frame, SegmentEasing>& easingOut, std::set<Frame>& mixedOut,
+    std::set<Frame>& holdPinOut, std::unordered_map<Frame, std::set<Frame>>& holdEndsByStart,
+    std::unordered_map<Frame, Frame>& segmentEndOut,
+    std::unordered_map<Frame, SpringSegmentRange>& springSegmentsOut) {
   for (size_t i = 0; i < keys.size(); ++i) {
     const auto& k = keys[i];
     timesOut.insert(k.time);
     if (i + 1 < keys.size()) {
       SegmentEasing seg = SegmentEasingBetween(k, keys[i + 1]);
+      if (seg.type == KeyframeInterpolationType::Spring) {
+        // Spring easing has no CSS timing function, so the stop at the segment start must be
+        // sampled into linear pieces instead of carrying a curve of its own.
+        mixedOut.insert(k.time);
+        SpringSegmentRange range = {};
+        range.end = keys[i + 1].time;
+        range.extendToWindowEnd =
+            (i + 1 == keys.size() - 1) && k.spring.model == SpringEasingModel::PhysicalV1;
+        auto springIt = springSegmentsOut.find(k.time);
+        if (springIt == springSegmentsOut.end()) {
+          springSegmentsOut[k.time] = range;
+        } else {
+          springIt->second.end = std::max(springIt->second.end, range.end);
+          springIt->second.extendToWindowEnd =
+              springIt->second.extendToWindowEnd || range.extendToWindowEnd;
+        }
+      }
       if (seg.type == KeyframeInterpolationType::Hold) {
         holdEndsByStart[k.time].insert(keys[i + 1].time);
       }
 
       // A CSS stop's timing function drives every property in the rule, so two channels with
       // different curves on the same segment cannot share one stop: remember the time and split the
-      // segment into linear sub-stops instead (see EmitBundleKeyframeStops).
+      // segment into linear sub-stops instead (see EmitBundleKeyframeStops). Spring segments also
+      // mark their start here so no timing function is attached while their samples are emitted.
       auto it = easingOut.find(k.time);
       if (it == easingOut.end()) {
         easingOut[k.time] = seg;
@@ -94,11 +113,12 @@ void CollectKeyframeTimesAndEasing(const std::vector<Keyframe<T>>& keys, std::se
 
 }  // namespace
 
-void ExtractChannelTimesAndEasing(const Channel* ch, std::set<Frame>& timesOut,
-                                  std::unordered_map<Frame, SegmentEasing>& easingOut,
-                                  std::set<Frame>& mixedOut, std::set<Frame>& holdPinOut,
-                                  std::unordered_map<Frame, std::set<Frame>>& holdEndsByStart,
-                                  std::unordered_map<Frame, Frame>& segmentEndOut) {
+void ExtractChannelTimesAndEasing(
+    const Channel* ch, std::set<Frame>& timesOut,
+    std::unordered_map<Frame, SegmentEasing>& easingOut, std::set<Frame>& mixedOut,
+    std::set<Frame>& holdPinOut, std::unordered_map<Frame, std::set<Frame>>& holdEndsByStart,
+    std::unordered_map<Frame, Frame>& segmentEndOut,
+    std::unordered_map<Frame, SpringSegmentRange>& springSegmentsOut) {
   if (ch == nullptr) {
     return;
   }
@@ -106,42 +126,42 @@ void ExtractChannelTimesAndEasing(const Channel* ch, std::set<Frame>& timesOut,
     case ChannelValueType::Float:
       CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<float>*>(ch)->keyframes,
                                     timesOut, easingOut, mixedOut, holdPinOut, holdEndsByStart,
-                                    segmentEndOut);
+                                    segmentEndOut, springSegmentsOut);
       break;
     case ChannelValueType::Color:
       CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<Color>*>(ch)->keyframes,
                                     timesOut, easingOut, mixedOut, holdPinOut, holdEndsByStart,
-                                    segmentEndOut);
+                                    segmentEndOut, springSegmentsOut);
       break;
     case ChannelValueType::Matrix:
       CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<Matrix>*>(ch)->keyframes,
                                     timesOut, easingOut, mixedOut, holdPinOut, holdEndsByStart,
-                                    segmentEndOut);
+                                    segmentEndOut, springSegmentsOut);
       break;
     case ChannelValueType::Bool:
       CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<bool>*>(ch)->keyframes, timesOut,
-                                    easingOut, mixedOut, holdPinOut, holdEndsByStart,
-                                    segmentEndOut);
+                                    easingOut, mixedOut, holdPinOut, holdEndsByStart, segmentEndOut,
+                                    springSegmentsOut);
       break;
     case ChannelValueType::Int:
       CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<int>*>(ch)->keyframes, timesOut,
-                                    easingOut, mixedOut, holdPinOut, holdEndsByStart,
-                                    segmentEndOut);
+                                    easingOut, mixedOut, holdPinOut, holdEndsByStart, segmentEndOut,
+                                    springSegmentsOut);
       break;
     case ChannelValueType::String:
       CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<std::string>*>(ch)->keyframes,
                                     timesOut, easingOut, mixedOut, holdPinOut, holdEndsByStart,
-                                    segmentEndOut);
+                                    segmentEndOut, springSegmentsOut);
       break;
     case ChannelValueType::ImageRef:
       CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<ImageRef>*>(ch)->keyframes,
                                     timesOut, easingOut, mixedOut, holdPinOut, holdEndsByStart,
-                                    segmentEndOut);
+                                    segmentEndOut, springSegmentsOut);
       break;
     case ChannelValueType::Matrix3D:
       CollectKeyframeTimesAndEasing(static_cast<const TypedChannel<Matrix3D>*>(ch)->keyframes,
                                     timesOut, easingOut, mixedOut, holdPinOut, holdEndsByStart,
-                                    segmentEndOut);
+                                    segmentEndOut, springSegmentsOut);
       break;
     case ChannelValueType::PAGImage:
       // An image reference has no CSS animation channel.
@@ -156,11 +176,24 @@ bool IsLinearOrHoldFloatChannel(const Channel* ch) {
     return false;
   }
   for (const auto& key : static_cast<const TypedChannel<float>*>(ch)->keyframes) {
-    if (key.interpolation == KeyframeInterpolationType::Bezier) {
+    if (key.interpolation == KeyframeInterpolationType::Bezier ||
+        key.interpolation == KeyframeInterpolationType::Spring) {
       return false;
     }
   }
   return true;
+}
+
+bool ChannelHasSpringSegment(const Channel* ch) {
+  if (ch == nullptr || ch->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  for (const auto& key : static_cast<const TypedChannel<float>*>(ch)->keyframes) {
+    if (key.interpolation == KeyframeInterpolationType::Spring) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // y of a CSS cubic-bezier(x1, y1, x2, y2) at progress x. x(s) is monotonic for x1, x2 in [0, 1],
@@ -188,65 +221,75 @@ double CubicBezierEase(double x1, double y1, double x2, double y2, double x) {
   return 3.0 * ms * ms * s * y1 + 3.0 * ms * s * s * y2 + s * s * s;
 }
 
-int EvalIntChannel(const Channel* ch, Frame frame, int fallback) {
+namespace {
+
+KeyValue EvaluateChannelAtFrame(const Channel* ch, Frame frame, float frameRate) {
+  return ch->evaluateAtFrame(frame, frameRate > 0.0f ? frameRate : 60.0f);
+}
+
+}  // namespace
+
+int EvalIntChannel(const Channel* ch, Frame frame, int fallback, float frameRate) {
   if (ch == nullptr || ch->valueType() != ChannelValueType::Int) {
     return fallback;
   }
-  KeyValue value = ch->evaluateAt(frame);
+  KeyValue value = EvaluateChannelAtFrame(ch, frame, frameRate);
   const auto* v = std::get_if<int>(&value);
   return v != nullptr ? *v : fallback;
 }
 
-bool EvalBoolChannel(const Channel* ch, Frame frame, bool fallback) {
+bool EvalBoolChannel(const Channel* ch, Frame frame, bool fallback, float frameRate) {
   if (ch == nullptr) {
     return fallback;
   }
-  KeyValue value = ch->evaluateAt(frame);
+  KeyValue value = EvaluateChannelAtFrame(ch, frame, frameRate);
   const auto* result = std::get_if<bool>(&value);
   return result != nullptr ? *result : fallback;
 }
 
-float EvalFloatChannel(const Channel* ch, Frame frame, float fallback) {
+float EvalFloatChannel(const Channel* ch, Frame frame, float fallback, float frameRate) {
   if (ch == nullptr) {
     return fallback;
   }
-  KeyValue kv = ch->evaluateAt(frame);
+  KeyValue kv = EvaluateChannelAtFrame(ch, frame, frameRate);
   const auto* v = std::get_if<float>(&kv);
   return v != nullptr ? *v : fallback;
 }
 
-std::string EvalStringChannel(const Channel* ch, Frame frame, const std::string& fallback) {
+std::string EvalStringChannel(const Channel* ch, Frame frame, const std::string& fallback,
+                              float frameRate) {
   if (ch == nullptr) {
     return fallback;
   }
-  KeyValue kv = ch->evaluateAt(frame);
+  KeyValue kv = EvaluateChannelAtFrame(ch, frame, frameRate);
   const auto* v = std::get_if<std::string>(&kv);
   return v != nullptr ? *v : fallback;
 }
 
-Color EvalColorChannel(const Channel* ch, Frame frame, const Color& fallback) {
+Color EvalColorChannel(const Channel* ch, Frame frame, const Color& fallback, float frameRate) {
   if (ch == nullptr) {
     return fallback;
   }
-  KeyValue kv = ch->evaluateAt(frame);
+  KeyValue kv = EvaluateChannelAtFrame(ch, frame, frameRate);
   const auto* v = std::get_if<Color>(&kv);
   return v != nullptr ? *v : fallback;
 }
 
-Matrix EvalMatrixChannel(const Channel* ch, Frame frame, const Matrix& fallback) {
+Matrix EvalMatrixChannel(const Channel* ch, Frame frame, const Matrix& fallback, float frameRate) {
   if (ch == nullptr) {
     return fallback;
   }
-  KeyValue kv = ch->evaluateAt(frame);
+  KeyValue kv = EvaluateChannelAtFrame(ch, frame, frameRate);
   const auto* v = std::get_if<Matrix>(&kv);
   return v != nullptr ? *v : fallback;
 }
 
-Matrix3D EvalMatrix3DChannel(const Channel* ch, Frame frame, const Matrix3D& fallback) {
+Matrix3D EvalMatrix3DChannel(const Channel* ch, Frame frame, const Matrix3D& fallback,
+                             float frameRate) {
   if (ch == nullptr) {
     return fallback;
   }
-  KeyValue kv = ch->evaluateAt(frame);
+  KeyValue kv = EvaluateChannelAtFrame(ch, frame, frameRate);
   const auto* v = std::get_if<Matrix3D>(&kv);
   return v != nullptr ? *v : fallback;
 }
@@ -266,9 +309,56 @@ void AddBoundedSample(std::set<Frame>& times, Frame t, Frame limit) {
 
 namespace {
 
+constexpr Frame MAX_SPRING_SEGMENT_SAMPLES = 256;
+
+}  // namespace
+
+void AddSpringSampleStops(const BundleChannelSet& chSet, Frame windowStart, Frame windowEnd,
+                          std::set<Frame>& times, bool* outSampled) {
+  if (chSet.springSegments.empty() || windowEnd <= windowStart) {
+    return;
+  }
+  for (const auto& entry : chSet.springSegments) {
+    if (times.size() >= MAX_BUNDLE_STOPS) {
+      return;
+    }
+    const Frame rangeEnd = entry.second.extendToWindowEnd ? windowEnd : entry.second.end;
+    const Frame start = std::max(entry.first, windowStart);
+    const Frame end = std::min(rangeEnd, windowEnd);
+    if (end <= start) {
+      continue;
+    }
+    AddBoundedSample(times, start, windowEnd);
+    AddBoundedSample(times, end, windowEnd);
+    const Frame span = end - start;
+    if (span <= 1) {
+      continue;
+    }
+    if (outSampled != nullptr) {
+      *outSampled = true;
+    }
+    if (span <= MAX_SPRING_SEGMENT_SAMPLES) {
+      for (Frame t = start + 1; t < end; ++t) {
+        AddBoundedSample(times, t, windowEnd);
+      }
+      continue;
+    }
+    // A long spring segment is downsampled uniformly so one segment cannot exhaust the bundle's
+    // stop budget.
+    for (Frame k = 1; k < MAX_SPRING_SEGMENT_SAMPLES; ++k) {
+      const Frame t = start + static_cast<Frame>(
+                                  std::llround(static_cast<double>(span) * static_cast<double>(k) /
+                                               static_cast<double>(MAX_SPRING_SEGMENT_SAMPLES)));
+      AddBoundedSample(times, t, windowEnd);
+    }
+  }
+}
+
+namespace {
+
 bool PassesValueBoundary(const Channel* channel, Frame frame, double boundary, bool ascending,
-                         float fallback) {
-  const double value = EvalFloatChannel(channel, frame, fallback);
+                         float fallback, float frameRate) {
+  const double value = EvalFloatChannel(channel, frame, fallback, frameRate);
   return ascending ? value >= boundary : value <= boundary;
 }
 
@@ -281,7 +371,7 @@ bool PassesValueBoundary(const Channel* channel, Frame frame, double boundary, b
 //. The band is clipped to the values the segment actually reaches inside the window, and a
 // probe budget keeps an absurd range from guessing.
 std::vector<Frame> ValueCrossingFrames(const Channel* channel, double v0, double v1, Frame t0,
-                                       Frame t1, Frame limit) {
+                                       Frame t1, Frame limit, float frameRate) {
   std::vector<Frame> frames = {};
   if (v0 == v1) {
     return frames;
@@ -299,7 +389,7 @@ std::vector<Frame> ValueCrossingFrames(const Channel* channel, double v0, double
   const Frame windowEnd = std::min(limit, t1);
   double reachableValue = v0 + (v1 - v0) * reachable;
   if (channel != nullptr && windowEnd >= t0) {
-    reachableValue = EvalFloatChannel(channel, windowEnd, static_cast<float>(v0));
+    reachableValue = EvalFloatChannel(channel, windowEnd, static_cast<float>(v0), frameRate);
   }
   const double lo = std::min(v0, reachableValue);
   const double hi = std::max(v0, reachableValue);
@@ -323,13 +413,14 @@ std::vector<Frame> ValueCrossingFrames(const Channel* channel, double v0, double
     }
     Frame low = t0;
     Frame high = windowEnd;
-    if (high < low ||
-        !PassesValueBoundary(channel, high, boundary, ascending, static_cast<float>(v0))) {
+    if (high < low || !PassesValueBoundary(channel, high, boundary, ascending,
+                                           static_cast<float>(v0), frameRate)) {
       continue;
     }
     while (low < high) {
       const Frame mid = low + (high - low) / 2;
-      if (PassesValueBoundary(channel, mid, boundary, ascending, static_cast<float>(v0))) {
+      if (PassesValueBoundary(channel, mid, boundary, ascending, static_cast<float>(v0),
+                              frameRate)) {
         high = mid;
       } else {
         low = mid + 1;
@@ -380,7 +471,9 @@ bool AnimationHasKeysPastEnd(const Animation* anim) {
       std::set<Frame> pins = {};
       std::unordered_map<Frame, std::set<Frame>> holdEnds = {};
       std::unordered_map<Frame, Frame> segmentEnds = {};
-      ExtractChannelTimesAndEasing(ch, times, easings, mixed, pins, holdEnds, segmentEnds);
+      std::unordered_map<Frame, SpringSegmentRange> springSegments = {};
+      ExtractChannelTimesAndEasing(ch, times, easings, mixed, pins, holdEnds, segmentEnds,
+                                   springSegments);
       if (!times.empty() && *times.rbegin() > anim->duration) {
         return true;
       }

@@ -273,8 +273,9 @@ bool LayoutOneFrame(const HTMLWriterContext& ctx, LayoutContext& context,
     return true;
   }
   auto params = MakeGlyphParams(text);
-  params.fontSize = EvalFloatChannel(state.fontSizeCh, frame, params.fontSize);
-  params.letterSpacing = EvalFloatChannel(state.letterSpacingCh, frame, params.letterSpacing);
+  params.fontSize = EvalFloatChannel(state.fontSizeCh, frame, params.fontSize, state.frameRate);
+  params.letterSpacing =
+      EvalFloatChannel(state.letterSpacingCh, frame, params.letterSpacing, state.frameRate);
   if (!std::isfinite(params.fontSize) || params.fontSize <= 0.0f ||
       !std::isfinite(params.letterSpacing)) {
     error = "Mixed text animation has invalid layout parameters";
@@ -340,9 +341,11 @@ std::string MixedGlyphStops(const BundleChannelSet& channels, const BundleTiming
     std::string decls = ModifierGlyphDecls(glyph, state, sampleTime);
     AppendCssDecl(decls, "font-size", CssFloatToString(sample.fontSize) + "px");
     const auto position = sample.positions[glyph.glyphIndex];
-    float originX = EvalFloatChannel(state.textAnchorXCh, sampleTime, glyph.ownerText->position.x) -
+    float originX = EvalFloatChannel(state.textAnchorXCh, sampleTime, glyph.ownerText->position.x,
+                                     state.frameRate) -
                     glyph.ownerText->position.x;
-    float originY = EvalFloatChannel(state.textAnchorYCh, sampleTime, glyph.ownerText->position.y) -
+    float originY = EvalFloatChannel(state.textAnchorYCh, sampleTime, glyph.ownerText->position.y,
+                                     state.frameRate) -
                     glyph.ownerText->position.y;
     AppendCssDecl(decls, "left", CssFloatToString(position.x + originX) + "px");
     AppendCssDecl(decls, "top",

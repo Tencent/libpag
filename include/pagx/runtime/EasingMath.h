@@ -50,16 +50,18 @@ std::optional<double> EvaluatePhysicalSpring(const SpringParameters& spring, dou
 
 /**
  * Time spring progress for a normalized interval position in [0,1]. The curve is the physical
- * response scaled so its envelope reaches 0.1% of the step at progress 1; the endpoint is exactly
- * 1. The shape depends on the damping ratio only, so the same parameters produce the same progress
- * for intervals of different durations. Returns std::nullopt for invalid parameters.
+ * response scaled so its envelope reaches 0.1% of the step at progress 1; the normalization blends
+ * smoothly through critical damping so nearby damping ratios stay continuous. The endpoint is
+ * exactly 1. The shape depends on the damping ratio only, so the same parameters produce the same
+ * progress for intervals of different durations. Returns std::nullopt for invalid parameters;
+ * stiffness and mass must be positive and damping must be positive.
  */
 std::optional<double> EvaluateTimeSpring(const SpringParameters& spring, double progress);
 
 /**
  * Time in seconds after which the spring response envelope reaches 0.1% of the step. Uses the same
- * tolerance as EvaluateTimeSpring. Returns std::nullopt for invalid parameters; damping must be
- * positive.
+ * tolerance and critical transition as EvaluateTimeSpring. Returns std::nullopt for invalid
+ * parameters; stiffness and mass must be positive and damping must be positive.
  */
 std::optional<double> SpringSettleDurationSeconds(const SpringParameters& spring);
 

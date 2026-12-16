@@ -50,9 +50,10 @@ std::string MakeSafeKeyframesName(const std::string& domId, int animIndex);
 bool HasStrictlyIncreasingKeys(const Channel* channel);
 
 /**
- * True when every channel the bundle drives is one of a layer's two translation axes. The route is
- * chosen from the source objects, before any stop text exists, so a rule that also drives a
- * rotation, a paint or a geometry channel keeps the per-stop builder.
+ * True when every channel the bundle drives is one of a layer's two translation axes and none of
+ * them has a spring segment. The route is chosen from the source objects, before any stop text
+ * exists, so a rule that also drives a rotation, a paint or a geometry channel keeps the per-stop
+ * builder.
  */
 bool IsPureTranslationBundle(PAGXDocument& doc, const DomTargetBundle& bundle);
 

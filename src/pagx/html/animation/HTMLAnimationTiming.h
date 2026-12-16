@@ -82,6 +82,11 @@ struct SegmentEasing {
       return "cubic-bezier(" + CssFloatToString(p1.x) + ", " + CssFloatToString(p1.y) + ", " +
              CssFloatToString(p2.x) + ", " + CssFloatToString(p2.y) + ")";
     }
+    if (type == KeyframeInterpolationType::Spring) {
+      // CSS has no spring timing function; spring segments are sampled into linear stops before a
+      // stop asks for its curve.
+      return "linear";
+    }
     return "linear";
   }
 
@@ -99,6 +104,13 @@ struct SegmentEasing {
   bool operator!=(const SegmentEasing& other) const {
     return !(*this == other);
   }
+};
+
+struct SpringSegmentRange {
+  Frame end = 0;
+  // A physical spring on the last key segment keeps oscillating past the last keyframe until the
+  // playable window ends, so its samples run to windowEnd.
+  bool extendToWindowEnd = false;
 };
 
 bool IsHoldInterpolation(KeyframeInterpolationType type);
@@ -150,7 +162,8 @@ void ExtractChannelTimesAndEasing(const Channel* ch, std::set<Frame>& timesOut,
                                   std::unordered_map<Frame, SegmentEasing>& easingOut,
                                   std::set<Frame>& mixedOut, std::set<Frame>& holdPinOut,
                                   std::unordered_map<Frame, std::set<Frame>>& holdEndsByStart,
-                                  std::unordered_map<Frame, Frame>& segmentEndOut);
+                                  std::unordered_map<Frame, Frame>& segmentEndOut,
+                                  std::unordered_map<Frame, SpringSegmentRange>& springSegmentsOut);
 
 // y of the cubic-bezier(x1, y1, x2, y2) timing function at progress x.
 double CubicBezierEase(double x1, double y1, double x2, double y2, double x);
@@ -161,24 +174,37 @@ double CubicBezierEase(double x1, double y1, double x2, double y2, double x);
  */
 bool IsLinearOrHoldFloatChannel(const Channel* ch);
 
-int EvalIntChannel(const Channel* ch, Frame frame, int fallback);
+/**
+ * True when a float channel has a spring-interpolated segment.
+ */
+bool ChannelHasSpringSegment(const Channel* ch);
 
-bool EvalBoolChannel(const Channel* ch, Frame frame, bool fallback);
+int EvalIntChannel(const Channel* ch, Frame frame, int fallback, float frameRate);
 
-float EvalFloatChannel(const Channel* ch, Frame frame, float fallback);
+bool EvalBoolChannel(const Channel* ch, Frame frame, bool fallback, float frameRate);
 
-std::string EvalStringChannel(const Channel* ch, Frame frame, const std::string& fallback);
+float EvalFloatChannel(const Channel* ch, Frame frame, float fallback, float frameRate);
 
-Color EvalColorChannel(const Channel* ch, Frame frame, const Color& fallback);
+std::string EvalStringChannel(const Channel* ch, Frame frame, const std::string& fallback,
+                              float frameRate);
 
-Matrix EvalMatrixChannel(const Channel* ch, Frame frame, const Matrix& fallback);
+Color EvalColorChannel(const Channel* ch, Frame frame, const Color& fallback, float frameRate);
 
-Matrix3D EvalMatrix3DChannel(const Channel* ch, Frame frame, const Matrix3D& fallback);
+Matrix EvalMatrixChannel(const Channel* ch, Frame frame, const Matrix& fallback, float frameRate);
+
+Matrix3D EvalMatrix3DChannel(const Channel* ch, Frame frame, const Matrix3D& fallback,
+                             float frameRate);
 
 void AddBoundedSample(std::set<Frame>& times, Frame t, Frame limit);
 
+// Adds the stop frames that sample every spring segment of `chSet` inside [windowStart, windowEnd].
+// A segment is sampled every frame, or uniformly downsampled when its span exceeds the per-segment
+// budget, and clamping keeps every stop inside the window.
+void AddSpringSampleStops(const BundleChannelSet& chSet, Frame windowStart, Frame windowEnd,
+                          std::set<Frame>& times, bool* outSampled);
+
 std::vector<Frame> ValueCrossingFrames(const Channel* channel, double v0, double v1, Frame t0,
-                                       Frame t1, Frame limit);
+                                       Frame t1, Frame limit, float frameRate);
 
 Frame PausedPoseFrame(const BundleTimingInfo& timing);
 

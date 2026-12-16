@@ -224,6 +224,7 @@ std::vector<RulePlan> PlanBundleRules(const BundleChannelSet& chSet, const Bundl
     steppedSet.stopEasings = chSet.steppedGroupEasings;
     steppedSet.mixedEasingTimes = chSet.steppedGroupMixed;
     steppedSet.easingSegmentEnds = chSet.steppedGroupEasingEnds;
+    steppedSet.springSegments = chSet.steppedGroupSpringSegments;
     AppendRulePlan(plans, steppedSet, ComputeBundleTiming(anim, offset, steppedSet));
     // The stepped channels got their own rule; everything else in the bundle still has to be
     // emitted. Without this the transform (or paint) group disappeared entirely whenever a hold key
@@ -236,6 +237,7 @@ std::vector<RulePlan> PlanBundleRules(const BundleChannelSet& chSet, const Bundl
       restAfterStepped.stopEasings = chSet.transformGroupEasings;
       restAfterStepped.mixedEasingTimes = chSet.transformGroupMixed;
       restAfterStepped.easingSegmentEnds = chSet.transformGroupEasingEnds;
+      restAfterStepped.springSegments = chSet.transformGroupSpringSegments;
     }
     AppendRulePlan(plans, restAfterStepped, ComputeBundleTiming(anim, offset, restAfterStepped));
   }
@@ -246,6 +248,7 @@ std::vector<RulePlan> PlanBundleRules(const BundleChannelSet& chSet, const Bundl
     opacitySet.stopEasings = chSet.opacityGroupEasings;
     opacitySet.mixedEasingTimes = chSet.opacityGroupMixed;
     opacitySet.easingSegmentEnds = chSet.opacityGroupEasingEnds;
+    opacitySet.springSegments = chSet.opacityGroupSpringSegments;
     opacitySet.holdPinTimes = {};
     AppendRulePlan(plans, opacitySet, ComputeBundleTiming(anim, offset, opacitySet));
     BundleChannelSet restSet = chSet;
@@ -254,6 +257,7 @@ std::vector<RulePlan> PlanBundleRules(const BundleChannelSet& chSet, const Bundl
     restSet.stopEasings = chSet.transformGroupEasings;
     restSet.mixedEasingTimes = chSet.transformGroupMixed;
     restSet.easingSegmentEnds = chSet.transformGroupEasingEnds;
+    restSet.springSegments = chSet.transformGroupSpringSegments;
     restSet.holdPinTimes = chSet.transformGroupHoldPinTimes;
     AppendRulePlan(plans, restSet, ComputeBundleTiming(anim, offset, restSet));
     return plans;
@@ -265,6 +269,7 @@ std::vector<RulePlan> PlanBundleRules(const BundleChannelSet& chSet, const Bundl
   restSet.stopEasings = chSet.transformGroupEasings;
   restSet.mixedEasingTimes = chSet.transformGroupMixed;
   restSet.easingSegmentEnds = chSet.transformGroupEasingEnds;
+  restSet.springSegments = chSet.transformGroupSpringSegments;
   restSet.holdPinTimes = chSet.transformGroupHoldPinTimes;
   for (Frame frame : chSet.opacityGroupTimes) {
     restSet.keyTimes.insert(frame);
@@ -274,6 +279,14 @@ std::vector<RulePlan> PlanBundleRules(const BundleChannelSet& chSet, const Bundl
   }
   for (const auto& ends : chSet.opacityGroupEasingEnds) {
     restSet.easingSegmentEnds.insert(ends);
+  }
+  for (const auto& spring : chSet.opacityGroupSpringSegments) {
+    auto inserted = restSet.springSegments.emplace(spring.first, spring.second);
+    if (!inserted.second) {
+      inserted.first->second.end = std::max(inserted.first->second.end, spring.second.end);
+      inserted.first->second.extendToWindowEnd =
+          inserted.first->second.extendToWindowEnd || spring.second.extendToWindowEnd;
+    }
   }
   for (Frame frame : chSet.opacityGroupMixed) {
     restSet.mixedEasingTimes.insert(frame);
@@ -303,11 +316,13 @@ bool CompileMaskBundle(CompileContext& c, const MountGroup& group, const DomTarg
   }
   stopTimes.insert(windowStart);
   stopTimes.insert(windowEnd);
+  bool springSampled = false;
+  AddSpringSampleStops(chSet, windowStart, windowEnd, stopTimes, &springSampled);
   std::string stops;
   for (Frame t : stopTimes) {
     // The tag already carries the mask's ancestor transform; d stays in its own frame.
     std::string d = RebuildAnimatedPathSVGString(bundle.maskPath, chSet.pointX, chSet.pointY,
-                                                 EvalFrameFor(chSet, t));
+                                                 EvalFrameFor(chSet, t), chSet.frameRate);
     Frame relTime = (t >= windowStart) ? (t - windowStart) : 0;
     // The mask writes `d` directly instead of going through the CSS emitters, so it has to carry its
     // own timing: a hold key on a mask point used to be sampled like any other and the vertex crept
@@ -323,6 +338,10 @@ bool CompileMaskBundle(CompileContext& c, const MountGroup& group, const DomTarg
   // The mask path resolves to exactly one tag, so every rule of this bundle lands on it.
   const std::string& maskId = elements.front().id;
   std::string kfName = MakeSafeKeyframesName(maskId, c.animCounter++);
+  if (springSampled) {
+    c.keyframesCss +=
+        "/* approximated: spring easing sampled into linear stops, not a source event */\n";
+  }
   c.keyframesCss += "@keyframes " + kfName + " {\n" + stops + "}\n";
   RecordElementAnimation(
       c.edits, maskId,
@@ -450,15 +469,19 @@ bool EmitStopsAndRule(CompileContext& c, const MountGroup& group, const DomTarge
                       const MixedLayoutCache* mixedLayout, MountGroupOutput& out,
                       bool& needsZeroOrigin, bool& movesExtent) {
   const auto* anim = group.animation;
+  const bool gridSampled = stopSet.sampledStops;
   bool glyphSampled = false;
-  std::string stops = mixedLayout != nullptr
-                          ? MixedGlyphStops(stopSet, ruleTiming, *mixedLayout)
-                          : EmitBundleKeyframeStops(bundle, stopSet, ruleTiming, element.tagName,
-                                                    needsZeroOrigin, movesExtent, &glyphSampled);
+  bool springSampled = false;
+  std::string stops =
+      mixedLayout != nullptr
+          ? MixedGlyphStops(stopSet, ruleTiming, *mixedLayout)
+          : EmitBundleKeyframeStops(bundle, stopSet, ruleTiming, element.tagName, needsZeroOrigin,
+                                    movesExtent, &glyphSampled, &springSampled);
   if (!StopsDeclareSomething(stops)) {
     return true;
   }
-  if (glyphSampled || mixedLayout != nullptr) {
+  const bool sampledGrid = gridSampled || glyphSampled || mixedLayout != nullptr;
+  if (sampledGrid || springSampled) {
     stopSet.sampledStops = true;
   }
   const std::string scaleKey = stopSet.repeaterScaleVarX + stopSet.repeaterScaleVarY +
@@ -481,9 +504,13 @@ bool EmitStopsAndRule(CompileContext& c, const MountGroup& group, const DomTarge
   }
   if (kfName.empty()) {
     kfName = MakeSafeKeyframesName(bundle.domId, c.animCounter++);
-    if (stopSet.sampledStops) {
+    if (sampledGrid) {
       // Declared approximation: the stops below are a 4-frame grid, not source events.
       c.keyframesCss += "/* approximated: sampled every 4 frames (step=4), not a source event */\n";
+    }
+    if (springSampled) {
+      c.keyframesCss +=
+          "/* approximated: spring easing sampled into linear stops, not a source event */\n";
     }
     c.keyframesCss += "@keyframes " + kfName + " {\n" + stops + "}\n";
     out.emittedRules.emplace_back(stops, kfName);
@@ -551,7 +578,7 @@ BundlePlan PrepareBundleChannels(CompileContext& c, const MountGroup& group,
   // rule below collapses onto that frame.
   const bool pausedMount = !group.playing;
   chSet = CollectBundleChannels(c.doc, bundle, c.solidToPainter, c.maskPathToLayer, anim->duration,
-                                c.ctx.animation.objectOwner);
+                                anim->frameRate, c.ctx.animation.objectOwner);
   if (bundle.rangeGlyphIndex >= 0) {
     chSet.rangeGlyph = &c.ctx.animation.rangeSelectorGlyphs[bundle.rangeGlyphIndex];
   }

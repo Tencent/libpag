@@ -218,8 +218,8 @@ PoseComponents ResolvePoseComponents(const DomTargetBundle& bundle, const Bundle
     baseSkewY = layer->skewY;
     baseAnchor = {layer->anchor.x, layer->anchor.y};
   }
-  values.px = EvalFloatChannel(chSet.posXCh, t, basePosX);
-  values.py = EvalFloatChannel(chSet.posYCh, t, basePosY);
+  values.px = EvalFloatChannel(chSet.posXCh, t, basePosX, chSet.frameRate);
+  values.py = EvalFloatChannel(chSet.posYCh, t, basePosY, chSet.frameRate);
   // Unlike Group (`position:relative` at 0,0 with renderPosition baked into its CSS transform),
   // TextBox containers already emit `position:absolute;left:basePosX;top:basePosY`, so any CSS
   // translate() on a TextBox must be relative to (basePosX, basePosY).
@@ -227,18 +227,18 @@ PoseComponents ResolvePoseComponents(const DomTargetBundle& bundle, const Bundle
     values.px -= basePosX;
     values.py -= basePosY;
   }
-  values.rot = EvalFloatChannel(chSet.rotCh, t, baseRot);
-  values.sx = EvalFloatChannel(chSet.scaleXCh, t, baseSX);
-  values.sy = EvalFloatChannel(chSet.scaleYCh, t, baseSY);
-  values.skew = EvalFloatChannel(chSet.skewCh, t, baseSkew);
-  values.skewAxis = EvalFloatChannel(chSet.skewAxisCh, t, baseSkewAxis);
+  values.rot = EvalFloatChannel(chSet.rotCh, t, baseRot, chSet.frameRate);
+  values.sx = EvalFloatChannel(chSet.scaleXCh, t, baseSX, chSet.frameRate);
+  values.sy = EvalFloatChannel(chSet.scaleYCh, t, baseSY, chSet.frameRate);
+  values.skew = EvalFloatChannel(chSet.skewCh, t, baseSkew, chSet.frameRate);
+  values.skewAxis = EvalFloatChannel(chSet.skewAxisCh, t, baseSkewAxis, chSet.frameRate);
   values.baseAnchor = baseAnchor;
   values.baseSkew = baseSkew;
   values.baseSkewAxis = baseSkewAxis;
   values.baseSkewX = baseSkewX;
   values.baseSkewY = baseSkewY;
-  values.anchorX = EvalFloatChannel(chSet.anchorXCh, t, baseAnchor.x);
-  values.anchorY = EvalFloatChannel(chSet.anchorYCh, t, baseAnchor.y);
+  values.anchorX = EvalFloatChannel(chSet.anchorXCh, t, baseAnchor.x, chSet.frameRate);
+  values.anchorY = EvalFloatChannel(chSet.anchorYCh, t, baseAnchor.y, chSet.frameRate);
   return values;
 }
 
@@ -247,8 +247,8 @@ void AppendPoseTranslation(std::string& tf, const BundleChannelSet& chSet, Frame
   if (values.isLayerHost) {
     // The pose list owns the position for a Layer, so the authored x/y is folded in here instead of
     // being emitted as left/top. An x/y channel supplies the value per frame.
-    float layerX = EvalFloatChannel(chSet.xCh, t, hostLayer->x);
-    float layerY = EvalFloatChannel(chSet.yCh, t, hostLayer->y);
+    float layerX = EvalFloatChannel(chSet.xCh, t, hostLayer->x, chSet.frameRate);
+    float layerY = EvalFloatChannel(chSet.yCh, t, hostLayer->y, chSet.frameRate);
     if (chSet.xCh != nullptr || chSet.yCh != nullptr || !FloatNearlyZero(layerX) ||
         !FloatNearlyZero(layerY)) {
       AppendTransformPart(
@@ -289,8 +289,8 @@ void AppendPoseSkew(std::string& tf, const BundleChannelSet& chSet, Frame t,
       !FloatNearlyZero(values.baseSkewX) || !FloatNearlyZero(values.baseSkewY)) {
     // Layer skew.x / skew.y already are the CSS skew angles (the 2D shear is [[1, tan(x)],
     // [tan(y), 1]]), so they map straight onto the two CSS functions.
-    float skewX = EvalFloatChannel(chSet.layerSkewXCh, t, values.baseSkewX);
-    float skewY = EvalFloatChannel(chSet.layerSkewYCh, t, values.baseSkewY);
+    float skewX = EvalFloatChannel(chSet.layerSkewXCh, t, values.baseSkewX, chSet.frameRate);
+    float skewY = EvalFloatChannel(chSet.layerSkewYCh, t, values.baseSkewY, chSet.frameRate);
     // One shear matrix carries both axes in the runtime: [[1, tan(x)], [tan(y), 1]]. Chaining
     // `skewX(a) skewY(b)` multiplies two matrices instead, which adds a tan(x)*tan(y) term to the
     // first element and overshoots whenever both angles are non-zero.
@@ -375,21 +375,21 @@ void EmitMatrixTransform2DCss(const BundleChannelSet& chSet, const Layer* hostLa
   // 40px right and 35px down of the reference that way.
   if (chSet.matrixCh == nullptr && (chSet.xCh != nullptr || chSet.yCh != nullptr)) {
     Point basePos = TranslationBase(hostLayer);
-    float dx = EvalFloatChannel(chSet.xCh, t, basePos.x) - basePos.x;
-    float dy = EvalFloatChannel(chSet.yCh, t, basePos.y) - basePos.y;
+    float dx = EvalFloatChannel(chSet.xCh, t, basePos.x, chSet.frameRate) - basePos.x;
+    float dy = EvalFloatChannel(chSet.yCh, t, basePos.y, chSet.frameRate) - basePos.y;
     tf = "translate(" + CssFloatToString(dx) + "px, " + CssFloatToString(dy) + "px)";
   }
   std::string matrixPart = {};
   if (chSet.matrixCh != nullptr) {
     Matrix staticMatrix = hostLayer != nullptr ? hostLayer->matrix : Matrix::Identity();
-    auto matrix = EvalMatrixChannel(chSet.matrixCh, t, staticMatrix);
+    auto matrix = EvalMatrixChannel(chSet.matrixCh, t, staticMatrix, chSet.frameRate);
     // The anchor is a conjugation of its own and stays outside the interpolated body: the runtime
     // interpolates the matrix first and applies the anchor to the result, so baking it into the
     // endpoint translations would drag a rotation's centre along a chord.
     Point anchor = {};
     if (hostLayer != nullptr) {
-      anchor.x = EvalFloatChannel(chSet.anchorXCh, t, hostLayer->anchor.x);
-      anchor.y = EvalFloatChannel(chSet.anchorYCh, t, hostLayer->anchor.y);
+      anchor.x = EvalFloatChannel(chSet.anchorXCh, t, hostLayer->anchor.x, chSet.frameRate);
+      anchor.y = EvalFloatChannel(chSet.anchorYCh, t, hostLayer->anchor.y, chSet.frameRate);
     }
     // A fixed-point segment carries its pivot the same way, as a conjugation around the body.
     Point pivot = {};
@@ -475,8 +475,8 @@ void EmitTransformCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // Text.x / Text.y feed the layout anchor, so the tag keeps its position:absolute placement and
     // the frame moves left/top by the channel delta instead of wrapping it in a transform.
     const Text* text = static_cast<const Text*>(bundle.primaryHost);
-    float x = EvalFloatChannel(chSet.textAnchorXCh, t, text->position.x);
-    float y = EvalFloatChannel(chSet.textAnchorYCh, t, text->position.y);
+    float x = EvalFloatChannel(chSet.textAnchorXCh, t, text->position.x, chSet.frameRate);
+    float y = EvalFloatChannel(chSet.textAnchorYCh, t, text->position.y, chSet.frameRate);
     AppendCssDecl(decls, "left",
                   CssFloatToString(bundle.textOriginX + x - text->position.x) + "px");
     AppendCssDecl(decls, "top", CssFloatToString(bundle.textOriginY + y - text->position.y) + "px");

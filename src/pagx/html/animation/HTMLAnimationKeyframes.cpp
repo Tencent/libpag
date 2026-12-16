@@ -51,7 +51,7 @@ void AppendDiscreteCssAtFrame(const DomTargetBundle& bundle, const BundleChannel
     // key); a paused mount holds its frame, so that override must not outrank it.
     float a = (alphaOverride != nullptr && chSet.pausedFrame < 0)
                   ? *alphaOverride
-                  : EvalFloatChannel(chSet.alphaCh, t, 1.0f);
+                  : EvalFloatChannel(chSet.alphaCh, t, 1.0f, chSet.frameRate);
     if (!chSet.fadeVarName.empty()) {
       // The paints read only the fading layers' variables, so the stop publishes this frame's
       // absolute alpha. A ratio against the authored value would divide by zero on a layer that
@@ -65,14 +65,15 @@ void AppendDiscreteCssAtFrame(const DomTargetBundle& bundle, const BundleChannel
       bundle.primaryHost->nodeType() == NodeType::Layer) {
     auto* host = static_cast<const Layer*>(bundle.primaryHost);
     auto mode = static_cast<BlendMode>(
-        EvalIntChannel(chSet.blendModeCh, t, static_cast<int>(host->blendMode)));
+        EvalIntChannel(chSet.blendModeCh, t, static_cast<int>(host->blendMode), chSet.frameRate));
     auto css = BlendModeToMixBlendMode(mode);
     AppendCssDecl(decls, "mix-blend-mode", css != nullptr ? css : "normal");
   }
   if (wantsStepped && chSet.visibleCh != nullptr && bundle.primaryHost != nullptr &&
       bundle.primaryHost->nodeType() == NodeType::Layer) {
     bool visible =
-        EvalBoolChannel(chSet.visibleCh, t, static_cast<const Layer*>(bundle.primaryHost)->visible);
+        EvalBoolChannel(chSet.visibleCh, t, static_cast<const Layer*>(bundle.primaryHost)->visible,
+                        chSet.frameRate);
     AppendCssDecl(decls, "visibility", visible ? "visible" : "hidden");
   }
 }
@@ -84,14 +85,15 @@ void AppendTrimCssAtFrame(const BundleChannelSet& chSet, Frame t, std::string& d
     return;
   }
   // The visible run is [start, end]; pathLength="1" keeps both in path fractions.
-  float start = EvalFloatChannel(chSet.trimStartCh, t, chSet.trimTarget->start);
-  float end = EvalFloatChannel(chSet.trimEndCh, t, chSet.trimTarget->end);
+  float start = EvalFloatChannel(chSet.trimStartCh, t, chSet.trimTarget->start, chSet.frameRate);
+  float end = EvalFloatChannel(chSet.trimEndCh, t, chSet.trimTarget->end, chSet.frameRate);
   float visibleLength = std::clamp(end - start, 0.0f, 1.0f);
   AppendCssDecl(decls, "stroke-dasharray",
                 CssFloatToString(visibleLength) + " " + CssFloatToString(1.0f - visibleLength));
   // The dash pattern starts at the path origin, so the shift places the visible run at `start`.
   // `offset` slides the whole run along the path and is authored in degrees (360 = one lap).
-  float offsetFrac = EvalFloatChannel(chSet.trimOffsetCh, t, chSet.trimTarget->offset) / 360.0f;
+  float offsetFrac =
+      EvalFloatChannel(chSet.trimOffsetCh, t, chSet.trimTarget->offset, chSet.frameRate) / 360.0f;
   if (chSet.trimStartCh != nullptr || chSet.trimOffsetCh != nullptr || !FloatNearlyZero(start) ||
       !FloatNearlyZero(offsetFrac)) {
     AppendCssDecl(decls, "stroke-dashoffset", CssFloatToString(-(start + offsetFrac)));
@@ -107,7 +109,7 @@ void AppendPointPathCssAtFrame(const DomTargetBundle& bundle, const BundleChanne
     return;
   }
   std::string dStr = RebuildAnimatedPathSVGString(chSet.pointPath, chSet.pointX, chSet.pointY, t,
-                                                  PathRebuildMatrix(chSet));
+                                                  chSet.frameRate, PathRebuildMatrix(chSet));
   // A contour mask is an outline the host clips to, so its moving geometry becomes a clip path.
   // Any other Path is painted geometry: the runtime moves the shape itself, so the frame rewrites
   // `d` and leaves the element's own clip alone.
@@ -258,7 +260,7 @@ int SelectEasingSampleCount(const SegmentEasing& easing) {
 }
 
 std::set<Frame> CollectWindowStops(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
-                                   bool* outSampled) {
+                                   bool* outSampled, bool* outSpringSampled) {
   // PAGX holds the first/last key value outside the key range, whereas CSS synthesizes missing
   // 0%/100% stops from the element's static style. Always emit both boundary stops so the browser
   // holds the key values instead of interpolating from the static style.
@@ -282,6 +284,9 @@ std::set<Frame> CollectWindowStops(const BundleChannelSet& chSet, const BundleTi
   }
   stopTimes.insert(windowStart);
   stopTimes.insert(windowEnd);
+  // Spring segments have no CSS timing function, so they are sampled into linear stops across their
+  // own span (a trailing physical spring runs to the window end).
+  AddSpringSampleStops(chSet, windowStart, windowEnd, stopTimes, outSpringSampled);
   if (!chSet.mixedEasingTimes.empty() && windowEnd > windowStart) {
     // Two channels in this rule want different curves (say opacity eased and a translation linear).
     // A CSS stop carries one timing function for every property in the rule, so the whole window is
@@ -325,15 +330,15 @@ std::set<Frame> CollectWindowStops(const BundleChannelSet& chSet, const BundleTi
 std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
                                     const BundleTimingInfo& timing, const std::string& tagName,
                                     bool& outNeedsZeroOrigin, bool& outMovesExtent,
-                                    bool* outSampled) {
+                                    bool* outSampled, bool* outSpringSampled) {
   if (chSet.rangeGlyph != nullptr) {
     if (chSet.rangeGlyph->fromModifier) {
-      return EmitModifierGlyphStops(chSet, timing, outSampled);
+      return EmitModifierGlyphStops(chSet, timing, outSampled, outSpringSampled);
     }
     return EmitRangeSelectorGlyphStops(chSet, timing);
   }
   std::string stops;
-  const std::set<Frame> stopTimes = CollectWindowStops(chSet, timing, outSampled);
+  const std::set<Frame> stopTimes = CollectWindowStops(chSet, timing, outSampled, outSpringSampled);
   // The stops are written in time order, so one state keeps a matrix channel's angle continuous
   // across them (see FormatDecomposedMatrixCss).
   MatrixAngleState matrixAngle = {};

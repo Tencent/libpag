@@ -98,7 +98,8 @@ void EmitTextCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& c
     text = static_cast<const Text*>(bundle.primaryHost);
   }
   if (chSet.fontSizeCh != nullptr) {
-    float size = EvalFloatChannel(chSet.fontSizeCh, t, text != nullptr ? text->fontSize : 0.0f);
+    float size = EvalFloatChannel(chSet.fontSizeCh, t, text != nullptr ? text->fontSize : 0.0f,
+                                  chSet.frameRate);
     AppendCssDecl(decls, "font-size", CssFloatToString(size) + "px");
     // The line box is what puts the glyphs on PAGX's baseline, and it scales with the font: leaving
     // it at the authored size makes a growing font drift off its row.
@@ -111,8 +112,8 @@ void EmitTextCssAtFrame(const DomTargetBundle& bundle, const BundleChannelSet& c
     }
   }
   if (chSet.letterSpacingCh != nullptr) {
-    float spacing =
-        EvalFloatChannel(chSet.letterSpacingCh, t, text != nullptr ? text->letterSpacing : 0.0f);
+    float spacing = EvalFloatChannel(chSet.letterSpacingCh, t,
+                                     text != nullptr ? text->letterSpacing : 0.0f, chSet.frameRate);
     AppendCssDecl(decls, "letter-spacing", CssFloatToString(spacing) + "px");
   }
 }
@@ -127,7 +128,7 @@ void EmitTextShapeCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // A synthetic italic shears the glyph; `font-style: italic` would swap the face instead
     // (measured 0.84 vs 0.93). Both the angle and the pivot have to match tgfx's postSkew about
     // the baseline, otherwise the glyphs slide sideways as they tilt.
-    bool italic = EvalBoolChannel(chSet.fauxItalicCh, t, animatedText->fauxItalic);
+    bool italic = EvalBoolChannel(chSet.fauxItalicCh, t, animatedText->fauxItalic, chSet.frameRate);
     AppendCssDecl(
         decls, "transform",
         italic ? "skewX(" + CssFloatToString(FauxItalicSkewDegrees()) + "deg)" : "skewX(0deg)");
@@ -148,7 +149,8 @@ void EmitTextShapeCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     }
   }
   if (animatedText != nullptr && chSet.fontFamilyCh != nullptr) {
-    std::string family = EvalStringChannel(chSet.fontFamilyCh, t, animatedText->fontFamily);
+    std::string family =
+        EvalStringChannel(chSet.fontFamilyCh, t, animatedText->fontFamily, chSet.frameRate);
     // Same escaping the static path uses: a font name may legitimately contain a quote, and an
     // untrusted one must not be able to close the CSS string or the `<style>` raw-text element.
     AppendCssDecl(decls, "font-family", "'" + EscapeCssFontFamily(family) + "'");
@@ -157,7 +159,8 @@ void EmitTextShapeCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
     // Same mapping the static text path uses: a simplified bold/normal split dropped the weights it
     // already handles (Light 300, Medium 500, SemiBold 600, Black 900) and flattened Oblique into
     // italic, so an animated fontStyle disagreed with the same face rendered statically.
-    std::string style = EvalStringChannel(chSet.fontStyleCh, t, animatedText->fontStyle);
+    std::string style =
+        EvalStringChannel(chSet.fontStyleCh, t, animatedText->fontStyle, chSet.frameRate);
     auto fontProps = ParseFontStyleToCSS(style);
     AppendCssDecl(decls, "font-weight", fontProps.weightString());
     AppendCssDecl(decls, "font-style",
@@ -165,12 +168,13 @@ void EmitTextShapeCssAtFrame(const DomTargetBundle& bundle, const BundleChannelS
   }
   if (wantsStepped && animatedText != nullptr && chSet.fauxBoldCh != nullptr) {
     auto* text = animatedText;
-    bool bold = EvalBoolChannel(chSet.fauxBoldCh, t, text->fauxBold);
+    bool bold = EvalBoolChannel(chSet.fauxBoldCh, t, text->fauxBold, chSet.frameRate);
     // PAGX emboldens by stroking the outline, so the CSS stroke must use PAGX's stroke width
     // rather than an eyeballed constant: a measured 0.09em is almost 3x too wide for large sizes.
-    float size = chSet.fontSizeCh != nullptr
-                     ? EvalFloatChannel(chSet.fontSizeCh, t, text->renderFontSize())
-                     : text->renderFontSize();
+    float size =
+        chSet.fontSizeCh != nullptr
+            ? EvalFloatChannel(chSet.fontSizeCh, t, text->renderFontSize(), chSet.frameRate)
+            : text->renderFontSize();
     float width = bold ? FauxBoldStrokeWidth(size) : 0.0f;
     if (chSet.hasFauxBoldBaseWidth) {
       // The span also paints a real Stroke: the emulation thickens that outline instead of owning

@@ -38,12 +38,83 @@ constexpr double SPRING_SETTLE_TOLERANCE = 1.0e-3;
 // amplify the 1 / sqrt(1 - zeta^2) term.
 constexpr double NEAR_CRITICAL_DAMPING_RATIO = 1.0e-4;
 
+// Distance from critical damping over which the normalized envelope frequency and the step
+// response blend to the exact regime. Smoothstep weights zero at the near-critical band edge and
+// one at this outer edge keep both quantities C1 continuous across the transition.
+constexpr double CRITICAL_TRANSITION_DISTANCE = 0.05;
+
+// The overdamped response uses the cosh/sinh form below this argument and separated slow/fast
+// exponential modes above it. cosh(20) and sinh(20) stay well inside the double range.
+constexpr double OVERDAMPED_EXPONENTIAL_SPLIT = 20.0;
+
+// zeta * zeta overflows for zeta above sqrt(DBL_MAX); at this scale sqrt(zeta^2 - 1) already
+// rounds to zeta, so the root reuses zeta directly.
+constexpr double OVERDAMPED_ROOT_IDENTITY_LIMIT = 1.0e150;
+
 // Bounce 1 maps to a damping ratio of zero, which never settles. Keep the response finite by
 // flooring the damping ratio.
 constexpr double MIN_SPRING_DAMPING_RATIO = 0.05;
 
 bool IsNearCriticalDamping(double zeta) {
   return std::fabs(zeta - 1.0) <= NEAR_CRITICAL_DAMPING_RATIO;
+}
+
+double CriticalTransitionWeight(double zeta) {
+  double distance = std::fabs(zeta - 1.0);
+  if (IsNearCriticalDamping(zeta)) {
+    return 0.0;
+  }
+  if (distance >= CRITICAL_TRANSITION_DISTANCE) {
+    return 1.0;
+  }
+  double u = (distance - NEAR_CRITICAL_DAMPING_RATIO) /
+             (CRITICAL_TRANSITION_DISTANCE - NEAR_CRITICAL_DAMPING_RATIO);
+  return u * u * (3.0 - 2.0 * u);
+}
+
+// sqrt(k) * sqrt(m) and sqrt(k) / sqrt(m) avoid overflowing k * m for large proportional
+// stiffness and mass.
+double SpringDampingRatio(double stiffness, double damping, double mass) {
+  double sqrtStiffness = std::sqrt(stiffness);
+  double sqrtMass = std::sqrt(mass);
+  return (damping / 2.0) / (sqrtStiffness * sqrtMass);
+}
+
+double SpringNaturalFrequency(double stiffness, double mass) {
+  return std::sqrt(stiffness) / std::sqrt(mass);
+}
+
+double OverdampedRoot(double zeta) {
+  if (zeta >= OVERDAMPED_ROOT_IDENTITY_LIMIT) {
+    return zeta;
+  }
+  return std::sqrt((zeta - 1.0) * (zeta + 1.0));
+}
+
+double OverdampedSlowRoot(double zeta, double overdamped) {
+  double sum = zeta + overdamped;
+  if (!std::isfinite(sum)) {
+    return 0.5 / zeta;
+  }
+  return 1.0 / sum;
+}
+
+// sin(x) / x with a Taylor series near zero so the underdamped form stays finite at critical.
+double Sinc(double x) {
+  if (std::fabs(x) < 1.0e-4) {
+    double x2 = x * x;
+    return 1.0 - x2 / 6.0 + x2 * x2 / 120.0;
+  }
+  return std::sin(x) / x;
+}
+
+// sinh(x) / x with a Taylor series near zero so the overdamped form stays finite at critical.
+double Sinhc(double x) {
+  if (std::fabs(x) < 1.0e-4) {
+    double x2 = x * x;
+    return 1.0 + x2 / 6.0 + x2 * x2 / 120.0;
+  }
+  return std::sinh(x) / x;
 }
 
 double ClampBounce(float bounce) {
@@ -72,50 +143,85 @@ double CriticalSettleFrequency() {
   return (low + high) * 0.5;
 }
 
+double ExactNormalizedSpringFrequency(double zeta) {
+  if (zeta < 1.0) {
+    double damped = std::sqrt((1.0 - zeta) * (1.0 + zeta));
+    return std::log(1.0 / (SPRING_SETTLE_TOLERANCE * damped)) / zeta;
+  }
+  double overdamped = OverdampedRoot(zeta);
+  double slow = OverdampedSlowRoot(zeta, overdamped);
+  double amplitude = 0.5 * (1.0 + zeta / overdamped);
+  return std::log(amplitude / SPRING_SETTLE_TOLERANCE) / slow;
+}
+
 // Returns the normalized frequency at which the response envelope reaches the settle tolerance at
 // a normalized time of one. Undamped springs never settle and return positive infinity.
 double NormalizedSpringFrequency(double zeta) {
   if (!(zeta > 0.0)) {
     return std::numeric_limits<double>::infinity();
   }
-  if (IsNearCriticalDamping(zeta)) {
+  double weight = CriticalTransitionWeight(zeta);
+  if (weight <= 0.0) {
     return CriticalSettleFrequency();
   }
-  if (zeta < 1.0) {
-    double damped = std::sqrt(1.0 - zeta * zeta);
-    return std::log(1.0 / (SPRING_SETTLE_TOLERANCE * damped)) / zeta;
+  double exact = ExactNormalizedSpringFrequency(zeta);
+  if (weight >= 1.0) {
+    return exact;
   }
-  double overdamped = std::sqrt(zeta * zeta - 1.0);
-  double amplitude = 0.5 * (1.0 + zeta / overdamped);
-  return std::log(amplitude / SPRING_SETTLE_TOLERANCE) / (zeta - overdamped);
+  double critical = CriticalSettleFrequency();
+  return critical + (exact - critical) * weight;
+}
+
+double CriticalResponse(double omegaTime) {
+  double decay = std::exp(-omegaTime);
+  return 1.0 - decay * (1.0 + omegaTime);
+}
+
+double UnderdampedResponse(double zeta, double omegaTime) {
+  double damped = std::sqrt((1.0 - zeta) * (1.0 + zeta));
+  double x = damped * omegaTime;
+  double decay = std::exp(-zeta * omegaTime);
+  return 1.0 - decay * (std::cos(x) + zeta * Sinc(x) * omegaTime);
+}
+
+double OverdampedResponse(double zeta, double omegaTime) {
+  double overdamped = OverdampedRoot(zeta);
+  double x = overdamped * omegaTime;
+  if (x < OVERDAMPED_EXPONENTIAL_SPLIT) {
+    double decay = std::exp(-zeta * omegaTime);
+    return 1.0 - decay * (std::cosh(x) + zeta * Sinhc(x) * omegaTime);
+  }
+  double slow = OverdampedSlowRoot(zeta, overdamped);
+  double fast = zeta + overdamped;
+  double slowDecay = std::exp(-slow * omegaTime);
+  double fastDecay = std::exp(-fast * omegaTime);
+  double slowCoefficient = 0.5 * (1.0 + zeta / overdamped);
+  double fastCoefficient = -0.5 * slow / overdamped;
+  return 1.0 - (slowCoefficient * slowDecay + fastCoefficient * fastDecay);
 }
 
 // Unit step response. For normalized springs time is the normalized segment position in [0, 1];
-// for physical springs it is elapsed seconds.
+// for physical springs it is elapsed seconds. The critical response is exact inside the
+// near-critical band and blends smoothly to the analytic regime across the transition.
 double SpringStepResponse(double zeta, double omega, double time) {
   if (time <= 0.0) {
     return 0.0;
   }
-  if (IsNearCriticalDamping(zeta)) {
-    double decay = std::exp(-omega * time);
-    return 1.0 - decay * (1.0 + omega * time);
+  double omegaTime = omega * time;
+  if (!std::isfinite(omegaTime)) {
+    return zeta > 0.0 ? 1.0 : 0.0;
   }
-  if (zeta < 1.0) {
-    double damped = std::sqrt(1.0 - zeta * zeta);
-    double decay = std::exp(-zeta * omega * time);
-    double angle = omega * damped * time;
-    return 1.0 - decay * (std::cos(angle) + zeta / damped * std::sin(angle));
+  double weight = CriticalTransitionWeight(zeta);
+  if (weight <= 0.0) {
+    return CriticalResponse(omegaTime);
   }
-  if (zeta > 1.0) {
-    // Split into the two real modes so large time values cannot overflow sinh/cosh.
-    double overdamped = std::sqrt(zeta * zeta - 1.0);
-    double slowDecay = std::exp(-(zeta - overdamped) * omega * time);
-    double fastDecay = std::exp(-(zeta + overdamped) * omega * time);
-    return 1.0 -
-           0.5 * ((1.0 + zeta / overdamped) * slowDecay + (1.0 - zeta / overdamped) * fastDecay);
+  double exact =
+      zeta < 1.0 ? UnderdampedResponse(zeta, omegaTime) : OverdampedResponse(zeta, omegaTime);
+  if (weight >= 1.0) {
+    return exact;
   }
-  double decay = std::exp(-omega * time);
-  return 1.0 - decay * (1.0 + omega * time);
+  double critical = CriticalResponse(omegaTime);
+  return critical + (exact - critical) * weight;
 }
 
 double SolveNormalizedSpringEasing(double zeta, double progress) {
@@ -148,7 +254,7 @@ double SolveSpringEasing(const SpringEasing& spring, double progress,
         stiffness <= 0.0 || damping < 0.0 || mass <= 0.0) {
       return progress;
     }
-    double zeta = damping / (2.0 * std::sqrt(stiffness * mass));
+    double zeta = SpringDampingRatio(stiffness, damping, mass);
     if (!std::isfinite(zeta)) {
       return progress;
     }
@@ -163,7 +269,10 @@ double SolveSpringEasing(const SpringEasing& spring, double progress,
     if (progress >= 1.0) {
       return 1.0;
     }
-    double omega = std::sqrt(stiffness / mass);
+    double omega = SpringNaturalFrequency(stiffness, mass);
+    if (!std::isfinite(omega) || omega <= 0.0) {
+      return progress;
+    }
     double value = SpringStepResponse(zeta, omega, progress * segmentDurationSeconds);
     return std::isfinite(value) ? value : progress;
   }
@@ -205,8 +314,8 @@ double EvaluateSpringSettleDurationSeconds(const SpringEasing& spring) {
       stiffness <= 0.0 || damping < 0.0 || mass <= 0.0) {
     return 0.0;
   }
-  double zeta = damping / (2.0 * std::sqrt(stiffness * mass));
-  double omega = std::sqrt(stiffness / mass);
+  double zeta = SpringDampingRatio(stiffness, damping, mass);
+  double omega = SpringNaturalFrequency(stiffness, mass);
   if (!std::isfinite(zeta) || !std::isfinite(omega) || omega <= 0.0) {
     return 0.0;
   }
@@ -230,8 +339,8 @@ std::optional<double> EvaluatePhysicalSpring(const SpringParameters& spring,
   if (elapsedSeconds <= 0.0) {
     return 0.0;
   }
-  double zeta = spring.damping / (2.0 * std::sqrt(spring.stiffness * spring.mass));
-  double omega = std::sqrt(spring.stiffness / spring.mass);
+  double zeta = SpringDampingRatio(spring.stiffness, spring.damping, spring.mass);
+  double omega = SpringNaturalFrequency(spring.stiffness, spring.mass);
   if (!std::isfinite(zeta) || !std::isfinite(omega) || omega <= 0.0) {
     return std::nullopt;
   }
@@ -254,7 +363,7 @@ std::optional<double> EvaluateTimeSpring(const SpringParameters& spring, double 
   if (progress >= 1.0) {
     return 1.0;
   }
-  double zeta = spring.damping / (2.0 * std::sqrt(spring.stiffness * spring.mass));
+  double zeta = SpringDampingRatio(spring.stiffness, spring.damping, spring.mass);
   if (!std::isfinite(zeta) || zeta <= 0.0) {
     return std::nullopt;
   }
@@ -275,8 +384,8 @@ std::optional<double> SpringSettleDurationSeconds(const SpringParameters& spring
       spring.damping <= 0.0) {
     return std::nullopt;
   }
-  double zeta = spring.damping / (2.0 * std::sqrt(spring.stiffness * spring.mass));
-  double omega = std::sqrt(spring.stiffness / spring.mass);
+  double zeta = SpringDampingRatio(spring.stiffness, spring.damping, spring.mass);
+  double omega = SpringNaturalFrequency(spring.stiffness, spring.mass);
   if (!std::isfinite(zeta) || !std::isfinite(omega) || zeta <= 0.0 || omega <= 0.0) {
     return std::nullopt;
   }

@@ -39,12 +39,14 @@ namespace html_animation {
  * resulting rule needs: the keyframe times, the easing of each segment, the per-property-group
  * timing splits and the sampling grid a composition CSS cannot interpolate requires. Matrix-covered
  * channels are dropped first, so an overridden pose component cannot rebuild the transform behind
- * the matrix.
+ * the matrix. `frameRate` is the owning animation's rate, stored on the result for channel
+ * evaluation.
  */
 BundleChannelSet CollectBundleChannels(
     PAGXDocument& doc, const DomTargetBundle& bundle,
     const std::unordered_map<const SolidColor*, const Node*>& solidToPainter,
     const std::unordered_map<const Path*, Layer*>& maskPathToLayer, Frame samplingLimit,
+    float frameRate,
     const std::unordered_map<const AnimationObject*, const Animation*>& objectOwner);
 
 }  // namespace html_animation

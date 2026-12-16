@@ -297,6 +297,12 @@ static std::string SpringEasingModelToString(SpringEasingModel model) {
 }
 
 static void WriteSpringEasing(XMLBuilder& xml, const SpringEasing& spring) {
+  if (spring.preserveRaw) {
+    for (const auto& [name, value] : spring.rawAttributes) {
+      xml.addRequiredAttribute(name.c_str(), value);
+    }
+    return;
+  }
   if (spring.model == SpringEasingModel::PhysicalV1) {
     xml.addAttribute("springStiffness", FloatToString(spring.stiffness));
     xml.addAttribute("springDamping", FloatToString(spring.damping));
@@ -383,7 +389,7 @@ static void WriteTypedChannel(XMLBuilder& xml, const TypedChannel<T>* channel,
     if (key.bezierIn != Point{}) {
       xml.addAttribute("bezierIn", PointToString(key.bezierIn));
     }
-    if (key.interpolation == KeyframeInterpolationType::Spring) {
+    if (key.interpolation == KeyframeInterpolationType::Spring || key.spring.preserveRaw) {
       WriteSpringEasing(xml, key.spring);
     }
     xml.closeElementSelfClosing();
@@ -494,9 +500,11 @@ static void WriteTransition(XMLBuilder& xml, const StateTransition* transition,
       if (transition->bezierIn != Point{}) {
         xml.addAttribute("bezierIn", PointToString(transition->bezierIn));
       }
-    } else if (transition->interpolation == KeyframeInterpolationType::Spring) {
-      WriteSpringEasing(xml, transition->spring);
     }
+  }
+  if (transition->interpolation == KeyframeInterpolationType::Spring ||
+      transition->spring.preserveRaw) {
+    WriteSpringEasing(xml, transition->spring);
   }
   if (transition->enableEarlyExit) {
     xml.addAttribute("earlyExit", "true");
