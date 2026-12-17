@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -61,6 +62,8 @@ T ReadExportOption(const Options& options, std::size_t offset, T fallback) {
 }
 
 class PAGXDocument;
+class PathData;
+class Rectangle;
 class TextureFilter;
 
 struct FillStrokeInfo {
@@ -134,5 +137,36 @@ void CollectMaskReferenceLayers(const PAGXDocument& document,
  * even when the matrix is mirrored).  Returns sx = sy = 0 for degenerate matrices.
  */
 void DecomposeScale(const Matrix& m, float* sx, float* sy);
+
+/**
+ * Returns the four rectangle corner radii in [top-left, top-right, bottom-right, bottom-left]
+ * order after negative clamping and the proportional adjacent-edge constraint applied by
+ * tgfx::RRect::MakeRectRadii. `width` and `height` are the rendered rectangle dimensions.
+ */
+std::array<float, 4> ScaledRectangleRadii(const std::array<float, 4>& radii, float width,
+                                          float height);
+
+/**
+ * Returns the scaled corner radii of a Rectangle from its resolved roundness for the given
+ * rendered size.
+ */
+std::array<float, 4> ScaledRectangleRadii(const Rectangle* rect, float width, float height);
+
+/**
+ * Returns true when all four radii are equal (including all zero).
+ */
+bool IsUniformRoundness(const std::array<float, 4>& radii);
+
+/**
+ * Appends a rounded rectangle contour to `path` in target coordinates. `rect` is the rectangle
+ * box and `radii` are the unscaled effective radii in [top-left, top-right, bottom-right,
+ * bottom-left] order. Radii are clamped and proportionally scaled like
+ * tgfx::RRect::MakeRectRadii. The contour starts at the right edge's upper tangent and walks
+ * clockwise (or counter-clockwise when `reversed` is true), matching the native startIndex=2
+ * rectangle. When `forceCurves` is true each corner is emitted as a cubic even when its radius is
+ * zero so the command structure stays stable for CSS path interpolation.
+ */
+void AppendRoundedRectPath(PathData* path, const Rect& rect, const std::array<float, 4>& radii,
+                           bool reversed, bool forceCurves = false);
 
 }  // namespace pagx

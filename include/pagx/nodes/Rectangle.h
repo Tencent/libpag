@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <array>
 #include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/types/Point.h"
@@ -52,9 +53,44 @@ class Rectangle : public Element, public LayoutNode {
    */
   bool reversed = false;
 
+  /**
+   * The optional top-left corner radius in pixels. NaN means the corner inherits `roundness`;
+   * an explicit 0 produces a sharp corner. Negative values render as a sharp corner. The default
+   * value is NaN.
+   */
+  float topLeftRadius = NAN;
+
+  /**
+   * The optional top-right corner radius in pixels. NaN means the corner inherits `roundness`;
+   * an explicit 0 produces a sharp corner. Negative values render as a sharp corner. The default
+   * value is NaN.
+   */
+  float topRightRadius = NAN;
+
+  /**
+   * The optional bottom-right corner radius in pixels. NaN means the corner inherits `roundness`;
+   * an explicit 0 produces a sharp corner. Negative values render as a sharp corner. The default
+   * value is NaN.
+   */
+  float bottomRightRadius = NAN;
+
+  /**
+   * The optional bottom-left corner radius in pixels. NaN means the corner inherits `roundness`;
+   * an explicit 0 produces a sharp corner. Negative values render as a sharp corner. The default
+   * value is NaN.
+   */
+  float bottomLeftRadius = NAN;
+
   NodeType nodeType() const override {
     return NodeType::Rectangle;
   }
+
+  /**
+   * Returns the four effective corner radii in [top-left, top-right, bottom-right, bottom-left]
+   * order before any size-based constraint. Unset corners inherit `roundness`; non-finite values
+   * resolve to 0. Negative values are preserved here and render as sharp corners.
+   */
+  std::array<float, 4> resolvedRoundness() const;
 
   /**
    * Returns the final center position for rendering, computed from layoutBounds.

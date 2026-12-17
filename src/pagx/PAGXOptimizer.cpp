@@ -82,9 +82,11 @@ Element* TryCanonicalizePath(PAGXDocument* doc, Path* path,
                              const std::unordered_set<std::string>& animatedTargets);
 
 bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
-                                    const std::vector<Layer*>& siblings);
+                                    const std::vector<Layer*>& siblings,
+                                    const std::unordered_set<std::string>& animatedTargets);
 bool RectMaskToScrollRectInLayer(Layer* layer, const Layer* parent,
-                                 const std::vector<Layer*>& siblings);
+                                 const std::vector<Layer*>& siblings,
+                                 const std::unordered_set<std::string>& animatedTargets);
 
 bool ColorSourcesEqual(const ColorSource* a, const ColorSource* b);
 bool FillsEqual(const Fill* a, const Fill* b);
@@ -521,7 +523,8 @@ Element* TryCanonicalizePath(PAGXDocument* doc, Path* path,
 // ----------------------------------------------------------------------------
 
 bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
-                                    const std::vector<Layer*>& siblings) {
+                                    const std::vector<Layer*>& siblings,
+                                    const std::unordered_set<std::string>& animatedTargets) {
   if (layer->mask == nullptr) {
     return false;
   }
@@ -533,6 +536,10 @@ bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
   }
   auto* m = layer->mask;
   if (!m->children.empty() || m->composition != nullptr) {
+    return false;
+  }
+  if ((!m->id.empty() && animatedTargets.find(m->id) != animatedTargets.end()) ||
+      !m->customData.empty()) {
     return false;
   }
   // Layout has not run yet. Keep masks whose relative placement can be changed by container
@@ -585,7 +592,11 @@ bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
     return false;
   }
   auto* rect = static_cast<Rectangle*>(m->contents[0]);
-  if (rect->roundness != 0) {
+  auto radii = rect->resolvedRoundness();
+  if (radii[0] != 0.0f || radii[1] != 0.0f || radii[2] != 0.0f || radii[3] != 0.0f) {
+    return false;
+  }
+  if (!rect->id.empty() && animatedTargets.find(rect->id) != animatedTargets.end()) {
     return false;
   }
   if (rect->reversed) {
@@ -673,10 +684,11 @@ bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
 }
 
 bool RectMaskToScrollRectInLayer(Layer* layer, const Layer* parent,
-                                 const std::vector<Layer*>& siblings) {
-  bool changed = TryConvertRectMaskToScrollRect(layer, parent, siblings);
+                                 const std::vector<Layer*>& siblings,
+                                 const std::unordered_set<std::string>& animatedTargets) {
+  bool changed = TryConvertRectMaskToScrollRect(layer, parent, siblings, animatedTargets);
   for (auto* child : layer->children) {
-    changed |= RectMaskToScrollRectInLayer(child, layer, layer->children);
+    changed |= RectMaskToScrollRectInLayer(child, layer, layer->children, animatedTargets);
   }
   return changed;
 }
@@ -1847,7 +1859,7 @@ int OptimizeLayerList(PAGXDocument* doc, std::vector<Layer*>& layers,
     if (options.rectMaskToScrollRect) {
       bool rmChanged = false;
       for (auto* layer : layers) {
-        rmChanged |= RectMaskToScrollRectInLayer(layer, nullptr, layers);
+        rmChanged |= RectMaskToScrollRectInLayer(layer, nullptr, layers, animatedTargets);
       }
       if (rmChanged) {
         RecomputeMaskRefs(doc, maskRefs);

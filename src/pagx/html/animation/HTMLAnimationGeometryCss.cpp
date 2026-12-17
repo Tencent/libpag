@@ -34,6 +34,7 @@
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/RoundCorner.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
 
 namespace pagx {
@@ -123,6 +124,32 @@ Matrix PathRebuildMatrix(const BundleChannelSet& chSet) {
 
 namespace {
 
+// The rectangle's per-frame corner radii in [top-left, top-right, bottom-right, bottom-left]
+// order. Missing channels fall back to the authored resolved radii so partial corner animations
+// keep the remaining corners at their static values.
+std::array<float, 4> ResolveRectangleRadii(const Rectangle* rect, const BundleChannelSet& chSet,
+                                           Frame t) {
+  std::array<float, 4> radii = rect->resolvedRoundness();
+  if (chSet.roundnessCh != nullptr) {
+    float roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
+    roundness = std::max(0.0f, roundness);
+    return {roundness, roundness, roundness, roundness};
+  }
+  radii[0] = EvalFloatChannel(chSet.topLeftRadiusCh, t, radii[0]);
+  radii[1] = EvalFloatChannel(chSet.topRightRadiusCh, t, radii[1]);
+  radii[2] = EvalFloatChannel(chSet.bottomRightRadiusCh, t, radii[2]);
+  radii[3] = EvalFloatChannel(chSet.bottomLeftRadiusCh, t, radii[3]);
+  for (auto& radius : radii) {
+    radius = std::max(0.0f, radius);
+  }
+  return radii;
+}
+
+bool HasCornerRadiusChannels(const BundleChannelSet& chSet) {
+  return chSet.topLeftRadiusCh != nullptr || chSet.topRightRadiusCh != nullptr ||
+         chSet.bottomRightRadiusCh != nullptr || chSet.bottomLeftRadiusCh != nullptr;
+}
+
 // The `d` route of a RoundCorner: the radius reshapes the outline, so every stop rewrites the path
 // with that frame's radius. Geometry channels on the same shape feed the same rewrite.
 void EmitRoundCornerPathCss(const BundleChannelSet& chSet, Frame t, std::string& decls,
@@ -143,7 +170,7 @@ void EmitRoundCornerPathCss(const BundleChannelSet& chSet, Frame t, std::string&
     overrides.width = EvalFloatChannel(chSet.geometryWidthCh, t, size.width);
     overrides.height = EvalFloatChannel(chSet.geometryHeightCh, t, size.height);
     overrides.hasRoundness = true;
-    overrides.roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
+    overrides.roundness = ResolveRectangleRadii(rect, chSet, t);
   }
   PathData raw = PathDataFromSVGString("");
   GeoToPathData(chSet.roundCornerShape, shapeType, raw, &overrides);
@@ -252,12 +279,19 @@ void EmitRoundCornerBoxCss(const BundleChannelSet& chSet, const Rectangle* rect,
   float width = EvalFloatChannel(chSet.geometryWidthCh, t, size.width);
   float height = EvalFloatChannel(chSet.geometryHeightCh, t, size.height);
   float radius = EvalFloatChannel(chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
-  float roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
-  // The runtime's corner effect only rounds sharp (line-to-line) joins, so it does nothing once the
-  // box already carries an authored roundness: the two lengths never add up.
-  float corner = roundness > 0.0f ? roundness : radius;
-  corner = std::min(corner, std::min(width, height) * 0.5f);
-  AppendCssDecl(decls, "border-radius", CssFloatToString(corner) + "px");
+  auto radii = ResolveRectangleRadii(rect, chSet, t);
+  // The runtime's corner effect only rounds sharp (line-to-line) joins, so it does nothing once a
+  // corner already carries an authored radius.
+  for (auto& corner : radii) {
+    corner = std::max(0.0f, corner > 0.0f ? corner : radius);
+  }
+  if (IsUniformRoundness(radii)) {
+    radii = {std::min(radii[0], std::min(width, height) * 0.5f),
+             std::min(radii[1], std::min(width, height) * 0.5f),
+             std::min(radii[2], std::min(width, height) * 0.5f),
+             std::min(radii[3], std::min(width, height) * 0.5f)};
+  }
+  AppendCssDecl(decls, "border-radius", RectangleRadiiToCss(radii));
   if (chSet.geometryWidthCh != nullptr || chSet.geometryHeightCh != nullptr ||
       chSet.geometryPosXCh != nullptr || chSet.geometryPosYCh != nullptr) {
     auto pos = rect->renderPosition();
@@ -311,18 +345,63 @@ void EmitBoxCss(const Node* host, NodeType type, const BundleChannelSet& chSet,
     return;
   }
   BoxGeometry box = ResolveBoxGeometry(host, type, chSet, t);
-  if (type == NodeType::Rectangle && chSet.roundnessCh != nullptr) {
+  const bool hasGeometryChannels =
+      chSet.geometryWidthCh != nullptr || chSet.geometryHeightCh != nullptr ||
+      chSet.geometryPosXCh != nullptr || chSet.geometryPosYCh != nullptr;
+  if (type == NodeType::Rectangle) {
     auto* rect = static_cast<const Rectangle*>(host);
-    float roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
-    if (tagName == "rect") {
-      AppendCssDecl(decls, "rx", CssFloatToString(roundness) + "px");
-      AppendCssDecl(decls, "ry", CssFloatToString(roundness) + "px");
-    } else {
-      AppendCssDecl(decls, "border-radius", CssFloatToString(roundness) + "px");
+    const bool hasCornerChannels = HasCornerRadiusChannels(chSet);
+    const bool hasRoundnessChannel = chSet.roundnessCh != nullptr || hasCornerChannels;
+    if (tagName == "path") {
+      if (!hasGeometryChannels && !hasRoundnessChannel) {
+        return;
+      }
+      GeometryOverrides overrides = {};
+      overrides.hasPosition = true;
+      overrides.position = box.center;
+      overrides.hasSize = true;
+      overrides.width = EvalFloatChannel(chSet.geometryWidthCh, t, box.staticWidth);
+      overrides.height = EvalFloatChannel(chSet.geometryHeightCh, t, box.staticHeight);
+      overrides.hasRoundness = true;
+      overrides.roundness = ResolveRectangleRadii(rect, chSet, t);
+      PathData pathData = PathDataFromSVGString("");
+      GeoToPathData(rect, NodeType::Rectangle, pathData, &overrides, true);
+      std::string d = chSet.hasShapeMatrix ? TransformPathDataToSVG(pathData, chSet.shapeMatrix)
+                                           : PathDataToSVGString(pathData);
+      AppendCssDecl(decls, "d", "path(\"" + d + "\")");
+      movesExtent = true;
+      return;
     }
+    if (hasRoundnessChannel) {
+      auto radii = ResolveRectangleRadii(rect, chSet, t);
+      if (tagName == "rect") {
+        if (chSet.roundnessCh != nullptr) {
+          AppendCssDecl(decls, "rx", CssFloatToString(radii[0]) + "px");
+          AppendCssDecl(decls, "ry", CssFloatToString(radii[0]) + "px");
+        }
+      } else if (chSet.roundnessCh != nullptr && !hasCornerChannels) {
+        AppendCssDecl(decls, "border-radius", CssFloatToString(radii[0]) + "px");
+      } else {
+        AppendCssDecl(decls, "border-radius", RectangleRadiiToCss(radii));
+      }
+    }
+    if (!hasGeometryChannels) {
+      return;
+    }
+    float width = EvalFloatChannel(chSet.geometryWidthCh, t, box.staticWidth);
+    float height = EvalFloatChannel(chSet.geometryHeightCh, t, box.staticHeight);
+    // PAGX sizes shapes around their center. The CSS div/rect has a top-left origin, so the left/x
+    // coordinate must move by half of the width delta to keep that center fixed.
+    AppendCssDecl(decls, tagName == "rect" ? "x" : "left",
+                  CssFloatToString(box.center.x - width * 0.5f) + "px");
+    AppendCssDecl(decls, tagName == "rect" ? "y" : "top",
+                  CssFloatToString(box.center.y - height * 0.5f) + "px");
+    AppendCssDecl(decls, "width", CssFloatToString(width) + "px");
+    AppendCssDecl(decls, "height", CssFloatToString(height) + "px");
+    movesExtent = true;
+    return;
   }
-  if (chSet.geometryWidthCh == nullptr && chSet.geometryHeightCh == nullptr &&
-      chSet.geometryPosXCh == nullptr && chSet.geometryPosYCh == nullptr) {
+  if (!hasGeometryChannels) {
     return;
   }
   float width = EvalFloatChannel(chSet.geometryWidthCh, t, box.staticWidth);
@@ -335,8 +414,6 @@ void EmitBoxCss(const Node* host, NodeType type, const BundleChannelSet& chSet,
     movesExtent = true;
     return;
   }
-  // PAGX sizes shapes around their center. The CSS div/rect has a top-left origin, so the left/x
-  // coordinate must move by half of the width delta to keep that center fixed.
   AppendCssDecl(decls, tagName == "rect" ? "x" : "left",
                 CssFloatToString(box.center.x - width * 0.5f) + "px");
   AppendCssDecl(decls, tagName == "rect" ? "y" : "top",

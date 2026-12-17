@@ -28,6 +28,7 @@
 #include "pagx/PAGStateMachineRegion.h"
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGViewModel.h"
+#include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PropertyData.h"
 #include "pagx/nodes/Animation.h"
@@ -191,6 +192,11 @@ std::shared_ptr<PAGScene> PAGScene::Make(std::shared_ptr<PAGXDocument> document)
   }
   if (DocumentHasConflictingImportSources(document.get())) {
     LOGE("Layer cannot declare both 'composition' and 'import' sources.");
+    return nullptr;
+  }
+  if (!ValidateNodeChannels(*document, &document->errors, &document->diagnostics)) {
+    LOGE("PAGScene::Make() aborted: %s",
+         document->errors.empty() ? "conflicting node channels" : document->errors.back().c_str());
     return nullptr;
   }
   if (!document->isLayoutApplied()) {

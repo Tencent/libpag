@@ -1631,8 +1631,9 @@ static std::string ClipPathFromContents(const Layer* layer) {
       std::string clip = ";clip-path:inset(" + CssFloatToString(top) + "px " +
                          CssFloatToString(right) + "px " + CssFloatToString(bottom) + "px " +
                          CssFloatToString(left) + "px";
-      if (r->roundness > 0) {
-        clip += " round " + CssFloatToString(r->roundness) + "px";
+      auto radii = r->resolvedRoundness();
+      if (radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f) {
+        clip += " round " + RectangleRadiiToCss(radii);
       }
       clip += ")";
       return clip;
@@ -1684,8 +1685,9 @@ static std::string LayerBoxShadowBorderRadius(const Layer* layer) {
           bounds.y + bounds.height < containerH - 0.5f) {
         return {};
       }
-      if (r->roundness > 0) {
-        return CssFloatToString(r->roundness) + "px";
+      auto radii = r->resolvedRoundness();
+      if (radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f) {
+        return RectangleRadiiToCss(radii);
       }
       return "0";
     }
@@ -1793,7 +1795,11 @@ static ContourMaskBox ContourMaskBorderRadius(const Layer* layer) {
     if (bounds.width <= 0 || bounds.height <= 0 || !ShapeAnchoredAtOrigin(bounds)) {
       return {};
     }
-    box.radius = r->roundness > 0 ? CssFloatToString(r->roundness) + "px" : "0";
+    box.radius = "0";
+    auto radii = r->resolvedRoundness();
+    if (radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f) {
+      box.radius = RectangleRadiiToCss(radii);
+    }
     box.width = bounds.width;
     box.height = bounds.height;
     return box;
@@ -1885,8 +1891,9 @@ static ShadowShape FindLayerShadowShape(const Layer* layer) {
       s.top = bounds.y;
       s.width = bounds.width;
       s.height = bounds.height;
-      if (r->roundness > 0) {
-        s.radius = CssFloatToString(r->roundness) + "px";
+      auto radii = r->resolvedRoundness();
+      if (radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f) {
+        s.radius = RectangleRadiiToCss(radii);
       }
       s.valid = true;
       return s;

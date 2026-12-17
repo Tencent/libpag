@@ -164,7 +164,7 @@ Layer* BuildSingleElementLayer(PAGXDocument* doc, int width, int height) {
 }  // namespace
 
 std::shared_ptr<tgfx::Data> HTMLStaticImageRenderer::RenderDiamondToPng(
-    float left, float top, float width, float height, float roundness,
+    float left, float top, float width, float height, const std::array<float, 4>& radii,
     const DiamondGradient* gradient, float rasterScale) {
   if (!gradient || width <= 0 || height <= 0) {
     return nullptr;
@@ -177,7 +177,11 @@ std::shared_ptr<tgfx::Data> HTMLStaticImageRenderer::RenderDiamondToPng(
   auto rect = doc->makeNode<Rectangle>();
   rect->position = {static_cast<float>(w) / 2.0f, static_cast<float>(h) / 2.0f};
   rect->size = {static_cast<float>(w), static_cast<float>(h)};
-  rect->roundness = roundness;
+  rect->roundness = radii[0];
+  rect->topLeftRadius = radii[0];
+  rect->topRightRadius = radii[1];
+  rect->bottomRightRadius = radii[2];
+  rect->bottomLeftRadius = radii[3];
 
   auto fill = doc->makeNode<Fill>();
   fill->color = CloneDiamondGradientShifted(doc.get(), gradient, left, top);
@@ -209,8 +213,8 @@ std::shared_ptr<tgfx::Data> HTMLStaticImageRenderer::RenderDiamondEllipseToPng(
 }
 
 std::shared_ptr<tgfx::Data> HTMLStaticImageRenderer::RenderImagePatternToPng(
-    float left, float top, float width, float height, float roundness, const ImagePattern* pattern,
-    float rasterScale) {
+    float left, float top, float width, float height, const std::array<float, 4>& radii,
+    const ImagePattern* pattern, float rasterScale) {
   if (!pattern || !pattern->image || width <= 0 || height <= 0) {
     return nullptr;
   }
@@ -222,7 +226,11 @@ std::shared_ptr<tgfx::Data> HTMLStaticImageRenderer::RenderImagePatternToPng(
   auto rect = doc->makeNode<Rectangle>();
   rect->position = {static_cast<float>(w) / 2.0f, static_cast<float>(h) / 2.0f};
   rect->size = {static_cast<float>(w), static_cast<float>(h)};
-  rect->roundness = roundness;
+  rect->roundness = radii[0];
+  rect->topLeftRadius = radii[0];
+  rect->topRightRadius = radii[1];
+  rect->bottomRightRadius = radii[2];
+  rect->bottomLeftRadius = radii[3];
 
   auto fill = doc->makeNode<Fill>();
   fill->color = CloneImagePatternShifted(doc.get(), pattern, left, top);

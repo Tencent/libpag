@@ -43,6 +43,7 @@
 #include "pagx/ppt/PPTGeomEmitter.h"
 #include "pagx/ppt/PPTWriter.h"
 #include "pagx/ppt/PPTWriterContext.h"
+#include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Data.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/MemZip.h"
@@ -267,14 +268,14 @@ void PPTWriter::writeRectangle(XMLBuilder& out, const Rectangle* rect, const Fil
   float y = renderPos.y - renderSize.height / 2.0f;
   float w = renderSize.width;
   float h = renderSize.height;
-  float roundness = rect->roundness;
+  auto radii = rect->resolvedRoundness();
 
   // OOXML strokes are always centre-aligned on the geometry, so to mimic
   // StrokeAlign::Inside / Outside we shift this stroke painter's geometry in /
   // out by half the stroke width.  Fill-only painters skip this branch (they
   // see fs.stroke == nullptr from processVectorScope), so the fill geometry
   // remains untouched.
-  ApplyStrokeBoxInset(fs.stroke, x, y, w, h, &roundness);
+  ApplyStrokeBoxInset(fs.stroke, x, y, w, h, &radii);
 
   Rect shapeBounds = Rect::MakeXYWH(x, y, w, h);
 
@@ -286,7 +287,16 @@ void PPTWriter::writeRectangle(XMLBuilder& out, const Rectangle* rect, const Fil
   auto xf = DecomposeXform(x, y, w, h, m);
   beginShape(out, "Rectangle", xf.offX, xf.offY, xf.extCX, xf.extCY, xf.rotation);
 
-  if (roundness > 0) {
+  const bool uniformRoundness = IsUniformRoundness(radii);
+  float roundness = uniformRoundness ? radii[0] : 0.0f;
+  if (!uniformRoundness) {
+    PathData pathData = PathDataFromSVGString("");
+    AppendRoundedRectPath(&pathData, shapeBounds, radii, rect->reversed);
+    auto contours = ParsePathContours(&pathData);
+    int64_t pw = std::max<int64_t>(1, PxToEMU(w));
+    int64_t ph = std::max<int64_t>(1, PxToEMU(h));
+    writeContourGeom(out, contours, pw, ph, 1.0f, 1.0f, x, y, FillRule::Winding);
+  } else if (roundness > 0) {
     float minSide = std::min(w, h);
     int adj =
         (minSide > 0) ? std::clamp(static_cast<int>(roundness * 100000.0f / minSide), 0, 50000) : 0;

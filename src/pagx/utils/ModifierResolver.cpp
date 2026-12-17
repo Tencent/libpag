@@ -18,6 +18,7 @@
 
 #include "pagx/utils/ModifierResolver.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <unordered_map>
 #include <vector>
@@ -38,6 +39,7 @@
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/core/PathMeasure.h"
 #include "tgfx/core/PathTypes.h"
+#include "tgfx/core/RRect.h"
 
 namespace pagx {
 
@@ -287,17 +289,19 @@ static tgfx::Path PrimitiveToTGFXPath(const Element* el) {
     float halfH = renderSize.height * 0.5f;
     tgfx::Rect rect = tgfx::Rect::MakeLTRB(renderPos.x - halfW, renderPos.y - halfH,
                                            renderPos.x + halfW, renderPos.y + halfH);
-    float rad = std::min({r->roundness, halfW, halfH});
-    if (rad < 0.0f) {
-      rad = 0.0f;
-    }
+    auto radii = r->resolvedRoundness();
+    const std::array<tgfx::Point, 4> cornerRadii = {{
+        {radii[0], radii[0]},
+        {radii[1], radii[1]},
+        {radii[2], radii[2]},
+        {radii[3], radii[3]},
+    }};
     // Mirror the tgfx renderer (Rectangle::apply): always go through
-    // addRoundRect with startIndex=2 so a TrimPath / RoundCorner downstream
-    // sees the same vertex order. Using addRect (default startIndex=0) starts
-    // the contour at the top-left corner instead of mid-right, which made
-    // trimmed rectangles render at a different position than the tgfx
-    // baseline.
-    tp.addRoundRect(rect, rad, rad, r->reversed, 2);
+    // addRRect with startIndex=2 so a TrimPath / RoundCorner downstream
+    // sees the same vertex order. MakeRectRadii applies the same per-corner
+    // negative clamping and proportional adjacent-edge scaling as tgfx.
+    const auto rRect = tgfx::RRect::MakeRectRadii(rect, cornerRadii);
+    tp.addRRect(rRect, r->reversed, 2);
     return tp;
   }
   if (type == NodeType::Ellipse) {

@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include <array>
+
 namespace pagx {
 
 class Stroke;
@@ -37,5 +39,13 @@ float StrokeAlignInset(const Stroke* stroke);
  */
 void ApplyStrokeBoxInset(const Stroke* stroke, float& x, float& y, float& w, float& h,
                          float* roundness = nullptr);
+
+/**
+ * Applies the stroke-alignment inset to an axis-aligned shape rect with per-corner radii in
+ * [top-left, top-right, bottom-right, bottom-left] order. Each corner radius is reduced by the
+ * same inset and clamped to zero.
+ */
+void ApplyStrokeBoxInset(const Stroke* stroke, float& x, float& y, float& w, float& h,
+                         std::array<float, 4>* roundness);
 
 }  // namespace pagx

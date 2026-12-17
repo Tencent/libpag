@@ -22,9 +22,12 @@
 #include "base/utils/MathUtil.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/nodes/PathData.h"
+#include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/utils/TextureFilterUtils.h"
+#include "tgfx/core/RRect.h"
 #include "tgfx/layers/filters/TextureFilter.h"
 
 namespace pagx {
@@ -253,6 +256,106 @@ void CollectMaskReferenceLayers(const PAGXDocument& document,
     }
     CollectMaskReferences(static_cast<const Layer*>(node.get()), layers, &visited);
   }
+}
+
+std::array<float, 4> ScaledRectangleRadii(const std::array<float, 4>& radii, float width,
+                                          float height) {
+  if (width <= 0.0f || height <= 0.0f) {
+    return {0.0f, 0.0f, 0.0f, 0.0f};
+  }
+  std::array<float, 4> clamped = radii;
+  for (auto& radius : clamped) {
+    radius = (std::isfinite(radius) && radius > 0.0f) ? radius : 0.0f;
+  }
+  const std::array<tgfx::Point, 4> points = {{
+      {clamped[0], clamped[0]},
+      {clamped[1], clamped[1]},
+      {clamped[2], clamped[2]},
+      {clamped[3], clamped[3]},
+  }};
+  const auto rRect =
+      tgfx::RRect::MakeRectRadii(tgfx::Rect::MakeXYWH(0.0f, 0.0f, width, height), points);
+  const auto& scaled = rRect.radii();
+  return {scaled[0].x, scaled[1].x, scaled[2].x, scaled[3].x};
+}
+
+std::array<float, 4> ScaledRectangleRadii(const Rectangle* rect, float width, float height) {
+  if (rect == nullptr) {
+    return {0.0f, 0.0f, 0.0f, 0.0f};
+  }
+  return ScaledRectangleRadii(rect->resolvedRoundness(), width, height);
+}
+
+bool IsUniformRoundness(const std::array<float, 4>& radii) {
+  return radii[0] == radii[1] && radii[1] == radii[2] && radii[2] == radii[3];
+}
+
+void AppendRoundedRectPath(PathData* path, const Rect& rect, const std::array<float, 4>& radii,
+                           bool reversed, bool forceCurves) {
+  if (path == nullptr) {
+    return;
+  }
+  constexpr float kRoundedCornerKappa = 0.5522847498307936f;
+  const float k = 1.0f - kRoundedCornerKappa;
+  const float left = rect.x;
+  const float top = rect.y;
+  const float right = left + rect.width;
+  const float bottom = top + rect.height;
+  const auto scaled = ScaledRectangleRadii(radii, rect.width, rect.height);
+  const float tl = scaled[0];
+  const float tr = scaled[1];
+  const float br = scaled[2];
+  const float bl = scaled[3];
+  if (tl == 0.0f && tr == 0.0f && br == 0.0f && bl == 0.0f && !forceCurves) {
+    path->moveTo(right, top);
+    if (reversed) {
+      path->lineTo(left, top);
+      path->lineTo(left, bottom);
+      path->lineTo(right, bottom);
+    } else {
+      path->lineTo(right, bottom);
+      path->lineTo(left, bottom);
+      path->lineTo(left, top);
+    }
+    path->close();
+    return;
+  }
+  path->moveTo(right, top + tr);
+  if (reversed) {
+    if (tr > 0.0f || forceCurves) {
+      path->cubicTo(right, top + tr * k, right - tr * k, top, right - tr, top);
+    }
+    path->lineTo(left + tl, top);
+    if (tl > 0.0f || forceCurves) {
+      path->cubicTo(left + tl * k, top, left, top + tl * k, left, top + tl);
+    }
+    path->lineTo(left, bottom - bl);
+    if (bl > 0.0f || forceCurves) {
+      path->cubicTo(left, bottom - bl * k, left + bl * k, bottom, left + bl, bottom);
+    }
+    path->lineTo(right - br, bottom);
+    if (br > 0.0f || forceCurves) {
+      path->cubicTo(right - br * k, bottom, right, bottom - br * k, right, bottom - br);
+    }
+  } else {
+    path->lineTo(right, bottom - br);
+    if (br > 0.0f || forceCurves) {
+      path->cubicTo(right, bottom - br * k, right - br * k, bottom, right - br, bottom);
+    }
+    path->lineTo(left + bl, bottom);
+    if (bl > 0.0f || forceCurves) {
+      path->cubicTo(left + bl * k, bottom, left, bottom - bl * k, left, bottom - bl);
+    }
+    path->lineTo(left, top + tl);
+    if (tl > 0.0f || forceCurves) {
+      path->cubicTo(left, top + tl * k, left + tl * k, top, left + tl, top);
+    }
+    path->lineTo(right - tr, top);
+    if (tr > 0.0f || forceCurves) {
+      path->cubicTo(right - tr * k, top, right, top + tr * k, right, top + tr);
+    }
+  }
+  path->close();
 }
 
 }  // namespace pagx

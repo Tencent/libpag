@@ -38,6 +38,7 @@
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/TrimType.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
 
 namespace pagx {
@@ -48,8 +49,20 @@ static const char* TileModeToRepeatCss(TileMode m) {
   return m == TileMode::Repeat ? "repeat" : "no-repeat";
 }
 
-static float ClampedRectangleRoundness(const Rectangle* rect, const Size& size) {
-  return std::min(rect->roundness, std::min(size.width / 2, size.height / 2));
+std::string RectangleRadiiToCss(const std::array<float, 4>& radii) {
+  std::array<float, 4> clamped = {};
+  for (size_t index = 0; index < radii.size(); index++) {
+    clamped[index] = (std::isfinite(radii[index]) && radii[index] > 0.0f) ? radii[index] : 0.0f;
+  }
+  if (IsUniformRoundness(clamped)) {
+    return CssFloatToString(clamped[0]) + "px";
+  }
+  return CssFloatToString(clamped[0]) + "px " + CssFloatToString(clamped[1]) + "px " +
+         CssFloatToString(clamped[2]) + "px " + CssFloatToString(clamped[3]) + "px";
+}
+
+static bool HasVisibleRoundness(const std::array<float, 4>& radii) {
+  return radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f;
 }
 
 float HTMLWriter::StrokeExtentPad(const Stroke* stroke) {
@@ -1025,7 +1038,7 @@ void GeoToPathData(const Element* element, NodeType type, PathData& pathData) {
 }
 
 void GeoToPathData(const Element* element, NodeType type, PathData& pathData,
-                   const GeometryOverrides* overrides) {
+                   const GeometryOverrides* overrides, bool forceCurves) {
   pathData = PathDataFromSVGString("");
   switch (type) {
     case NodeType::Rectangle: {
@@ -1035,55 +1048,13 @@ void GeoToPathData(const Element* element, NodeType type, PathData& pathData,
       auto staticSize = r->renderSize();
       float w = overrides != nullptr && overrides->hasSize ? overrides->width : staticSize.width;
       float h = overrides != nullptr && overrides->hasSize ? overrides->height : staticSize.height;
-      float roundness =
-          overrides != nullptr && overrides->hasRoundness ? overrides->roundness : r->roundness;
+      std::array<float, 4> radii = r->resolvedRoundness();
+      if (overrides != nullptr && overrides->hasRoundness) {
+        radii = overrides->roundness;
+      }
       float x = pos.x - w / 2;
       float y = pos.y - h / 2;
-      if (roundness <= 0) {
-        // Match native (tgfx) start point: top-right corner, CW direction.
-        pathData.moveTo(x + w, y);
-        if (r->reversed) {
-          pathData.lineTo(x, y);
-          pathData.lineTo(x, y + h);
-          pathData.lineTo(x + w, y + h);
-        } else {
-          pathData.lineTo(x + w, y + h);
-          pathData.lineTo(x, y + h);
-          pathData.lineTo(x, y);
-        }
-        pathData.close();
-      } else {
-        float rn = std::min(roundness, std::min(w / 2, h / 2));
-        // Match native (tgfx) RRect startIndex=2: start at right edge top-rn, CW direction.
-        pathData.moveTo(x + w, y + rn);
-        if (r->reversed) {
-          pathData.cubicTo(x + w, y + rn * (1 - BEZIER_KAPPA), x + w - rn * (1 - BEZIER_KAPPA), y,
-                           x + w - rn, y);
-          pathData.lineTo(x + rn, y);
-          pathData.cubicTo(x + rn * (1 - BEZIER_KAPPA), y, x, y + rn * (1 - BEZIER_KAPPA), x,
-                           y + rn);
-          pathData.lineTo(x, y + h - rn);
-          pathData.cubicTo(x, y + h - rn * (1 - BEZIER_KAPPA), x + rn * (1 - BEZIER_KAPPA), y + h,
-                           x + rn, y + h);
-          pathData.lineTo(x + w - rn, y + h);
-          pathData.cubicTo(x + w - rn * (1 - BEZIER_KAPPA), y + h, x + w,
-                           y + h - rn * (1 - BEZIER_KAPPA), x + w, y + h - rn);
-        } else {
-          pathData.lineTo(x + w, y + h - rn);
-          pathData.cubicTo(x + w, y + h - rn * (1 - BEZIER_KAPPA), x + w - rn * (1 - BEZIER_KAPPA),
-                           y + h, x + w - rn, y + h);
-          pathData.lineTo(x + rn, y + h);
-          pathData.cubicTo(x + rn * (1 - BEZIER_KAPPA), y + h, x, y + h - rn * (1 - BEZIER_KAPPA),
-                           x, y + h - rn);
-          pathData.lineTo(x, y + rn);
-          pathData.cubicTo(x, y + rn * (1 - BEZIER_KAPPA), x + rn * (1 - BEZIER_KAPPA), y, x + rn,
-                           y);
-          pathData.lineTo(x + w - rn, y);
-          pathData.cubicTo(x + w - rn * (1 - BEZIER_KAPPA), y, x + w, y + rn * (1 - BEZIER_KAPPA),
-                           x + w, y + rn);
-        }
-        pathData.close();
-      }
+      AppendRoundedRectPath(&pathData, Rect::MakeXYWH(x, y, w, h), radii, r->reversed, forceCurves);
       break;
     }
     case NodeType::Ellipse: {
@@ -1159,7 +1130,8 @@ std::string RectToPathData(const Rectangle* r) {
   // fills/strokes this is invisible, but `stroke-dasharray` relies on absolute path length from
   // the starting point, so we must match tgfx's start corner *and* traversal direction verbatim
   // or dashes land at different phases on each edge (breaks stroke_dash_offset_cycle).
-  if (r->roundness <= 0) {
+  auto radii = ScaledRectangleRadii(r, w, h);
+  if (!HasVisibleRoundness(radii)) {
     if (r->reversed) {
       // Counter-clockwise in screen space from top-right:
       // (x+w,y) -> (x,y) -> (x,y+h) -> (x+w,y+h) -> close.
@@ -1171,43 +1143,62 @@ std::string RectToPathData(const Rectangle* r) {
     return "M" + CssFloatToString(x + w) + "," + CssFloatToString(y) + "V" +
            CssFloatToString(y + h) + "H" + CssFloatToString(x) + "V" + CssFloatToString(y) + "Z";
   }
-  float rn = std::min(r->roundness, std::min(w / 2, h / 2));
+  const float tl = radii[0];
+  const float tr = radii[1];
+  const float br = radii[2];
+  const float bl = radii[3];
   std::string d;
   if (r->reversed) {
     // Counter-clockwise from the right edge's upper tangent: round the top-right corner first and
     // then walk the top edge leftwards, which is the order the native contour uses. Keeping the
     // sweep flag at 0 while walking the edges in the clockwise order instead would turn every
     // corner inwards, so the whole traversal order has to follow the direction.
-    d += "M" + CssFloatToString(x + w) + "," + CssFloatToString(y + rn);
-    d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " +
-         CssFloatToString(x + w - rn) + "," + CssFloatToString(y);
-    d += "H" + CssFloatToString(x + rn);
-    d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " + CssFloatToString(x) +
-         "," + CssFloatToString(y + rn);
-    d += "V" + CssFloatToString(y + h - rn);
-    d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " +
-         CssFloatToString(x + rn) + "," + CssFloatToString(y + h);
-    d += "H" + CssFloatToString(x + w - rn);
-    d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 0 " +
-         CssFloatToString(x + w) + "," + CssFloatToString(y + h - rn);
+    d += "M" + CssFloatToString(x + w) + "," + CssFloatToString(y + tr);
+    if (tr > 0.0f) {
+      d += "A" + CssFloatToString(tr) + "," + CssFloatToString(tr) + " 0 0 0 " +
+           CssFloatToString(x + w - tr) + "," + CssFloatToString(y);
+    }
+    d += "H" + CssFloatToString(x + tl);
+    if (tl > 0.0f) {
+      d += "A" + CssFloatToString(tl) + "," + CssFloatToString(tl) + " 0 0 0 " +
+           CssFloatToString(x) + "," + CssFloatToString(y + tl);
+    }
+    d += "V" + CssFloatToString(y + h - bl);
+    if (bl > 0.0f) {
+      d += "A" + CssFloatToString(bl) + "," + CssFloatToString(bl) + " 0 0 0 " +
+           CssFloatToString(x + bl) + "," + CssFloatToString(y + h);
+    }
+    d += "H" + CssFloatToString(x + w - br);
+    if (br > 0.0f) {
+      d += "A" + CssFloatToString(br) + "," + CssFloatToString(br) + " 0 0 0 " +
+           CssFloatToString(x + w) + "," + CssFloatToString(y + h - br);
+    }
     d += "Z";
   } else {
     // Clockwise from top-right, starting just past the top-right round corner (SkRRect
     // startIndex=2 puts the move-to at the corner's bottom tangent and walks along the right
     // edge downward first).
-    d += "M" + CssFloatToString(x + w) + "," + CssFloatToString(y + rn);
-    d += "V" + CssFloatToString(y + h - rn);
-    d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 1 " +
-         CssFloatToString(x + w - rn) + "," + CssFloatToString(y + h);
-    d += "H" + CssFloatToString(x + rn);
-    d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 1 " + CssFloatToString(x) +
-         "," + CssFloatToString(y + h - rn);
-    d += "V" + CssFloatToString(y + rn);
-    d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 1 " +
-         CssFloatToString(x + rn) + "," + CssFloatToString(y);
-    d += "H" + CssFloatToString(x + w - rn);
-    d += "A" + CssFloatToString(rn) + "," + CssFloatToString(rn) + " 0 0 1 " +
-         CssFloatToString(x + w) + "," + CssFloatToString(y + rn);
+    d += "M" + CssFloatToString(x + w) + "," + CssFloatToString(y + tr);
+    d += "V" + CssFloatToString(y + h - br);
+    if (br > 0.0f) {
+      d += "A" + CssFloatToString(br) + "," + CssFloatToString(br) + " 0 0 1 " +
+           CssFloatToString(x + w - br) + "," + CssFloatToString(y + h);
+    }
+    d += "H" + CssFloatToString(x + bl);
+    if (bl > 0.0f) {
+      d += "A" + CssFloatToString(bl) + "," + CssFloatToString(bl) + " 0 0 1 " +
+           CssFloatToString(x) + "," + CssFloatToString(y + h - bl);
+    }
+    d += "V" + CssFloatToString(y + tl);
+    if (tl > 0.0f) {
+      d += "A" + CssFloatToString(tl) + "," + CssFloatToString(tl) + " 0 0 1 " +
+           CssFloatToString(x + tl) + "," + CssFloatToString(y);
+    }
+    d += "H" + CssFloatToString(x + w - tr);
+    if (tr > 0.0f) {
+      d += "A" + CssFloatToString(tr) + "," + CssFloatToString(tr) + " 0 0 1 " +
+           CssFloatToString(x + w) + "," + CssFloatToString(y + tr);
+    }
     d += "Z";
   }
   return d;
@@ -1569,7 +1560,7 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
                               BlendMode painterBlend) {
   bool isRect = geo.type == NodeType::Rectangle;
   float left = 0, top = 0, w = 0, h = 0;
-  float roundness = 0;
+  std::array<float, 4> radii = {0.0f, 0.0f, 0.0f, 0.0f};
   bool isEllipse = false;
 
   if (isRect) {
@@ -1580,7 +1571,7 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
     top = pos.y - size.height / 2;
     w = size.width;
     h = size.height;
-    roundness = ClampedRectangleRoundness(rect, size);
+    radii = ScaledRectangleRadii(rect, w, h);
   } else {
     auto el = static_cast<const Ellipse*>(geo.element);
     auto pos = el->renderPosition();
@@ -1627,8 +1618,8 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
 
   if (isEllipse) {
     style += ";border-radius:50%";
-  } else if (roundness > 0) {
-    style += ";border-radius:" + CssFloatToString(roundness) + "px";
+  } else if (HasVisibleRoundness(radii)) {
+    style += ";border-radius:" + RectangleRadiiToCss(radii);
   }
 
   if (fill) {
@@ -1861,14 +1852,28 @@ void HTMLWriter::renderSVGConicStroke(HTMLBuilder& out, const std::vector<GeoInf
         auto size = r->renderSize();
         float rx = pos.x - size.width / 2;
         float ry = pos.y - size.height / 2;
+        auto radii = ScaledRectangleRadii(r, size.width, size.height);
+        if (!IsUniformRoundness(radii)) {
+          PathData pathData = PathDataFromSVGString("");
+          GeoToPathData(g.element, g.type, pathData);
+          out.openTag("path");
+          out.addAttr("d", PathDataToSVGString(pathData));
+          out.addAttr("fill", "none");
+          out.addAttr("stroke", "white");
+          out.addAttr("stroke-width", CssFloatToString(stroke->width));
+          if (stroke->cap == LineCap::Round) {
+            out.addAttr("stroke-linecap", "round");
+          }
+          out.closeTagSelfClosing();
+          break;
+        }
         out.openTag("rect");
         out.addAttr("x", CssFloatToString(rx));
         out.addAttr("y", CssFloatToString(ry));
         out.addAttr("width", CssFloatToString(size.width));
         out.addAttr("height", CssFloatToString(size.height));
-        auto roundness = ClampedRectangleRoundness(r, size);
-        if (roundness > 0) {
-          out.addAttr("rx", CssFloatToString(roundness));
+        if (radii[0] > 0) {
+          out.addAttr("rx", CssFloatToString(radii[0]));
         }
         out.addAttr("fill", "none");
         out.addAttr("stroke", "white");
@@ -1971,6 +1976,15 @@ void HTMLWriter::emitStrokeClipDefs(HTMLBuilder& out, const std::vector<GeoInfo>
           auto size = r->renderSize();
           float cx = pos.x - size.width / 2;
           float cy = pos.y - size.height / 2;
+          auto radii = ScaledRectangleRadii(r, size.width, size.height);
+          if (!IsUniformRoundness(radii)) {
+            PathData pathData = PathDataFromSVGString("");
+            GeoToPathData(g.element, g.type, pathData);
+            out.openTag("path");
+            out.addAttr("d", PathDataToSVGString(pathData));
+            out.closeTagSelfClosing();
+            break;
+          }
           out.openTag("rect");
           if (!FloatNearlyZero(cx)) {
             out.addAttr("x", CssFloatToString(cx));
@@ -1980,9 +1994,8 @@ void HTMLWriter::emitStrokeClipDefs(HTMLBuilder& out, const std::vector<GeoInfo>
           }
           out.addAttr("width", CssFloatToString(size.width));
           out.addAttr("height", CssFloatToString(size.height));
-          auto roundness = ClampedRectangleRoundness(r, size);
-          if (roundness > 0) {
-            out.addAttr("rx", CssFloatToString(roundness));
+          if (radii[0] > 0) {
+            out.addAttr("rx", CssFloatToString(radii[0]));
           }
           out.closeTagSelfClosing();
           break;
@@ -2255,14 +2268,18 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
         // (via SkRRect startIndex=2), so emit a `<path>` whenever a dashed stroke exists
         // and let RectToPathData produce the matching start.
         bool needsPathForDash = StrokeHasDashes(stroke);
-        // A RoundCorner animation rewrites d, so it needs the same path outlet as a trim or dash.
-        if (trim || animatedCorner || needsPathForDash) {
+        auto radii = r->resolvedRoundness();
+        bool nonUniformRoundness = !IsUniformRoundness(radii);
+        bool cornerAnimated = _ctx->animation.perCornerAnimatedShapes.count(r) > 0;
+        // A RoundCorner animation, per-corner animation or non-uniform radii rewrites the outline,
+        // so they need the same path outlet as a trim or dash.
+        if (trim || animatedCorner || cornerAnimated || nonUniformRoundness || needsPathForDash) {
           std::string d;
-          if (needsPathForDash && !trim && !animatedCorner) {
+          if (needsPathForDash && !trim && !animatedCorner && !cornerAnimated) {
             d = RectToPathData(r);
           } else {
             PathData pathData = PathDataFromSVGString("");
-            GeoToPathData(g.element, g.type, pathData);
+            GeoToPathData(g.element, g.type, pathData, nullptr, cornerAnimated);
             d = PathDataToSVGString(pathData);
           }
           out.openTag("path");
@@ -2287,10 +2304,10 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
           }
           out.addAttr("width", CssFloatToString(size.width));
           out.addAttr("height", CssFloatToString(size.height));
-          auto roundness = ClampedRectangleRoundness(r, size);
-          if (roundness > 0) {
-            out.addAttr("rx", CssFloatToString(roundness));
-            out.addAttr("ry", CssFloatToString(roundness));
+          auto scaledRadii = ScaledRectangleRadii(r, size.width, size.height);
+          if (scaledRadii[0] > 0) {
+            out.addAttr("rx", CssFloatToString(scaledRadii[0]));
+            out.addAttr("ry", CssFloatToString(scaledRadii[0]));
           }
         }
         applySVGFill(out, trim ? nullptr : fill, x0, y0, sw, sh);
@@ -2635,7 +2652,7 @@ void HTMLWriter::renderDiamondCanvas(HTMLBuilder& out, const GeoInfo& geo, const
   }
   auto dg = static_cast<const DiamondGradient*>(fill->color);
   float left = 0, top = 0, w = 0, h = 0;
-  float roundness = 0;
+  std::array<float, 4> radii = {0.0f, 0.0f, 0.0f, 0.0f};
   if (geo.type == NodeType::Rectangle) {
     auto r = static_cast<const Rectangle*>(geo.element);
     auto pos = r->renderPosition();
@@ -2644,7 +2661,7 @@ void HTMLWriter::renderDiamondCanvas(HTMLBuilder& out, const GeoInfo& geo, const
     top = pos.y - size.height / 2;
     w = size.width;
     h = size.height;
-    roundness = std::min(r->roundness, std::min(w / 2, h / 2));
+    radii = r->resolvedRoundness();
   } else if (geo.type == NodeType::Ellipse) {
     auto e = static_cast<const Ellipse*>(geo.element);
     auto pos = e->renderPosition();
@@ -2666,8 +2683,8 @@ void HTMLWriter::renderDiamondCanvas(HTMLBuilder& out, const GeoInfo& geo, const
     png =
         HTMLStaticImageRenderer::RenderDiamondEllipseToPng(left, top, w, h, dg, _ctx->rasterScale);
   } else {
-    png = HTMLStaticImageRenderer::RenderDiamondToPng(left, top, w, h, roundness, dg,
-                                                      _ctx->rasterScale);
+    png =
+        HTMLStaticImageRenderer::RenderDiamondToPng(left, top, w, h, radii, dg, _ctx->rasterScale);
   }
   if (!png || png->size() == 0) {
     return;
@@ -2789,7 +2806,7 @@ void HTMLWriter::renderImagePatternCanvas(HTMLBuilder& out, const GeoInfo& geo, 
     return;
   }
   float left = 0, top = 0, w = 0, h = 0;
-  float roundness = 0;
+  std::array<float, 4> radii = {0.0f, 0.0f, 0.0f, 0.0f};
   if (geo.type == NodeType::Rectangle) {
     auto r = static_cast<const Rectangle*>(geo.element);
     auto pos = r->renderPosition();
@@ -2798,7 +2815,7 @@ void HTMLWriter::renderImagePatternCanvas(HTMLBuilder& out, const GeoInfo& geo, 
     top = pos.y - size.height / 2;
     w = size.width;
     h = size.height;
-    roundness = std::min(r->roundness, std::min(w / 2, h / 2));
+    radii = r->resolvedRoundness();
   } else if (geo.type == NodeType::Ellipse) {
     auto e = static_cast<const Ellipse*>(geo.element);
     auto pos = e->renderPosition();
@@ -2820,7 +2837,7 @@ void HTMLWriter::renderImagePatternCanvas(HTMLBuilder& out, const GeoInfo& geo, 
     png = HTMLStaticImageRenderer::RenderImagePatternEllipseToPng(left, top, w, h, p,
                                                                   _ctx->rasterScale);
   } else {
-    png = HTMLStaticImageRenderer::RenderImagePatternToPng(left, top, w, h, roundness, p,
+    png = HTMLStaticImageRenderer::RenderImagePatternToPng(left, top, w, h, radii, p,
                                                            _ctx->rasterScale);
   }
   if (!png || png->size() == 0) {

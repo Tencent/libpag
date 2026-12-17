@@ -19,11 +19,15 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 #include "pagx/nodes/KeyValue.h"
 #include "pagx/nodes/Node.h"
 
 namespace pagx {
+
+class PAGXDocument;
+struct PAGXDiagnostic;
 
 // Independent properties of a node channel, combined as a bitmask. The two axes are orthogonal: a
 // channel may be neither, either, or both (e.g. a shape's size.width is animated in place AND, when
@@ -71,5 +75,15 @@ struct ChannelDef {
 // reflectable scalar channels. The table is the single source of truth for channel names and their
 // flags, backing the public read/write/query API in PAGXNodeChannel.h.
 const std::vector<ChannelDef>& ChannelsFor(NodeType type);
+
+/**
+ * Validates animation channel combinations that the runtime cannot apply consistently.
+ * Currently rejects a Rectangle that mixes the uniform `roundness` channel with any per-corner
+ * radius channel across timelines, and a Rectangle with static per-corner radius attributes that
+ * also animates the uniform `roundness` channel. Appends one diagnostic per conflict (deduplicated)
+ * to the supplied error and diagnostic lists. Returns false when any conflict exists.
+ */
+bool ValidateNodeChannels(const PAGXDocument& document, std::vector<std::string>* errors,
+                          std::vector<PAGXDiagnostic>* diagnostics);
 
 }  // namespace pagx

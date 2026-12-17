@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <array>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -127,6 +128,9 @@ std::string GetPathSVGString(const Path* path);
 std::string ReversePathDataToSVGString(const PathData& pathData);
 std::string RectToPathData(const Rectangle* r);
 std::string EllipseToPathData(const Ellipse* e);
+// Formats scaled corner radii in [top-left, top-right, bottom-right, bottom-left] order as a CSS
+// border-radius value: a single "<r>px" when uniform, otherwise "<tl>px <tr>px <br>px <bl>px".
+std::string RectangleRadiiToCss(const std::array<float, 4>& radii);
 // Per-frame geometry values, so a path can be rebuilt from animated channels instead of the
 // authored ones. Anything left unset falls back to the node's own value.
 struct GeometryOverrides {
@@ -136,7 +140,7 @@ struct GeometryOverrides {
   float width = 0.0f;
   float height = 0.0f;
   bool hasRoundness = false;
-  float roundness = 0.0f;
+  std::array<float, 4> roundness = {};
 };
 
 // Per-frame values of a Polystar, so its outline can be rebuilt from animated channels.
@@ -162,7 +166,7 @@ std::string BuildPolystarPath(const Polystar* ps, const PolystarValues& values, 
 
 void GeoToPathData(const Element* element, NodeType type, PathData& output);
 void GeoToPathData(const Element* element, NodeType type, PathData& output,
-                   const GeometryOverrides* overrides);
+                   const GeometryOverrides* overrides, bool forceCurves = false);
 void ReversePathData(const PathData& pathData, PathData& output);
 void ApplyRoundCorner(const PathData& pathData, float radius, PathData& output);
 std::string TransformPathDataToSVG(const PathData& pathData, const Matrix& m);
@@ -494,6 +498,9 @@ class HTMLWriterContext {
     // RoundCorner node -> the single shape it rounds. The radius animation rebuilds that shape's
     // path per frame, so the emitter needs the geometry the modifier applies to.
     std::unordered_map<const RoundCorner*, const Element*> roundCornerShapes = {};
+    // Rectangles whose per-corner radius channels drive their outline; their static tag must be a
+    // <path> (a <rect> only supports uniform rx/ry) so the per-frame path data can be rewritten.
+    std::unordered_set<const Node*> perCornerAnimatedShapes = {};
     // Shape -> the matrix a flattened Group baked into its static path data. The frame rebuilds the
     // same path in the shape's own space, so it has to reapply the matrix the tag no longer carries.
     std::unordered_map<const Element*, Matrix> bakedShapeMatrices = {};

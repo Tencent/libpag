@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/PAGXNodeChannel.h"
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <optional>
@@ -25,9 +26,13 @@
 #include "base/utils/Log.h"
 #include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDefaults.h"
+#include "pagx/PAGXDocument.h"
+#include "pagx/nodes/Animation.h"
+#include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/BackgroundBlurStyle.h"
 #include "pagx/nodes/BlendFilter.h"
 #include "pagx/nodes/BlurFilter.h"
+#include "pagx/nodes/Channel.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/ConicGradient.h"
 #include "pagx/nodes/DiamondGradient.h"
@@ -102,6 +107,26 @@ static bool AccessFloat(Node* node, KeyValue* getOut, const KeyValue* setIn) {
     return false;
   }
   self->*Field = *value;
+  return true;
+}
+
+template <typename T, float T::*Member, int Index>
+static bool AccessRectangleCorner(Node* node, KeyValue* getOut, const KeyValue* setIn) {
+  auto* self = static_cast<T*>(node);
+  if (getOut == nullptr && setIn == nullptr) {
+    self->*Member = Default<T>().*Member;
+    return true;
+  }
+  if (getOut != nullptr) {
+    auto radii = self->resolvedRoundness();
+    *getOut = radii[static_cast<size_t>(Index)];
+    return true;
+  }
+  const auto* value = std::get_if<float>(setIn);
+  if (value == nullptr || !std::isfinite(*value)) {
+    return false;
+  }
+  self->*Member = *value;
   return true;
 }
 
@@ -536,6 +561,8 @@ static bool AccessEnum(Node* node, KeyValue* getOut, const KeyValue* setIn) {
   { name, cls, &AccessOptionalFloat<T, &T::member>, ChannelValueType::Float, nullptr }
 #define FIELD_OPT_COLOR(T, name, member, cls) \
   { name, cls, &AccessOptionalColor<T, &T::member>, ChannelValueType::Color, nullptr }
+#define FIELD_RECTANGLE_CORNER(T, name, member, cls, Index) \
+  { name, cls, &AccessRectangleCorner<T, &T::member, Index>, ChannelValueType::Float, nullptr }
 // The width/height dimension channels and their percent siblings. Both accessors cross-clear the
 // two members (see AccessDimensionAxis), so writing one clears the other: a stale percent would
 // keep overriding a freshly written absolute value, and vice versa. Only the absolute channel
@@ -624,6 +651,10 @@ static std::vector<ChannelDef> BuildRectangleFields() {
       FIELD_SIZE_W(Rectangle, "size.width", size, AnimLayout),
       FIELD_SIZE_H(Rectangle, "size.height", size, AnimLayout),
       FIELD_FLOAT(Rectangle, "roundness", roundness, Anim),
+      FIELD_RECTANGLE_CORNER(Rectangle, "topLeftRadius", topLeftRadius, Anim, 0),
+      FIELD_RECTANGLE_CORNER(Rectangle, "topRightRadius", topRightRadius, Anim, 1),
+      FIELD_RECTANGLE_CORNER(Rectangle, "bottomRightRadius", bottomRightRadius, Anim, 2),
+      FIELD_RECTANGLE_CORNER(Rectangle, "bottomLeftRadius", bottomLeftRadius, Anim, 3),
       FIELD_BOOL(Rectangle, "reversed", reversed, NoFlags),
   };
   AppendLayoutNodeFields<Rectangle>(table);
@@ -1398,6 +1429,163 @@ bool SetNodeChannelFromString(Node* node, const std::string& channel, const std:
     return false;
   }
   return true;
+}
+
+namespace {
+
+const char* const kRectangleCornerChannels[4] = {"topLeftRadius", "topRightRadius",
+                                                 "bottomRightRadius", "bottomLeftRadius"};
+
+bool IsRectangleCornerChannel(const std::string& name) {
+  for (const char* channel : kRectangleCornerChannels) {
+    if (name == channel) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string JoinChannelNames(const std::vector<std::string>& names) {
+  std::string joined;
+  for (size_t index = 0; index < names.size(); index++) {
+    if (index > 0) {
+      joined += ", ";
+    }
+    joined += "'" + names[index] + "'";
+  }
+  return joined;
+}
+
+void AppendValidationError(const std::string& message, int line, std::vector<std::string>* errors,
+                           std::vector<PAGXDiagnostic>* diagnostics) {
+  if (errors != nullptr) {
+    std::string entry = line > 0 ? "line " + std::to_string(line) + ": " + message : message;
+    if (std::find(errors->begin(), errors->end(), entry) == errors->end()) {
+      errors->push_back(std::move(entry));
+    }
+  }
+  if (diagnostics != nullptr) {
+    const int diagnosticLine = line > 0 ? line : -1;
+    bool exists = false;
+    for (const auto& diagnostic : *diagnostics) {
+      if (diagnostic.line == diagnosticLine && diagnostic.message == message) {
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) {
+      diagnostics->push_back({diagnosticLine, message});
+    }
+  }
+}
+
+struct RectangleChannelUsage {
+  const Rectangle* rect = nullptr;
+  std::string target = {};
+  bool hasUniformChannel = false;
+  int uniformLine = -1;
+  std::vector<std::string> cornerChannels = {};
+  int cornerLine = -1;
+};
+
+}  // namespace
+
+bool ValidateNodeChannels(const PAGXDocument& document, std::vector<std::string>* errors,
+                          std::vector<PAGXDiagnostic>* diagnostics) {
+  std::unordered_map<const Rectangle*, RectangleChannelUsage> usages = {};
+  bool valid = true;
+  for (const auto& node : document.nodes) {
+    if (node == nullptr || node->nodeType() != NodeType::Animation) {
+      continue;
+    }
+    const auto* animation = static_cast<const Animation*>(node.get());
+    for (const auto* object : animation->objects) {
+      if (object == nullptr || object->target.empty()) {
+        continue;
+      }
+      auto* targetNode = document.findNode(object->target);
+      if (targetNode == nullptr || targetNode->nodeType() != NodeType::Rectangle) {
+        continue;
+      }
+      auto* rect = static_cast<const Rectangle*>(targetNode);
+      auto& usage = usages[rect];
+      usage.rect = rect;
+      if (usage.target.empty()) {
+        usage.target = object->target;
+      }
+      const int objectLine = object->sourceLine > 0 ? object->sourceLine : rect->sourceLine;
+      for (const auto* channel : object->channels) {
+        if (channel == nullptr) {
+          continue;
+        }
+        const int line = channel->sourceLine > 0 ? channel->sourceLine : objectLine;
+        if (channel->name == "roundness") {
+          usage.hasUniformChannel = true;
+          if (usage.uniformLine <= 0) {
+            usage.uniformLine = line;
+          }
+          continue;
+        }
+        if (!IsRectangleCornerChannel(channel->name)) {
+          continue;
+        }
+        if (channel->valueType() != ChannelValueType::Float) {
+          valid = false;
+          const std::string message = "Rectangle '" + usage.target + "' channel '" + channel->name +
+                                      "' must have type 'float'.";
+          AppendValidationError(message, line, errors, diagnostics);
+        }
+        if (std::find(usage.cornerChannels.begin(), usage.cornerChannels.end(), channel->name) ==
+            usage.cornerChannels.end()) {
+          usage.cornerChannels.push_back(channel->name);
+        }
+        if (usage.cornerLine <= 0) {
+          usage.cornerLine = line;
+        }
+      }
+    }
+  }
+  for (auto& entry : usages) {
+    auto& usage = entry.second;
+    const auto* rect = usage.rect;
+    if (rect == nullptr) {
+      continue;
+    }
+    if (usage.hasUniformChannel && !usage.cornerChannels.empty()) {
+      std::sort(usage.cornerChannels.begin(), usage.cornerChannels.end());
+      const std::string message =
+          "Rectangle '" + usage.target +
+          "' cannot mix the uniform 'roundness' channel with per-corner channel(s) " +
+          JoinChannelNames(usage.cornerChannels) + ".";
+      valid = false;
+      AppendValidationError(message, usage.cornerLine > 0 ? usage.cornerLine : usage.uniformLine,
+                            errors, diagnostics);
+    }
+    if (usage.hasUniformChannel) {
+      std::vector<std::string> staticCorners = {};
+      if (!std::isnan(rect->topLeftRadius)) {
+        staticCorners.emplace_back("topLeftRadius");
+      }
+      if (!std::isnan(rect->topRightRadius)) {
+        staticCorners.emplace_back("topRightRadius");
+      }
+      if (!std::isnan(rect->bottomRightRadius)) {
+        staticCorners.emplace_back("bottomRightRadius");
+      }
+      if (!std::isnan(rect->bottomLeftRadius)) {
+        staticCorners.emplace_back("bottomLeftRadius");
+      }
+      if (!staticCorners.empty()) {
+        const std::string message = "Rectangle '" + usage.target +
+                                    "' has static per-corner radius attribute(s) " +
+                                    JoinChannelNames(staticCorners) +
+                                    " and cannot animate the uniform 'roundness' channel.";
+        valid = false;
+        AppendValidationError(message, usage.uniformLine, errors, diagnostics);
+      }
+    }
+  }
+  return valid;
 }
 
 }  // namespace pagx

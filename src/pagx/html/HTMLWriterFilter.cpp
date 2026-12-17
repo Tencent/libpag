@@ -36,6 +36,7 @@
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/TextureFilter.h"
+#include "pagx/svg/SVGPathParser.h"
 #include "pagx/svg/SVGTextureFilterUtils.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
@@ -1054,6 +1055,30 @@ void HTMLWriter::writeMaskElements(HTMLBuilder& out, const std::vector<Element*>
       // handling of the same element.
       auto pos = rect->renderPosition();
       auto sz = rect->renderSize();
+      auto radii = rect->resolvedRoundness();
+      if (!IsUniformRoundness(radii)) {
+        PathData pathData = PathDataFromSVGString("");
+        GeometryOverrides overrides = {};
+        overrides.hasPosition = true;
+        overrides.position = pos;
+        overrides.hasSize = true;
+        overrides.width = sz.width;
+        overrides.height = sz.height;
+        overrides.hasRoundness = true;
+        overrides.roundness = radii;
+        GeoToPathData(e, NodeType::Rectangle, pathData, &overrides);
+        out.openTag("path");
+        if (!tr.empty()) {
+          out.addAttr("transform", tr);
+        }
+        out.addAttr("d", PathDataToSVGString(pathData));
+        out.addAttr("fill", fillAttr);
+        if (fillOpacity < 1.0f) {
+          out.addAttr("fill-opacity", CssFloatToString(fillOpacity));
+        }
+        out.closeTagSelfClosing();
+        continue;
+      }
       out.openTag("rect");
       if (!tr.empty()) {
         out.addAttr("transform", tr);
@@ -1068,8 +1093,8 @@ void HTMLWriter::writeMaskElements(HTMLBuilder& out, const std::vector<Element*>
       }
       out.addAttr("width", CssFloatToString(sz.width));
       out.addAttr("height", CssFloatToString(sz.height));
-      if (rect->roundness > 0) {
-        out.addAttr("rx", CssFloatToString(rect->roundness));
+      if (radii[0] > 0) {
+        out.addAttr("rx", CssFloatToString(radii[0]));
       }
       out.addAttr("fill", fillAttr);
       if (fillOpacity < 1.0f) {
@@ -1210,7 +1235,26 @@ void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Ma
       }
     } else if (e->nodeType() == NodeType::Rectangle) {
       auto r = static_cast<const Rectangle*>(e);
-
+      auto radii = r->resolvedRoundness();
+      if (!IsUniformRoundness(radii)) {
+        PathData pathData = PathDataFromSVGString("");
+        GeometryOverrides overrides = {};
+        overrides.hasPosition = true;
+        overrides.position = r->position;
+        overrides.hasSize = true;
+        overrides.width = r->size.width;
+        overrides.height = r->size.height;
+        overrides.hasRoundness = true;
+        overrides.roundness = radii;
+        GeoToPathData(e, NodeType::Rectangle, pathData, &overrides);
+        out.openTag("path");
+        if (!tr.empty()) {
+          out.addAttr("transform", tr);
+        }
+        out.addAttr("d", PathDataToSVGString(pathData));
+        out.closeTagSelfClosing();
+        continue;
+      }
       out.openTag("rect");
       if (!tr.empty()) {
         out.addAttr("transform", tr);
@@ -1225,8 +1269,8 @@ void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Ma
       }
       out.addAttr("width", CssFloatToString(r->size.width));
       out.addAttr("height", CssFloatToString(r->size.height));
-      if (r->roundness > 0) {
-        out.addAttr("rx", CssFloatToString(r->roundness));
+      if (radii[0] > 0) {
+        out.addAttr("rx", CssFloatToString(radii[0]));
       }
       out.closeTagSelfClosing();
     } else if (e->nodeType() == NodeType::Ellipse) {

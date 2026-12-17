@@ -263,7 +263,9 @@ static void DetectFullCanvasClipMask(const Layer* layer, float canvasWidth, floa
   }
   auto* rect = static_cast<Rectangle*>(maskLayer->contents[0]);
   auto* fill = static_cast<Fill*>(maskLayer->contents[1]);
-  if (rect->roundness != 0 || rect->reversed || fill->alpha != 1 || fill->color == nullptr ||
+  auto radii = rect->resolvedRoundness();
+  if (radii[0] != 0.0f || radii[1] != 0.0f || radii[2] != 0.0f || radii[3] != 0.0f ||
+      rect->reversed || fill->alpha != 1 || fill->color == nullptr ||
       fill->color->nodeType() != NodeType::SolidColor ||
       static_cast<const SolidColor*>(fill->color)->color.alpha != 1) {
     return;
@@ -1758,7 +1760,9 @@ static void DetectRectangularMask(const Layer* layer, const LayerMatrixMap& matr
   auto* rect = static_cast<Rectangle*>(maskLayer->contents[0]);
   // A rounded or reversed rectangle is NOT clip-equivalent to a plain rectangular bounds clip,
   // so suggesting scrollRect/clipToBounds would change the rendered output.
-  if (rect->roundness != 0 || rect->reversed) {
+  auto radii = rect->resolvedRoundness();
+  if (radii[0] != 0.0f || radii[1] != 0.0f || radii[2] != 0.0f || radii[3] != 0.0f ||
+      rect->reversed) {
     return;
   }
   auto* fill = static_cast<Fill*>(maskLayer->contents[1]);
