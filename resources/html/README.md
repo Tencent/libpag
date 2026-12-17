@@ -150,7 +150,7 @@ open out/html-cases/index.html
 | 开关 | 作用 |
 |------|------|
 | `--recursive`, `-r` | 递归子目录，case id 用相对路径拼接（驱动脚本已默认开启） |
-| `--label <name>` | 输出子目录名 `out/<label>/`（驱动脚本按语料名设为 `html-<corpus>`，即 `html-cases`/`html-cli`/`html-websites`/`html-generated`） |
+| `--label <name>` | 输出子目录名 `out/<label>/`（驱动脚本按语料名设为 `html-<corpus>`，即 `html-cases`/`html-cli`/`html-ui`/`html-websites`/`html-generated`） |
 | `--concurrency <N>`, `-j` | 并行处理的用例数（驱动脚本默认 16，可用 `CONCURRENCY` 覆盖） |
 | `--browser-engine <e>` | 浏览器引擎 `playwright` / `puppeteer`（驱动脚本默认 playwright，可用 `BROWSER_ENGINE` 覆盖） |
 | `--download-fonts` | 下载页面 web 字体并嵌入/回退（真实网页/CDN 页可按需加，经 `EVAL_EXTRA_ARGS` 传入） |
