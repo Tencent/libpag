@@ -5275,21 +5275,6 @@ static void AttachTimeline(pagx::Layer* layer, const std::string& animationId,
   layer->timelines.push_back(std::move(timeline));
 }
 
-// A hosted SolidColor animation routes prepared leaf emission through SVGAnimationWriter instead
-// of compiled primitive tracks, so geometry channels exercise the writer's native paths directly.
-static void AttachSolidColorHostAnimation(pagx::PAGXDocument* doc, pagx::Animation* animation,
-                                          const std::string& targetId) {
-  auto* object = MakeAnimationObject(doc, animation, targetId);
-  auto* channel = MakeChannel<pagx::Color>(doc, object, "color");
-  channel->keyframes.push_back(
-      {0, pagx::Color{1.0f, 0.0f, 0.0f, 1.0f}, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  channel->keyframes.push_back({animation->duration,
-                                pagx::Color{0.0f, 0.0f, 1.0f, 1.0f},
-                                pagx::KeyframeInterpolationType::Linear,
-                                {},
-                                {}});
-}
-
 // Collects the values attribute of every animate element carrying `marker`. A track may be emitted
 // as one compact animate or as a clock host plus gated intervals, so consumers must scan all of
 // them instead of assuming the first match holds the whole track.
@@ -5863,6 +5848,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimMaskContent) {
   EXPECT_NE(svg.find("<mask"), std::string::npos) << svg;
   EXPECT_NE(svg.find("attributeName=\"width\""), std::string::npos) << svg;
   EXPECT_NE(svg.find("values=\"120;160\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"height\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"y\""), std::string::npos) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_NoAnimationOutputUnchanged) {
@@ -7686,6 +7673,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectWidth) {
   auto svg = pagx::SVGExporter::ToSVG(*doc, opts, &warnings);
   EXPECT_NE(svg.find("attributeName=\"width\""), std::string::npos);
   EXPECT_NE(svg.find("values=\"160;200\""), std::string::npos);
+  EXPECT_NE(svg.find("attributeName=\"x\""), std::string::npos);
+  EXPECT_NE(svg.find("values=\"20;0\""), std::string::npos);
+  // The native primitive fast path omits constant sibling channels that compiled tracks emit.
+  EXPECT_EQ(svg.find("attributeName=\"y\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"height\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"rx\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"ry\""), std::string::npos) << svg;
   EXPECT_TRUE(warnings.empty()) << (warnings.empty() ? "" : warnings[0]);
 }
 
@@ -7702,6 +7696,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectRoundness) {
   EXPECT_NE(svg.find("attributeName=\"rx\""), std::string::npos);
   EXPECT_NE(svg.find("attributeName=\"ry\""), std::string::npos);
   EXPECT_NE(svg.find("values=\"0;20\""), std::string::npos);
+  // Only the rounded corners animate on the fast path; the other rectangle channels stay static.
+  EXPECT_EQ(svg.find("attributeName=\"x\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"y\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"width\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"height\""), std::string::npos) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimCircleRadius) {
@@ -7736,6 +7735,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimCircleRadius) {
   EXPECT_NE(svg.find("values=\"40;60\""), std::string::npos) << svg;
 }
 
+// Default export must route a layer whose only content animation is one eligible Rectangle/Ellipse
+// geometry channel to the native primitive fast path without a hosted color animation.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectWidthFastPath) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
@@ -7758,7 +7759,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectWidthFastPath) {
       {30, 120.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
   width->keyframes.push_back(
       {60, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
-  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
@@ -7805,7 +7805,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectPositionXFastPath) {
       {30, 140.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
   position->keyframes.push_back(
       {60, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
-  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
@@ -7845,7 +7844,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectRoundnessFastPath) {
       {30, 10.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
   roundness->keyframes.push_back(
       {60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
-  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
@@ -7891,7 +7889,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimEllipseWidthFastPath) {
       {30, 120.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
   width->keyframes.push_back(
       {60, 80.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
-  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
@@ -7934,7 +7931,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimEllipseHeightFastPath) {
       {30, 80.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
   height->keyframes.push_back(
       {60, 40.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
-  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
@@ -7955,6 +7951,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimEllipseHeightFastPath) {
   EXPECT_EQ(svg.find("attributeName=\"r\""), std::string::npos) << svg;
 }
 
+// Two geometry channels exceed the single-channel fast path, so the default route must keep the
+// compiled sampled track instead of source spline keys.
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectMultiBindingFallbackSampled) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* layer = doc->makeNode<pagx::Layer>("layer");
@@ -7984,7 +7982,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectMultiBindingFallbackSampled) {
       {30, 60.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
   height->keyframes.push_back(
       {60, 40.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
-  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
@@ -8032,7 +8029,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimGeometryInsetSourceKeysFastPath) {
       {60, 120.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
   position->keyframes.push_back(
       {90, 80.0f, pagx::KeyframeInterpolationType::Hold, {}, {0.2f, 1.0f}});
-  AttachSolidColorHostAnimation(doc.get(), animation, "fillColor");
   AttachTimeline(layer, "anim");
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);

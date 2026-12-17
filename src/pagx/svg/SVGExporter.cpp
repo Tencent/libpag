@@ -3595,12 +3595,12 @@ static bool HasStructureModifier(const std::vector<Element*>& elements) {
 
 struct ShapeGeometryFastPathRoute {
   bool hasFastPath = false;
-  bool hasNonFastPathShapeAnimation = false;
+  bool hasOtherContentAnimation = false;
   bool hasInsetStroke = false;
 };
 
-// A single animated Rectangle/Ellipse can keep its native primitive keyframes, but a sibling shape
-// that needs sampled contours, an inset stroke or a structure modifier keeps the compiled route.
+// A single animated Rectangle/Ellipse can keep its native primitive keyframes, but any sibling
+// content animation, inset stroke or structure modifier keeps the compiled route.
 static void InspectShapeGeometryFastPathRoute(const SVGAnimationWriter& writer,
                                               const std::vector<Element*>& elements,
                                               ShapeGeometryFastPathRoute* route) {
@@ -3613,24 +3613,35 @@ static void InspectShapeGeometryFastPathRoute(const SVGAnimationWriter& writer,
       case NodeType::Ellipse:
         if (writer.HasNativeShapeGeometryFastPath(element)) {
           route->hasFastPath = true;
-        } else if (writer.HasShapeGeometryAnimates(element)) {
-          route->hasNonFastPathShapeAnimation = true;
+        } else if (writer.BindingsFor(element) != nullptr) {
+          route->hasOtherContentAnimation = true;
         }
         break;
       case NodeType::Stroke:
         if (StrokeAlignInset(static_cast<const Stroke*>(element)) != 0.0f) {
           route->hasInsetStroke = true;
         }
+        if (writer.BindingsFor(element) != nullptr) {
+          route->hasOtherContentAnimation = true;
+        }
         break;
       case NodeType::Group:
-        InspectShapeGeometryFastPathRoute(writer, static_cast<const Group*>(element)->elements,
-                                          route);
-        break;
       case NodeType::TextBox:
-        InspectShapeGeometryFastPathRoute(writer, static_cast<const TextBox*>(element)->elements,
-                                          route);
+        if (writer.BindingsFor(element) != nullptr) {
+          route->hasOtherContentAnimation = true;
+        }
+        if (element->nodeType() == NodeType::Group) {
+          InspectShapeGeometryFastPathRoute(writer, static_cast<const Group*>(element)->elements,
+                                            route);
+        } else {
+          InspectShapeGeometryFastPathRoute(writer, static_cast<const TextBox*>(element)->elements,
+                                            route);
+        }
         break;
       default:
+        if (HasNodeAnimation(writer, element)) {
+          route->hasOtherContentAnimation = true;
+        }
         break;
     }
   }
@@ -6771,7 +6782,7 @@ SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
     ShapeGeometryFastPathRoute route = {};
     InspectShapeGeometryFastPathRoute(_animWriter, layer->contents, &route);
     useNativeShapeGeometryFastPath =
-        route.hasFastPath && !route.hasNonFastPathShapeAnimation && !route.hasInsetStroke &&
+        route.hasFastPath && !route.hasOtherContentAnimation && !route.hasInsetStroke &&
         !HasStructureModifier(layer->contents) && canEmitPreparedContents(layer);
   }
   if (compiledTrackCandidate && !useNativeShapeGeometryFastPath) {
