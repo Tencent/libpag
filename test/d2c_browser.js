@@ -1114,6 +1114,54 @@ async function fidelityCorpus(browser, [cli, inputs, out]) {
 
 // Exercise the slot contract locally. pagx render supplies a known composite instead of
 // requiring editor credentials or a network connection. Only this test needs a render device.
+async function sharedHandoff(browser, cli, out, resources, badge, adapter, png) {
+  const src = path.join(out, 'shared.pagx'), dst = path.join(out, 'shared.html');
+  const instance = (id, x, flag) => `<Layer id="${id}" name="Same" x="${x}" y="8" width="80" height="60"
+    data-component-id="m" data-component-name="Master" composition="@tile"
+    data-component-properties="{&quot;flag&quot;:${flag}}"/>`;
+  fs.writeFileSync(src, `<pagx width="260" height="100"><Resources>${resources}
+    <Composition id="tile" data-component-id="m" width="80" height="60">${badge}</Composition>
+    </Resources><Layer id="root" width="260" height="100" data-node-type="15">
+    ${instance('first', 10, false)}
+    <Layer id="cover" width="100" height="80"><Rectangle size="100,80" position="50,40"/>
+      <Fill color="#FFFFFF"/></Layer>
+    ${instance('second', 135, true)}</Layer></pagx>`);
+  execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', 'none', '--input', src, '--output', dst]);
+  const page = await openPage(browser, dst, 260);
+  try {
+    const data = await page.evaluate(async (adapter, png) => {
+      const { fillHandoff } = await import(adapter);
+      const root = document.querySelector('.page');
+      const slots = [...root.querySelectorAll('[data-export]')];
+      const defs = document.querySelector('template[data-pagx-source-map]').content;
+      const def = ref => defs.querySelector('[data-pagx-source-def="' + ref + '"]').dataset;
+      const origins = slots.map(({ dataset: d }) => {
+        const source = def(d.pagxSourceRef);
+        return [d.nodeId, source.nodeId, source.name, d.componentName, def(source.pagxCompositionRef).nodeId,
+          JSON.parse(d.componentProperties).flag, source.componentProperties === d.componentProperties];
+      });
+      const hit = el => {
+        const { left, top, width, height } = el.getBoundingClientRect();
+        return document.elementFromPoint(left + width / 2, top + height / 2).closest('[data-node-id]').dataset.nodeId;
+      };
+      const before = slots.map(hit);
+      const attempt = await fillHandoff(root, async requests =>
+        new Map(requests.filter(r => r.nodeId === 'second').map(r => [r.key, png])));
+      const image = slots[1].firstElementChild;
+      const retry = await fillHandoff(root, async requests => new Map(requests.map(r => [r.key, png])));
+      return { origins, owners: new Set(slots.map(s => s.dataset.pagxOwner)).size,
+        before, after: slots.map(hit), failed: attempt.failed.map(f => f.request.nodeId),
+        retry: [retry.requests, retry.filled], preserved: image?.complete && image === slots[1].firstElementChild };
+    }, adapter, png);
+    assert.deepEqual(data, {
+      origins: [['first', 'first', 'Same', 'Master', 'tile', false, true],
+        ['second', 'second', 'Same', 'Master', 'tile', true, true]],
+      owners: 2, before: ['cover', 'second'], after: ['cover', 'second'],
+      failed: ['first'], retry: [1, 1], preserved: true,
+    });
+  } finally { await page.close(); }
+}
+
 async function handoff(browser, [cli, out]) {
   assert(out, 'handoff PAGX_CLI OUTPUT_DIR');
   fs.mkdirSync(out, { recursive: true });
@@ -1124,16 +1172,16 @@ async function handoff(browser, [cli, out]) {
     execFileSync(cli, ['render', file, '-o', path.join(out, name + '.png')]);
   }
   const src = path.join(out, 'compound.pagx'), dst = path.join(out, 'compound.html');
-  fs.writeFileSync(src, `<pagx width="260" height="100"><Resources>
-    <Image id="base" source="base.png"/><Image id="overlay" source="overlay.png"/>
-    </Resources><Layer width="260" height="100" layout="horizontal" gap="8" data-node-type="15">
-    <Layer id="20:1" name="Photo badge" width="80" height="60" data-node-type="4">
+  const resources = '<Image id="base" source="base.png"/><Image id="overlay" source="overlay.png"/>';
+  const badge = `<Layer id="20:1" name="Photo badge" width="80" height="60" data-node-type="4">
       <Layer id="20:2" width="80" height="60"><Rectangle size="80,60" position="40,30"/>
         <Fill><ImagePattern image="@base"/></Fill></Layer>
       <Layer id="20:3" x="20" y="20" alpha="0.5" width="40" height="40">
         <Ellipse size="40,40" position="20,20"/><Fill><ImagePattern image="@overlay"/></Fill></Layer>
-    </Layer>
-    <Layer id="caption"><TextBox width="140" height="20"><Text text="Badge caption"/></TextBox></Layer>
+    </Layer>`;
+  fs.writeFileSync(src, `<pagx width="260" height="100"><Resources>${resources}</Resources>
+    <Layer width="260" height="100" layout="horizontal" gap="8" data-node-type="15">
+    ${badge}<Layer id="caption"><TextBox width="140" height="20"><Text text="Badge caption"/></TextBox></Layer>
     </Layer></pagx>`);
   execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', 'none', '--input', src, '--output', dst]);
   const page = await openPage(browser, dst, 260);
@@ -1260,7 +1308,8 @@ async function handoff(browser, [cli, out]) {
     assert.deepEqual(bridge, {stale: [true, true, true, true], unresolved: 1, filled: 1,
       wrongScale: 1, race: [1, 1], calls: [2, 1].flatMap(scale => ['', 'job-123'].map(task =>
         ['export_nodes', ['20:1'], 'png', scale, task]))});
-    console.log('Passed local compound image handoff, source references, geometry and blended pixels.');
+    await sharedHandoff(browser, cli, out, resources, badge, adapter, png);
+    console.log('Passed compound image handoff, shared instances, source references, geometry and blended pixels.');
   } finally { await page.close(); }
 }
 
