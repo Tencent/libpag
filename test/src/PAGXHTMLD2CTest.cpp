@@ -341,6 +341,34 @@ CLI_TEST(PAGXHTMLD2CTest, DesignIdentitySurvivesFoldingAndSharedDefinitions) {
   EXPECT_EQ(graph.find("data-node-id=\"shared\"", shared + 1), std::string::npos);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, MissingMasterNameDoesNotInheritInstanceName) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="300" height="80">
+    <Layer name="Board instance" data-node-type="15" data-component-id="board" width="300" height="80">
+      <Layer name="First instance" data-component-id="a" data-layer-name="First original"
+        data-component-properties="{&quot;state&quot;:&quot;on&quot;}"><Text text="One"/></Layer>
+      <Layer x="100" name="Second instance" data-component-id="b" data-component-name=""
+        data-component-properties=""><Text text="Two"/></Layer>
+      <Layer x="200" name="Third instance" data-component-id="c" data-component-name="Master">
+        <Text text="Three"/></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                           pagx::HTMLOutputMode::FullDocument);
+  auto at = html.find("<template data-pagx-source-map");
+  ASSERT_NE(at, std::string::npos);
+  auto live = html.substr(0, at);
+  EXPECT_EQ(live.find("data-comp-name=\"Board instance\""), std::string::npos);
+  EXPECT_EQ(live.find("data-comp-name=\"First instance\""), std::string::npos);
+  EXPECT_NE(live.find("data-comp-name=\"Master\""), std::string::npos);
+  for (const auto& section : {live, html.substr(at)}) {
+    EXPECT_NE(section.find("data-component-properties=\"{&quot;state&quot;:&quot;on&quot;}\""),
+              std::string::npos);
+    EXPECT_NE(section.find("data-component-name=\"\""), std::string::npos);
+    EXPECT_NE(section.find("data-component-properties=\"\""), std::string::npos);
+    EXPECT_NE(section.find("data-component-name=\"Master\""), std::string::npos);
+  }
+}
+
 CLI_TEST(PAGXHTMLD2CTest, ClipSelectionRetainsDesignOwnerWithoutChangingTheViewport) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="800" height="600">
     <Layer id="owner" name="Panel" data-node-id="design" data-node-type="4" x="80" y="30"

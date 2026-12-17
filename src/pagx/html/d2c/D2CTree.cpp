@@ -215,8 +215,7 @@ D2CNode Converter::base(const Layer* l, Kind kind, bool flow, Point offset) {
   n.component = Metadata(l, "component-id");
   if (!n.component.empty()) {
     n.componentSource = l;
-    auto name = l->customData.find("component-name");
-    n.componentName = name == l->customData.end() ? n.name : name->second;
+    n.componentName = Metadata(l, "component-name");
   }
   auto po = ParseFloatList(Metadata(l, "page-offset"));
   if (po.size() == 2) n.pageOffset = Point{po[0], po[1]};

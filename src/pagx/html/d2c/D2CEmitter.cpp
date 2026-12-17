@@ -285,8 +285,10 @@ HTMLPageContent Emitter::content(const D2CNode& page, HTMLOutputMode mode) {
   root["margin"] = "0 auto";
   root["overflow"] = "hidden";
   std::string body = "<div class=\"page\"";
-  if (!page.component.empty())
-    body += Attr("data-comp-id", page.component) + Attr("data-comp-name", page.componentName);
+  if (!page.component.empty()) {
+    body += Attr("data-comp-id", page.component);
+    if (!page.componentName.empty()) body += Attr("data-comp-name", page.componentName);
+  }
   body += sources.attributes(page) + ">\n";
   emitChildren(page, body);
   body += "</div>\n";

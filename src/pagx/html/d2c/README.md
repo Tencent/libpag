@@ -174,7 +174,7 @@ JS
 
 每个导出画板附带一个不参与布局的 `<template data-pagx-source-map>`。从模板的直接子元素读取根引用与定义，按定义里的 `data-pagx-source-ref` 子元素顺序遍历子层。`data-pagx-composition-ref` 和 `data-pagx-mask-ref` 指向引用合成与蒙版。共享定义只存一次，有环时按定义编号去重。定义保留设计方提供的 `data-node-id`、`data-name`、`data-node-type` 和自定义字段。没有设计字段时采用 PAGX 层的 id、name 和节点类型，缺失的 ID 留空缺。带标识或元数据的绘制元素列在所属层定义内。折叠、资源合并和过滤之后均可从图中读取原始层级。
 
-可见元素通过 `data-pagx-source-ref` 关联定义，`data-pagx-owner` 标识该画板内的输出出现位置，`data-pagx-instance-path` 按外到内记录展开合成的实例。组件的实例层名称见 `data-name`，主组件名称见 `data-component-name`，属性取值见 `data-component-properties`。折叠到子元素上的组件可通过 `data-pagx-component-ref` 找到原实例。回填图片时读取占位上的 `data-node-id` 和 `data-export`，原始插槽标识从其来源定义读取。源码映射在默认 HTML、片段和 ZIP 中均可用。
+可见元素通过 `data-pagx-source-ref` 关联定义，`data-pagx-owner` 标识该画板内的输出出现位置，`data-pagx-instance-path` 按外到内记录展开合成的实例。组件的实例层名称见 `data-name`，主组件名称见 `data-component-name`（未提供时保留缺失状态，非空时同步写入 `data-comp-name`），属性取值见 `data-component-properties`。折叠到子元素上的组件可通过 `data-pagx-component-ref` 找到原实例。回填图片时读取占位上的 `data-node-id` 和 `data-export`，原始插槽标识从其来源定义读取。源码映射在默认 HTML、片段和 ZIP 中均可用。
 
 例如，下列两个可见元素分别对应组件实例和文本图层。组件实例携带主组件名称和当前属性值。
 
@@ -188,7 +188,7 @@ JS
 
 ### 复合图片回填（#4906）
 
-`handoff` 用本地 `pagx render` 生成两张有真实像素的素材，需要可用的渲染设备。用例要求两层叠加后只输出一个 PNG 占位，保留父节点名称、导出 ID、两个子层的来源定义和独立正文。随后按占位 ID 渲染一张合成图，浏览器验证回填前后的尺寸、正文坐标、圆形边界与半透明叠色。回填目标由 `data-node-id` 和 `data-export` 决定，`data-src` 可能只指向合成中的某张原图。线上 `export_nodes` 的实际资源与耗时仍需在编辑器环境核验。
+`handoff` 用本地 `pagx render` 生成两张有真实像素的素材，需要可用的渲染设备。用例要求两层叠加后只输出一个 PNG 占位，保留父节点名称、导出 ID、两个子层的来源定义和独立正文。随后按占位 ID 渲染一张合成图，浏览器验证回填前后的尺寸、正文坐标、圆形边界与半透明叠色。回填目标由 `data-node-id` 和 `data-export` 决定，`data-src` 仅供可直接复用的单张原图提供来源提示，复合图不会暴露首张子图作为回填来源。线上 `export_nodes` 的实际资源与耗时仍需在编辑器环境核验。
 
 ### CSS 颜色变量（#4907）
 
