@@ -643,7 +643,9 @@ All three child Layers have no `width` set and `flex="1"`, equally sharing avail
 | `layout` | LayoutMode | none | Container layout mode for child layer arrangement |
 | `gap` | float | 0 | Spacing between adjacent child Layers |
 | `flex` | float | 0 | Flex weight for main-axis sizing. When a child has no explicit main-axis size: `flex=0` (default) uses content-measured size; `flex>0` takes a proportional share of remaining space by weight. Ignored when explicit `width`/`height` is set on the main axis |
-| `padding` | float or "t,r,b,l" | 0 | Insets the layout content area and the constraint reference frame for all contents (VectorElements and child Layers). Supports single value (uniform), two values (vertical,horizontal), four values (top,right,bottom,left), consistent with CSS shorthand |
+| `padding` | Padding | 0 | Default insets for this Layer's vector contents and child layout. Accepts one value, vertical and horizontal values, or top, right, bottom and left values. |
+| `contentsPadding` | Padding | This Layer's `padding` | Overrides the insets for this Layer's vector contents. Explicit `0` lets a background cover the entire Layer. |
+| `referencePadding` | Padding | Parent Layer's `padding` | Overrides the parent insets used for this child's constraints and percentage sizes outside flex flow. Explicit `0` uses the full parent bounds. Ignored in flex flow. |
 | `alignment` | Alignment | stretch | Cross-axis alignment |
 | `arrangement` | Arrangement | start | Main-axis arrangement |
 | `includeInLayout` | bool | true | Whether to participate in parent container layout; set to false to leave the layout flow |

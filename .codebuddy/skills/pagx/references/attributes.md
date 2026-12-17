@@ -39,7 +39,9 @@ Basic container for content, child layers, styles, and filters.
 | `layout` | LayoutMode | none | Container layout mode for child layer arrangement |
 | `gap` | float | 0 | Spacing between adjacent child Layers |
 | `flex` | float | 0 | Flex weight for main-axis sizing in parent container layout |
-| `padding` | Padding | 0 | Insets the layout content area and the constraint reference frame for all contents (VectorElements and child Layers). CSS shorthand: `"20"`, `"10,20"`, `"10,20,10,20"` |
+| `padding` | Padding | 0 | Default insets for this Layer's vector contents and child layout. Accepts one value, vertical and horizontal values, or top, right, bottom and left values. |
+| `contentsPadding` | Padding | This Layer's `padding` | Overrides the insets for this Layer's vector contents. Explicit `0` lets a background cover the entire Layer. |
+| `referencePadding` | Padding | Parent Layer's `padding` | Overrides the parent insets used for this child's constraints and percentage sizes outside flex flow. Explicit `0` uses the full parent bounds. Ignored in flex flow. |
 | `alignment` | Alignment | stretch | Cross-axis alignment of child Layers |
 | `arrangement` | Arrangement | start | Main-axis arrangement of child Layers |
 | `includeInLayout` | bool | true | Whether to participate in parent container layout flow |
