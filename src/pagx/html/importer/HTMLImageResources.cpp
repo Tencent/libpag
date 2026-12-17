@@ -40,7 +40,12 @@ void HTMLImageResources::setBasePath(std::string basePath) {
   _basePath = std::move(basePath);
 }
 
-std::string HTMLImageResources::resolveSource(const std::string& src) const {
+std::string HTMLImageResources::resolveSource(const std::string& src, bool* denied) const {
+  if (denied) *denied = false;
+  auto reject = [denied]() {
+    if (denied) *denied = true;
+    return std::string{};
+  };
   if (src.empty() || IsDataUri(src)) return src;
   if (_policy == HTMLImporter::ResourcePolicy::TrustedLocal) {
     return html::LooksAbsolutePath(src) ? src : (_basePath + src);
@@ -48,7 +53,7 @@ std::string HTMLImageResources::resolveSource(const std::string& src) const {
   if (_policy != HTMLImporter::ResourcePolicy::BaseDirectory || _basePath.empty() ||
       src.find(':') != std::string::npos || src.find('\\') != std::string::npos ||
       src.front() == '/' || src.find('\0') != std::string::npos)
-    return {};
+    return reject();
   namespace fs = std::filesystem;
   std::error_code error;
   auto root = fs::canonical(fs::u8path(_basePath), error);
@@ -56,7 +61,7 @@ std::string HTMLImageResources::resolveSource(const std::string& src) const {
   auto target = fs::canonical(root / fs::u8path(src), error);
   if (error || !fs::is_regular_file(target, error)) return {};
   auto relative = target.lexically_relative(root);
-  if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") return {};
+  if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") return reject();
   return target.u8string();
 }
 

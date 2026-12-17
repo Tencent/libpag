@@ -53,9 +53,11 @@ class HTMLStyleCascade {
   using FontKey = std::tuple<std::vector<std::string>, float, std::string>;
   using FontMap = std::map<FontKey, std::pair<std::string, std::string>>;
   /** Validates and indexes ordered CSS source stacks for both CLI and native callers. */
-  static bool BuildFontMap(const std::vector<HTMLImporter::FontReplacement>& entries, FontMap& map);
-  bool setFontReplacements(const std::vector<HTMLImporter::FontReplacement>& replacements) {
-    return BuildFontMap(replacements, _fontReplacements);
+  static bool BuildFontMap(const std::vector<HTMLImporter::FontReplacement>& entries, FontMap& map,
+                           std::string* error = nullptr);
+  bool setFontReplacements(const std::vector<HTMLImporter::FontReplacement>& replacements,
+                           std::string* error) {
+    return BuildFontMap(replacements, _fontReplacements, error);
   }
 
   using PropertyMap = std::unordered_map<std::string, std::string>;

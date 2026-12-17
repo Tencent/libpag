@@ -143,6 +143,8 @@ local disk or inlines the font as a `data:` URI:
 - Several rules may declare the same family, as unicode-range subsets of a CJK font do. Every
   source is registered: the last rule's file is the family's primary face, and the others join the
   fallback chain, so a character the primary face lacks still shapes with the subset that has it.
+- A local source denied by the resource policy produces `subset:font-face-blocked`. In non-strict
+  mode the importer tries the next source in the same rule.
 - Remote (`http(s)://`) sources are not used (`subset:font-face-no-local-source`); a source that
   cannot be loaded as a font is skipped (`subset:font-face-unloadable`). A rule without a `url()`
   source is dropped like any other unsupported at-rule.

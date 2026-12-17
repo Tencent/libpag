@@ -390,7 +390,11 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parse(const uint8_t* data, size
 }
 
 std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<XMLDOM>& dom) {
-  if (!_styleCascade->setFontReplacements(_options.fontReplacements)) return nullptr;
+  std::string replacementError;
+  if (!_styleCascade->setFontReplacements(_options.fontReplacements, &replacementError)) {
+    hardError("html: " + replacementError);
+    return nullptr;
+  }
   auto root = dom->getRootNode();
   if (!root) {
     return nullptr;
@@ -730,9 +734,14 @@ bool HTMLParserContext::loadFontSource(const std::string& family, const std::str
     faces = MakeTypefacesFromBytes(bytes->data(), bytes->size());
   } else {
     if (!IsLocalFontSource(source)) return false;
-    auto path = _imageResources->resolveSource(source);
-    if (path.empty()) return false;
-    faces = MakeTypefacesFromFile(path);
+    bool denied = false;
+    auto path = _imageResources->resolveSource(source, &denied);
+    if (denied) {
+      warn("html: @font-face '" + family +
+           "' local source blocked by resource policy (subset:font-face-blocked)");
+      return false;
+    }
+    if (!path.empty()) faces = MakeTypefacesFromFile(path);
   }
   if (faces.empty()) {
     warn("html: @font-face '" + family +

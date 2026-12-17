@@ -53,7 +53,7 @@ class HTMLImageResources {
   void setBasePath(std::string basePath);
 
   /** Returns an empty source for any document path outside the host's resource policy. */
-  std::string resolveSource(const std::string& src) const;
+  std::string resolveSource(const std::string& src, bool* denied = nullptr) const;
 
   /** Registers an image resource for the given (already-resolved) source path. Repeated calls
    *  with the same path return the same `Image*` so multiple `<img>` elements share the

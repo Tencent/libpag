@@ -194,6 +194,17 @@ class HTMLImporter {
    */
   static std::shared_ptr<PAGXDocument> ParseString(const std::string& htmlContent,
                                                    const Options& options = Options());
+
+  /**
+   * These overloads clear error on success. On failure they return nullptr and report the first
+   * fatal diagnostic, including option errors that occur before a document can be created.
+   */
+  static std::shared_ptr<PAGXDocument> Parse(const std::string& filePath, const Options& options,
+                                             std::string* error);
+  static std::shared_ptr<PAGXDocument> Parse(const uint8_t* data, size_t length,
+                                             const Options& options, std::string* error);
+  static std::shared_ptr<PAGXDocument> ParseString(const std::string& htmlContent,
+                                                   const Options& options, std::string* error);
 };
 
 }  // namespace pagx

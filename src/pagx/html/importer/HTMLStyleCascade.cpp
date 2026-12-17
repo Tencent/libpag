@@ -327,19 +327,28 @@ std::string HTMLStyleCascade::getStyleProperty(const std::shared_ptr<DOMNode>& n
 }
 
 bool HTMLStyleCascade::BuildFontMap(const std::vector<HTMLImporter::FontReplacement>& entries,
-                                    FontMap& map) {
+                                    FontMap& map, std::string* error) {
   map.clear();
-  for (const auto& entry : entries) {
-    auto families = html::ParseFontFamilyTokens(entry.families);
-    if (families.empty() || !std::isfinite(entry.weight) || entry.weight < 1 ||
-        entry.weight > 1000 ||
-        (entry.style != "normal" && entry.style != "italic" && entry.style != "oblique") ||
-        Trim(entry.targetFamily).empty() || Trim(entry.targetStyle).empty())
+  if (error) error->clear();
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto& entry = entries[i];
+    auto fail = [&](const char* reason) {
+      map.clear();
+      if (error) *error = "font replacement #" + std::to_string(i + 1) + ": " + reason;
       return false;
+    };
+    auto families = html::ParseFontFamilyTokens(entry.families);
+    if (families.empty()) return fail("empty source family list");
+    if (!std::isfinite(entry.weight) || entry.weight < 1 || entry.weight > 1000)
+      return fail("weight must be finite and in [1, 1000]");
+    if (entry.style != "normal" && entry.style != "italic" && entry.style != "oblique")
+      return fail("style must be normal, italic or oblique");
+    if (Trim(entry.targetFamily).empty() || Trim(entry.targetStyle).empty())
+      return fail("missing target family or style");
     for (auto& family : families) family = ToLower(family);
     FontKey key = {std::move(families), entry.weight, entry.style};
     if (!map.emplace(std::move(key), std::make_pair(entry.targetFamily, entry.targetStyle)).second)
-      return false;
+      return fail("duplicate source family list, weight and style");
   }
   return true;
 }

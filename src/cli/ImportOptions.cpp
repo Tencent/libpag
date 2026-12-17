@@ -184,8 +184,10 @@ static int ValidateCapture(ImportOptions& o, bool zipInput, bool htmlOptions,
                            bool snapshotOptions) {
   auto& h = o.html;
   HTMLStyleCascade::FontMap replacements;
-  if (!HTMLStyleCascade::BuildFontMap(o.formatOptions.fontReplacements, replacements))
-    return ImportArgumentError("invalid or duplicate --font-replacement source");
+  std::string replacementError;
+  if (!HTMLStyleCascade::BuildFontMap(o.formatOptions.fontReplacements, replacements,
+                                      &replacementError))
+    return ImportArgumentError("--font-replacement: " + replacementError);
   if (!o.formatOptions.fontReplacements.empty() && o.format != "html")
     return ImportArgumentError("--font-replacement requires HTML input");
   if (o.format != "html" && o.format != "svg")

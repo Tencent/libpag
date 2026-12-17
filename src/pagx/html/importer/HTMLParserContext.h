@@ -57,6 +57,10 @@ class HTMLParserContext {
  public:
   explicit HTMLParserContext(const HTMLImporter::Options& options);
 
+  const std::string& firstError() const {
+    return _diagnostics->firstError();
+  }
+
   /**
    * Parses HTML bytes. Returns nullptr on hard error.
    */

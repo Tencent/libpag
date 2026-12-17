@@ -7625,6 +7625,7 @@ PAG_TEST(PAGXHTMLImporterTest, DocumentResourcePolicyAppliesBeforeLoadingAndAfte
   auto doc = pagx::HTMLImporter::ParseString(html, options);
   ASSERT_NE(doc, nullptr);
   EXPECT_FALSE(doc->fontConfig().containsFamily("RestrictedFont"));
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "subset:font-face-blocked"));
   auto xml = pagx::PAGXExporter::ToXML(*doc);
   EXPECT_EQ(xml.find("private-file"), std::string::npos);
   EXPECT_NE(xml.find("<svg"), std::string::npos);
@@ -7636,21 +7637,50 @@ PAG_TEST(PAGXHTMLImporterTest, DocumentResourcePolicyAppliesBeforeLoadingAndAfte
 
 PAG_TEST(PAGXHTMLImporterTest, RestrictedLocalFontsRequireAContainedRelativePath) {
   pagx::HTMLImporter::Options options;
+  const auto font = std::filesystem::u8path(PuaWoff2FontPath());
+  const auto path = std::filesystem::relative(font).generic_u8string();
+  ASSERT_TRUE(std::filesystem::is_regular_file(font));
+  // An unused CSS alias can only enter the config through successful @font-face loading.
+  // A family referenced by a text run may be present through its fallback chain alone.
+  const auto html = "<html><head><style>@font-face{font-family:LocalProbe;src:url('" + path +
+                    "')}</style></head><body style='width:200px;height:100px'></body></html>";
+  auto trusted = pagx::HTMLImporter::ParseString(html, options);
+  ASSERT_NE(trusted, nullptr);
+  ASSERT_TRUE(trusted->fontConfig().containsFamily("LocalProbe"));
+
   options.resourcePolicy = pagx::HTMLImporter::ResourcePolicy::BaseDirectory;
-  const std::string html =
-      "<html><head><style>"
-      "@font-face{font-family:Inside;src:url(NotoSansSC-Regular.otf)}"
-      "@font-face{font-family:Outside;src:url(../html/corpus/cli/spec/glyph_run/fonts/"
-      "font_f0.woff2)}"
-      "</style></head><body style='width:200px;height:100px'></body></html>";
   auto missing = pagx::HTMLImporter::ParseString(html, options);
   ASSERT_NE(missing, nullptr);
-  EXPECT_FALSE(missing->fontConfig().containsFamily("Inside"));
+  EXPECT_FALSE(missing->fontConfig().containsFamily("LocalProbe"));
+  EXPECT_TRUE(HasDiagnosticContaining(missing, "subset:font-face-blocked"));
+
   options.basePath = ProjectPath::Absolute("resources/font");
-  auto doc = pagx::HTMLImporter::ParseString(html, options);
+  const auto outside =
+      std::filesystem::relative(font, std::filesystem::u8path(options.basePath)).generic_u8string();
+  const auto fallback =
+      "<html><head><style>"
+      "@font-face{font-family:Outside;src:url('" +
+      outside +
+      "')}"
+      "@font-face{font-family:Inside;src:url('" +
+      outside +
+      "'),url(NotoSansSC-Regular.otf)}"
+      "</style></head><body style='width:200px;height:100px'></body></html>";
+  auto doc = pagx::HTMLImporter::ParseString(fallback, options);
   ASSERT_NE(doc, nullptr);
   EXPECT_TRUE(doc->fontConfig().containsFamily("Inside"));
   EXPECT_FALSE(doc->fontConfig().containsFamily("Outside"));
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "subset:font-face-blocked"));
+  EXPECT_FALSE(HasDiagnosticContaining(doc, outside));
+  auto absent = pagx::HTMLImporter::ParseString(WebFontPage("absent.woff2"), options);
+  ASSERT_NE(absent, nullptr);
+  EXPECT_FALSE(HasDiagnosticContaining(absent, "subset:font-face-blocked"));
+  EXPECT_TRUE(HasDiagnosticContaining(absent, "subset:font-face-unloadable"));
+  options.strict = true;
+  options.autoNormalize = false;
+  std::string error;
+  EXPECT_EQ(pagx::HTMLImporter::ParseString(fallback, options, &error), nullptr);
+  EXPECT_NE(error.find("subset:font-face-blocked"), std::string::npos);
 }
 
 PAG_TEST(PAGXHTMLImporterTest, FontFaceRelativeUrlResolvesAgainstBasePath) {
@@ -15916,14 +15946,22 @@ TEST(PAGXFontMappingTest, RejectInvalidOrDuplicateNormalizedSource) {
   pagx::HTMLImporter::Options options;
   options.fontReplacements = {{"Source, sans-serif", 550.5f, "normal", "Target", "Book"},
                               {"'SOURCE',sans-serif", 550.5f, "normal", "Target", "Medium"}};
+  std::string error;
   EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options), nullptr);
+  EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options, &error), nullptr);
+  EXPECT_NE(error.find("font replacement #2: duplicate"), std::string::npos);
   options.fontReplacements.back().families = "sans-serif, Source";
-  EXPECT_NE(pagx::HTMLImporter::ParseString(html, options), nullptr);
+  EXPECT_NE(pagx::HTMLImporter::ParseString(html, options, &error), nullptr);
+  EXPECT_TRUE(error.empty());
   options.fontReplacements.back().weight = NAN;
-  EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options), nullptr);
+  EXPECT_EQ(pagx::HTMLImporter::Parse(reinterpret_cast<const uint8_t*>(html.data()), html.size(),
+                                      options, &error),
+            nullptr);
+  EXPECT_NE(error.find("font replacement #2: weight"), std::string::npos);
   options.fontReplacements.back().weight = 400;
   options.fontReplacements.back().style = "upright";
-  EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options), nullptr);
+  EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options, &error), nullptr);
+  EXPECT_NE(error.find("font replacement #2: style"), std::string::npos);
 }
 
 TEST(PAGXFontMappingTest, MatchesExactNumericWeightBeforeFaceRounding) {
