@@ -90,6 +90,7 @@ struct D2CNode {
   bool partialLayerPaint = false;  // A paint phase of a layer that also owns other content.
   bool staticAnchor = false;
   bool passThrough = false;
+  bool boundedColumn = false;
   std::optional<float> paddingTop = {};
   float paddingBottom = 0;
   float marginLeft = 0;

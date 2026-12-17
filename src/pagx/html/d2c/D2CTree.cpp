@@ -178,11 +178,6 @@ bool HasBinding(const std::vector<Element*>& elements) {
   return false;
 }
 
-bool HasInteraction(const Layer* l) {
-  return !Metadata(l, "role").empty() || !Metadata(l, "action").empty() ||
-         !Metadata(l, "href").empty() || Metadata(l, "interactive") == "true";
-}
-
 // A layout slot or generated mask group has no independent editor identity. Traverse its
 // actual children instead of substituting the first child's ID for the whole group.
 bool Synthetic(const Layer* l) {
@@ -191,6 +186,11 @@ bool Synthetic(const Layer* l) {
           (l->id.size() >= 6 && l->id.compare(l->id.size() - 6, 6, "__slot") == 0));
 }
 }  // namespace
+
+bool HasInteraction(const Layer* l) {
+  return !Metadata(l, "role").empty() || !Metadata(l, "action").empty() ||
+         !Metadata(l, "href").empty() || Metadata(l, "interactive") == "true";
+}
 
 D2CNode Converter::base(const Layer* l, Kind kind, bool flow, Point offset) {
   D2CNode n;

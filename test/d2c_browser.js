@@ -41,7 +41,7 @@ async function snapshot(browser, file, width, screenshot) {
         const style = getComputedStyle(el);
         tree.push({ tag, parent, text, component: data.compId, name: data.name, ph,
           id: data.nodeId, ref: data.pagxSourceRef, componentRef: data.pagxComponentRef,
-          instance: data.pagxInstancePath,
+          instance: data.pagxInstancePath, layout: data.pagxLayout,
           box: [box.x, box.y, box.width, box.height],
           style: Object.fromEntries(properties.map(key => [key, style[key]])) });
         function anchor(kind, value) {
@@ -130,7 +130,7 @@ function compareRevision(reference, previous, current, source) {
   const before = sourceAnchors(previous), after = sourceAnchors(current);
   const original = new Map(reference.anchors.map(a => [a.key, a]));
   const paired = new Set(), positions = [], geometry = [], missing = [], extra = [];
-  const restored = [], unexpected = [], changed = [];
+  const restored = [], unexpected = [], changed = [], reflowed = [];
   const slots = new Set(previous.tree.filter(n => n.ph && n.id).map(n => n.id));
   const oldKeys = new Set(previous.anchors.map(a => a.key));
   for (const a of reference.anchors) {
@@ -161,8 +161,13 @@ function compareRevision(reference, previous, current, source) {
     const pair = origin.index + '/' + b.index;
     if (paired.has(pair)) continue;
     paired.add(pair);
-    if ((ref.style.position === 'absolute') !== (right.style.position === 'absolute'))
-      positions.push({ key, id: right.id, from: ref.style.position, to: right.style.position });
+    if ((ref.style.position === 'absolute') !== (right.style.position === 'absolute')) {
+      const parent = current.tree[right.parent];
+      const planned = ref.style.position === 'absolute' && right.style.position === 'relative' &&
+        parent?.layout === 'bounded-column' && parent.style.display === 'flex' &&
+        parent.style.flexDirection === 'column' && right.id && right.id === left.id;
+      (planned ? reflowed : positions).push({ key, id: right.id, from: ref.style.position, to: right.style.position });
+    }
     const delta = Math.max(...left.box.map((v, i) => Math.abs(v - right.box[i])));
     if (delta > 0.5) geometry.push({ key, id: right.id, delta, before: left.box, after: right.box });
   }
@@ -175,7 +180,7 @@ function compareRevision(reference, previous, current, source) {
       restored.push(n.id);
     else unexpected.push(key);
   }
-  return { matched: paired.size, positions, geometry, missing, extra, restored, unexpected, changed };
+  return { matched: paired.size, positions, geometry, missing, extra, restored, unexpected, changed, reflowed };
 }
 
 async function readTextSources(browser, file) {
@@ -244,7 +249,7 @@ async function corpus(browser, args) {
           maxDelta: Math.max(0, ...diff.geometry.map(e => e.delta)), broken: native.broken.length };
         if (audit) Object.assign(row, { retained: audit.matched, restored: audit.restored.length,
           unexpected: audit.unexpected.length, repositioned: audit.positions.length,
-          moved: audit.geometry.length });
+          moved: audit.geometry.length, reflowed: audit.reflowed.length });
         summary.push(row);
         console.log(JSON.stringify(row));
         fs.writeFileSync(prefix + '.json', JSON.stringify({ row, diff, audit, reference, native }));
@@ -551,6 +556,90 @@ async function localFlow(browser, cli, out) {
   }
 }
 
+async function boundedColumn(browser, cli, out) {
+  const src = path.join(out, 'column.pagx'), dst = path.join(out, 'column.html');
+  // A full-panel backing group also owns the fixed control. Its outer bounds alone
+  // don't describe the space available to the editable siblings above it.
+  fs.writeFileSync(src, `<pagx width="400" height="300">
+    <Layer id="panel" width="400" height="300" data-node-type="15">
+      <Layer id="mask"><Rectangle position="200,150" size="400,300"/><Fill color="#ffffff"/></Layer>
+      <Layer id="back" width="400" height="300" mask="@mask">
+        <Layer id="paper"><Rectangle position="200,150" size="400,300"/><Fill color="#eeeeee"/></Layer>
+        <Layer id="actions" x="24" y="210" width="100" height="40" layout="horizontal">
+          <Layer id="cta" name="button" width="100" height="40" layout="horizontal">
+            <Layer id="label"><Text text="More" fontSize="14"/></Layer>
+          </Layer>
+        </Layer>
+      </Layer>
+      <Layer id="heading" x="20" y="30"><TextBox width="120" lineHeight="20"><Text text="Title" fontSize="16"/></TextBox></Layer>
+      <Layer id="copy" x="20" y="65"><TextBox width="180" lineHeight="20"><Text text="Small" fontSize="14"/></TextBox></Layer>
+      <Layer id="list" x="16" y="105" width="150" height="60" layout="vertical" gap="10">
+        <Layer id="a" height="25"><TextBox width="100" height="25"><Text text="Item A"/></TextBox></Layer>
+        <Layer id="b" height="25"><TextBox width="100" height="25"><Text text="Item B"/></TextBox></Layer>
+      </Layer>
+    </Layer></pagx>`);
+  for (const fit of ['none', 'scale', 'vw', 'rem', 'zoom']) {
+    execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', fit, '--input', src, '--output', dst]);
+    const page = await openPage(browser, dst, fit === 'none' ? 400 : 337);
+    try {
+      const metrics = await page.evaluate(async () => {
+        const get = id => document.querySelector('.page [data-node-id="' + id + '"]');
+        const rect = el => el.getBoundingClientRect();
+        const copy = get('copy'), list = get('list'), button = get('cta'), host = copy.parentElement;
+        const original = copy.textContent;
+        const next = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const rows = [];
+        for (const count of [1, 4, 22, 1]) {
+          copy.textContent = Array(count).fill(original).join('\n');
+          copy.style.whiteSpace = 'pre-line';
+          await next();
+          const btn = rect(button);
+          const hit = () => button.contains(document.elementFromPoint(btn.x + btn.width/2, btn.y + btn.height/2));
+          const row = { hit: hit(), flow: host === list.parentElement && getComputedStyle(host).display === 'flex',
+            y: [get('heading'), copy, list, button].map(e => rect(e).y),
+            gap: rect(list).top - rect(copy).bottom, left: btn.top - rect(list).bottom,
+            overflow: getComputedStyle(host).overflowY, gapInside: getComputedStyle(list).rowGap };
+          host.scrollTop = host.scrollHeight;
+          row.last = rect(get('b')).bottom <= btn.top + 0.5 && hit();
+          rows.push(row);
+        }
+        return rows;
+      });
+      const [initial, edited, long, restored] = metrics;
+      assert(initial.flow && initial.hit && initial.last, fit + JSON.stringify(initial));
+      if (fit === 'none') {
+        assert.deepEqual(initial.y, [30, 65, 105, 210]);
+        assert.equal(initial.gapInside, '10px');
+      }
+      assert(edited.gap > 0 && edited.left > 0 && edited.hit && edited.last, JSON.stringify(edited));
+      assert.equal(edited.y[3], initial.y[3]);
+      assert.equal(long.overflow, 'auto');
+      assert(long.hit && long.last);
+      assert.deepEqual(restored, initial);
+    } finally { await page.close(); }
+  }
+  const fixture = fs.readFileSync(src, 'utf8');
+  for (const [from, to] of [
+    ['id="copy"', 'id="copy" data-stack-positioning="absolute"'],
+    ['id="copy"', 'id="copy" data-interactive="true"'],
+    ['width="180"', 'width="180" height="20"'],
+    ['id="list"', 'id="list" data-interactive="true"'],
+    ['y="210"', 'y="102"'],
+  ]) {
+    const file = path.join(out, 'blocked-column.pagx');
+    fs.writeFileSync(file, fixture.replace(from, to));
+    const output = path.join(out, 'blocked-column.html');
+    execFileSync(cli, ['export', '--html-profile', 'd2c', '--input', file, '--output', output]);
+    const check = await openPage(browser, output, 400);
+    try {
+      const items = await check.$$eval('.page [data-pagx-layout="bounded-column"] > [data-node-id]',
+        els => els.map(el => el.dataset.nodeId));
+      // A separate interactive list can bound the two preceding text items.
+      assert.deepEqual(items, from === 'id="list"' ? ['heading', 'copy'] : [], to);
+    } finally { await check.close(); }
+  }
+}
+
 async function paintedLayout(browser, cli, out) {
   const src = path.join(out, 'painted.pagx'), dst = path.join(out, 'painted.html');
   const paint = `<Rectangle position="60,70" size="120,140"/><Fill color="#FFFFFF"/>
@@ -621,6 +710,7 @@ async function responsive(browser, args) {
   await scaledCoverage(browser, cli, out);
   await textBoxLayout(browser, cli, out);
   await localFlow(browser, cli, out);
+  await boundedColumn(browser, cli, out);
   await paintedLayout(browser, cli, out);
   const near = (v, expected) => assert(Math.abs(v - expected) <= 0.5, v + ' differs from ' + expected);
   const page = await openPage(browser, fragmentPair, 900);

@@ -21,6 +21,7 @@
 #include <numeric>
 #include <regex>
 #include "pagx/html/d2c/D2CConverter.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/LayerTransformUtils.h"
 
 namespace pagx::d2c {
@@ -277,7 +278,9 @@ D2CNode Region(Nodes nodes) {
   }
   return w;
 }
-std::string Infer(D2CNode& n, bool root) {
+bool GroupBoundedColumn(D2CNode& parent, HTMLD2CFrameReport& report);
+
+std::string Infer(D2CNode& n, bool root, HTMLD2CFrameReport& report) {
   Nodes rest, under, over;
   size_t first = n.children.size();
   std::vector<bool> overflow;
@@ -308,6 +311,7 @@ std::string Infer(D2CNode& n, bool root) {
   auto bands = Split(rest, false);
   if (bands.size() == 1 && rest.size() > 1 && Split(rest, true).size() < 2 && !Background(rest)) {
     for (auto& k : rest) n.children[k.z] = std::move(k);
+    if (GroupBoundedColumn(n, report)) return {};
     return "overlapping children";
   }
   for (auto& k : n.children)
@@ -439,6 +443,124 @@ D2CNode MakeRun(Nodes& nodes, const Run& run, Sizing size) {
   return group;
 }
 
+// A wrapping paragraph may share a column with an intact, independently sized list.
+// Do not reinterpret layout within the list or move children between paint scopes.
+bool ColumnItem(const D2CNode& n, const Rect& viewport) {
+  auto* l = n.source;
+  if (!l || !n.sourceParent || n.sourceParent == l || !FlowItem(l) || HasInteraction(l) || n.flow ||
+      n.staticAnchor || n.partialLayerPaint || n.inkBounds || !n.transform.empty() ||
+      !n.blend.empty() || n.clip || l->mask || !l->styles.empty() || !l->filters.empty() ||
+      HasLayer3DTransform(l) || !Translation(BuildLayerMatrix(l)) || n.grow || n.stretch ||
+      std::isfinite(l->percentWidth) || std::isfinite(l->percentHeight) || n.box.isEmpty() ||
+      !Contains(viewport, n.box) || n.widthType == Sizing::Fill || n.heightType == Sizing::Fill)
+    return false;
+  if (n.kind == Kind::Text)
+    return !n.truncate && !n.centeredText && !n.fixedHeight &&
+           (!n.wrap || (n.fixedWidth && *n.fixedWidth <= viewport.width - n.box.x));
+  return n.kind == Kind::Box && n.layout && !n.inferred && n.fits && !n.layout->wrap &&
+         n.layout->gap >= 0 && n.widthType == Sizing::Fixed && n.flowText &&
+         std::all_of(n.children.begin(), n.children.end(), [](const auto& c) {
+           return c.flow && !c.inkBounds && c.transform.empty() && !c.staticAnchor;
+         });
+}
+
+// A covering sibling can be a clipped backing group with a toolbar. Only descend through
+// plain coordinate spaces. Treat the whole toolbar (including its padding) as an obstacle,
+// even before the semantic pass assigns button tags.
+bool LimitColumn(const D2CNode& n, Point offset, const Rect& content, bool behind, float& top,
+                 float& bottom) {
+  auto r = n.box;
+  r.x += offset.x;
+  r.y += offset.y;
+  if (n.inkBounds || !n.transform.empty() || !n.blend.empty() || n.paint.count("filter") ||
+      n.paint.count("backdrop-filter") || n.paint.count("outline") || n.paint.count("box-shadow"))
+    return false;
+  if (Right(r) <= content.x || r.x >= Right(content)) return true;
+  if (Bottom(r) <= content.y) {
+    top = std::max(top, Bottom(r));
+    return true;
+  }
+  if (r.y >= Bottom(content)) {
+    bottom = std::min(bottom, r.y);
+    return true;
+  }
+  if (!behind || !Contains(r, content) || (n.source && HasInteraction(n.source))) return false;
+  if (n.kind == Kind::Shape) {
+    top = std::max(top, r.y);
+    bottom = std::min(bottom, Bottom(r));
+    return true;
+  }
+  if (n.kind != Kind::Box || n.layout || !n.paint.empty() || !n.clip) return false;
+  for (const auto& child : n.children)
+    if (!LimitColumn(child, {r.x, r.y}, content, true, top, bottom)) return false;
+  return true;
+}
+
+bool GroupBoundedColumn(D2CNode& parent, HTMLD2CFrameReport& report) {
+  auto& nodes = parent.children;
+  Rect viewport = {0, 0, parent.box.width, parent.box.height};
+  if (!parent.source || !std::isfinite(parent.source->height) ||
+      Metadata(parent.source, "cocraft-height-size-type") == "hug" || viewport.isEmpty())
+    return false;
+  for (size_t i = 0; i + 1 < nodes.size(); ++i) {
+    if (!ColumnItem(nodes[i], viewport)) continue;
+    auto box = nodes[i].box;
+    float left = box.x, right = Right(box);
+    bool grows = false;
+    size_t end = i + 1;
+    for (; end < nodes.size(); ++end) {
+      const auto& c = nodes[end];
+      if (!ColumnItem(c, viewport) || c.sourceParent != nodes[i].sourceParent ||
+          c.instances != nodes[i].instances || c.box.y < Bottom(box) ||
+          std::max(left, c.box.x) >= std::min(right, Right(c.box)))
+        break;
+      grows |= nodes[end - 1].wrap;
+      left = std::max(left, c.box.x);
+      right = std::min(right, Right(c.box));
+      box = Rect::MakeLTRB(std::min(box.x, c.box.x), box.y, std::max(Right(box), Right(c.box)),
+                           Bottom(c.box));
+    }
+    if (!grows) continue;
+    float top = 0, bottom = viewport.height;
+    bool isolated = true;
+    for (size_t j = 0; j < nodes.size() && isolated; ++j)
+      if (j < i || j >= end) isolated = LimitColumn(nodes[j], {}, box, j < i, top, bottom);
+    if (!isolated) continue;
+
+    D2CNode column;
+    column.tag = "div";
+    column.passThrough = column.inferred = column.boundedColumn = true;
+    column.fits = false;
+    column.layout.emplace();
+    column.box = {box.x, top, box.width, bottom - top};
+    auto gap = [&](float length) {
+      if (length <= 0) return;
+      auto& spacer = column.children.emplace_back();
+      spacer.kind = Kind::Slot;
+      spacer.flow = spacer.passThrough = true;
+      spacer.box.height = length;
+    };
+    float cursor = top;
+    for (size_t j = i; j < end; ++j) {
+      auto& item = nodes[j];
+      gap(item.box.y - cursor);
+      cursor = Bottom(item.box);
+      item.flow = true;
+      item.box.x -= box.x;
+      item.marginLeft = item.box.x;
+      item.box.y -= top;
+      column.children.push_back(std::move(item));
+    }
+    gap(bottom - cursor);
+    report.diagnostics.push_back(parent.name + ": bounded text column " + std::to_string(end - i) +
+                                 " items, height " + Number(bottom - top));
+    nodes[i] = std::move(column);
+    nodes.erase(nodes.begin() + i + 1, nodes.begin() + end);
+    return true;
+  }
+  return false;
+}
+
 void GroupLocalRun(D2CNode& n) {
   Rect viewport = {0, 0, n.box.width, n.box.height};
   auto run = FindRun(n.children, viewport, true);
@@ -555,7 +677,7 @@ void Flowify(D2CNode& n, bool root, HTMLD2CFrameReport& report) {
     n.children.erase(n.children.begin());
   }
   if (n.children.empty()) return;
-  auto reason = Infer(n, root);
+  auto reason = Infer(n, root, report);
   if (reason.empty()) return;
   report.diagnostics.push_back(n.name + ": " + reason);
   GroupLocalRun(n);

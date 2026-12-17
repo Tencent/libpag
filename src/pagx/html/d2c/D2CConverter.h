@@ -41,6 +41,7 @@ const T* First(const std::vector<Element*>& elements, NodeType type) {
 }
 
 bool FlowItem(const Layer* layer);
+bool HasInteraction(const Layer* layer);
 bool Translation(const Matrix& matrix);
 Rect MapBounds(const Matrix& matrix, const Rect& bounds);
 std::optional<Rect> GeometryBounds(const Element* element);

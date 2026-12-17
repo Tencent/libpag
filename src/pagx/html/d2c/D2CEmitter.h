@@ -66,6 +66,7 @@ class Emitter {
   std::map<std::string, std::string> symbols = {};
   std::string sprite = {};
   size_t inlineVectors = 0;
+  bool hasBoundedColumns = false;
   std::set<std::string> authoredVariables = {};
   std::string unitVariable = "--u";
   void prepare(const D2CNode& page);

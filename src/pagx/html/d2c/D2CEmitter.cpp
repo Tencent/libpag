@@ -204,6 +204,16 @@ void Emitter::emit(const D2CNode& n, const D2CNode& parent, bool relative, bool 
   if (n.passThrough) css["pointer-events"] = "none";
   else if (parent.passThrough)
     css["pointer-events"] = "auto";
+  if (parent.boundedColumn) {
+    if (n.kind == Kind::Slot) {
+      css["flex"] = "0 1 " + Pixels(n.box.height);
+      css["min-height"] = "0";
+    } else {
+      css["position"] = "relative";
+      css["min-height"] = Pixels(n.box.height);
+      if (n.wrap) css["overflow-wrap"] = "anywhere";
+    }
+  }
   if (negativeGap) css[row ? "margin-left" : "margin-top"] = Pixels(parent.layout->gap);
   if (relative) css.try_emplace("position", "relative");
   if (n.inkBounds) css.try_emplace("position", "relative");
@@ -227,6 +237,10 @@ void Emitter::emit(const D2CNode& n, const D2CNode& parent, bool relative, bool 
   switch (n.kind) {
     case Kind::Box:
       if (tag.empty()) tag = "div";
+      if (n.boundedColumn) {
+        attrs += Attr("data-pagx-layout", "bounded-column");
+        hasBoundedColumns = true;
+      }
       if (tag == "button") attrs += Attr("type", "button");
       if (options.names) {
         if (!n.source && !n.passThrough) attrs += Attr("data-name", n.name);
@@ -326,6 +340,27 @@ HTMLPageContent Emitter::content(const D2CNode& page, HTMLOutputMode mode) {
       }
   if (report.fit == HTMLD2CFit::Scale) body = "<div class=\"page-wrap\">\n" + body + "</div>\n";
   body += templates + sources.html() + FitScript(report.fit, page.box.width, fragment);
+  // A permanent scroll layer changes subpixel rasterization even without overflow.
+  // Only scroll a bounded column once its inferred gaps are exhausted.
+  if (hasBoundedColumns) {
+    body += R"(<script>(function(){
+const root=document.currentScript.parentElement;
+for(const col of root.querySelectorAll('.page [data-pagx-layout="bounded-column"]')){
+  const update=()=>{
+    const over=col.scrollHeight>col.clientHeight;
+    col.style.overflowY=over?'auto':'';
+    col.style.pointerEvents=over?'auto':'';
+  };
+  if(window.ResizeObserver){
+    const observer=new ResizeObserver(update);
+    observer.observe(col);
+    for(const item of col.children)observer.observe(item);
+  }
+  update();
+}
+})();</script>
+)";
+  }
   auto id = options.scopeId;
   if (fragment && id.empty()) {
     id = "p" + StableId(sprite + body + stylesheet(root, "", page.box.width));
