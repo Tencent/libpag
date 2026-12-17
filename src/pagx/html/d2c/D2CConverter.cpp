@@ -118,8 +118,8 @@ bool Covers(const Rect& outer, const Rect& inner, PixelGrid grid) {
 }
 }  // namespace
 
-Converter::Converter(const PAGXDocument& document, const HTMLD2COptions& config)
-    : doc(document), options(config) {
+Converter::Converter(const PAGXDocument& document, const HTMLD2COptions& config, float minScale)
+    : doc(document), options(config), minimumScale(minScale) {
   CollectMaskReferenceLayers(doc, &masks);
   std::vector<const Layer*> pending(doc.layers.begin(), doc.layers.end());
   while (!pending.empty()) {
@@ -197,6 +197,7 @@ const Expanded& Converter::expand(const Layer* l) {
 void Converter::resetPage() {
   pageRoot.reset();
   occluded.clear();
+  candidates.clear();
   coverageNotes.clear();
   expanded.clear();
   bounds.clear();
@@ -283,7 +284,7 @@ void Converter::cull(const Layer* root) {
   auto pixelGrid = [&](const Layer* parent) {
     // A responsive host has no declared minimum width. Even a whole design pixel of
     // clearance can become a fraction of one pixel on the screen.
-    if (options.fit != HTMLD2CFit::None) return PixelGrid::UnknownScale;
+    if (options.fit != HTMLD2CFit::None && minimumScale <= 0) return PixelGrid::UnknownScale;
     auto grid = PixelGrid::Aligned;
     for (auto* l = parent; l;) {
       if (l->hasScrollRect && (!PixelAligned(l->scrollRect.x) || !PixelAligned(l->scrollRect.y)))
@@ -337,8 +338,8 @@ void Converter::cull(const Layer* root) {
         auto* lower = children[i - 1];
         if (!visible(lower)) continue;
         if (backdrop(lower)) break;
-        if (lower == root || sourceParents.at(lower) == lower || maskContents.count(lower) ||
-            lower->hasConstraints() || (flowParent && FlowItem(lower)))
+        if (lower == root || HasInteraction(lower) || sourceParents.at(lower) == lower ||
+            maskContents.count(lower) || lower->hasConstraints() || (flowParent && FlowItem(lower)))
           continue;
         auto extent = coversViewport ? std::optional<Rect>(clip) : painted(lower);
         if (!extent) continue;
@@ -349,9 +350,15 @@ void Converter::cull(const Layer* root) {
                                std::min(Bottom(box), Bottom(clip)));
         }
         if (box.isEmpty() || !Contains(area, box)) continue;
-        if (Covers(area, box, grid)) {
+        if (options.fit == HTMLD2CFit::None && Covers(area, box, grid)) {
           marks.insert(lower);
         } else if (!marks.count(lower) && retained.emplace(lower, coverageNotes.size()).second) {
+          if (options.fit != HTMLD2CFit::None && minimumScale > 0 && grid != PixelGrid::UnknownScale &&
+              i == j && lower->children.empty() && upper->children.empty() &&
+              !lower->composition && !upper->composition && Cover(lower) &&
+              !HasInteraction(upper) && !lower->mask && !upper->mask) {
+            candidates.emplace(lower, CoverageCandidate{upper, coverageNotes.size()});
+          }
           std::string reason = options.fit != HTMLD2CFit::None ? "responsive fit"
                                : grid == PixelGrid::UnknownScale ? "ancestor transform"
                                                                  : "fractional edge";
@@ -383,6 +390,53 @@ void Converter::cull(const Layer* root) {
   coverageNotes.erase(std::remove(coverageNotes.begin(), coverageNotes.end(), std::string{}),
                       coverageNotes.end());
   occluded = std::move(marks);
+}
+
+// Validate the actual CSS boxes after layout, folding and semantic annotation. Restrict this
+// optimization to adjacent, independent solid rectangles sharing one raster transform. Removing
+// a layer before inference can change the layout, even when the layer paints no visible pixels.
+void Converter::cullScaled(D2CNode& parent) {
+  if (!parent.instances.empty() || !parent.transform.empty() || !parent.blend.empty() ||
+      parent.paint.count("filter") || parent.paint.count("backdrop-filter"))
+    return;
+  auto solid = [](const D2CNode& n) {
+    const auto& r = n.box;
+    return n.source && n.kind == Kind::Shape && !n.flow && !n.staticAnchor && !n.backgroundLayer &&
+           !n.partialLayerPaint && n.instances.empty() && !n.componentSource &&
+           n.component.empty() && !n.inkBounds && n.transform.empty() && n.blend.empty() &&
+           n.opacity == 1 && !n.clip && n.paint.size() == 1 && n.paint.count("background") &&
+           n.paint.at("background").find('#') == 0 && r.width >= 1 && r.height >= 1 &&
+           PixelAligned(r.x) && PixelAligned(r.y) && PixelAligned(r.width) &&
+           PixelAligned(r.height);
+  };
+  auto& nodes = parent.children;
+  for (auto& child : nodes)
+    if (!child.children.empty()) cullScaled(child);
+  for (size_t i = 1; i < nodes.size(); ++i) {
+    const auto& lower = nodes[i - 1];
+    const auto& upper = nodes[i];
+    auto it = candidates.find(lower.source);
+    if (it == candidates.end() || it->second.upper != upper.source ||
+        lower.sourceParent != upper.sourceParent || !solid(lower) || !solid(upper))
+      continue;
+    const auto& a = lower.box;
+    const auto& b = upper.box;
+    auto inset = std::min({a.x - b.x, a.y - b.y, Right(b) - Right(a), Bottom(b) - Bottom(a)});
+    // Reserve one pixel for fractional edge coverage and one for compositing the scaled page.
+    // A high device scale cannot improve the pre-composite design grid.
+    if (inset * static_cast<double>(std::min(1.f, minimumScale)) < 2) {
+      coverageNotes[it->second.note] +=
+          " insufficient raster margin at scale " + Number(minimumScale, 6);
+      continue;
+    }
+    occluded.insert(lower.source);
+    coverageNotes[it->second.note] = "covered " + lower.sourceId + " under " + upper.sourceId +
+                                     " (inset " + Number(inset) + ", minimum raster scale " +
+                                     Number(minimumScale, 6) + ")";
+  }
+  nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
+                             [&](const auto& n) { return n.source && occluded.count(n.source); }),
+              nodes.end());
 }
 
 // A real design layer can also be named __clip. Only an anonymous viewport with a sibling

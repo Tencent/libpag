@@ -379,12 +379,19 @@ std::string BuildHTML(PAGXDocument& doc, const d2c::Frame& frame, HTMLOutputMode
       request.layout == HTMLLayoutMode::Infer && request.semantics && request.controls &&
       request.sourceMap && request.colorBindings) {
     auto tree = converter->buildPage(frame, report);
+    d2c::SourceMap sources(converter->sourceRoot(frame.layer, report), doc.layers, *converter);
     d2c::Assets assets(ctx);
-    d2c::Emitter handoff(request, report, assets, *ctx.sources);
+    d2c::Emitter handoff(request, report, assets, sources);
     page = handoff.content(tree, mode);
     if (!assets.error.empty()) ctx.resourceError = assets.error;
   } else {
+    std::optional<d2c::SourceMap> sources;
+    if (request.sourceMap) {
+      sources.emplace(converter->sourceRoot(frame.layer, report), doc.layers, *converter);
+      ctx.sources = &*sources;
+    }
     page = BuildRenderedPage(doc, frame, mode, request, ctx, converter, report);
+    ctx.sources = nullptr;
   }
   return FinishHTMLPage(page, mode);
 }

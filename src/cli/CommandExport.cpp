@@ -51,6 +51,7 @@ struct ExportOptions {
   std::string format = {};
   std::string htmlProfile = {};
   HTMLD2COptions d2c = {};
+  HTMLRasterBounds rasterBounds = {};
   bool htmlReport = false;
   bool htmlOptionsUsed = false;
   bool htmlArtboards = false;
@@ -134,6 +135,7 @@ constexpr const char* kHTMLUsage = R"(HTML options:
   --html-frame-index <n>      Select one frame by its one-based scene index
   --html-fit <mode>           none (default), auto, rem, vw, scale or zoom
   --html-no-cull              Keep fully covered sibling layers
+  --html-min-raster-scale <n> Guaranteed minimum raster pixels/design px for D2C scale fit
   --html-keep-decor           Keep supported decorative layers as HTML/CSS
   --html-icon-max <px>        Largest dimension of an icon placeholder (default: 160)
   --html-svg-icons            Emit supported vectors as reusable SVG symbols
@@ -383,7 +385,9 @@ static bool ParseHTMLOption(int argc, char* argv[], int& i, ExportOptions& optio
     } else if (arg == "--html-webfont") {
       if (value != "none" && value != "google") return false;
       d.googleFonts = value == "google";
-    } else if (arg == "--html-icon-max")
+    } else if (arg == "--html-min-raster-scale")
+      return ParseFloatOption(argv[i], 0, false, &options.rasterBounds.minimumScale);
+    else if (arg == "--html-icon-max")
       return ParseFloatOption(argv[i], 0, false, &d.iconMax);
     else if (arg == "--html-assets")
       d.assetsDirectory = value;
@@ -739,7 +743,7 @@ static int ExportToHTML(const ExportOptions& options) {
   if (options.htmlGraphics) request.graphics = *options.htmlGraphics;
   HTMLD2CReport report;
   std::vector<std::string> written;
-  bool ok = HTMLExporter::ToFiles(*document, options.outputFile, request, &written,
+  bool ok = HTMLExporter::ToFiles(*document, options.outputFile, request, options.rasterBounds, &written,
                                   options.htmlReport ? &report : nullptr, &errorMsg);
   for (size_t i = importWarnings; i < document->errors.size(); ++i)
     std::cerr << "pagx export: warning: " << document->errors[i] << "\n";

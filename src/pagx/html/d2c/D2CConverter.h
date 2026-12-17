@@ -41,6 +41,10 @@ const T* First(const std::vector<Element*>& elements, NodeType type) {
 }
 
 bool FlowItem(const Layer* layer);
+inline HTMLD2CFit PageFit(HTMLD2CFit fit, float width) {
+  if (fit != HTMLD2CFit::Auto) return fit;
+  return width <= 750 ? HTMLD2CFit::Rem : HTMLD2CFit::Scale;
+}
 bool HasInteraction(const Layer* layer);
 bool Translation(const Matrix& matrix);
 Rect MapBounds(const Matrix& matrix, const Rect& bounds);
@@ -79,7 +83,7 @@ struct Stats {
 
 class Converter {
  public:
-  Converter(const PAGXDocument& document, const HTMLD2COptions& options);
+  Converter(const PAGXDocument& document, const HTMLD2COptions& options, float minScale = 0);
   std::vector<Frame> frames(std::string* error);
   void selectPage(const Layer* root);
   D2CNode buildPage(const Frame& frame, HTMLD2CFrameReport& report);
@@ -105,6 +109,12 @@ class Converter {
  private:
   const PAGXDocument& doc;
   const HTMLD2COptions& options;
+  float minimumScale = 0;
+  struct CoverageCandidate {
+    const Layer* upper = nullptr;
+    size_t note = 0;
+  };
+  std::unordered_map<const Layer*, CoverageCandidate> candidates = {};
   bool design = false;
   bool staticLayout = true;
   std::unordered_set<const Layer*> masks = {};
@@ -141,6 +151,7 @@ class Converter {
   Rect subtreeExtent(const Layer* layer);
   void resetPage();
   void cull(const Layer* root);
+  void cullScaled(D2CNode& parent);
 };
 
 }  // namespace pagx::d2c

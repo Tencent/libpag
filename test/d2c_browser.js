@@ -453,6 +453,41 @@ async function scaledCoverage(browser, cli, out) {
   }
 }
 
+async function insetCoverage(browser, cli, out) {
+  const src = path.join(out, 'inset-coverage.pagx');
+  fs.writeFileSync(src, `<pagx width="1000" height="100">
+    <Layer width="1000" height="100" data-node-type="15" layout="horizontal">
+      <Layer id="inside" includeInLayout="false" x="8" y="8">
+        <Rectangle position="12,12" size="24,24"/><Fill color="#FF0000"/></Layer>
+      <Layer id="top" includeInLayout="false">
+        <Rectangle position="20,20" size="40,40"/><Fill color="#123456"/></Layer>
+      <Layer id="equal" x="100" includeInLayout="false">
+        <Rectangle position="20,20" size="40,40"/><Fill color="#FF0000"/></Layer>
+      <Layer x="100" includeInLayout="false">
+        <Rectangle position="20,20" size="40,40"/><Fill color="#123456"/></Layer>
+    </Layer></pagx>`);
+  const sizes = [[1000, 1], [375, 1], [375, 2], [250, 1], [641, 1.5]], shots = [];
+  for (const cull of [false, true]) {
+    const dst = path.join(out, cull ? 'bounded.html' : 'bounded-full.html');
+    const log = execFileSync(cli, ['export', '--html-profile', 'd2c', '--input', src,
+      '--output', dst, '--html-report', '--html-min-raster-scale', '0.25',
+      ...(cull ? [] : ['--html-no-cull'])], { encoding: 'utf8' });
+    assert(log.includes('occluded=' + Number(cull)));
+    const page = await openPage(browser, dst, 1000);
+    try {
+      assert.deepEqual(await page.evaluate(() => ['inside', 'equal'].map(id =>
+        !!document.querySelector('.page [data-node-id="' + id + '"]'))), [!cull, true]);
+      for (const [i, [width, dpr]] of sizes.entries()) {
+        await page.setViewport({ width, height: 110, deviceScaleFactor: dpr });
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const image = await page.screenshot();
+        if (cull) assert.deepEqual(image, shots[i]);
+        else shots.push(image);
+      }
+    } finally { await page.close(); }
+  }
+}
+
 async function textBoxLayout(browser, cli, out) {
   const src = path.join(out, 'text-boxes.pagx'), dst = path.join(out, 'text-boxes.html');
   const run = (value, size = 14) => `<Text text="${value}" fontSize="${size}"/>`;
@@ -708,6 +743,7 @@ async function responsive(browser, args) {
   await visibilityLayout(browser, cli, out);
   await visibilityPixels(browser, cli, out);
   await scaledCoverage(browser, cli, out);
+  await insetCoverage(browser, cli, out);
   await textBoxLayout(browser, cli, out);
   await localFlow(browser, cli, out);
   await boundedColumn(browser, cli, out);

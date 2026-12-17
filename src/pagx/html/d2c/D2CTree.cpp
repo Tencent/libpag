@@ -670,6 +670,8 @@ D2CNode Converter::buildPage(const Frame& frame, HTMLD2CFrameReport& report) {
   page.flowText = HasFlowText(page);
   if (staticLayout && !page.layout && canInferLayout) Flowify(page, true, report);
   Annotate(page);
+  if (!candidates.empty() && PageFit(options.fit, page.box.width) == HTMLD2CFit::Scale)
+    cullScaled(page);
   diagnostics = nullptr;
   return page;
 }

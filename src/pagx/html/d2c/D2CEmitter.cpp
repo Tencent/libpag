@@ -311,9 +311,7 @@ void Emitter::emit(const D2CNode& n, const D2CNode& parent, bool relative, bool 
 HTMLPageContent Emitter::content(const D2CNode& page, HTMLOutputMode mode) {
   prepare(page);
   bool fragment = mode == HTMLOutputMode::Fragment;
-  report.fit = options.fit == HTMLD2CFit::Auto
-                   ? (page.box.width <= 750 ? HTMLD2CFit::Rem : HTMLD2CFit::Scale)
-                   : options.fit;
+  report.fit = PageFit(options.fit, page.box.width);
   auto root = nodeStyle(page, false, false);
   root.erase("left");
   root.erase("top");

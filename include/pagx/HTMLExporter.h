@@ -74,6 +74,15 @@ enum class HTMLLayoutMode { Source, Infer };
 enum class HTMLTextMode { Preserve, Editable, Authored };
 enum class HTMLGraphicsMode { Render, Handoff };
 
+/**
+ * Optional host guarantees for responsive D2C output. A positive minimumScale is a lower
+ * bound on raster pixels per design unit on both axes at every supported scale, including
+ * embedding, zoom and device pixel ratio. Leave it at zero for unconstrained pages.
+ */
+struct HTMLRasterBounds {
+  float minimumScale = 0;
+};
+
 /** A composable HTML request. The original Options and HTMLD2COptions retain their ABI. */
 struct HTMLExportRequest : HTMLD2COptions {
   HTMLExportOptions rendering = {};
@@ -220,6 +229,19 @@ class HTMLExporter {
                       HTMLD2CReport* report, std::string* errorMsg);
   static std::shared_ptr<Data> ToData(PAGXDocument& document, const HTMLExportRequest& request,
                                       HTMLD2CReport* report, std::string* errorMsg);
+
+  /// These overloads keep the original request and report layouts unchanged.
+  static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
+                            HTMLOutputMode mode, const HTMLExportRequest& request,
+                            const HTMLRasterBounds& bounds, HTMLD2CReport* report,
+                            std::string* errorMsg);
+  static bool ToFiles(PAGXDocument& document, const std::string& filePath,
+                      const HTMLExportRequest& request, const HTMLRasterBounds& bounds,
+                      std::vector<std::string>* writtenFiles, HTMLD2CReport* report,
+                      std::string* errorMsg);
+  static std::shared_ptr<Data> ToData(PAGXDocument& document, const HTMLExportRequest& request,
+                                      const HTMLRasterBounds& bounds, HTMLD2CReport* report,
+                                      std::string* errorMsg);
 
   /// Generates editable, responsive HTML for one design frame. resourceDir must be absolute.
   static std::string ToD2CHTML(PAGXDocument& document, const std::string& resourceDir,

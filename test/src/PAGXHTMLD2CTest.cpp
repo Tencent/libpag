@@ -165,6 +165,57 @@ CLI_TEST(PAGXHTMLD2CTest, CoverageDependsOnThePageAndAncestorPixelGrid) {
   }
 }
 
+CLI_TEST(PAGXHTMLD2CTest, BoundedScaleCullsOnlyIndependentFinalPaints) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="1000" height="300">
+    <Layer id="panel" width="1000" height="300" layout="horizontal" data-node-type="15">
+      <Layer id="inset" x="8" y="8" includeInLayout="false">
+        <Rectangle size="24,24" position="12,12"/><Fill color="#ff0000"/></Layer>
+      <Layer id="opaque" includeInLayout="false">
+        <Rectangle size="40,40" position="20,20"/><Fill color="#000000"/></Layer>
+      <Layer id="action" x="108" y="8" includeInLayout="false" data-action="open">
+        <Rectangle size="24,24" position="12,12"/><Fill color="#ff0000"/></Layer>
+      <Layer x="100" includeInLayout="false">
+        <Rectangle size="40,40" position="20,20"/><Fill color="#000000"/></Layer>
+      <Layer id="themed" x="208" y="8" includeInLayout="false">
+        <Rectangle size="24,24" position="12,12"/><Fill color="#ff0000"/></Layer>
+      <Layer x="200" includeInLayout="false">
+        <Rectangle size="40,40" position="20,20"/>
+        <Fill color="#000000" data-css-color="var(--theme, #000000)"/></Layer>
+    </Layer></pagx>)xml");
+  ASSERT_TRUE(doc);
+  auto request = pagx::HTMLExportRequest::D2C();
+  pagx::HTMLD2CReport report;
+  std::string error;
+  auto render = [&](float scale) {
+    return pagx::HTMLExporter::ToHTML(*doc, ProjectPath::Absolute("test/out/CullInsets"),
+        pagx::HTMLOutputMode::Fragment, request, {scale}, &report, &error);
+  };
+  EXPECT_TRUE(render(-1).empty());
+  EXPECT_FALSE(error.empty());
+  EXPECT_TRUE(render(NAN).empty());
+  for (auto fit : {pagx::HTMLD2CFit::Auto, pagx::HTMLD2CFit::Scale, pagx::HTMLD2CFit::Rem,
+                   pagx::HTMLD2CFit::Vw, pagx::HTMLD2CFit::Zoom}) {
+    request.fit = fit;
+    for (float scale : {0.f, 0.24f, 0.25f}) {
+      auto html = render(scale);
+      ASSERT_FALSE(html.empty()) << error;
+      auto start = html.find("<template data-pagx-source-map");
+      ASSERT_NE(start, std::string::npos);
+      auto live = html.substr(0, start);
+      bool covered = PageFit(fit, 1000) == pagx::HTMLD2CFit::Scale && scale == 0.25f;
+      EXPECT_EQ(report.occluded, covered ? 1u : 0u);
+      EXPECT_EQ(live.find("data-node-id=\"inset\"") == std::string::npos, covered);
+      EXPECT_EQ(html.find("data-pagx-omitted=\"covered\"", start) != std::string::npos, covered);
+      EXPECT_NE(live.find("data-node-id=\"action\""), std::string::npos);
+      EXPECT_NE(live.find("data-node-id=\"themed\""), std::string::npos);
+    }
+  }
+  request.fit = pagx::HTMLD2CFit::Scale;
+  request.cullOccluded = false;
+  EXPECT_FALSE(render(1).empty());
+  EXPECT_EQ(report.occluded, 0u);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, OcclusionUsesResolvedPaintInsetsOnBothLayers) {
   auto compare = [](const std::string& lower, const std::string& upper, size_t expected) {
     auto doc = pagx::PAGXImporter::FromXML("<pagx width=\"100\" height=\"100\"><Layer " + lower +

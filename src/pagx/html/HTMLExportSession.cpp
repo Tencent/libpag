@@ -25,7 +25,6 @@
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/html/d2c/D2CColorBinding.h"
 #include "pagx/html/d2c/D2CConverter.h"
-#include "pagx/html/d2c/D2CSourceMap.h"
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/utils/MemZipWriter.h"
 #endif
@@ -43,6 +42,7 @@ struct Session {
   const HTMLExportRequest& options;
   HTMLD2CReport* report;
   std::string* error;
+  HTMLRasterBounds rasterBounds = {};
   HTMLResourceLocator resources{document, options};
   HTMLD2COptions analysisOptions = options;
   std::optional<d2c::Converter> converter = {};
@@ -51,6 +51,8 @@ struct Session {
   bool open(bool single) {
     if (error) error->clear();
     if (report) *report = {};
+    if (!std::isfinite(rasterBounds.minimumScale) || rasterBounds.minimumScale < 0)
+      return Fail(error, "minimumScale must be finite and nonnegative");
     if (!std::isfinite(options.iconMax) || options.iconMax <= 0)
       return Fail(error, "iconMax must be positive and finite");
     static const std::regex scope("[A-Za-z_][A-Za-z0-9_-]*");
@@ -70,7 +72,7 @@ struct Session {
         options.graphics == HTMLGraphicsMode::Handoff) {
       if (options.graphics == HTMLGraphicsMode::Render && options.text != HTMLTextMode::Preserve)
         analysisOptions.cullOccluded = false;
-      converter.emplace(document, analysisOptions);
+      converter.emplace(document, analysisOptions, rasterBounds.minimumScale);
     }
     if (select) {
       frames = converter->frames(error);
@@ -96,7 +98,6 @@ struct Session {
         converter && options.graphics == HTMLGraphicsMode::Render ? converter->drawingFrame(f) : f;
     if (converter) {
       converter->selectPage(drawing.layer);
-      if (report) stats.diagnostics = converter->coverageDiagnostics();
     }
     // Shared paints can be referenced by multiple pages. Report invalid document bindings once.
     if (report && report->frames.empty() && options.colorBindings) {
@@ -105,17 +106,16 @@ struct Session {
           stats.diagnostics.push_back("invalid data-css-color on document node " + node->id);
       }
     }
-    std::optional<d2c::SourceMap> sources;
-    if (options.sourceMap) {
-      sources.emplace(converter->sourceRoot(drawing.layer, stats), document.layers, *converter);
-      ctx.sources = &*sources;
-    }
     stats.name = f.name;
     stats.sourceId = f.layer ? f.layer->id : "";
     stats.width = f.bounds.width;
     stats.height = f.bounds.height;
     auto html =
         BuildHTML(document, drawing, mode, options, ctx, converter ? &*converter : nullptr, stats);
+    if (report && converter) {
+      const auto& notes = converter->coverageDiagnostics();
+      stats.diagnostics.insert(stats.diagnostics.begin(), notes.begin(), notes.end());
+    }
     if (!ctx.resourceError.empty()) {
       Fail(error, ctx.resourceError);
       return {};
@@ -200,7 +200,12 @@ bool Publish(const fs::path& path, std::string_view content, std::string* error)
 std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& dir, HTMLOutputMode mode,
                                  const HTMLExportRequest& options, HTMLD2CReport* report,
                                  std::string* error) {
-  Session session{doc, options, report, error};
+  return ToHTML(doc, dir, mode, options, {}, report, error);
+}
+std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& dir, HTMLOutputMode mode,
+                                 const HTMLExportRequest& options, const HTMLRasterBounds& bounds,
+                                 HTMLD2CReport* report, std::string* error) {
+  Session session{doc, options, report, error, bounds};
   if (!session.open(true)) return {};
   HTMLWriterContext ctx;
   if (!DiskContext(ctx, dir, error)) return {};
@@ -211,9 +216,10 @@ std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& dir, HTML
 }
 static bool WriteFiles(PAGXDocument& doc, const std::string& filePath,
                        const HTMLExportRequest& options, std::vector<std::string>* writtenFiles,
-                       HTMLD2CReport* report, std::string* error, bool single) {
+                       HTMLD2CReport* report, std::string* error, bool single,
+                       const HTMLRasterBounds& bounds = {}) {
   if (writtenFiles) writtenFiles->clear();
-  Session session{doc, options, report, error};
+  Session session{doc, options, report, error, bounds};
   if (!session.open(single)) return false;
   fs::path requested(filePath);
   if (requested.stem().empty() || requested.filename() == "." || requested.filename() == "..")
@@ -237,8 +243,13 @@ static bool WriteFiles(PAGXDocument& doc, const std::string& filePath,
 }
 std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& doc, const HTMLExportRequest& options,
                                            HTMLD2CReport* report, std::string* error) {
+  return ToData(doc, options, {}, report, error);
+}
+std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& doc, const HTMLExportRequest& options,
+                                           const HTMLRasterBounds& bounds, HTMLD2CReport* report,
+                                           std::string* error) {
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
-  Session session{doc, options, report, error};
+  Session session{doc, options, report, error, bounds};
   if (!session.open(true)) return nullptr;
   MemZipWriter zip;
   HTMLWriterContext ctx;
@@ -257,6 +268,7 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& doc, const HTMLExportRe
 #else
   (void)doc;
   (void)options;
+  (void)bounds;
   if (report) *report = {};
   Fail(error, "HTML ZIP export requires PAG_BUILD_HTML or PAG_BUILD_PPT");
   return nullptr;
@@ -285,6 +297,13 @@ bool HTMLExporter::ToFiles(PAGXDocument& doc, const std::string& path,
                            const HTMLExportRequest& request, std::vector<std::string>* written,
                            HTMLD2CReport* report, std::string* error) {
   return WriteFiles(doc, path, request, written, report, error, false);
+}
+
+bool HTMLExporter::ToFiles(PAGXDocument& doc, const std::string& path,
+                           const HTMLExportRequest& request, const HTMLRasterBounds& bounds,
+                           std::vector<std::string>* written, HTMLD2CReport* report,
+                           std::string* error) {
+  return WriteFiles(doc, path, request, written, report, error, false, bounds);
 }
 
 std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& dir, HTMLOutputMode mode,

@@ -22,6 +22,12 @@ pagx export --format html --html-profile d2c --input '落地页@1x.pagx' --outpu
 
 `CFG` 映射为每次调用的选项和内部常量。基线采用 `fit=auto`、遮挡剔除开启、`iconMax=160`、单图 SVG 上限 1500、`webfont=none`，`keepDecor`、`svgIcons`、`templates`、`names` 默认关闭。CLI 对应提供 `--html-frame`、`--html-frame-index`、`--html-fit`、`--html-no-cull`、`--html-keep-decor`、`--html-icon-max`、`--html-svg-icons`、`--html-assets`、`--html-templates`、`--html-names`、`--html-webfont`、`--html-font-css` 和 `--html-report`。可选报告由库返回结构化数据，由 CLI 打印。当前 CMake 在 `PAG_BUILD_PAGX` 内递归收集 `src/pagx/html/`，其中包含 `d2c/` 的 C++ 文件。ZIP 入口沿用现有 HTML/PPT 编译条件。[构建配置](../../../../CMakeLists.txt#L456)
 
+### 有显示范围约束的遮挡剔除
+
+自由嵌入的 HTML 没有最小显示比例，响应式输出默认保留遮挡候选。若宿主能保证页面缩放、祖先变换、浏览器缩放和设备像素比合成后，每个设计单位在两个轴上始终至少占 0.25 个光栅像素，可传入 `--html-min-raster-scale 0.25`。C++ 使用带 `HTMLRasterBounds` 的 `ToHTML`、`ToFiles` 或 `ToData` 重载。该值是宿主保证，导出器不会限制实际视口，不能用一次预览测量代替。
+
+仅完整 D2C 的 scale 模式（含自动选中的 scale）使用此优化。按原绘制顺序收集候选，完成布局和语义标注后再核验相邻的绝对定位纯色矩形。要求同一坐标系、整数设计边界、无交互或绘制依赖。四边净余量在设计网格和最小光栅比例下都至少保留两个像素，分别用于边缘取整与缩放采样。共享实例、重排单位和无法证明的情况保留。报告与来源映射反映最终结果。`--html-no-cull` 可生成对照页。
+
 ## 2. 执行流程与目录划分
 
 ```mermaid
