@@ -26,6 +26,7 @@
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/RangeSelector.h"
 #include "pagx/nodes/TextModifier.h"
+#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
 #include "pagx/utils/StringParser.h"
 
@@ -44,7 +45,7 @@ double EvalChannelFloatAt(const BundleChannelSet& chSet, const Channel* ch, doub
     return fallback;
   }
   const bool includeTrailingSpringTail = !ShouldSuppressTrailingSpringTail(chSet, t);
-  return EvaluateKeyframeSequence<float>(keys, t, false, chSet.frameRate,
+  return EvaluateKeyframeSequence<float>(keys, t, false, NormalizeFrameRate(chSet.frameRate),
                                          includeTrailingSpringTail);
 }
 
@@ -200,16 +201,34 @@ std::string FormatCubicBezier(const CubicBezierCurve& curve) {
 
 // Sample count for the generic-ease fit.
 constexpr int EASE_FIT_SAMPLES = 20;
+constexpr double EASE_GRID_DIVISIONS = 3.0;
+constexpr double EASE_GRID_VALUES[] = {0.0, 1.0 / EASE_GRID_DIVISIONS, 2.0 / EASE_GRID_DIVISIONS,
+                                       1.0};
+// CSS accepts any finite y handle; the bounded range keeps the coordinate walk finite while still
+// allowing a monotonic piece to bend near an endpoint.
+constexpr double EASE_HANDLE_Y_MIN = -0.5;
+constexpr double EASE_HANDLE_Y_MAX = 1.5;
+constexpr double REFINE_INITIAL_STEP = 1.0 / (2.0 * EASE_GRID_DIVISIONS);
+constexpr double REFINE_MIN_STEP = 0.002;
+constexpr int REFINE_MAX_PASSES_PER_STEP = 16;
+constexpr int MAX_RANGE_GLYPH_DEPTH = 6;
+constexpr int FALLBACK_SAMPLE_COUNT = 16;
 
 // Samples the normalized factor of one piece. Returns false when the piece is not monotone, which no
-// easing can express.
+// easing can express. Targets stay unclamped so an overshoot past an endpoint remains visible to the
+// monotonicity check and forces a split at the peak instead of being clipped flat.
 bool BuildEaseTargets(const BundleChannelSet& chSet, double t0, double t1, double f0, double f1,
                       double targets[EASE_FIT_SAMPLES + 1]) {
   double span = t1 - t0;
+  double factorSpan = f1 - f0;
   for (int i = 0; i <= EASE_FIT_SAMPLES; ++i) {
     double u = static_cast<double>(i) / EASE_FIT_SAMPLES;
     double factor = RangeGlyphFactorAt(chSet, t0 + span * u);
-    targets[i] = std::clamp((factor - f0) / (f1 - f0), 0.0, 1.0);
+    double target = (factor - f0) / factorSpan;
+    if (!std::isfinite(target)) {
+      return false;
+    }
+    targets[i] = target;
   }
   // A non-monotone piece cannot be an easing at all.
   for (int i = 1; i <= EASE_FIT_SAMPLES; ++i) {
@@ -233,17 +252,44 @@ double GenericBezierError(const double targets[EASE_FIT_SAMPLES + 1],
   return worst;
 }
 
-// Coarse grid over the four parameters, then a shrinking 1D walk from the best cell.
-void SearchGenericEaseCandidates(const double targets[EASE_FIT_SAMPLES + 1], CubicBezierCurve& best,
-                                 double& bestError) {
-  for (double x1 = 0.0; x1 <= 1.0001; x1 += 0.1) {
-    for (double y1 = 0.0; y1 <= 1.0001; y1 += 0.1) {
-      for (double x2 = 0.0; x2 <= 1.0001; x2 += 0.1) {
-        for (double y2 = 0.0; y2 <= 1.0001; y2 += 0.1) {
+bool EvaluateGenericCandidate(const double targets[EASE_FIT_SAMPLES + 1],
+                              const CubicBezierCurve& curve, RangeGlyphFitBudget& budget,
+                              double& error) {
+  if (budget.remainingCandidateEvaluations <= 0) {
+    return false;
+  }
+  --budget.remainingCandidateEvaluations;
+  error = GenericBezierError(targets, curve);
+  return true;
+}
+
+bool IsGenericEaseCandidateValid(const CubicBezierCurve& curve) {
+  if (curve.x1 < 0.0 || curve.x1 > 1.0 || curve.x2 < 0.0 || curve.x2 > 1.0) {
+    return false;
+  }
+  return curve.y1 >= EASE_HANDLE_Y_MIN && curve.y1 <= EASE_HANDLE_Y_MAX &&
+         curve.y2 >= EASE_HANDLE_Y_MIN && curve.y2 <= EASE_HANDLE_Y_MAX;
+}
+
+// Small deterministic grid over the four parameters. The shared budget bounds the whole search and
+// stops as soon as a candidate matches the normalized tolerance.
+void SearchGenericEaseCandidates(const double targets[EASE_FIT_SAMPLES + 1],
+                                 double normalizedTolerance, RangeGlyphFitBudget& budget,
+                                 CubicBezierCurve& best, double& bestError) {
+  for (double x1 : EASE_GRID_VALUES) {
+    for (double y1 : EASE_GRID_VALUES) {
+      for (double x2 : EASE_GRID_VALUES) {
+        for (double y2 : EASE_GRID_VALUES) {
+          if (bestError <= normalizedTolerance) {
+            return;
+          }
           CubicBezierCurve candidate = {x1, y1, x2, y2};
-          double e = GenericBezierError(targets, candidate);
-          if (e < bestError) {
-            bestError = e;
+          double error = 0.0;
+          if (!EvaluateGenericCandidate(targets, candidate, budget, error)) {
+            return;
+          }
+          if (error < bestError) {
+            bestError = error;
             best = candidate;
           }
         }
@@ -252,26 +298,32 @@ void SearchGenericEaseCandidates(const double targets[EASE_FIT_SAMPLES + 1], Cub
   }
 }
 
-void RefineGenericEase(const double targets[EASE_FIT_SAMPLES + 1], CubicBezierCurve& best,
-                       double& bestError) {
-  for (double step = 0.02; step > 0.002; step *= 0.5) {
+// Shrinking coordinate walk from the best grid candidate, capped per step and by the shared budget.
+void RefineGenericEase(const double targets[EASE_FIT_SAMPLES + 1], double normalizedTolerance,
+                       RangeGlyphFitBudget& budget, CubicBezierCurve& best, double& bestError) {
+  for (double step = REFINE_INITIAL_STEP; step > REFINE_MIN_STEP; step *= 0.5) {
     bool improved = true;
-    while (improved) {
+    int passes = 0;
+    while (improved && passes < REFINE_MAX_PASSES_PER_STEP) {
       improved = false;
-      const double moves[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-      (void)moves;
+      ++passes;
       for (int k = 0; k < 4; ++k) {
         for (double delta : {step, -step}) {
+          if (bestError <= normalizedTolerance) {
+            return;
+          }
           CubicBezierCurve candidate = best;
           double* fields[4] = {&candidate.x1, &candidate.y1, &candidate.x2, &candidate.y2};
           *fields[k] += delta;
-          if (candidate.x1 < 0.0 || candidate.x1 > 1.0 || candidate.x2 < 0.0 ||
-              candidate.x2 > 1.0) {
+          if (!IsGenericEaseCandidateValid(candidate)) {
             continue;
           }
-          double e = GenericBezierError(targets, candidate);
-          if (e < bestError) {
-            bestError = e;
+          double error = 0.0;
+          if (!EvaluateGenericCandidate(targets, candidate, budget, error)) {
+            return;
+          }
+          if (error < bestError) {
+            bestError = error;
             best = candidate;
             improved = true;
           }
@@ -281,32 +333,79 @@ void RefineGenericEase(const double targets[EASE_FIT_SAMPLES + 1], CubicBezierCu
   }
 }
 
+bool GenericEaseMatchesActual(const BundleChannelSet& chSet, double t0, double t1, double f0,
+                              double f1, const CubicBezierCurve& curve, double tolerance) {
+  constexpr int CHECK_SAMPLES = 16;
+  double span = t1 - t0;
+  for (int i = 1; i <= CHECK_SAMPLES; ++i) {
+    double u = static_cast<double>(i) / (CHECK_SAMPLES + 1);
+    double actual = RangeGlyphFactorAt(chSet, t0 + span * u);
+    double eased = CubicBezierEase(curve.x1, curve.y1, curve.x2, curve.y2, u);
+    double predicted = f0 + (f1 - f0) * eased;
+    if (!std::isfinite(actual) || std::abs(predicted - actual) > tolerance) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool FitGenericEase(const BundleChannelSet& chSet, double t0, double t1, double f0, double f1,
-                    double tolerance, CubicBezierCurve& out) {
+                    double tolerance, RangeGlyphFitBudget& budget, CubicBezierCurve& out) {
+  const double factorSpan = f1 - f0;
+  if (!std::isfinite(factorSpan) || std::abs(factorSpan) < 1e-9) {
+    return false;
+  }
   double targets[EASE_FIT_SAMPLES + 1];
   if (!BuildEaseTargets(chSet, t0, t1, f0, f1, targets)) {
     return false;
   }
+  const double normalizedTolerance = tolerance / std::abs(factorSpan);
   CubicBezierCurve best = {0.33, 0.33, 0.67, 0.67};
-  double bestError = GenericBezierError(targets, best);
-  SearchGenericEaseCandidates(targets, best, bestError);
-  RefineGenericEase(targets, best, bestError);
-  if (bestError > tolerance) {
+  double bestError = 0.0;
+  if (!EvaluateGenericCandidate(targets, best, budget, bestError)) {
+    return false;
+  }
+  if (bestError > normalizedTolerance) {
+    SearchGenericEaseCandidates(targets, normalizedTolerance, budget, best, bestError);
+  }
+  if (bestError > normalizedTolerance) {
+    RefineGenericEase(targets, normalizedTolerance, budget, best, bestError);
+  }
+  if (!(bestError <= normalizedTolerance)) {
+    return false;
+  }
+  if (!GenericEaseMatchesActual(chSet, t0, t1, f0, f1, best, tolerance)) {
     return false;
   }
   out = best;
   return true;
 }
 
+// Exact factor samples as linear stops. The endpoint t1 belongs to the next piece or terminal stop,
+// and an existing stop at the same time is kept so adjacent pieces never duplicate a boundary.
+void AppendSampledRangeStops(const BundleChannelSet& chSet, double t0, double t1,
+                             std::vector<RangeGlyphStop>& stops) {
+  double span = t1 - t0;
+  for (int k = 0; k < FALLBACK_SAMPLE_COUNT; ++k) {
+    double t = t0 + span * static_cast<double>(k) / FALLBACK_SAMPLE_COUNT;
+    if (!stops.empty() && std::abs(stops.back().time - t) < 1e-12) {
+      continue;
+    }
+    stops.push_back({t, RangeGlyphFactorAt(chSet, t), "linear"});
+  }
+}
+
 }  // namespace
 
 void AppendRangeGlyphPiece(const BundleChannelSet& chSet, double t0, double t1, double tolerance,
-                           int depth, std::vector<RangeGlyphStop>& stops) {
-  constexpr int MAX_DEPTH = 6;
+                           bool useLeftLimitAtEnd, int depth, RangeGlyphFitBudget& budget,
+                           std::vector<RangeGlyphStop>& stops) {
   double span = t1 - t0;
   double f0 = RangeGlyphFactorAt(chSet, t0);
-  // A hold key jumps at t1: the value just before it is what this piece shows.
-  double f1 = RangeGlyphFactorAt(chSet, t1 - span * 1e-6);
+  // A hold key jumps at t1: the value just before it is what this piece shows. A continuous tail
+  // piece ends on the value at t1 so its fitted endpoint matches the following stop.
+  double f1 = useLeftLimitAtEnd ? RangeGlyphFactorAt(chSet, t1 - span * 1e-6)
+                                : RangeGlyphFactorAt(chSet, t1);
   if (std::abs(f1 - f0) < 1e-9) {
     // Equal endpoints do not make a flat piece: a triangle falloff whose handles move can hump in
     // between, and collapsing it would emit a constant rule for a glyph the reference lifts.
@@ -323,44 +422,42 @@ void AppendRangeGlyphPiece(const BundleChannelSet& chSet, double t0, double t1, 
       return;
     }
   }
-  double h = (RangeGlyphFactorAt(chSet, t0 + span * 0.5) - f0) / (f1 - f0);
-  if (h > 1e-6 && h < 1.0 - 1e-6) {
-    double r = 1.0 / h - 1.0;
-    bool linear = std::abs(r - 1.0) < 1e-6;
-    CubicBezierCurve curve = {1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0};
-    if (!linear) {
-      curve = FitRationalEase(r);
-    }
-    double worst = 0.0;
-    for (int i = 1; i <= 16; ++i) {
-      double u = i / 17.0;
-      double eased = CubicBezierEase(curve.x1, curve.y1, curve.x2, curve.y2, u);
-      double actual = RangeGlyphFactorAt(chSet, t0 + span * u);
-      worst = std::max(worst, std::abs(f0 + (f1 - f0) * eased - actual));
-    }
-    if (worst <= tolerance) {
-      stops.push_back({t0, f0, linear ? "linear" : FormatCubicBezier(curve)});
-      return;
-    }
-    // Ramp/square pieces are rational; anything else (a triangle falloff whose handles move) is not,
-    // and its bend has to come from a free bezier fit before falling back to splitting.
-    CubicBezierCurve generic = {};
-    if (FitGenericEase(chSet, t0, t1, f0, f1, tolerance, generic)) {
-      stops.push_back({t0, f0, FormatCubicBezier(generic)});
-      return;
-    }
-    if (depth >= MAX_DEPTH) {
-      stops.push_back({t0, f0, linear ? "linear" : FormatCubicBezier(curve)});
-      return;
+  if (std::abs(f1 - f0) >= 1e-9) {
+    double h = (RangeGlyphFactorAt(chSet, t0 + span * 0.5) - f0) / (f1 - f0);
+    if (h > 1e-6 && h < 1.0 - 1e-6) {
+      double r = 1.0 / h - 1.0;
+      bool linear = std::abs(r - 1.0) < 1e-6;
+      CubicBezierCurve curve = {1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0};
+      if (!linear) {
+        curve = FitRationalEase(r);
+      }
+      double worst = 0.0;
+      for (int i = 1; i <= 16; ++i) {
+        double u = i / 17.0;
+        double eased = CubicBezierEase(curve.x1, curve.y1, curve.x2, curve.y2, u);
+        double actual = RangeGlyphFactorAt(chSet, t0 + span * u);
+        worst = std::max(worst, std::abs(f0 + (f1 - f0) * eased - actual));
+      }
+      if (worst <= tolerance) {
+        stops.push_back({t0, f0, linear ? "linear" : FormatCubicBezier(curve)});
+        return;
+      }
+      // Ramp/square pieces are rational; anything else (a triangle falloff whose handles move) is
+      // not, and its bend has to come from a free bezier fit before falling back to splitting.
+      CubicBezierCurve generic = {};
+      if (FitGenericEase(chSet, t0, t1, f0, f1, tolerance, budget, generic)) {
+        stops.push_back({t0, f0, FormatCubicBezier(generic)});
+        return;
+      }
     }
   }
-  if (depth >= MAX_DEPTH) {
-    stops.push_back({t0, f0, "linear"});
+  if (depth >= MAX_RANGE_GLYPH_DEPTH) {
+    AppendSampledRangeStops(chSet, t0, t1, stops);
     return;
   }
   double split = t0 + span * 0.5;
-  AppendRangeGlyphPiece(chSet, t0, split, tolerance, depth + 1, stops);
-  AppendRangeGlyphPiece(chSet, split, t1, tolerance, depth + 1, stops);
+  AppendRangeGlyphPiece(chSet, t0, split, tolerance, useLeftLimitAtEnd, depth + 1, budget, stops);
+  AppendRangeGlyphPiece(chSet, split, t1, tolerance, useLeftLimitAtEnd, depth + 1, budget, stops);
 }
 
 }  // namespace html_animation

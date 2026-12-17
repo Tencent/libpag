@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -129,15 +130,31 @@ struct SpringEasing {
   SpringEasingModel model = SpringEasingModel::NormalizedV1;
 
   /**
-   * Whether this spring declaration is valid. Importer sets false when the authored spring
-   * parameters fail validation; runtime evaluation falls back to linear for invalid springs.
+   * Reports whether the current fields form a usable spring for the selected model. Validity is
+   * derived from the field values rather than a cached flag, so replacing a field marked invalid
+   * with a valid value makes the spring valid immediately; the importer marks failed fields with
+   * quiet NaN.
+   *
+   * @return true when NormalizedV1 has a finite bounce within [MinSpringBounce, MaxSpringBounce],
+   * or PhysicalV1 has finite positive stiffness and mass with finite non-negative damping; false
+   * for any other model or out-of-range field.
    */
-  bool valid = true;
+  bool isValid() const {
+    switch (model) {
+      case SpringEasingModel::NormalizedV1:
+        return std::isfinite(bounce) && bounce >= MinSpringBounce && bounce <= MaxSpringBounce;
+      case SpringEasingModel::PhysicalV1:
+        return std::isfinite(stiffness) && stiffness > 0.0f && std::isfinite(damping) &&
+               damping >= 0.0f && std::isfinite(mass) && mass > 0.0f;
+    }
+    return false;
+  }
 };
 
 /**
- * SpringEasingRawDeclaration holds the authored spring attributes of a keyframe or transition
- * whose spring declaration failed validation, so exporters can write them back verbatim.
+ * SpringEasingRawDeclaration holds the authored spring attributes of a Spring interpolation whose
+ * declaration failed validation, so exporters can write them back verbatim. It is only allocated
+ * for invalid Spring declarations; non-Spring interpolation never retains one.
  */
 struct SpringEasingRawDeclaration {
   /**
@@ -203,8 +220,9 @@ struct Keyframe {
   SpringEasing spring = {};
 
   /**
-   * The authored spring attributes retained for lossless export only when spring validation
-   * failed; null when the declaration parsed successfully.
+   * The authored spring attributes retained for lossless export when this keyframe uses Spring
+   * interpolation and its spring declaration failed validation; null when the declaration parsed
+   * successfully or the interpolation is not Spring.
    */
   std::shared_ptr<const SpringEasingRawDeclaration> rawSpring = nullptr;
 };

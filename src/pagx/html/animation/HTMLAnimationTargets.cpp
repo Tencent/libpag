@@ -40,6 +40,7 @@
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TrimPath.h"
+#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
 
 namespace pagx {
@@ -140,8 +141,7 @@ int MaxRepeaterCopies(const Channel* channel, const Repeater* repeater, const An
   ChannelTimingExtraction extracted = {};
   ExtractChannelTimesAndEasing(channel, extracted);
   const Frame duration = anim->duration;
-  const float frameRate =
-      anim->frameRate > 0.0f && std::isfinite(anim->frameRate) ? anim->frameRate : 60.0f;
+  const float frameRate = NormalizeFrameRate(anim->frameRate);
   const bool suppressAtEnd = anim->loop == LoopMode::Once;
   constexpr int MAX_SPRING_SAMPLES = 4096;
   for (const auto& entry : extracted.springSegments) {

@@ -55,11 +55,7 @@ KeyValue EvaluateKeyframeSegment(const KeyValue& leftValue, const KeyValue& righ
                                  const Point* bezierOut, const Point* bezierIn,
                                  const SpringEasing* spring, double segmentDurationSeconds) {
   if (interp == KeyframeInterpolationType::None || interp == KeyframeInterpolationType::Hold) {
-    return leftValue;
-  }
-  if (interp == KeyframeInterpolationType::Bezier &&
-      (bezierOut == nullptr || bezierIn == nullptr)) {
-    return EvaluateLerp(leftValue, rightValue, progress);
+    return progress >= 1.0 ? rightValue : leftValue;
   }
   SpringEasing defaultSpring = {};
   const auto& effectiveSpring = spring != nullptr ? *spring : defaultSpring;

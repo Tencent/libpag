@@ -275,10 +275,26 @@ struct ExactDecimal {
   int CompareTo(const ExactDecimal& other) const;
 
   /**
-   * Converts to float. Returns false when the value overflows or a non-zero value underflows to
-   * zero; subnormal results are preserved. Zero converts to 0.
+   * Reports how ExactDecimal::ToFloat converted the decimal into a float.
    */
-  bool ToFloat(float* outValue) const;
+  enum class ToFloatStatus {
+    Success,
+    Underflow,
+    Overflow,
+    InvalidFormat,
+  };
+
+  /**
+   * Converts to float using a cached C numeric locale so the conversion is independent of the
+   * process locale. Subnormal results are preserved; zero converts to 0.
+   *
+   * @param outValue receives the converted value when the result is Success; left untouched
+   * otherwise.
+   * @return Success on a finite conversion, Underflow when a non-zero value rounds to zero,
+   * Overflow when the value exceeds the finite float range, or InvalidFormat when the normalized
+   * decimal text cannot be consumed completely.
+   */
+  ToFloatStatus ToFloat(float* outValue) const;
 };
 
 /**

@@ -25,6 +25,12 @@
 namespace pagx {
 
 /**
+ * Upper bound for authored or animated repeater copy counts. Larger values are clamped before
+ * renderers convert the count to an integer and allocate geometry for each copy.
+ */
+inline constexpr float MAX_REPEATER_COPIES = 10000.0f;
+
+/**
  * Repeater is a modifier that creates multiple copies of preceding elements with progressive
  * transformations. Each copy can have an incremental offset in position, rotation, scale, and
  * opacity.

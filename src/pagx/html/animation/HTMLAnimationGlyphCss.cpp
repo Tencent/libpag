@@ -289,6 +289,23 @@ void AppendGlyphOpacity(std::string& decls, const RangeSelectorGlyph& glyph,
   AppendCssDecl(decls, "opacity", CssFloatToString(opacity));
 }
 
+// Latest time before windowEnd whose keyframe percentage formats strictly below 100%, so a trailing
+// spring's left limit can sit on its own stop ahead of the suppressed endpoint.
+double RangeGlyphTailLimitTime(double windowStart, double windowEnd) {
+  const double duration = windowEnd - windowStart;
+  double offset = std::max(1e-6, duration * 1e-5);
+  double limit = windowEnd - offset;
+  while (limit > windowStart) {
+    const double percent = (limit - windowStart) * 100.0 / duration;
+    if (CssFloatToString(static_cast<float>(percent)) != "100") {
+      return limit;
+    }
+    offset *= 2.0;
+    limit = windowEnd - offset;
+  }
+  return windowStart;
+}
+
 }  // namespace
 
 std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChannelSet& chSet,
@@ -412,15 +429,50 @@ std::string EmitRangeSelectorGlyphStops(const BundleChannelSet& chSet,
   }
   const std::vector<double> times(cuts.begin(), cuts.end());
 
+  const double duration = static_cast<double>(timing.effectiveDuration);
+  const double endFactor = RangeGlyphFactorAt(chSet, windowEnd);
   const double tolerance = RangeGlyphFactorTolerance(*chSet.rangeGlyph);
+  RangeGlyphFitBudget budget = {};
+  budget.remainingCandidateEvaluations = RANGE_GLYPH_FIT_BUDGET;
+  bool splitTail = false;
+  double tailLimitTime = 0.0;
+  double tailLeftFactor = 0.0;
+  // A Once trailing physical spring freezes on its last key at windowEnd while the factor just
+  // before it still follows the spring. Fit the last piece to that left limit and hold it through a
+  // steps stop before the suppressed 100% stop so the endpoint jump does not bend the whole piece.
+  if (ShouldSuppressTrailingSpringTail(chSet, windowEnd) && windowEnd > windowStart) {
+    const double limitTime = RangeGlyphTailLimitTime(windowStart, windowEnd);
+    const double lastStart = times[times.size() - 2];
+    if (limitTime > lastStart) {
+      const double leftFactor = RangeGlyphFactorAt(chSet, limitTime);
+      if (std::abs(leftFactor - endFactor) > 1e-9) {
+        splitTail = true;
+        tailLimitTime = limitTime;
+        tailLeftFactor = leftFactor;
+      }
+    }
+  }
   std::vector<RangeGlyphStop> pieces = {};
   for (size_t k = 0; k + 1 < times.size(); ++k) {
-    if (times[k + 1] - times[k] < 1e-6) {
+    double t0 = times[k];
+    double t1 = times[k + 1];
+    if (t1 - t0 < 1e-6) {
       continue;
     }
-    AppendRangeGlyphPiece(chSet, times[k], times[k + 1], tolerance, 0, pieces);
+    bool useLeftLimitAtEnd = true;
+    if (splitTail && k + 2 == times.size()) {
+      t1 = tailLimitTime;
+      useLeftLimitAtEnd = false;
+      if (t1 - t0 < 1e-6) {
+        continue;
+      }
+    }
+    AppendRangeGlyphPiece(chSet, t0, t1, tolerance, useLeftLimitAtEnd, 0, budget, pieces);
   }
-  pieces.push_back({windowEnd, RangeGlyphFactorAt(chSet, windowEnd), {}});
+  if (splitTail) {
+    pieces.push_back({tailLimitTime, tailLeftFactor, "steps(1, end)"});
+  }
+  pieces.push_back({windowEnd, endFactor, {}});
   // A stop whose value equals both neighbours only repeats a flat stretch.
   std::vector<RangeGlyphStop> kept = {};
   for (size_t k = 0; k < pieces.size(); ++k) {
@@ -436,7 +488,6 @@ std::string EmitRangeSelectorGlyphStops(const BundleChannelSet& chSet,
   pieces = std::move(kept);
 
   std::string stops = {};
-  const double duration = static_cast<double>(timing.effectiveDuration);
   for (const auto& piece : pieces) {
     double percent = std::clamp((piece.time - windowStart) * 100.0 / duration, 0.0, 100.0);
     std::string decls = RangeGlyphDecls(*chSet.rangeGlyph, piece.factor);

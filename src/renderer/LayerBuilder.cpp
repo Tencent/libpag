@@ -1455,11 +1455,16 @@ class LayerBuilderContext {
     return result;
   }
 
-  static float ClampUnit(float value) {
+  // NaN falls back to the in-range value closest to zero; infinities saturate to the nearest bound.
+  static float ClampRange(float value, float minValue, float maxValue) {
     if (std::isnan(value)) {
-      return 0.0f;
+      return std::clamp(0.0f, minValue, maxValue);
     }
-    return std::clamp(value, 0.0f, 1.0f);
+    return std::clamp(value, minValue, maxValue);
+  }
+
+  static float ClampUnit(float value) {
+    return ClampRange(value, 0.0f, 1.0f);
   }
 
   static float ClampNonNegative(float value) {
@@ -1476,6 +1481,39 @@ class LayerBuilderContext {
       return 1.0e-4f;
     }
     return value;
+  }
+
+  static float ClampPercent(float value) {
+    return ClampRange(value, 0.0f, 100.0f);
+  }
+
+  static float ClampDepth(float value) {
+    return ClampRange(value, 1.0f, 100.0f);
+  }
+
+  static float ClampLightAngle(float value) {
+    return ClampRange(value, -179.0f, 180.0f);
+  }
+
+  // Maps NaN to 0 (clear), -inf to -1 (no-op), and saturates positive copies at
+  // MAX_REPEATER_COPIES so tgfx never converts an unbounded value to int.
+  static float ClampRepeaterCopies(float value) {
+    if (std::isnan(value)) {
+      return 0.0f;
+    }
+    if (std::isinf(value) && value < 0.0f) {
+      return -1.0f;
+    }
+    return std::min(value, MAX_REPEATER_COPIES);
+  }
+
+  // Non-positive counts produce an empty path; NaN and -inf also map to 0 so tgfx never converts a
+  // non-finite or unbounded float count to int.
+  static float ClampPolystarPointCount(float value) {
+    if (std::isnan(value) || value <= 0.0f) {
+      return 0.0f;
+    }
+    return std::min(value, MAX_POLYSTAR_POINT_COUNT);
   }
 
   static tgfx::Color ClampTGFXColor(const tgfx::Color& color) {
@@ -1529,6 +1567,17 @@ class LayerBuilderContext {
     }
     auto* obj = static_cast<T*>(object);
     (obj->*Setter)(ClampPositive(MixFloat((obj->*Getter)(), *v, mix)));
+  }
+
+  // Templated writer for float channels whose renderable domain is bounded by a clamp function.
+  template <typename T, auto Getter, auto Setter, float (*Clamp)(float)>
+  static void WriteMixedClamped(void* object, const KeyValue& value, float mix) {
+    const auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    auto* obj = static_cast<T*>(object);
+    (obj->*Setter)(Clamp(MixFloat((obj->*Getter)(), *v, mix)));
   }
 
   // Templated writer for tgfx Color channels (setter takes const Color&).
@@ -1688,11 +1737,11 @@ class LayerBuilderContext {
   std::shared_ptr<tgfx::Polystar> convertPolystar(const Polystar* node) {
     auto polystar = tgfx::Polystar::Make();
     polystar->setPosition(ToTGFX(node->renderPosition()));
-    polystar->setPointCount(node->pointCount);
+    polystar->setPointCount(ClampPolystarPointCount(node->pointCount));
     polystar->setOuterRadius(node->renderOuterRadius());
     polystar->setInnerRadius(node->renderInnerRadius());
-    polystar->setOuterRoundness(node->outerRoundness);
-    polystar->setInnerRoundness(node->innerRoundness);
+    polystar->setOuterRoundness(ClampUnit(node->outerRoundness));
+    polystar->setInnerRoundness(ClampUnit(node->innerRoundness));
     polystar->setRotation(node->rotation);
     polystar->setReversed(node->reversed);
     if (node->type == PolystarType::Polygon) {
@@ -1701,10 +1750,11 @@ class LayerBuilderContext {
       polystar->setPolystarType(tgfx::PolystarType::Star);
     }
     _result.binding.set(node, polystar);
-    _result.binding.setAccessor(node, "pointCount",
-                                WriteMixedFloat<tgfx::Polystar, &tgfx::Polystar::pointCount,
-                                                &tgfx::Polystar::setPointCount>,
-                                ReadScalar<tgfx::Polystar, &tgfx::Polystar::pointCount>);
+    _result.binding.setAccessor(
+        node, "pointCount",
+        WriteMixedClamped<tgfx::Polystar, &tgfx::Polystar::pointCount,
+                          &tgfx::Polystar::setPointCount, &ClampPolystarPointCount>,
+        ReadScalar<tgfx::Polystar, &tgfx::Polystar::pointCount>);
     _result.binding.setAccessor(node, "outerRadius",
                                 WriteMixedNonNegative<tgfx::Polystar, &tgfx::Polystar::outerRadius,
                                                       &tgfx::Polystar::setOuterRadius>,
@@ -1714,12 +1764,12 @@ class LayerBuilderContext {
                                                       &tgfx::Polystar::setInnerRadius>,
                                 ReadScalar<tgfx::Polystar, &tgfx::Polystar::innerRadius>);
     _result.binding.setAccessor(node, "outerRoundness",
-                                WriteMixedFloat<tgfx::Polystar, &tgfx::Polystar::outerRoundness,
-                                                &tgfx::Polystar::setOuterRoundness>,
+                                WriteMixedClamped<tgfx::Polystar, &tgfx::Polystar::outerRoundness,
+                                                  &tgfx::Polystar::setOuterRoundness, &ClampUnit>,
                                 ReadScalar<tgfx::Polystar, &tgfx::Polystar::outerRoundness>);
     _result.binding.setAccessor(node, "innerRoundness",
-                                WriteMixedFloat<tgfx::Polystar, &tgfx::Polystar::innerRoundness,
-                                                &tgfx::Polystar::setInnerRoundness>,
+                                WriteMixedClamped<tgfx::Polystar, &tgfx::Polystar::innerRoundness,
+                                                  &tgfx::Polystar::setInnerRoundness, &ClampUnit>,
                                 ReadScalar<tgfx::Polystar, &tgfx::Polystar::innerRoundness>);
     _result.binding.setAccessor(
         node, "rotation",
@@ -2409,7 +2459,7 @@ class LayerBuilderContext {
 
   std::shared_ptr<tgfx::Repeater> convertRepeater(const Repeater* node) {
     auto repeater = tgfx::Repeater::Make();
-    repeater->setCopies(node->copies);
+    repeater->setCopies(ClampRepeaterCopies(node->copies));
     repeater->setOffset(node->offset);
     repeater->setOrder(ToTGFX(node->order));
     repeater->setAnchor(ToTGFX(node->anchor));
@@ -2419,10 +2469,10 @@ class LayerBuilderContext {
     repeater->setStartAlpha(node->startAlpha);
     repeater->setEndAlpha(node->endAlpha);
     _result.binding.set(node, repeater);
-    _result.binding.setAccessor(
-        node, "copies",
-        WriteMixedFloat<tgfx::Repeater, &tgfx::Repeater::copies, &tgfx::Repeater::setCopies>,
-        ReadScalar<tgfx::Repeater, &tgfx::Repeater::copies>);
+    _result.binding.setAccessor(node, "copies",
+                                WriteMixedClamped<tgfx::Repeater, &tgfx::Repeater::copies,
+                                                  &tgfx::Repeater::setCopies, &ClampRepeaterCopies>,
+                                ReadScalar<tgfx::Repeater, &tgfx::Repeater::copies>);
     _result.binding.setAccessor(
         node, "offset",
         WriteMixedFloat<tgfx::Repeater, &tgfx::Repeater::offset, &tgfx::Repeater::setOffset>,
@@ -2889,9 +2939,10 @@ class LayerBuilderContext {
         return nullptr;
 #else
         auto style = static_cast<const pagx::GlassStyle*>(node);
-        auto tgfxStyle =
-            tgfx::GlassStyle::Make(style->refraction, style->depth, style->frost, style->dispersion,
-                                   style->splay, style->lightAngle, style->lightIntensity);
+        auto tgfxStyle = tgfx::GlassStyle::Make(
+            ClampPercent(style->refraction), ClampDepth(style->depth), ClampPercent(style->frost),
+            ClampPercent(style->dispersion), ClampPercent(style->splay),
+            ClampLightAngle(style->lightAngle), ClampPercent(style->lightIntensity));
         if (node->blendMode != BlendMode::Normal) {
           tgfxStyle->setBlendMode(ToTGFX(node->blendMode));
         }
@@ -3025,33 +3076,35 @@ class LayerBuilderContext {
 
   void bindGlassStyleChannels(const pagx::GlassStyle* node) {
     _result.binding.setAccessor(node, "refraction",
-                                WriteMixedFloat<tgfx::GlassStyle, &tgfx::GlassStyle::refraction,
-                                                &tgfx::GlassStyle::setRefraction>,
+                                WriteMixedClamped<tgfx::GlassStyle, &tgfx::GlassStyle::refraction,
+                                                  &tgfx::GlassStyle::setRefraction, &ClampPercent>,
                                 ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::refraction>);
-    _result.binding.setAccessor(
-        node, "depth",
-        WriteMixedFloat<tgfx::GlassStyle, &tgfx::GlassStyle::depth, &tgfx::GlassStyle::setDepth>,
-        ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::depth>);
-    _result.binding.setAccessor(
-        node, "frost",
-        WriteMixedFloat<tgfx::GlassStyle, &tgfx::GlassStyle::frost, &tgfx::GlassStyle::setFrost>,
-        ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::frost>);
+    _result.binding.setAccessor(node, "depth",
+                                WriteMixedClamped<tgfx::GlassStyle, &tgfx::GlassStyle::depth,
+                                                  &tgfx::GlassStyle::setDepth, &ClampDepth>,
+                                ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::depth>);
+    _result.binding.setAccessor(node, "frost",
+                                WriteMixedClamped<tgfx::GlassStyle, &tgfx::GlassStyle::frost,
+                                                  &tgfx::GlassStyle::setFrost, &ClampPercent>,
+                                ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::frost>);
     _result.binding.setAccessor(node, "dispersion",
-                                WriteMixedFloat<tgfx::GlassStyle, &tgfx::GlassStyle::dispersion,
-                                                &tgfx::GlassStyle::setDispersion>,
+                                WriteMixedClamped<tgfx::GlassStyle, &tgfx::GlassStyle::dispersion,
+                                                  &tgfx::GlassStyle::setDispersion, &ClampPercent>,
                                 ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::dispersion>);
+    _result.binding.setAccessor(node, "splay",
+                                WriteMixedClamped<tgfx::GlassStyle, &tgfx::GlassStyle::splay,
+                                                  &tgfx::GlassStyle::setSplay, &ClampPercent>,
+                                ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::splay>);
     _result.binding.setAccessor(
-        node, "splay",
-        WriteMixedFloat<tgfx::GlassStyle, &tgfx::GlassStyle::splay, &tgfx::GlassStyle::setSplay>,
-        ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::splay>);
-    _result.binding.setAccessor(node, "lightAngle",
-                                WriteMixedFloat<tgfx::GlassStyle, &tgfx::GlassStyle::lightAngle,
-                                                &tgfx::GlassStyle::setLightAngle>,
-                                ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::lightAngle>);
-    _result.binding.setAccessor(node, "lightIntensity",
-                                WriteMixedFloat<tgfx::GlassStyle, &tgfx::GlassStyle::lightIntensity,
-                                                &tgfx::GlassStyle::setLightIntensity>,
-                                ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::lightIntensity>);
+        node, "lightAngle",
+        WriteMixedClamped<tgfx::GlassStyle, &tgfx::GlassStyle::lightAngle,
+                          &tgfx::GlassStyle::setLightAngle, &ClampLightAngle>,
+        ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::lightAngle>);
+    _result.binding.setAccessor(
+        node, "lightIntensity",
+        WriteMixedClamped<tgfx::GlassStyle, &tgfx::GlassStyle::lightIntensity,
+                          &tgfx::GlassStyle::setLightIntensity, &ClampPercent>,
+        ReadScalar<tgfx::GlassStyle, &tgfx::GlassStyle::lightIntensity>);
   }
 
   void bindNoiseStyleChannels(const pagx::NoiseStyle* node) {

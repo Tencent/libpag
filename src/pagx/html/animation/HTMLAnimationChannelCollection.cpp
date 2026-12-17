@@ -36,6 +36,7 @@
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/Repeater.h"
+#include "pagx/runtime/FrameRate.h"
 #include "pagx/types/Matrix.h"
 
 namespace pagx {
@@ -143,18 +144,15 @@ void AccumulateChannelTiming(const DomTargetBundle& bundle, const Channel* ch,
     }
   }
   if (role == TargetChannelRole::PolystarPointCount) {
-    // The point count decides how many vertices the outline has, which CSS cannot interpolate;
-    // the crossing stops and the floored `d` already express its jump. Letting its `hold` keys
-    // into the bundle's shared easings made every linear channel beside it step as well
-    // (a star froze in 4-frame jumps that way). Its spring segments and their sample times are
-    // still kept so the outline can follow spring overshoot.
+    // The point count decides how many vertices the outline has, which CSS cannot interpolate; the
+    // crossing stops and the floored `d` already express its jump, and its spring crossings are
+    // sampled on the geometry side. Its easings or spring ranges must stay out of the bundle's
+    // shared timing: a spring start in `mixedEasingTimes` drops the hold `steps(1, end)`, and a
+    // merged settle range shortens the sampled spring span of unrelated channels. Keep only the
+    // key times so the geometry stops remain bounded by the channel's own keys.
     ChannelTimingExtraction extracted = {};
     ExtractChannelTimesAndEasing(ch, extracted);
     timing.main.times.insert(extracted.times.begin(), extracted.times.end());
-    for (const auto& entry : extracted.springSegments) {
-      timing.main.mixed.insert(entry.first);
-      MergeSpringSegmentRange(timing.main.springSegments, entry.first, entry.second);
-    }
     return;
   }
   ExtractChannelTimesAndEasing(ch, timing.main);
@@ -221,7 +219,7 @@ void DetectTimingGroupConflicts(BundleChannelSet& out) {
 }
 
 bool IsValidSpringSegment(const Keyframe<float>& key) {
-  return key.interpolation == KeyframeInterpolationType::Spring && key.spring.valid;
+  return key.interpolation == KeyframeInterpolationType::Spring && key.spring.isValid();
 }
 
 // A spring point count can cross the same integer several times (overshoot and rebound), so the
@@ -240,6 +238,7 @@ void AddSpringPointCountCrossings(BundleChannelSet& out, Frame samplingLimit) {
   }
   const auto& keys = static_cast<const TypedChannel<float>*>(out.starPointCountCh)->keyframes;
   const float fallback = keys.empty() ? 0.0f : keys.front().value;
+  const float frameRate = NormalizeFrameRate(out.frameRate);
   constexpr Frame CROSSING_EPSILON = 1;
   for (const auto& entry : extracted.springSegments) {
     const SpringSegmentRange& range = entry.second;
@@ -249,8 +248,10 @@ void AddSpringPointCountCrossings(BundleChannelSet& out, Frame samplingLimit) {
     if (end <= start) {
       continue;
     }
+    const Frame activeEnd =
+        std::clamp(SpringActiveEndFrame(range, entry.first, end, frameRate), start, end);
     float previous = EvalFloatChannel(out, out.starPointCountCh, start, fallback);
-    for (Frame t = start + 1; t <= end; ++t) {
+    for (Frame t = start + 1; t <= activeEnd; ++t) {
       const float current = EvalFloatChannel(out, out.starPointCountCh, t, fallback);
       if (std::floor(current) != std::floor(previous)) {
         const Frame before = std::clamp(t - CROSSING_EPSILON, Frame(0), samplingLimit);
@@ -557,7 +558,7 @@ BundleChannelSet CollectBundleChannels(
     float frameRate, bool suppressTrailingSpringTailAtEnd,
     const std::unordered_map<const AnimationObject*, const Animation*>& objectOwner) {
   BundleChannelSet result = {};
-  result.frameRate = frameRate;
+  result.frameRate = NormalizeFrameRate(frameRate);
   result.suppressTrailingSpringTailAtEnd = suppressTrailingSpringTailAtEnd;
   result.trailingSpringTailWindowEnd = samplingLimit;
   // Channels a matrix covers inside their own animation never reach the bundle.

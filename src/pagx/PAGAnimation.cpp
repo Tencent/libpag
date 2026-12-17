@@ -25,16 +25,19 @@
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
+#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 
 namespace pagx {
 
-// Returns the animation duration in microseconds. Returns 0 for invalid animations.
+// Returns the animation duration in microseconds using the normalized frame rate. Returns 0 when
+// the animation is missing or has a non-positive duration; a non-positive or non-finite frame rate
+// falls back to DEFAULT_PAGX_FRAME_RATE so duration and channel evaluation share one time base.
 static int64_t DurationMicros(const Animation* animation) {
-  if (animation == nullptr || animation->frameRate <= 0.0f || animation->duration <= 0) {
+  if (animation == nullptr || animation->duration <= 0) {
     return 0;
   }
-  return FramesToUs(animation->duration, animation->frameRate);
+  return FramesToUs(animation->duration, NormalizeFrameRate(animation->frameRate));
 }
 
 // Evaluates the given animation at the given microsecond time and writes the results into the
@@ -48,11 +51,12 @@ static void ApplyResolved(
   if (animation == nullptr || binding == nullptr) {
     return;
   }
+  const float effectiveFrameRate = NormalizeFrameRate(animation->frameRate);
   for (const auto& entry : resolvedTargets) {
     auto* targetNode = entry.first;
     for (auto* channel : entry.second) {
       auto value =
-          channel->evaluateAtTime(microseconds, animation->frameRate, includeTrailingSpringTail);
+          channel->evaluateAtTime(microseconds, effectiveFrameRate, includeTrailingSpringTail);
       binding->apply(targetNode, channel->name, value, mix);
     }
   }

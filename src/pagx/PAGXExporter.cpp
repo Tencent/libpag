@@ -293,30 +293,47 @@ static std::string SpringEasingModelToString(SpringEasingModel model) {
     case SpringEasingModel::PhysicalV1:
       return "physical-v1";
   }
-  return "normalized-v1";
+  return {};
 }
 
-static bool IsPlaceholderSpring(const SpringEasing& spring) {
-  return spring.bounce == 0.0f && spring.stiffness == 0.0f && spring.damping == 0.0f &&
-         spring.mass == 0.0f && spring.model == SpringEasingModel::NormalizedV1;
+static KeyframeInterpolationType ResolveExportInterpolation(
+    KeyframeInterpolationType interpolation, const SpringEasing& spring,
+    const SpringEasingRawDeclaration* rawSpring) {
+  if (interpolation != KeyframeInterpolationType::Spring || rawSpring != nullptr) {
+    return interpolation;
+  }
+  if (SpringEasingModelToString(spring.model).empty()) {
+    return KeyframeInterpolationType::Linear;
+  }
+  return interpolation;
 }
 
 static void WriteSpringEasing(XMLBuilder& xml, const SpringEasing& spring,
                               const SpringEasingRawDeclaration* rawSpring) {
-  if (!spring.valid && rawSpring != nullptr && IsPlaceholderSpring(spring)) {
+  if (!spring.isValid() && rawSpring != nullptr) {
     for (const auto& [name, value] : rawSpring->attributes) {
       xml.addRequiredAttribute(name.c_str(), value);
     }
     return;
   }
+  const std::string model = SpringEasingModelToString(spring.model);
+  if (model.empty()) {
+    return;
+  }
   if (spring.model == SpringEasingModel::PhysicalV1) {
-    xml.addAttribute("springStiffness", FloatToString(spring.stiffness));
-    xml.addAttribute("springDamping", FloatToString(spring.damping));
-    xml.addAttribute("springMass", FloatToString(spring.mass));
-  } else {
+    if (std::isfinite(spring.stiffness)) {
+      xml.addAttribute("springStiffness", FloatToString(spring.stiffness));
+    }
+    if (std::isfinite(spring.damping)) {
+      xml.addAttribute("springDamping", FloatToString(spring.damping));
+    }
+    if (std::isfinite(spring.mass)) {
+      xml.addAttribute("springMass", FloatToString(spring.mass));
+    }
+  } else if (std::isfinite(spring.bounce)) {
     xml.addAttribute("springBounce", FloatToString(spring.bounce));
   }
-  xml.addAttribute("springModel", SpringEasingModelToString(spring.model));
+  xml.addAttribute("springModel", model);
 }
 
 template <typename T>
@@ -386,8 +403,10 @@ static void WriteTypedChannel(XMLBuilder& xml, const TypedChannel<T>* channel,
     xml.openElement("Key");
     xml.addRequiredAttribute("time", key.time);
     xml.addRequiredAttribute("value", KeyframeValueToString<T>(key.value));
-    if (key.interpolation != KeyframeInterpolationType::Linear) {
-      xml.addAttribute("interpolation", KeyframeInterpolationToString(key.interpolation));
+    const auto interpolation =
+        ResolveExportInterpolation(key.interpolation, key.spring, key.rawSpring.get());
+    if (interpolation != KeyframeInterpolationType::Linear) {
+      xml.addAttribute("interpolation", KeyframeInterpolationToString(interpolation));
     }
     if (key.bezierOut != Point{}) {
       xml.addAttribute("bezierOut", PointToString(key.bezierOut));
@@ -395,7 +414,7 @@ static void WriteTypedChannel(XMLBuilder& xml, const TypedChannel<T>* channel,
     if (key.bezierIn != Point{}) {
       xml.addAttribute("bezierIn", PointToString(key.bezierIn));
     }
-    if (key.interpolation == KeyframeInterpolationType::Spring) {
+    if (interpolation == KeyframeInterpolationType::Spring) {
       WriteSpringEasing(xml, key.spring, key.rawSpring.get());
     }
     xml.closeElementSelfClosing();
@@ -497,9 +516,11 @@ static void WriteTransition(XMLBuilder& xml, const StateTransition* transition,
   xml.addRequiredAttribute("to", transition->to);
   xml.addRequiredAttribute("duration", transition->duration);
   xml.addAttribute("frameRate", transition->frameRate, 60.0f);
-  if (transition->interpolation != KeyframeInterpolationType::Linear) {
-    xml.addAttribute("interpolation", KeyframeInterpolationToString(transition->interpolation));
-    if (transition->interpolation == KeyframeInterpolationType::Bezier) {
+  const auto interpolation = ResolveExportInterpolation(
+      transition->interpolation, transition->spring, transition->rawSpring.get());
+  if (interpolation != KeyframeInterpolationType::Linear) {
+    xml.addAttribute("interpolation", KeyframeInterpolationToString(interpolation));
+    if (interpolation == KeyframeInterpolationType::Bezier) {
       if (transition->bezierOut != Point{}) {
         xml.addAttribute("bezierOut", PointToString(transition->bezierOut));
       }
@@ -508,7 +529,7 @@ static void WriteTransition(XMLBuilder& xml, const StateTransition* transition,
       }
     }
   }
-  if (transition->interpolation == KeyframeInterpolationType::Spring) {
+  if (interpolation == KeyframeInterpolationType::Spring) {
     WriteSpringEasing(xml, transition->spring, transition->rawSpring.get());
   }
   if (transition->enableEarlyExit) {

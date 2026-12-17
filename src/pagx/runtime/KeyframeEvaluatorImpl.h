@@ -25,6 +25,7 @@
 #include <vector>
 #include "pagx/nodes/Keyframe.h"
 #include "pagx/runtime/EasingMath.h"
+#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/runtime/MatrixDecompose.h"
@@ -208,7 +209,8 @@ static bool ResolveKeyframeSegment(const std::vector<Keyframe<T>>& keyframes, do
     return false;
   }
   double rawT = (framePosition - leftTime) / span;
-  double spanSeconds = frameRate > 0.0f ? span / static_cast<double>(frameRate) : 0.0;
+  float effectiveFrameRate = NormalizeFrameRate(frameRate);
+  double spanSeconds = span / static_cast<double>(effectiveFrameRate);
   *fraction =
       EvaluateKeyframeInterpolationProgress((*left)->interpolation, (*left)->bezierOut,
                                             (*right)->bezierIn, (*left)->spring, rawT, spanSeconds);
@@ -223,12 +225,12 @@ static bool ResolveTrailingPhysicalSpring(const std::vector<Keyframe<T>>& keyfra
                                           double framePosition, float frameRate,
                                           const Keyframe<T>** left, const Keyframe<T>** right,
                                           double* progress) {
-  if (keyframes.size() < 2 || !(frameRate > 0.0f) || !std::isfinite(framePosition)) {
+  if (keyframes.size() < 2 || !std::isfinite(framePosition)) {
     return false;
   }
   const Keyframe<T>& last = keyframes.back();
   const Keyframe<T>& previous = keyframes[keyframes.size() - 2];
-  if (previous.interpolation != KeyframeInterpolationType::Spring || !previous.spring.valid ||
+  if (previous.interpolation != KeyframeInterpolationType::Spring || !previous.spring.isValid() ||
       previous.spring.model != SpringEasingModel::PhysicalV1) {
     return false;
   }
@@ -236,8 +238,9 @@ static bool ResolveTrailingPhysicalSpring(const std::vector<Keyframe<T>>& keyfra
   if (!(span > 0.0)) {
     return false;
   }
-  double elapsedSeconds =
-      (framePosition - static_cast<double>(previous.time)) / static_cast<double>(frameRate);
+  float effectiveFrameRate = NormalizeFrameRate(frameRate);
+  double elapsedSeconds = (framePosition - static_cast<double>(previous.time)) /
+                          static_cast<double>(effectiveFrameRate);
   if (!(elapsedSeconds > 0.0)) {
     return false;
   }
@@ -281,10 +284,11 @@ ResolvedSequencePosition<T> ResolveSequencePosition(const std::vector<Keyframe<T
     result.left = &keyframes.front();
     return result;
   }
+  float effectiveFrameRate = NormalizeFrameRate(frameRate);
   if (framePosition >= static_cast<double>(keyframes.back().time)) {
     if constexpr (IsContinuousKeyframeValue<T>::value) {
       if (includeTrailingSpringTail &&
-          ResolveTrailingPhysicalSpring(keyframes, framePosition, frameRate, &result.left,
+          ResolveTrailingPhysicalSpring(keyframes, framePosition, effectiveFrameRate, &result.left,
                                         &result.right, &result.fraction)) {
         result.blend = true;
         return result;
@@ -293,8 +297,8 @@ ResolvedSequencePosition<T> ResolveSequencePosition(const std::vector<Keyframe<T
     result.left = &keyframes.back();
     return result;
   }
-  if (!ResolveKeyframeSegment(keyframes, framePosition, frameRate, &result.left, &result.right,
-                              &result.fraction)) {
+  if (!ResolveKeyframeSegment(keyframes, framePosition, effectiveFrameRate, &result.left,
+                              &result.right, &result.fraction)) {
     return result;
   }
   result.blend = true;
@@ -309,8 +313,9 @@ ResolvedSequencePosition<T> ResolveSequencePosition(const std::vector<Keyframe<T
 // segment start) per the ownership rule: keyframes[i].interpolation describes the i -> i+1
 // segment, with keyframes[i].bezierOut and keyframes[i+1].bezierIn forming the Bezier handles and
 // keyframes[i].spring carrying the Spring parameters. frameRate converts the segment span to
-// seconds for physical springs. includeTrailingSpringTail controls whether a physical spring in
-// the last segment keeps evaluating past the last keyframe; continuous types only.
+// seconds for physical springs; non-positive or non-finite values fall back to the default 60 fps.
+// includeTrailingSpringTail controls whether a physical spring in the last segment keeps
+// evaluating past the last keyframe; continuous types only.
 template <typename T>
 T EvaluateKeyframeSequence(const std::vector<Keyframe<T>>& keyframes, double framePosition,
                            bool pivotInterpolation = false, float frameRate = 60.0f,

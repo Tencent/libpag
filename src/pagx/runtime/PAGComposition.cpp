@@ -34,6 +34,7 @@
 #include "pagx/nodes/Node.h"
 #include "pagx/nodes/StateMachine.h"
 #include "pagx/nodes/StateMachineTimeline.h"
+#include "pagx/runtime/FrameRate.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/layers/Layer.h"
 
@@ -147,13 +148,13 @@ void PAGComposition::spawnTimelines(const std::shared_ptr<PAGScene>& scene) {
       }
       auto timeline = std::shared_ptr<PAGAnimation>(
           new PAGAnimation(animation, binding.get(), document, scene));
-      if (animationDriver->evaluationOffset != 0 && animation->frameRate > 0.0f) {
-        // Convert evaluationOffset from frames to microseconds.
-        // Both signs are honored: a positive offset delays content playback (freezes at the first
-        // frame until the offset elapses), a negative offset skips ahead (content starts from that
-        // point).
+      if (animationDriver->evaluationOffset != 0) {
+        // Convert evaluationOffset from frames to microseconds with the normalized frame rate so
+        // offsets share the time base of animation duration and channel evaluation. Both signs are
+        // honored: a positive offset delays content playback (freezes at the first frame until the
+        // offset elapses), a negative offset skips ahead (content starts from that point).
         timeline->evaluationOffsetUs =
-            FramesToUs(animationDriver->evaluationOffset, animation->frameRate);
+            FramesToUs(animationDriver->evaluationOffset, NormalizeFrameRate(animation->frameRate));
       }
       if (!animationDriver->playing) {
         pausedTimelineIds.insert(animation->id);

@@ -16,6 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <cmath>
 #include <memory>
 #include <string>
 #include "PAGXSpringTestUtils.h"
@@ -41,6 +42,24 @@ static pagx::StateMachine* FindFirstStateMachine(const std::shared_ptr<pagx::PAG
     if (node != nullptr && node->nodeType() == pagx::NodeType::StateMachine) {
       return static_cast<pagx::StateMachine*>(node.get());
     }
+  }
+  return nullptr;
+}
+
+static pagx::StateTransition* FindFirstTransition(pagx::PAGXDocument* doc) {
+  if (doc == nullptr) {
+    return nullptr;
+  }
+  for (const auto& node : doc->nodes) {
+    if (node == nullptr || node->nodeType() != pagx::NodeType::StateMachine) {
+      continue;
+    }
+    auto* machine = static_cast<pagx::StateMachine*>(node.get());
+    if (machine->regions.empty() || machine->regions[0] == nullptr ||
+        machine->regions[0]->transitions.empty()) {
+      continue;
+    }
+    return machine->regions[0]->transitions[0];
   }
   return nullptr;
 }
@@ -92,7 +111,7 @@ PAGX_TEST(PAGXSpringDocumentTest, SpringInterpolationRoundTrip) {
   EXPECT_EQ(loadedProp->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Spring);
   EXPECT_FLOAT_EQ(loadedProp->keyframes[0].spring.bounce, 0.35f);
   EXPECT_EQ(loadedProp->keyframes[0].spring.model, pagx::SpringEasingModel::NormalizedV1);
-  EXPECT_TRUE(loadedProp->keyframes[0].spring.valid);
+  EXPECT_TRUE(loadedProp->keyframes[0].spring.isValid());
   EXPECT_EQ(loadedProp->keyframes[0].rawSpring, nullptr);
   EXPECT_EQ(loadedProp->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Linear);
 }
@@ -152,7 +171,7 @@ PAGX_TEST(PAGXSpringDocumentTest, PhysicalSpringInterpolationRoundTrip) {
   EXPECT_FLOAT_EQ(loadedProp->keyframes[0].spring.stiffness, 120.0f);
   EXPECT_FLOAT_EQ(loadedProp->keyframes[0].spring.damping, 18.0f);
   EXPECT_FLOAT_EQ(loadedProp->keyframes[0].spring.mass, 1.0f);
-  EXPECT_TRUE(loadedProp->keyframes[0].spring.valid);
+  EXPECT_TRUE(loadedProp->keyframes[0].spring.isValid());
 }
 
 /**
@@ -197,7 +216,7 @@ PAGX_TEST(PAGXSpringDocumentTest, StateTransitionSpringRoundTrip) {
   EXPECT_EQ(loadedTransition->interpolation, pagx::KeyframeInterpolationType::Spring);
   EXPECT_FLOAT_EQ(loadedTransition->spring.bounce, -0.2f);
   EXPECT_EQ(loadedTransition->spring.model, pagx::SpringEasingModel::NormalizedV1);
-  EXPECT_TRUE(loadedTransition->spring.valid);
+  EXPECT_TRUE(loadedTransition->spring.isValid());
 }
 
 /**
@@ -250,8 +269,8 @@ PAGX_TEST(PAGXSpringDocumentTest, StateTransitionPhysicalSpringRoundTrip) {
 }
 
 /**
- * Test case: an invalid spring declaration exports verbatim while its parsed fields remain the
- * placeholder, and exports the edited fields once the caller changes them.
+ * Test case: an invalid spring declaration exports verbatim while its failed fields hold quiet
+ * NaN, and exports the edited fields once the caller makes the spring valid.
  */
 PAGX_TEST(PAGXSpringDocumentTest, ModifiedInvalidSpringExportsEditedFields) {
   auto doc = MakeSpringKey("interpolation=\"spring\"");
@@ -260,7 +279,8 @@ PAGX_TEST(PAGXSpringDocumentTest, ModifiedInvalidSpringExportsEditedFields) {
   auto* channel = FirstFloatChannel(doc);
   ASSERT_NE(channel, nullptr);
   ASSERT_FALSE(channel->keyframes.empty());
-  EXPECT_FALSE(channel->keyframes[0].spring.valid);
+  EXPECT_FALSE(channel->keyframes[0].spring.isValid());
+  EXPECT_TRUE(std::isnan(channel->keyframes[0].spring.bounce));
   ASSERT_NE(channel->keyframes[0].rawSpring, nullptr);
 
   const std::string preserved = pagx::PAGXExporter::ToXML(*doc);
@@ -290,7 +310,7 @@ PAGX_TEST(PAGXSpringDocumentTest, InvalidTransitionSpringDeclarationSurvivesExpo
   EXPECT_TRUE(HasSpringError(doc, "springBounce must be within [-0.5, 1]"));
   const auto* transition = FirstStateTransition(doc);
   ASSERT_NE(transition, nullptr);
-  EXPECT_FALSE(transition->spring.valid);
+  EXPECT_FALSE(transition->spring.isValid());
 
   const std::string exported = pagx::PAGXExporter::ToXML(*doc);
   EXPECT_NE(exported.find("interpolation=\"spring\""), std::string::npos);
@@ -298,6 +318,192 @@ PAGX_TEST(PAGXSpringDocumentTest, InvalidTransitionSpringDeclarationSurvivesExpo
   auto reloaded = pagx::PAGXImporter::FromXML(exported);
   ASSERT_NE(reloaded, nullptr);
   EXPECT_TRUE(HasSpringError(reloaded, "springBounce must be within [-0.5, 1]"));
+}
+
+/**
+ * Test case: an out-of-range springBounce marks the spring invalid with quiet NaN; assigning a
+ * valid bounce makes the spring valid immediately and exports the edited value instead of the
+ * retained raw declaration.
+ */
+PAGX_TEST(PAGXSpringDocumentTest, CorrectedOutOfRangeBounceExportsEditedValue) {
+  auto doc = MakeSpringKey("interpolation=\"spring\" springBounce=\"1.5\"");
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(HasSpringError(doc, "springBounce must be within [-0.5, 1]"));
+  auto* channel = FirstFloatChannel(doc);
+  ASSERT_NE(channel, nullptr);
+  ASSERT_FALSE(channel->keyframes.empty());
+  auto& spring = channel->keyframes[0].spring;
+  EXPECT_FALSE(spring.isValid());
+  EXPECT_TRUE(std::isnan(spring.bounce));
+  ASSERT_NE(channel->keyframes[0].rawSpring, nullptr);
+
+  spring.bounce = 0.0f;
+  EXPECT_TRUE(spring.isValid());
+  const std::string exported = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_NE(exported.find("interpolation=\"spring\""), std::string::npos);
+  EXPECT_NE(exported.find("springBounce=\"0\""), std::string::npos);
+  EXPECT_NE(exported.find("springModel=\"normalized-v1\""), std::string::npos);
+  EXPECT_EQ(exported.find("springBounce=\"1.5\""), std::string::npos);
+
+  auto reloaded = pagx::PAGXImporter::FromXML(exported);
+  ASSERT_NE(reloaded, nullptr);
+  EXPECT_TRUE(reloaded->errors.empty());
+  const auto* reloadedSpring = FirstKeySpring(reloaded);
+  ASSERT_NE(reloadedSpring, nullptr);
+  EXPECT_TRUE(reloadedSpring->isValid());
+  EXPECT_FLOAT_EQ(reloadedSpring->bounce, 0.0f);
+}
+
+/**
+ * Test case: a physical spring missing springMass reports the missing attribute, keeps the parsed
+ * stiffness, damping and model, and exports all three parameters once the caller supplies mass.
+ */
+PAGX_TEST(PAGXSpringDocumentTest, PhysicalSpringMissingMassKeepsParsedFields) {
+  auto doc = MakeSpringKey(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"120\" "
+      "springDamping=\"18\"");
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(HasSpringError(doc, "requires a 'springMass'"));
+  auto* channel = FirstFloatChannel(doc);
+  ASSERT_NE(channel, nullptr);
+  ASSERT_FALSE(channel->keyframes.empty());
+  auto& key = channel->keyframes[0];
+  EXPECT_EQ(key.spring.model, pagx::SpringEasingModel::PhysicalV1);
+  EXPECT_FLOAT_EQ(key.spring.stiffness, 120.0f);
+  EXPECT_FLOAT_EQ(key.spring.damping, 18.0f);
+  EXPECT_TRUE(std::isnan(key.spring.mass));
+  EXPECT_FALSE(key.spring.isValid());
+  ASSERT_NE(key.rawSpring, nullptr);
+
+  key.spring.mass = 1.0f;
+  EXPECT_TRUE(key.spring.isValid());
+  const std::string exported = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_NE(exported.find("springModel=\"physical-v1\""), std::string::npos);
+  EXPECT_NE(exported.find("springStiffness=\"120\""), std::string::npos);
+  EXPECT_NE(exported.find("springDamping=\"18\""), std::string::npos);
+  EXPECT_NE(exported.find("springMass=\"1\""), std::string::npos);
+  EXPECT_EQ(exported.find("springBounce"), std::string::npos);
+
+  auto reloaded = pagx::PAGXImporter::FromXML(exported);
+  ASSERT_NE(reloaded, nullptr);
+  EXPECT_TRUE(reloaded->errors.empty());
+  const auto* reloadedSpring = FirstKeySpring(reloaded);
+  ASSERT_NE(reloadedSpring, nullptr);
+  EXPECT_EQ(reloadedSpring->model, pagx::SpringEasingModel::PhysicalV1);
+  EXPECT_FLOAT_EQ(reloadedSpring->stiffness, 120.0f);
+  EXPECT_FLOAT_EQ(reloadedSpring->damping, 18.0f);
+  EXPECT_FLOAT_EQ(reloadedSpring->mass, 1.0f);
+  EXPECT_TRUE(reloadedSpring->isValid());
+}
+
+/**
+ * Test case: a non-Spring declaration with stray spring attributes does not retain a raw spring
+ * sidecar; changing its interpolation to Spring exports the current default spring instead of
+ * resurrecting the discarded authored attributes.
+ */
+PAGX_TEST(PAGXSpringDocumentTest, NonSpringAttributesDoNotReviveAsRawSpring) {
+  auto keyDoc = pagx::PAGXImporter::FromXML(
+      MakeSpringKeyDocument("interpolation=\"hold\" springBounce=\"0.25\""));
+  ASSERT_NE(keyDoc, nullptr);
+  EXPECT_TRUE(HasSpringError(keyDoc, "require interpolation=\"spring\""));
+  auto* keyChannel = FirstFloatChannel(keyDoc);
+  ASSERT_NE(keyChannel, nullptr);
+  ASSERT_FALSE(keyChannel->keyframes.empty());
+  EXPECT_EQ(keyChannel->keyframes[0].rawSpring, nullptr);
+  EXPECT_TRUE(keyChannel->keyframes[0].spring.isValid());
+  keyChannel->keyframes[0].interpolation = pagx::KeyframeInterpolationType::Spring;
+  const std::string keyXml = pagx::PAGXExporter::ToXML(*keyDoc);
+  EXPECT_NE(keyXml.find("interpolation=\"spring\""), std::string::npos);
+  EXPECT_NE(keyXml.find("springBounce=\"0\""), std::string::npos);
+  EXPECT_EQ(keyXml.find("springBounce=\"0.25\""), std::string::npos);
+
+  auto transitionDoc = pagx::PAGXImporter::FromXML(
+      MakeSpringTransitionDocument("interpolation=\"hold\" springBounce=\"0.25\""));
+  ASSERT_NE(transitionDoc, nullptr);
+  EXPECT_TRUE(HasSpringError(transitionDoc, "require interpolation=\"spring\""));
+  auto* transition = FindFirstTransition(transitionDoc.get());
+  ASSERT_NE(transition, nullptr);
+  EXPECT_EQ(transition->rawSpring, nullptr);
+  EXPECT_TRUE(transition->spring.isValid());
+  transition->interpolation = pagx::KeyframeInterpolationType::Spring;
+  const std::string transitionXml = pagx::PAGXExporter::ToXML(*transitionDoc);
+  EXPECT_NE(transitionXml.find("interpolation=\"spring\""), std::string::npos);
+  EXPECT_NE(transitionXml.find("springBounce=\"0\""), std::string::npos);
+  EXPECT_EQ(transitionXml.find("springBounce=\"0.25\""), std::string::npos);
+}
+
+/**
+ * Test case: a programmatically assigned unknown spring model has no authored declaration to
+ * preserve, so export falls back to Linear and writes no spring attributes.
+ */
+PAGX_TEST(PAGXSpringDocumentTest, UnknownProgrammaticSpringModelExportsLinear) {
+  auto keyDoc = pagx::PAGXImporter::FromXML(
+      MakeSpringKeyDocument("interpolation=\"spring\" springBounce=\"0.25\""));
+  ASSERT_NE(keyDoc, nullptr);
+  auto* channel = FirstFloatChannel(keyDoc);
+  ASSERT_NE(channel, nullptr);
+  ASSERT_FALSE(channel->keyframes.empty());
+  channel->keyframes[0].spring.model = static_cast<pagx::SpringEasingModel>(99);
+  const std::string keyXml = pagx::PAGXExporter::ToXML(*keyDoc);
+  EXPECT_EQ(keyXml.find("interpolation=\"spring\""), std::string::npos);
+  EXPECT_EQ(keyXml.find("springModel"), std::string::npos);
+  EXPECT_EQ(keyXml.find("springBounce"), std::string::npos);
+  auto reloaded = pagx::PAGXImporter::FromXML(keyXml);
+  ASSERT_NE(reloaded, nullptr);
+  EXPECT_TRUE(reloaded->errors.empty());
+  const auto* reloadedChannel = FirstFloatChannel(reloaded);
+  ASSERT_NE(reloadedChannel, nullptr);
+  ASSERT_FALSE(reloadedChannel->keyframes.empty());
+  EXPECT_EQ(reloadedChannel->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Linear);
+
+  auto transitionDoc = pagx::PAGXImporter::FromXML(
+      MakeSpringTransitionDocument("interpolation=\"spring\" springBounce=\"0.25\""));
+  ASSERT_NE(transitionDoc, nullptr);
+  auto* transition = FindFirstTransition(transitionDoc.get());
+  ASSERT_NE(transition, nullptr);
+  transition->spring.model = static_cast<pagx::SpringEasingModel>(99);
+  const std::string transitionXml = pagx::PAGXExporter::ToXML(*transitionDoc);
+  EXPECT_EQ(transitionXml.find("interpolation=\"spring\""), std::string::npos);
+  EXPECT_EQ(transitionXml.find("springModel"), std::string::npos);
+  EXPECT_EQ(transitionXml.find("springBounce"), std::string::npos);
+}
+
+/**
+ * Test case: an invalid known spring model without raw attributes writes only its finite fields,
+ * so export never turns a non-finite marker into a valid zero value on reload.
+ */
+PAGX_TEST(PAGXSpringDocumentTest, InvalidKnownSpringWithoutRawSkipsNonFiniteFields) {
+  auto normalizedDoc = MakeSpringKey("interpolation=\"spring\" springBounce=\"1.5\"");
+  ASSERT_NE(normalizedDoc, nullptr);
+  auto* normalizedChannel = FirstFloatChannel(normalizedDoc);
+  ASSERT_NE(normalizedChannel, nullptr);
+  ASSERT_FALSE(normalizedChannel->keyframes.empty());
+  normalizedChannel->keyframes[0].rawSpring = nullptr;
+  const std::string normalizedXml = pagx::PAGXExporter::ToXML(*normalizedDoc);
+  EXPECT_NE(normalizedXml.find("interpolation=\"spring\""), std::string::npos);
+  EXPECT_NE(normalizedXml.find("springModel=\"normalized-v1\""), std::string::npos);
+  EXPECT_EQ(normalizedXml.find("springBounce"), std::string::npos);
+  auto normalizedReloaded = pagx::PAGXImporter::FromXML(normalizedXml);
+  ASSERT_NE(normalizedReloaded, nullptr);
+  EXPECT_TRUE(HasSpringError(normalizedReloaded, "requires a 'springBounce'"));
+
+  auto physicalDoc = MakeSpringKey(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"120\" "
+      "springDamping=\"18\"");
+  ASSERT_NE(physicalDoc, nullptr);
+  auto* physicalChannel = FirstFloatChannel(physicalDoc);
+  ASSERT_NE(physicalChannel, nullptr);
+  ASSERT_FALSE(physicalChannel->keyframes.empty());
+  physicalChannel->keyframes[0].rawSpring = nullptr;
+  const std::string physicalXml = pagx::PAGXExporter::ToXML(*physicalDoc);
+  EXPECT_NE(physicalXml.find("interpolation=\"spring\""), std::string::npos);
+  EXPECT_NE(physicalXml.find("springModel=\"physical-v1\""), std::string::npos);
+  EXPECT_NE(physicalXml.find("springStiffness=\"120\""), std::string::npos);
+  EXPECT_NE(physicalXml.find("springDamping=\"18\""), std::string::npos);
+  EXPECT_EQ(physicalXml.find("springMass"), std::string::npos);
+  auto physicalReloaded = pagx::PAGXImporter::FromXML(physicalXml);
+  ASSERT_NE(physicalReloaded, nullptr);
+  EXPECT_TRUE(HasSpringError(physicalReloaded, "requires a 'springMass'"));
 }
 
 }  // namespace pag

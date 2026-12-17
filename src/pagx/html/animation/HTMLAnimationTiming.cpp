@@ -25,6 +25,7 @@
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
+#include "pagx/runtime/FrameRate.h"
 
 namespace pagx {
 namespace html_animation {
@@ -173,37 +174,44 @@ void ExtractChannelTimesAndEasing(const Channel* ch, ChannelTimingExtraction& ou
 
 void MergeSpringSegmentRange(std::map<Frame, SpringSegmentRange>& target, Frame start,
                              const SpringSegmentRange& range) {
+  // Bounded segments contribute only to `fixedEnd` and never to `settleSeconds`; an already merged
+  // range keeps its own `fixedEnd` when it extends.
+  const Frame rangeFixedEnd = range.extendToWindowEnd ? range.fixedEnd : range.end;
+  const double rangeSettle = range.extendToWindowEnd ? range.settleSeconds : 0.0;
   auto it = target.find(start);
   if (it == target.end()) {
-    target[start] = range;
+    SpringSegmentRange merged = {};
+    merged.end = range.end;
+    merged.fixedEnd = rangeFixedEnd;
+    merged.extendToWindowEnd = range.extendToWindowEnd;
+    merged.settleSeconds = rangeSettle;
+    target[start] = merged;
     return;
   }
   SpringSegmentRange& existing = it->second;
   existing.end = std::max(existing.end, range.end);
-  existing.extendToWindowEnd = existing.extendToWindowEnd || range.extendToWindowEnd;
-  existing.settleSeconds = std::max(existing.settleSeconds, range.settleSeconds);
+  existing.fixedEnd = std::max(existing.fixedEnd, rangeFixedEnd);
+  if (range.extendToWindowEnd) {
+    existing.extendToWindowEnd = true;
+    existing.settleSeconds = std::max(existing.settleSeconds, rangeSettle);
+  }
 }
 
 Frame SpringActiveEndFrame(const SpringSegmentRange& range, Frame startKey, Frame end,
                            float frameRate) {
-  if (end <= startKey) {
+  if (end <= startKey || !range.extendToWindowEnd) {
     return end;
   }
-  if (!range.extendToWindowEnd || !std::isfinite(range.settleSeconds) ||
-      range.settleSeconds <= 0.0) {
+  if (!std::isfinite(range.settleSeconds) || range.settleSeconds <= 0.0) {
     return end;
   }
-  const double rate =
-      frameRate > 0.0f && std::isfinite(frameRate) ? static_cast<double>(frameRate) : 60.0;
+  const double rate = static_cast<double>(NormalizeFrameRate(frameRate));
   const double settleFrames = std::ceil(range.settleSeconds * rate);
-  if (settleFrames >= static_cast<double>(end - startKey)) {
-    return end;
-  }
-  Frame settleEnd = startKey + static_cast<Frame>(settleFrames);
-  if (settleEnd < startKey) {
-    settleEnd = startKey;
-  }
-  return std::clamp(settleEnd, startKey, end);
+  const double span = static_cast<double>(end - startKey);
+  const Frame settleEnd = std::isfinite(settleFrames) && settleFrames < span
+                              ? startKey + static_cast<Frame>(std::max(0.0, settleFrames))
+                              : end;
+  return std::clamp(std::max(range.fixedEnd, settleEnd), startKey, end);
 }
 
 bool ChannelHasSpringSegment(const Channel* ch) {
@@ -211,7 +219,7 @@ bool ChannelHasSpringSegment(const Channel* ch) {
     return false;
   }
   for (const auto& key : static_cast<const TypedChannel<float>*>(ch)->keyframes) {
-    if (key.interpolation == KeyframeInterpolationType::Spring && key.spring.valid) {
+    if (key.interpolation == KeyframeInterpolationType::Spring && key.spring.isValid()) {
       return true;
     }
   }
@@ -247,7 +255,7 @@ namespace {
 
 KeyValue EvaluateChannelAtFrame(const Channel* ch, Frame frame, float frameRate,
                                 bool includeTrailingSpringTail) {
-  return ch->evaluateAt(frame, frameRate > 0.0f ? frameRate : 60.0f, includeTrailingSpringTail);
+  return ch->evaluateAtFrame(frame, NormalizeFrameRate(frameRate), includeTrailingSpringTail);
 }
 
 bool IncludesSpringTail(const BundleChannelSet& chSet, Frame frame) {

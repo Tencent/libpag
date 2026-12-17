@@ -25,7 +25,13 @@
 namespace pagx {
 
 Rect Polystar::getContentBounds() const {
-  auto numPoints = static_cast<int>(ceilf(pointCount));
+  if (std::isnan(pointCount) || pointCount <= 0.0f) {
+    return Rect::MakeXYWH(0, 0, 0, 0);
+  }
+  // Clamp infinite and oversized counts before ceilf and the int conversion so the vertex loop
+  // stays bounded and the conversion cannot overflow.
+  auto clampedPointCount = std::min(pointCount, MAX_POLYSTAR_POINT_COUNT);
+  auto numPoints = static_cast<int>(ceilf(clampedPointCount));
   if (numPoints <= 0) {
     return Rect::MakeXYWH(0, 0, 0, 0);
   }
@@ -35,7 +41,10 @@ Rect Polystar::getContentBounds() const {
   float maxX = std::numeric_limits<float>::lowest();
   float maxY = std::numeric_limits<float>::lowest();
   if (type == PolystarType::Star) {
-    float angleStep = static_cast<float>(M_PI) / pointCount;
+    // Keep the step divisor at a positive normal value so tiny counts cannot produce a non-finite
+    // angle step.
+    auto stepPointCount = std::max(clampedPointCount, std::numeric_limits<float>::min());
+    float angleStep = static_cast<float>(M_PI) / stepPointCount;
     float angle = startAngle;
     for (int i = 0; i < numPoints * 2; i++) {
       float radius = (i % 2 == 0) ? outerRadius : innerRadius;

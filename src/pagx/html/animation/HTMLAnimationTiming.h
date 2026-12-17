@@ -110,12 +110,17 @@ struct SegmentEasing {
 };
 
 struct SpringSegmentRange {
+  // Latest end frame across every segment merged at this start.
   Frame end = 0;
+  // Latest end frame among the bounded (non-extending) segments merged at this start. An extending
+  // physical spring still samples past this frame when its own settle time reaches further.
+  Frame fixedEnd = 0;
   // A physical spring on the last key segment keeps oscillating past the last keyframe until the
   // playable window ends, so its samples run to windowEnd.
   bool extendToWindowEnd = false;
-  // Time in seconds for a physical spring to settle within the runtime tolerance. Zero bounds the
-  // segment by its keys and positive infinity means the spring never settles.
+  // Longest settle time in seconds among the extending physical springs merged at this start.
+  // Bounded segments contribute only to `fixedEnd`, so their settle time is ignored here. A
+  // non-finite or non-positive value keeps the extending spring sampled to the window end.
   double settleSeconds = 0.0;
 };
 
@@ -131,7 +136,7 @@ SegmentEasing SegmentEasingBetween(const Keyframe<T>& key, const Keyframe<T>& ne
   // `steps(1, end)` and freeze it.
   seg.type =
       IsHoldInterpolation(key.interpolation) ? KeyframeInterpolationType::Hold : key.interpolation;
-  if (seg.type == KeyframeInterpolationType::Spring && !key.spring.valid) {
+  if (seg.type == KeyframeInterpolationType::Spring && !key.spring.isValid()) {
     // A spring declaration that failed validation plays as clamped linear, so no consumer may
     // sample or mark it as a spring.
     seg.type = KeyframeInterpolationType::Linear;
@@ -181,13 +186,16 @@ struct ChannelTimingExtraction {
   std::map<Frame, SpringSegmentRange> springSegments = {};
 };
 
-// Merges one spring range into the ordered map at `start`: the later end, the OR of
-// extendToWindowEnd and the longer settle time win.
+// Merges one spring range into the ordered map at `start`: the latest end wins overall, bounded
+// segments extend `fixedEnd`, and extending physical springs set `extendToWindowEnd` with the
+// longer settle time. A bounded range's settle time is ignored, and a range that already carries a
+// merged `fixedEnd` keeps it.
 void MergeSpringSegmentRange(std::map<Frame, SpringSegmentRange>& target, Frame start,
                              const SpringSegmentRange& range);
 
-// Last frame at which a spring segment still responds inside [startKey, end]. A trailing physical
-// spring is cut at its settle time; a non-finite settle time or a non-trailing range keeps `end`.
+// Last frame at which a spring segment still responds inside [startKey, end]. An extending
+// physical spring stops at its settle time or at the latest bounded segment end, whichever is
+// later; a bounded range or a non-finite/non-positive settle time keeps `end`.
 Frame SpringActiveEndFrame(const SpringSegmentRange& range, Frame startKey, Frame end,
                            float frameRate);
 

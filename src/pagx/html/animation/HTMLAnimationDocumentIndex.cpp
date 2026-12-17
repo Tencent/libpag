@@ -41,7 +41,8 @@ namespace html_animation {
 
 namespace {
 
-// Appends the playable animations among `nodes` that were not collected yet.
+// Appends the playable animations among `nodes` that were not collected yet. An invalid frame rate
+// normalizes to the default at export, so only duration and targets decide playability.
 void AppendPlayableAnimations(const std::vector<Node*>& nodes, DocumentIndex& index,
                               std::unordered_set<const Animation*>& seen) {
   for (auto* node : nodes) {
@@ -49,8 +50,7 @@ void AppendPlayableAnimations(const std::vector<Node*>& nodes, DocumentIndex& in
       continue;
     }
     auto* anim = static_cast<const Animation*>(node);
-    if (anim->duration > 0 && anim->frameRate > 0.0f && !anim->objects.empty() &&
-        seen.insert(anim).second) {
+    if (anim->duration > 0 && !anim->objects.empty() && seen.insert(anim).second) {
       index.animations.push_back(anim);
     }
   }

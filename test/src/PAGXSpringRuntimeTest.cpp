@@ -93,6 +93,21 @@ static float FloatChannelValueAt(pagx::TypedChannel<float>* channel, pagx::Frame
   return std::get<float>(channel->evaluateAt(frame));
 }
 
+#ifdef PAG_TEST_ACCESS_PRIVATE
+static float ReadLayerChannelFloat(const pagx::RuntimeBinding* binding, const pagx::Layer* layer,
+                                   const std::string& channel) {
+  if (binding == nullptr || layer == nullptr) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  pagx::KeyValue value = {};
+  if (!binding->read(layer, channel, &value)) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  const auto* result = std::get_if<float>(&value);
+  return result != nullptr ? *result : std::numeric_limits<float>::quiet_NaN();
+}
+#endif
+
 static void ExpectClampedLinearSpringFallback(const pagx::SpringEasing& spring, double duration) {
   EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, -0.5, duration), 0.0);
   EXPECT_DOUBLE_EQ(PhysicalSpringValue(spring, 0.0, duration), 0.0);
@@ -394,6 +409,17 @@ PAGX_TEST(PAGXSpringRuntimeTest, PhysicalSpringZeroDurationFallsBackToClampedLin
   EXPECT_GT(
       std::fabs(PhysicalSpringValue(physical, 0.5, 0.0) - NormalizedSpringProgress(0.5f, 0.5)),
       0.1);
+
+  auto segment = std::get<float>(pagx::EvaluateKeyframeSegment(
+      10.0f, 20.0f, 0.4, pagx::KeyframeInterpolationType::Spring, nullptr, nullptr, &physical));
+  EXPECT_FLOAT_EQ(segment, 14.0f);
+  auto clampedSegment = std::get<float>(pagx::EvaluateKeyframeSegment(
+      10.0f, 20.0f, 1.5, pagx::KeyframeInterpolationType::Spring, nullptr, nullptr, &physical));
+  EXPECT_FLOAT_EQ(clampedSegment, 20.0f);
+  auto nanSegment = std::get<float>(pagx::EvaluateKeyframeSegment(
+      10.0f, 20.0f, std::numeric_limits<double>::quiet_NaN(),
+      pagx::KeyframeInterpolationType::Spring, nullptr, nullptr, &physical));
+  EXPECT_FLOAT_EQ(nanSegment, 10.0f);
 }
 
 /**
@@ -417,6 +443,13 @@ PAGX_TEST(PAGXSpringRuntimeTest, PhysicalSpringSequenceUsesFrameRate) {
   EXPECT_NEAR(at60, 100.0 * PhysicalSpringValue(spring, 0.5, 1.0), 1.0e-3);
   EXPECT_NEAR(at120, 100.0 * PhysicalSpringValue(spring, 0.5, 0.5), 1.0e-3);
   EXPECT_GT(std::fabs(at60 - at120), 1.0f);
+
+  const float invalidRates[] = {0.0f, -30.0f, std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity()};
+  for (float rate : invalidRates) {
+    EXPECT_NEAR(pagx::EvaluateKeyframeSequence<float>({left, right}, 30.0, false, rate), at60,
+                1.0e-3);
+  }
 }
 
 /**
@@ -443,6 +476,13 @@ PAGX_TEST(PAGXSpringRuntimeTest, PhysicalSpringSequenceKeepsLastSegmentTail) {
   EXPECT_NEAR(at1500, 150.3241, 1.0e-3);
   EXPECT_NEAR(at1999, 149.3246, 1.0e-3);
   EXPECT_NEAR(afterSettle, 150.0, 1.0e-3);
+
+  const float invalidRates[] = {0.0f, -30.0f, std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity()};
+  for (float rate : invalidRates) {
+    EXPECT_NEAR(pagx::EvaluateKeyframeSequence<float>({left, right}, 90.0, false, rate), at1500,
+                1.0e-3);
+  }
 }
 
 /**
@@ -479,7 +519,8 @@ PAGX_TEST(PAGXSpringRuntimeTest, PhysicalSpringInvalidDurationFallsBackToLinear)
  */
 PAGX_TEST(PAGXSpringRuntimeTest, SpringFallbackSemanticsMatchClampedLinear) {
   auto invalid = MakeNormalizedSpring(0.5f);
-  invalid.valid = false;
+  invalid.bounce = std::numeric_limits<float>::quiet_NaN();
+  ASSERT_FALSE(invalid.isValid());
   ExpectClampedLinearSpringFallback(invalid, 1.0);
 
   auto unknownModel = MakeNormalizedSpring(0.5f);
@@ -510,8 +551,9 @@ PAGX_TEST(PAGXSpringRuntimeTest, SpringFallbackSemanticsMatchClampedLinear) {
 }
 
 /**
- * Test case: None and Hold report the step at progress 1 while Linear extrapolates unchanged, and
- * the keyframe segment and sequence helpers keep their hold behavior.
+ * Test case: EvaluateKeyframeInterpolationProgress and EvaluateKeyframeSegment agree on
+ * None/Hold steps at progress 1, Linear extrapolation, NaN progress falling back to 0, and clamp
+ * behavior for missing Bezier handles.
  */
 PAGX_TEST(PAGXSpringRuntimeTest, EvaluateKeyframeInterpolationProgressHoldNoneAndLinear) {
   const pagx::SpringEasing spring = {};
@@ -533,6 +575,10 @@ PAGX_TEST(PAGXSpringRuntimeTest, EvaluateKeyframeInterpolationProgressHoldNoneAn
     EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(type, pagx::Point{}, pagx::Point{},
                                                                  spring, 1.5),
                      1.0);
+    EXPECT_DOUBLE_EQ(
+        pagx::EvaluateKeyframeInterpolationProgress(type, pagx::Point{}, pagx::Point{}, spring,
+                                                    std::numeric_limits<double>::quiet_NaN()),
+        0.0);
   }
   EXPECT_DOUBLE_EQ(
       pagx::EvaluateKeyframeInterpolationProgress(pagx::KeyframeInterpolationType::Linear,
@@ -542,15 +588,37 @@ PAGX_TEST(PAGXSpringRuntimeTest, EvaluateKeyframeInterpolationProgressHoldNoneAn
       pagx::EvaluateKeyframeInterpolationProgress(pagx::KeyframeInterpolationType::Linear,
                                                   pagx::Point{}, pagx::Point{}, spring, 1.5),
       1.5);
+  EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(
+                       pagx::KeyframeInterpolationType::Linear, pagx::Point{}, pagx::Point{},
+                       spring, std::numeric_limits<double>::quiet_NaN()),
+                   0.0);
+  EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(
+                       pagx::KeyframeInterpolationType::Bezier, pagx::Point{}, pagx::Point{},
+                       spring, std::numeric_limits<double>::quiet_NaN()),
+                   0.0);
+  EXPECT_DOUBLE_EQ(pagx::EvaluateKeyframeInterpolationProgress(
+                       pagx::KeyframeInterpolationType::Spring, pagx::Point{}, pagx::Point{},
+                       spring, std::numeric_limits<double>::quiet_NaN()),
+                   0.0);
   EXPECT_NEAR(pagx::EvaluateKeyframeInterpolationProgress(pagx::KeyframeInterpolationType::Bezier,
                                                           pagx::Point{0.4f, 0.0f},
                                                           pagx::Point{0.2f, 1.0f}, spring, 0.6),
               pagx::SolveBezierEasing(0.4, 0.0, 0.2, 1.0, 0.6), 1.0e-6);
 
   for (auto type : stepTypes) {
-    auto segment = pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 0.5, type);
-    EXPECT_FLOAT_EQ(std::get<float>(segment), 10.0f);
+    auto belowStep = pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 0.5, type);
+    EXPECT_FLOAT_EQ(std::get<float>(belowStep), 10.0f);
+    auto atStep = pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 1.0, type);
+    EXPECT_FLOAT_EQ(std::get<float>(atStep), 20.0f);
+    auto pastStep = pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 1.5, type);
+    EXPECT_FLOAT_EQ(std::get<float>(pastStep), 20.0f);
   }
+  auto bezierNullHandles =
+      pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 1.5, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_FLOAT_EQ(std::get<float>(bezierNullHandles), 20.0f);
+  auto bezierMid =
+      pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 0.5, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_FLOAT_EQ(std::get<float>(bezierMid), 15.0f);
   pagx::Keyframe<float> left = {};
   left.time = 0;
   left.value = 10.0f;
@@ -595,7 +663,8 @@ PAGX_TEST(PAGXSpringRuntimeTest, SpringSettleDuration) {
   EXPECT_DOUBLE_EQ(*normalizedSettle, 0.0);
 
   auto invalid = MakeNormalizedSpring(0.5f);
-  invalid.valid = false;
+  invalid.bounce = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_FALSE(invalid.isValid());
   EXPECT_FALSE(pagx::EvaluateSpringSettleDurationSeconds(invalid).has_value());
   auto unknownModel = MakePhysicalSpring(100.0f, 20.0f, 1.0f);
   unknownModel.model = static_cast<pagx::SpringEasingModel>(99);
@@ -769,7 +838,7 @@ PAGX_TEST(PAGXSpringRuntimeTest, InvalidSpringDeclarationEvaluatesAsLinearFallba
     auto* channel = FirstFloatChannel(doc);
     ASSERT_NE(channel, nullptr);
     ASSERT_FALSE(channel->keyframes.empty());
-    EXPECT_FALSE(channel->keyframes[0].spring.valid);
+    EXPECT_FALSE(channel->keyframes[0].spring.isValid());
     auto scene = pagx::PAGScene::Make(doc);
     ASSERT_NE(scene, nullptr);
     EXPECT_NEAR(FloatChannelValueAt(channel, pagx::Frame{15}), 0.25f, 1.0e-5f);
@@ -780,8 +849,176 @@ PAGX_TEST(PAGXSpringRuntimeTest, InvalidSpringDeclarationEvaluatesAsLinearFallba
 }
 
 /**
- * Test case: the Channel frame and microsecond overloads normalize a non-positive or non-finite
- * frame rate to 60 fps, and the frame overload honors tail suppression.
+ * Test case: invalid spring declarations survive XML import, build a scene, and drive layer
+ * bindings through PAGAnimation with clamped linear values instead of a spring curve.
+ */
+#ifdef PAG_TEST_ACCESS_PRIVATE
+PAGX_TEST(PAGXSpringRuntimeTest, InvalidSpringDeclarationBindingFallsBackToLinear) {
+  const std::string xml = R"PAGX(<?xml version="1.0" encoding="UTF-8"?>
+<pagx width="640" height="240">
+  <Layer id="outOfRangeBounce">
+    <Rectangle position="40,40" size="80,80"/>
+    <Fill color="#4C8DFF"/>
+  </Layer>
+  <Layer id="unknownModel">
+    <Rectangle position="40,40" size="80,80"/>
+    <Fill color="#38C172"/>
+  </Layer>
+  <Animations>
+    <Animation id="invalidSpringBinding" duration="60" frameRate="60" loop="once">
+      <Object target="outOfRangeBounce">
+        <Channel name="alpha" type="float">
+          <Key time="0" value="0" interpolation="spring" springBounce="1.5"/>
+          <Key time="60" value="1"/>
+        </Channel>
+      </Object>
+      <Object target="unknownModel">
+        <Channel name="x" type="float">
+          <Key time="0" value="0" interpolation="spring" springBounce="0.2"
+               springModel="unknown-v9"/>
+          <Key time="60" value="100"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>)PAGX";
+
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_FALSE(doc->errors.empty());
+  ASSERT_EQ(doc->animations.size(), 1u);
+  auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+  ASSERT_NE(animation, nullptr);
+  EXPECT_EQ(animation->loop, pagx::LoopMode::Once);
+
+  auto* alphaLayer = doc->findNode<pagx::Layer>("outOfRangeBounce");
+  auto* xLayer = doc->findNode<pagx::Layer>("unknownModel");
+  ASSERT_NE(alphaLayer, nullptr);
+  ASSERT_NE(xLayer, nullptr);
+
+  auto* alphaChannel = FindChannelInAnimation(animation, "outOfRangeBounce", "alpha");
+  auto* xChannel = FindChannelInAnimation(animation, "unknownModel", "x");
+  ASSERT_NE(alphaChannel, nullptr);
+  ASSERT_NE(xChannel, nullptr);
+  ASSERT_FALSE(alphaChannel->keyframes.empty());
+  ASSERT_FALSE(xChannel->keyframes.empty());
+  EXPECT_FALSE(alphaChannel->keyframes[0].spring.isValid());
+  EXPECT_FALSE(xChannel->keyframes[0].spring.isValid());
+  ASSERT_NE(alphaChannel->keyframes[0].rawSpring, nullptr);
+  ASSERT_NE(xChannel->keyframes[0].rawSpring, nullptr);
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto timeline = scene->getAnimation("invalidSpringBinding");
+  ASSERT_NE(timeline, nullptr);
+  ASSERT_EQ(timeline->duration(), 1'000'000);
+  auto* binding = scene->mutableBinding();
+  ASSERT_NE(binding, nullptr);
+
+  timeline->setCurrentTime(250'000);
+  timeline->apply();
+  float alphaAt15 = ReadLayerChannelFloat(binding, alphaLayer, "alpha");
+  float xAt15 = ReadLayerChannelFloat(binding, xLayer, "x");
+  EXPECT_NEAR(alphaAt15, 0.25f, 1.0e-5f);
+  EXPECT_NEAR(xAt15, 25.0f, 1.0e-4f);
+  EXPECT_NEAR(
+      alphaAt15,
+      pagx::EvaluateKeyframeSequence<float>(alphaChannel->keyframes, 15.0, false, 60.0f, false),
+      1.0e-5f);
+  EXPECT_NEAR(xAt15,
+              pagx::EvaluateKeyframeSequence<float>(xChannel->keyframes, 15.0, false, 60.0f, false),
+              1.0e-4f);
+  EXPECT_GT(std::fabs(alphaAt15 - static_cast<float>(NormalizedSpringProgress(0.0f, 0.25))), 0.1f);
+  EXPECT_GT(std::fabs(xAt15 - static_cast<float>(100.0 * NormalizedSpringProgress(0.2f, 0.25))),
+            1.0f);
+
+  timeline->setCurrentTime(500'000);
+  timeline->apply();
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, alphaLayer, "alpha"), 0.5f, 1.0e-5f);
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, xLayer, "x"), 50.0f, 1.0e-4f);
+
+  timeline->setCurrentTime(750'000);
+  timeline->apply();
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, alphaLayer, "alpha"), 0.75f, 1.0e-5f);
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, xLayer, "x"), 75.0f, 1.0e-4f);
+
+  timeline->setCurrentTime(1'000'000);
+  timeline->apply();
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, alphaLayer, "alpha"), 1.0f, 1.0e-5f);
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, xLayer, "x"), 100.0f, 1.0e-4f);
+  EXPECT_NEAR(
+      pagx::EvaluateKeyframeSequence<float>(alphaChannel->keyframes, 60.0, false, 60.0f, false),
+      1.0f, 1.0e-5f);
+  EXPECT_EQ(timeline->currentTime(), 1'000'000);
+
+  timeline->setCurrentTime(1'500'000);
+  timeline->apply();
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, alphaLayer, "alpha"), 1.0f, 1.0e-5f);
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, xLayer, "x"), 100.0f, 1.0e-4f);
+  EXPECT_EQ(timeline->currentTime(), 1'000'000);
+
+  timeline->setCurrentTime(0);
+  timeline->apply();
+  EXPECT_TRUE(timeline->advance(250'000));
+  timeline->apply();
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, alphaLayer, "alpha"), 0.25f, 1.0e-5f);
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, xLayer, "x"), 25.0f, 1.0e-4f);
+  EXPECT_TRUE(timeline->advance(750'000));
+  timeline->apply();
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, alphaLayer, "alpha"), 1.0f, 1.0e-5f);
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, xLayer, "x"), 100.0f, 1.0e-4f);
+  EXPECT_EQ(timeline->currentTime(), 1'000'000);
+  EXPECT_FALSE(timeline->advance(500'000));
+  timeline->apply();
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, alphaLayer, "alpha"), 1.0f, 1.0e-5f);
+  EXPECT_NEAR(ReadLayerChannelFloat(binding, xLayer, "x"), 100.0f, 1.0e-4f);
+  EXPECT_EQ(timeline->currentTime(), 1'000'000);
+
+  auto nanDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* nanLayer = nanDoc->makeNode<pagx::Layer>("nanLayer");
+  nanDoc->layers.push_back(nanLayer);
+  auto* nanAnimation = nanDoc->makeNode<pagx::Animation>("nanAnimation");
+  nanAnimation->duration = 60;
+  nanAnimation->frameRate = 60.0f;
+  nanAnimation->loop = pagx::LoopMode::Once;
+  nanDoc->animations.push_back(nanAnimation);
+  auto* object = nanDoc->makeNode<pagx::AnimationObject>();
+  object->target = "nanLayer";
+  nanAnimation->objects.push_back(object);
+  auto* nanChannel = nanDoc->makeNode<pagx::TypedChannel<float>>();
+  nanChannel->name = "x";
+  auto nanSpring = MakeNormalizedSpring(0.2f);
+  nanSpring.bounce = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_FALSE(nanSpring.isValid());
+  nanChannel->keyframes.push_back(MakeSpringFloatKey(0, 0.0f, nanSpring));
+  pagx::Keyframe<float> nanEnd = {};
+  nanEnd.time = 60;
+  nanEnd.value = 100.0f;
+  nanEnd.interpolation = pagx::KeyframeInterpolationType::Linear;
+  nanChannel->keyframes.push_back(nanEnd);
+  object->channels.push_back(nanChannel);
+
+  auto nanScene = pagx::PAGScene::Make(nanDoc);
+  ASSERT_NE(nanScene, nullptr);
+  auto nanTimeline = nanScene->getAnimation("nanAnimation");
+  ASSERT_NE(nanTimeline, nullptr);
+  auto* nanBinding = nanScene->mutableBinding();
+  ASSERT_NE(nanBinding, nullptr);
+
+  nanTimeline->setCurrentTime(250'000);
+  nanTimeline->apply();
+  EXPECT_NEAR(ReadLayerChannelFloat(nanBinding, nanLayer, "x"), 25.0f, 1.0e-4f);
+  nanTimeline->setCurrentTime(1'000'000);
+  nanTimeline->apply();
+  EXPECT_NEAR(ReadLayerChannelFloat(nanBinding, nanLayer, "x"), 100.0f, 1.0e-4f);
+  EXPECT_EQ(nanTimeline->currentTime(), 1'000'000);
+}
+#endif
+
+/**
+ * Test case: the Channel compatibility overloads keep their original frame and microsecond
+ * meanings, evaluateAtFrame/evaluateAtTime normalize a non-positive or non-finite frame rate to
+ * 60 fps, and the frame overload honors trailing spring tail suppression.
  */
 PAGX_TEST(PAGXSpringRuntimeTest, ChannelFrameRateAndTrailingTailSemantics) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
@@ -795,13 +1032,17 @@ PAGX_TEST(PAGXSpringRuntimeTest, ChannelFrameRateAndTrailingTailSemantics) {
   end.interpolation = pagx::KeyframeInterpolationType::Linear;
   channel->keyframes.push_back(end);
 
-  float atDefaultRate = std::get<float>(channel->evaluateAt(pagx::Frame{30}, 60.0f));
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(pagx::Frame{30}, 0.0f)), atDefaultRate);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(pagx::Frame{30}, -30.0f)), atDefaultRate);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(pagx::Frame{30},
-                                                      std::numeric_limits<float>::quiet_NaN())),
+  float atDefaultRate = std::get<float>(channel->evaluateAtFrame(pagx::Frame{30}, 60.0f));
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(pagx::Frame{30})), atDefaultRate);
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtFrame(pagx::Frame{30}, 0.0f)), atDefaultRate);
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtFrame(pagx::Frame{30}, -30.0f)),
+                  atDefaultRate);
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtFrame(
+                      pagx::Frame{30}, std::numeric_limits<float>::quiet_NaN())),
                   atDefaultRate);
   float byTime = std::get<float>(channel->evaluateAtTime(500'000, 60.0f));
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(int64_t{500'000}, 60.0f)), byTime);
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(int64_t{500'000}, 0.0f)), byTime);
   EXPECT_FLOAT_EQ(byTime, atDefaultRate);
   EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(500'000, 0.0f)), byTime);
   EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(500'000, -30.0f)), byTime);
@@ -810,9 +1051,9 @@ PAGX_TEST(PAGXSpringRuntimeTest, ChannelFrameRateAndTrailingTailSemantics) {
       byTime);
 
   EXPECT_NEAR(std::get<float>(channel->evaluateAt(pagx::Frame{60})), 158.4776f, 1.0e-3f);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(pagx::Frame{60}, 60.0f, false)), 150.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(pagx::Frame{90}, 60.0f, false)), 150.0f);
-  EXPECT_NEAR(std::get<float>(channel->evaluateAt(pagx::Frame{90}, 60.0f, true)), 150.3241f,
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtFrame(pagx::Frame{60}, 60.0f, false)), 150.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtFrame(pagx::Frame{90}, 60.0f, false)), 150.0f);
+  EXPECT_NEAR(std::get<float>(channel->evaluateAtFrame(pagx::Frame{90}, 60.0f, true)), 150.3241f,
               1.0e-3f);
   EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(1'000'000, 60.0f, false)), 150.0f);
   EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(1'500'000, 60.0f, false)), 150.0f);
@@ -820,6 +1061,38 @@ PAGX_TEST(PAGXSpringRuntimeTest, ChannelFrameRateAndTrailingTailSemantics) {
   EXPECT_NEAR(tailByTime, 150.3241f, 1.0e-3f);
   EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(1'500'000, 0.0f)), tailByTime);
   EXPECT_GT(tailByTime, 150.0f);
+}
+
+/**
+ * Test case: PAGAnimation duration uses the normalized frame rate so a non-positive or non-finite
+ * authored frame rate falls back to 60 fps while frameRate() still reports the authored value.
+ */
+PAGX_TEST(PAGXSpringRuntimeTest, AnimationDurationNormalizesInvalidFrameRate) {
+  const float invalidRates[] = {0.0f, -30.0f, std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity()};
+  for (float rate : invalidRates) {
+    auto doc = pagx::PAGXDocument::Make(100, 100);
+    auto* layer = doc->makeNode<pagx::Layer>("L");
+    doc->layers.push_back(layer);
+    auto* animation = doc->makeNode<pagx::Animation>("a");
+    animation->duration = 60;
+    animation->frameRate = rate;
+    doc->animations.push_back(animation);
+
+    auto scene = pagx::PAGScene::Make(doc);
+    ASSERT_NE(scene, nullptr);
+    auto timeline = scene->getAnimation("a");
+    ASSERT_NE(timeline, nullptr);
+    EXPECT_EQ(timeline->duration(), 1'000'000);
+    EXPECT_EQ(timeline->playbackPeriod(), 1'000'000);
+    if (std::isnan(rate)) {
+      EXPECT_TRUE(std::isnan(timeline->frameRate()));
+    } else if (std::isinf(rate)) {
+      EXPECT_TRUE(std::isinf(timeline->frameRate()));
+    } else {
+      EXPECT_FLOAT_EQ(timeline->frameRate(), rate);
+    }
+  }
 }
 
 }  // namespace pag

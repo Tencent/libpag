@@ -815,8 +815,9 @@ PAGX_TEST(PAGXRuntimeTest, PerspectiveComponentWriteMixesTheProjectionCoefficien
 
 /**
  * Test case: EvaluateKeyframeSegment evaluates a single keyframe pair at the boundary and mid
- * point for each interpolation mode. Hold/None returns the left value, Linear returns exact lerp,
- * and Bezier returns the eased lerp (verified against a known control curve).
+ * point for each interpolation mode. Hold/None returns the left value before progress 1 and the
+ * right value at progress >= 1, Linear returns exact lerp, and Bezier returns the eased lerp
+ * (missing handles act as zero handles and clamp outside [0, 1]).
  */
 PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentBasic) {
   pagx::Keyframe<float> left{0, 10.0f};
@@ -832,11 +833,20 @@ PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentBasic) {
         left.value, right.value, progress, left.interpolation, &left.bezierOut, &right.bezierIn));
   };
 
-  // Hold / None: left value throughout the segment.
+  // Hold / None: left value before the segment end, right value at and past it.
   left.interpolation = pagx::KeyframeInterpolationType::Hold;
   EXPECT_FLOAT_EQ(eval(), 10.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, 1.0,
+                                                                left.interpolation)),
+                  40.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, 1.5,
+                                                                left.interpolation)),
+                  40.0f);
   left.interpolation = pagx::KeyframeInterpolationType::None;
   EXPECT_FLOAT_EQ(eval(), 10.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, 1.0,
+                                                                left.interpolation)),
+                  40.0f);
 
   // Linear: exact lerp — midpoint yields 25.0.
   left.interpolation = pagx::KeyframeInterpolationType::Linear;
@@ -847,11 +857,27 @@ PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentBasic) {
   left.bezierOut = {0.5f, 0.5f};
   right.bezierIn = {0.5f, 0.5f};
   EXPECT_FLOAT_EQ(eval(), 25.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, 1.5,
+                                                                left.interpolation)),
+                  40.0f);
+
+  // Missing handles act as zero handles: identity inside [0, 1] and clamped outside.
+  left.bezierOut = {};
+  right.bezierIn = {};
+  EXPECT_FLOAT_EQ(eval(), 25.0f);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::EvaluateKeyframeSegment(
+          left.value, right.value, 1.5, left.interpolation, &left.bezierOut, &right.bezierIn)),
+      40.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, -0.5,
+                                                                left.interpolation)),
+                  10.0f);
 }
 
 /**
- * Test case: EvaluateKeyframeSegment handles Hold semantics for discrete value types — bool, int,
- * string, and ImageRef — always returning the left value regardless of interp or rawT.
+ * Test case: EvaluateKeyframeSegment holds discrete value types — bool, int, string, and ImageRef
+ * — at the left value inside a Linear segment, while Hold and None switch to the right value at
+ * progress >= 1.
  */
 PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentDiscreteTypes) {
   pagx::KeyValue leftBool = true;
@@ -859,24 +885,42 @@ PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentDiscreteTypes) {
   pagx::KeyValue result = pagx::EvaluateKeyframeSegment(leftBool, rightBool, 0.5,
                                                         pagx::KeyframeInterpolationType::Linear);
   EXPECT_EQ(std::get<bool>(result), true);
+  result = pagx::EvaluateKeyframeSegment(leftBool, rightBool, 0.5,
+                                         pagx::KeyframeInterpolationType::Hold);
+  EXPECT_EQ(std::get<bool>(result), true);
+  result = pagx::EvaluateKeyframeSegment(leftBool, rightBool, 1.0,
+                                         pagx::KeyframeInterpolationType::Hold);
+  EXPECT_EQ(std::get<bool>(result), false);
+  result = pagx::EvaluateKeyframeSegment(leftBool, rightBool, 1.0,
+                                         pagx::KeyframeInterpolationType::None);
+  EXPECT_EQ(std::get<bool>(result), false);
 
   pagx::KeyValue leftInt = 42;
   pagx::KeyValue rightInt = 99;
   result = pagx::EvaluateKeyframeSegment(leftInt, rightInt, 0.5,
                                          pagx::KeyframeInterpolationType::Linear);
   EXPECT_EQ(std::get<int>(result), 42);
+  result =
+      pagx::EvaluateKeyframeSegment(leftInt, rightInt, 1.0, pagx::KeyframeInterpolationType::Hold);
+  EXPECT_EQ(std::get<int>(result), 99);
 
   pagx::KeyValue leftStr = std::string("hello");
   pagx::KeyValue rightStr = std::string("world");
   result = pagx::EvaluateKeyframeSegment(leftStr, rightStr, 0.5,
                                          pagx::KeyframeInterpolationType::Linear);
   EXPECT_EQ(std::get<std::string>(result), "hello");
+  result =
+      pagx::EvaluateKeyframeSegment(leftStr, rightStr, 1.0, pagx::KeyframeInterpolationType::Hold);
+  EXPECT_EQ(std::get<std::string>(result), "world");
 
   pagx::KeyValue leftImg = pagx::ImageRef{"img_a"};
   pagx::KeyValue rightImg = pagx::ImageRef{"img_b"};
   result = pagx::EvaluateKeyframeSegment(leftImg, rightImg, 0.5,
                                          pagx::KeyframeInterpolationType::Linear);
   EXPECT_EQ(std::get<pagx::ImageRef>(result).id, "img_a");
+  result =
+      pagx::EvaluateKeyframeSegment(leftImg, rightImg, 1.0, pagx::KeyframeInterpolationType::Hold);
+  EXPECT_EQ(std::get<pagx::ImageRef>(result).id, "img_b");
 }
 
 /**
