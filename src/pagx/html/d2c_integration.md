@@ -23,7 +23,7 @@ pagx export --input page.pagx --output page.html --html-frame-index 1 \
 | 布局与语义 | `--html-layout source`，原生布局 | `--html-layout infer` 启用保守推断，`--html-semantics` 启用语义标签，`--html-controls` 独立识别表单等控件。可编辑模式保留可能因编辑而露出的图层。 |
 | 文本 | `--html-text preserve` | `editable` 使用可以复现的 Unicode 文本，`authored` 优先使用设计原文，字体替代可能改变度量。 |
 | 图形与素材 | `--html-graphics render` 绘制原内容 | `handoff` 按素材规则输出回填槽。`--html-assets` 指定精确 hash 素材目录。`--html-svg-icons` 复用兼容的矢量，`--html-icon-max` 和 `--html-keep-decor` 控制交付分类。 |
-| 来源、组件、主题 | 原有往返元数据和画笔 | `--html-source-map` 生成来源图和实例引用，`--html-templates` 输出重复组件模板，`--html-names` 附加设计名称信息，`--html-color-bindings` 使用设计颜色变量。高保真绘制以源色作为变量链末端的回退。 |
+| 来源、组件、主题 | 原有往返元数据和画笔 | `--html-source-map` 生成来源图和实例引用，`--html-templates` 输出重复组件模板，`--html-names` 附加设计名称信息，`--html-color-bindings` 使用设计颜色变量。`handoff`在完整预设与组合配置下均保留合法`data-css-color`声明的变量及回退值。`render`以画笔源色作为变量链末端的回退。独立画笔透明度只应用一次。缺少绑定时沿用原色，非法声明会在报告中列出。 |
 | 嵌入与诊断 | 原有字体和样式提取 | `--html-scope` 指定片段作用域。`--html-webfont` 和 `--html-font-css` 提供可选字体样式。`--html-report` 打印画板、推断范围、文本策略和缺失素材等信息。 |
 
 `--html-profile d2c` 和 C++ 的 `ToD2C*` 使用同一预设，保留 `.ph`、`data-export` 等交付约定。在预设上显式指定 `--html-graphics render --html-text editable` 即可组合原绘制与可编辑文本。显式取值优先，书写顺序不影响结果。C++ 新增 `HTMLExportRequest` 和带报告、错误参数的重载。单页选板有歧义时会列出候选，批量失败时会返回已完成页。现有 API 和选项结构的 ABI 得以保留。[公共 API](../../../include/pagx/HTMLExporter.h) · [CLI](../../cli/CommandExport.cpp)

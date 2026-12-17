@@ -1623,7 +1623,7 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
         }
       } else if (ct == NodeType::SolidColor) {
         auto* solid = static_cast<const SolidColor*>(fill->color);
-        style += ";background-color:" + _ctx->boundColor(fill, solid, solid->color, fill->alpha);
+        style += _ctx->colorDeclaration("background-color", fill, solid, solid->color, fill->alpha);
       } else {
         style += ";background-color:" + css;
       }

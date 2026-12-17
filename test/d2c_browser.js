@@ -206,6 +206,27 @@ async function themedPaint(browser, cli, out) {
   } finally {
     await page.close();
   }
+  for (const mode of ['handoff', 'render']) {
+    const file = path.join(out, 'theme-' + mode + '.html');
+    execFileSync(cli, ['export', '--input', src, '--output', file, '--html-text', 'editable',
+      '--html-graphics', mode, '--html-color-bindings', '--html-source-map']);
+    const composed = await openPage(browser, file, 320);
+    try {
+      const colors = await composed.$eval('[data-node-id="nested"]', label => {
+        const read = () => getComputedStyle(label).color;
+        const states = [read()];
+        label.style.setProperty('--secondary', '#112233');
+        states.push(read());
+        label.style.setProperty('--accent', '#123456');
+        states.push(read());
+        label.style.removeProperty('--accent');
+        label.style.removeProperty('--secondary');
+        return [...states, read()];
+      });
+      const fallback = mode === 'handoff' ? 'rgb(51, 68, 85)' : 'rgb(68, 68, 68)';
+      assert.deepEqual(colors, [fallback, 'rgb(17, 34, 51)', 'rgb(18, 52, 86)', fallback]);
+    } finally { await composed.close(); }
+  }
 }
 
 async function visibilityLayout(browser, cli, out) {

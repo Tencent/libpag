@@ -181,11 +181,14 @@ class HTMLWriterContext {
   std::vector<const Layer*> instances = {};
   HTMLResourceLocator* resources = nullptr;
   bool colorBindings = false;
+  bool preserveColorFallbacks = false;
   bool svgSymbols = false;
   HTMLBuilder* localPaintDefs = nullptr;
   const Layer* activeLayer = nullptr;
   std::string boundColor(const Node* owner, const Node* source, const Color& color,
                          float alpha = 1.f) const;
+  std::string colorDeclaration(const char* name, const Node* owner, const Node* source,
+                               const Color& color, float alpha) const;
   HTMLStructure* structure = nullptr;
   HTMLD2CFrameReport* report = nullptr;
   std::string scope = {};

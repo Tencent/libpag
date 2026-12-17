@@ -194,6 +194,7 @@ static HTMLPageContent BuildRenderedPage(PAGXDocument& doc, const d2c::Frame& fr
                                          HTMLD2CFrameReport& report) {
   const auto& options = request.rendering;
   ctx.colorBindings = request.colorBindings;
+  ctx.preserveColorFallbacks = request.colorBindings && request.graphics == HTMLGraphicsMode::Handoff;
   ctx.svgSymbols = request.svgIcons;
   const bool fragment = mode == HTMLOutputMode::Fragment;
   ctx.scope = request.scopeId;

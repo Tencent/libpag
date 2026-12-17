@@ -154,9 +154,23 @@ std::string HTMLWriterContext::boundColor(const Node* owner, const Node* source,
                                           float alpha) const {
   if (colorBindings) {
     auto binding = d2c::ColorBinding::Read(owner, source);
-    if (binding) return binding.withFallback(ColorToRGBA(color), alpha);
+    if (binding)
+      return preserveColorFallbacks ? binding.cssValue(alpha)
+                                    : binding.withFallback(ColorToRGBA(color), alpha);
   }
   return ColorToRGBA(color, alpha);
+}
+
+std::string HTMLWriterContext::colorDeclaration(const char* name, const Node* owner,
+                                                const Node* source, const Color& color,
+                                                float alpha) const {
+  if (preserveColorFallbacks) {
+    if (auto binding = d2c::ColorBinding::Read(owner, source)) {
+      auto [key, value] = binding.cssProperty(name, alpha);
+      return ";" + key + ":" + value;
+    }
+  }
+  return std::string(";") + name + ":" + boundColor(owner, source, color, alpha);
 }
 
 //==============================================================================

@@ -439,6 +439,51 @@ CLI_TEST(PAGXHTMLD2CTest, BoundPaintSurvivesRoundTripAndStyleOptimization) {
   EXPECT_EQ(css.find("--bad"), std::string::npos);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, ColorFallbackFollowsGraphicsIntentAcrossWriters) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="400" height="100">
+    <Layer id="brand"><Text text="Brand"/><Fill color="#374A40"
+      data-css-color="color :  var(--brand, var(--light, #123456))"/></Layer>
+    <Layer x="100"><Text text="Literal"/><Fill color="#374A40"
+      data-css-color="color: var(--xxx, #ff)"/></Layer>
+    <Layer x="200"><Text text="Muted"/><Fill alpha="0.5" color="#334455"
+      data-css-color="var(--tint, #ABCDEF)"/></Layer>
+    <Layer x="300"><Text text="Invalid"/><Fill id="invalid" color="#112233"
+      data-css-color="color: var(--bad); display: none"/></Layer>
+  </pagx>)xml");
+  ASSERT_TRUE(doc);
+  for (bool handoff : {false, true}) {
+    for (bool extract : {false, true}) {
+      pagx::HTMLExportRequest request;
+      if (handoff) request.graphics = pagx::HTMLGraphicsMode::Handoff;
+      request.text = pagx::HTMLTextMode::Editable;
+      request.colorBindings = true;
+      request.rendering.extractStyleSheet = extract;
+      pagx::HTMLD2CReport report;
+      std::string error;
+      auto html = pagx::HTMLExporter::ToHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+          pagx::HTMLOutputMode::FullDocument, request, &report, &error);
+      ASSERT_FALSE(html.empty()) << error;
+      // Source records also contain the original strings. Check the actual declarations.
+      auto live = html.substr(0, html.find("<template"));
+      EXPECT_EQ(live.find("--bad"), std::string::npos);
+      EXPECT_NE(live.find("#112233"), std::string::npos);
+      if (handoff) {
+        EXPECT_NE(live.find("color :  var(--brand, var(--light, #123456))"), std::string::npos);
+        EXPECT_NE(live.find("color: var(--xxx, #ff)"), std::string::npos);
+        EXPECT_NE(live.find("color-mix(in srgb, var(--tint, #ABCDEF) 50%, transparent)"),
+                  std::string::npos);
+      } else {
+        EXPECT_NE(live.find("var(--brand,var(--light,#374A40))"), std::string::npos);
+        EXPECT_NE(live.find("var(--xxx,#374A40)"), std::string::npos);
+      }
+      auto& notes = report.frames.front().diagnostics;
+      EXPECT_TRUE(std::any_of(notes.begin(), notes.end(), [](const std::string& s) {
+        return s.find("invalid data-css-color") != std::string::npos;
+      }));
+    }
+  }
+}
+
 CLI_TEST(PAGXHTMLD2CTest, VisibilityKeepsLayoutAndBackdropDependencies) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="240" height="100"><Layer
     data-node-type="15" width="240" height="100" layout="vertical">

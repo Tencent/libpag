@@ -919,7 +919,7 @@ void HTMLWriter::writeText(HTMLBuilder& out, const Text* text, const Fill* fill,
     auto ct = fill->color->nodeType();
     if (ct == NodeType::SolidColor) {
       auto sc = static_cast<const SolidColor*>(fill->color);
-      style += ";color:" + _ctx->boundColor(fill, sc, sc->color, fill->alpha);
+      style += _ctx->colorDeclaration("color", fill, sc, sc->color, fill->alpha);
     } else {
       float ca = 1.0f;
       std::string css = colorToCSS(fill->color, &ca);
@@ -1181,7 +1181,7 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
               charStyle += ";color:" + ColorToRGBA(blended, fill->alpha);
             } else if (fill->color && fill->color->nodeType() == NodeType::SolidColor) {
               auto sc = static_cast<const SolidColor*>(fill->color);
-              charStyle += ";color:" + _ctx->boundColor(fill, sc, sc->color, fill->alpha);
+              charStyle += _ctx->colorDeclaration("color", fill, sc, sc->color, fill->alpha);
             }
           }
 
@@ -1482,7 +1482,7 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
               Color blended = LerpColor(sc->color, modifier->fillColor.value(), absF);
               charStyle += ";color:" + ColorToRGBA(blended, fill->alpha);
             } else {
-              charStyle += ";color:" + _ctx->boundColor(fill, sc, sc->color, fill->alpha);
+              charStyle += _ctx->colorDeclaration("color", fill, sc, sc->color, fill->alpha);
             }
           } else if (fill && fill->color) {
             // Non-solid fill (LinearGradient, RadialGradient, etc.): use background-clip:text.
@@ -1595,7 +1595,7 @@ void HTMLWriter::writeTextPath(HTMLBuilder& out, const std::vector<GeoInfo>& geo
       if (!isBitmapFont && fill && fill->color) {
         if (fill->color->nodeType() == NodeType::SolidColor) {
           auto sc = static_cast<const SolidColor*>(fill->color);
-          colorCss = ";color:" + _ctx->boundColor(fill, sc, sc->color, fill->alpha);
+          colorCss = _ctx->colorDeclaration("color", fill, sc, sc->color, fill->alpha);
         }
       }
       std::string strokeCss;
@@ -2216,7 +2216,7 @@ void HTMLWriter::writeEmbeddedShapeGlyphsAsFont(HTMLBuilder& out, const Text* te
     auto ct = fill->color->nodeType();
     if (ct == NodeType::SolidColor) {
       auto sc = static_cast<const SolidColor*>(fill->color);
-      colorCss = ";color:" + _ctx->boundColor(fill, sc, sc->color, fill->alpha);
+      colorCss = _ctx->colorDeclaration("color", fill, sc, sc->color, fill->alpha);
     } else {
       // Gradient fill: use background-clip:text (standard CSS for gradient text).
       float gradAlpha = 1.0f;

@@ -532,7 +532,7 @@ void HTMLStructure::styleParagraph(HTMLBuilder& out, const Layer* l, std::string
   if (t->letterSpacing) style += ";letter-spacing:" + Pixels(t->letterSpacing);
   if (p.fill) {
     auto* c = static_cast<const SolidColor*>(p.fill->color);
-    style += ";color:" + ctx.boundColor(p.fill, c, c->color, p.fill->alpha * alpha);
+    style += ctx.colorDeclaration("color", p.fill, c, c->color, p.fill->alpha * alpha);
   }
   if (p.box) {
     if (p.box->textAlign == TextAlign::Center) style += ";text-align:center";

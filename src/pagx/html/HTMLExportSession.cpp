@@ -23,6 +23,7 @@
 #include "pagx/html/HTMLPage.h"
 #include "pagx/html/HTMLResourceLocator.h"
 #include "pagx/html/HTMLWriter.h"
+#include "pagx/html/d2c/D2CColorBinding.h"
 #include "pagx/html/d2c/D2CConverter.h"
 #include "pagx/html/d2c/D2CSourceMap.h"
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
@@ -96,6 +97,13 @@ struct Session {
     if (converter) {
       converter->selectPage(drawing.layer);
       if (report) stats.diagnostics = converter->coverageDiagnostics();
+    }
+    // Shared paints can be referenced by multiple pages. Report invalid document bindings once.
+    if (report && report->frames.empty() && options.colorBindings) {
+      for (auto& node : document.nodes) {
+        if (node->customData.count("css-color") && !d2c::ColorBinding::Read(node.get()))
+          stats.diagnostics.push_back("invalid data-css-color on document node " + node->id);
+      }
     }
     std::optional<d2c::SourceMap> sources;
     if (options.sourceMap) {
