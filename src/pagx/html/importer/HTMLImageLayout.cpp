@@ -194,7 +194,8 @@ static void CollectImageParents(Layer* parent, std::unordered_map<Layer*, Layer*
 }
 
 void HTMLParserContext::finishImageLayouts() {
-  bool measure = _layerBuilder->hasPendingBackgrounds();
+  std::unordered_map<Layer*, Rect> measurements;
+  _layerBuilder->collectBackgroundBounds(measurements);
   std::unordered_map<Layer*, Layer*> parents;
   for (const auto& pending : _pendingImageLayouts) {
     if (pending.layer->flex > 0 && parents.empty()) {
@@ -206,17 +207,17 @@ void HTMLParserContext::finishImageLayouts() {
       if (found->second->layout == LayoutMode::Horizontal) pending.layer->width = NAN;
       if (found->second->layout == LayoutMode::Vertical) pending.layer->height = NAN;
     }
-    if (!std::isfinite(pending.box.widthPx) || !std::isfinite(pending.box.heightPx) ||
-        pending.layer->flex > 0)
-      measure = true;
+    if (HTMLLayerBuilder::needsLayoutSize(pending.layer, pending.box)) {
+      measurements.try_emplace(pending.layer);
+    }
   }
-  if (measure) {
-    detail::DocumentAccess::MeasureLayers(*_document);
-    _layerBuilder->finishBackgrounds();
-  }
+  detail::DocumentAccess::MeasureLayers(*_document, measurements);
+  _layerBuilder->finishBackgrounds(measurements);
   for (auto& pending : _pendingImageLayouts) {
-    auto bounds = measure ? pending.layer->layoutBounds()
-                          : Rect::MakeXYWH(0, 0, pending.box.widthPx, pending.box.heightPx);
+    auto it = measurements.find(pending.layer);
+    auto bounds = it == measurements.end()
+                      ? Rect::MakeXYWH(0, 0, pending.box.widthPx, pending.box.heightPx)
+                      : it->second;
     auto box = pending.box;
     _styleCascade->resolveUsedBoxSize(box, pending.element, bounds.width, bounds.height);
     // Keep the parent's layout slot separate from the fixed captured content and decorations.
@@ -234,6 +235,5 @@ void HTMLParserContext::finishImageLayouts() {
     applyMaskOrClip(pending.layer, box);
   }
   _pendingImageLayouts.clear();
-  if (measure) detail::DocumentAccess::ClearMeasurements(*_document);
 }
 }  // namespace pagx

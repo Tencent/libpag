@@ -215,6 +215,7 @@ bool IsLayoutOnlyWrapperBox(const HTMLBoxAttributes& box) {
 // fold so an intermediate `<div>` cannot quietly resize or offset the image relative to
 // the rounded outline emitted from the outer container.
 bool WrapperBoxCoversOuter(const HTMLBoxAttributes& wrapperBox, const HTMLBoxAttributes& outerBox) {
+  if (std::isfinite(wrapperBox.rightPx) || std::isfinite(wrapperBox.bottomPx)) return false;
   if (std::isnan(wrapperBox.widthPx) || std::isnan(outerBox.widthPx) ||
       !pag::FloatNearlyEqual(wrapperBox.widthPx, outerBox.widthPx,
                              HTML_IMAGE_WRAPPER_TOLERANCE_PX)) {
@@ -617,7 +618,8 @@ bool HTMLParserContext::foldRoundedImageWrapper(const std::shared_ptr<DOMNode>& 
   if (!box.borderRadiusSet || !box.clipOverflow) return false;
   if (box.borderSet || box.paddingSet) return false;
   if (HTMLLayerBuilder::hasLayoutHostAttributes(box)) return false;
-  if (HTMLLayerBuilder::usesBackgroundLayout(box)) return false;
+  if (HTMLLayerBuilder::usesBackgroundLayout(box) || HTMLLayerBuilder::needsLayoutSize(layer, box))
+    return false;
 
   // Walk down through up to `HTML_ROUND_IMAGE_MAX_WRAPPER_DEPTH` intermediate
   // layout-only `<div>` wrappers that share `element`'s content box. The
@@ -707,8 +709,7 @@ Layer* HTMLParserContext::convertImage(const std::shared_ptr<DOMNode>& element,
   bool compact = !svg && box.objectPosition.isCenter() && box.objectFit != "none" &&
                  box.objectFit != "scale-down" && !box.paddingSet && !box.borderSet &&
                  box.maskImage.empty() && box.clipPathRef.empty() &&
-                 !(box.flexGrowSet && box.flexGrow > 0) && std::isfinite(box.widthPx) &&
-                 std::isfinite(box.heightPx);
+                 !HTMLLayerBuilder::needsLayoutSize(layer, box);
   if (compact) {
     auto* fill = _document->makeNode<Fill>();
     auto* pattern = _document->makeNode<ImagePattern>();

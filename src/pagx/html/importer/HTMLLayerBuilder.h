@@ -28,6 +28,7 @@
 #include "pagx/html/importer/HTMLPaintTargets.h"
 #include "pagx/html/importer/HTMLSvgFilterDecoder.h"
 #include "pagx/types/BlendMode.h"
+#include "pagx/types/Rect.h"
 
 namespace pagx {
 
@@ -76,11 +77,9 @@ class HTMLLayerBuilder {
     return _paintTargets[layer];
   }
   void setBackgroundImageResolver(std::function<HTMLBackgroundImage(const std::string&)> resolver);
-  bool hasPendingBackgrounds() const {
-    return !_pendingBackgrounds.empty();
-  }
-  /** Uses measured dimensions for backgrounds on auto, percentage and flex boxes. */
-  void finishBackgrounds();
+  static bool needsLayoutSize(const Layer* layer, const HTMLBoxAttributes& box);
+  void collectBackgroundBounds(std::unordered_map<Layer*, Rect>& bounds) const;
+  void finishBackgrounds(const std::unordered_map<Layer*, Rect>& bounds);
   static bool usesBackgroundLayout(const HTMLBoxAttributes& box);
 
   // Geometry / fills ------------------------------------------------------------------

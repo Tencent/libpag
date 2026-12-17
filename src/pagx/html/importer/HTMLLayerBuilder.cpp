@@ -434,8 +434,7 @@ bool HTMLLayerBuilder::applyBackgroundVisuals(Layer* layer, const HTMLBoxAttribu
                                               Fill* foregroundFill) {
   if (!ClipsBackgroundToText(box) && usesBackgroundLayout(box)) {
     bool emitted = false;
-    if (!std::isfinite(box.widthPx) || !std::isfinite(box.heightPx) ||
-        (box.flexGrowSet && box.flexGrow > 0)) {
+    if (needsLayoutSize(layer, box)) {
       _pendingBackgrounds.push_back({layer, box, foregroundFill});
     } else {
       emitted = applyBackgroundPaint(layer, box, foregroundFill);
@@ -498,10 +497,25 @@ bool HTMLLayerBuilder::applyBackgroundPaint(Layer* layer, const HTMLBoxAttribute
   return emitted;
 }
 
-void HTMLLayerBuilder::finishBackgrounds() {
+bool HTMLLayerBuilder::needsLayoutSize(const Layer* layer, const HTMLBoxAttributes& box) {
+  // Opposite anchors override even an explicit size in PerformConstraintLayout.
+  return !std::isfinite(box.widthPx) || !std::isfinite(box.heightPx) || layer->flex > 0 ||
+         std::isfinite(layer->percentWidth) || std::isfinite(layer->percentHeight) ||
+         (std::isfinite(layer->left) && std::isfinite(layer->right)) ||
+         (std::isfinite(layer->top) && std::isfinite(layer->bottom)) ||
+         layer->width != box.widthPx || layer->height != box.heightPx;
+}
+
+void HTMLLayerBuilder::collectBackgroundBounds(std::unordered_map<Layer*, Rect>& bounds) const {
+  for (const auto& pending : _pendingBackgrounds) {
+    bounds.try_emplace(pending.layer);
+  }
+}
+
+void HTMLLayerBuilder::finishBackgrounds(const std::unordered_map<Layer*, Rect>& measurements) {
   for (auto& pending : _pendingBackgrounds) {
     auto* layer = pending.layer;
-    auto bounds = layer->layoutBounds();
+    const auto& bounds = measurements.at(layer);
     pending.box.widthPx = bounds.width;
     pending.box.heightPx = bounds.height;
     auto content = std::move(layer->children);

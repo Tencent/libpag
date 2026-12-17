@@ -30,6 +30,7 @@
 #include "base/PAGXTestCommon.h"
 #include "cli/CommandResolve.h"
 #include "cli/CommandVerify.h"
+#include "pagx/DocumentAccess.h"
 #include "pagx/FontConfig.h"
 #include "pagx/HTMLImporter.h"
 #include "pagx/PAGComposition.h"
@@ -15907,6 +15908,64 @@ TEST(PAGXFontMappingTest, CanonicalTargetNamesResolveCapturedFontFilesAndData) {
     EXPECT_EQ(text->fontFamily, "noto sans sc");
     EXPECT_EQ(text->fontStyle, "regular");
   }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, TemporaryLayoutDoesNotCommitOverflowClip) {
+  auto doc = ParseRaw(R"HTML(<html><body style="width:200px;height:100px">
+    <div style="width:50%;height:50px;overflow:hidden"></div>
+    <div style="width:10%;height:20px;background-color:lime;background-clip:content-box"></div>
+    </body></html>)HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* body = doc->layers.front();
+  auto* clipped = body->children.front();
+  EXPECT_FALSE(doc->isLayoutApplied());
+  EXPECT_TRUE(clipped->clipToBounds);
+  EXPECT_FALSE(clipped->hasScrollRect);
+  body->width = 300;
+  doc->applyLayout();
+  EXPECT_FLOAT_EQ(clipped->layoutBounds().width, 150);
+  ASSERT_TRUE(clipped->hasScrollRect);
+  EXPECT_FLOAT_EQ(clipped->scrollRect.width, 150);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, OppositeEdgesDetermineImageAndBackgroundPaintSize) {
+  for (const std::string sibling : {"",
+                                    "<div style='width:10%;height:20px;background-color:lime;"
+                                    "background-clip:content-box'></div>"}) {
+    SCOPED_TRACE(sibling);
+    for (const std::string tag : {"img src='test.png'", "div"}) {
+      auto doc =
+          ParseRaw("<html><body style='width:200px;height:100px'><" + tag +
+                   " style='position:absolute;left:10px;right:20px;top:4px;bottom:6px;"
+                   "width:50px;height:60px;background-color:red;background-clip:padding-box'/>" +
+                   sibling + "</body></html>");
+      ASSERT_NE(doc, nullptr);
+      auto* slot = doc->layers.front()->children.front();
+      ASSERT_FALSE(slot->children.empty());
+      auto* paint = slot->children.front();
+      EXPECT_FLOAT_EQ(paint->width, 170);
+      EXPECT_FLOAT_EQ(paint->height, 90);
+      doc->applyLayout();
+      EXPECT_EQ(paint->width, slot->layoutBounds().width);
+      EXPECT_EQ(paint->height, slot->layoutBounds().height);
+    }
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, MeasurementsPreserveExplicitScrollRect) {
+  auto doc =
+      ParseRaw("<html><body style='width:200px;height:100px;overflow:hidden'></body></html>");
+  ASSERT_NE(doc, nullptr);
+  auto* body = doc->layers.front();
+  body->hasScrollRect = true;
+  body->scrollRect = pagx::Rect::MakeXYWH(3, 7, 103, 55);
+  std::unordered_map<pagx::Layer*, pagx::Rect> bounds;
+  bounds.try_emplace(body);
+  pagx::detail::DocumentAccess::MeasureLayers(*doc, bounds);
+  EXPECT_FALSE(doc->isLayoutApplied());
+  EXPECT_FLOAT_EQ(bounds.at(body).width, 200);
+  EXPECT_TRUE(body->hasScrollRect);
+  EXPECT_EQ(body->scrollRect, pagx::Rect::MakeXYWH(3, 7, 103, 55));
 }
 
 PAG_TEST(PAGXHTMLImporterTest, ImagePercentageCornersResolveAfterLayout) {

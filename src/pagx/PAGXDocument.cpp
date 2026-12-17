@@ -1395,12 +1395,15 @@ const std::vector<const Layer*>& PAGXDocument::findLayersByImageFilePath(
   return it->second;
 }
 
-void detail::DocumentAccess::MeasureLayers(PAGXDocument& document) {
+void detail::DocumentAccess::MeasureLayers(PAGXDocument& document,
+                                           std::unordered_map<Layer*, Rect>& bounds) {
+  if (bounds.empty()) return;
   LayoutContext context(&document.fontConfig());
+  context.measureOnly = true;
   PAGXDocument::layoutLayers(document.layers, document.width, document.height, &context);
-}
-
-void detail::DocumentAccess::ClearMeasurements(PAGXDocument& document) {
+  for (auto& [layer, rect] : bounds) {
+    rect = layer->layoutBounds();
+  }
   document.resetLayoutState();
 }
 

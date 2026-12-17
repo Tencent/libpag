@@ -20,9 +20,12 @@
 
 #include <cstddef>
 #include <string>
+#include <unordered_map>
+#include "pagx/types/Rect.h"
 
 namespace pagx {
 
+class Layer;
 class Node;
 class PAGXDocument;
 
@@ -34,9 +37,9 @@ namespace detail {
  * kept here: anything outside the import implementation has no reason to reach for it.
  */
 struct DocumentAccess {
-  // Measures the in-progress layer tree without mounting imports or marking layout complete.
-  static void MeasureLayers(PAGXDocument& document);
-  static void ClearMeasurements(PAGXDocument& document);
+  // Populate only the requested bounds during import. Discard provisional layout before
+  // the importer adds paint nodes, without mounting imports or committing overflow clips.
+  static void MeasureLayers(PAGXDocument& document, std::unordered_map<Layer*, Rect>& bounds);
   static void RegisterNode(PAGXDocument& document, Node* node, const std::string& id);
   static void RemoveNodesCreatedAfter(PAGXDocument& document, size_t initialNodeCount);
 };
