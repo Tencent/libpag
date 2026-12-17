@@ -11094,6 +11094,43 @@ PAG_TEST(PAGXHTMLImporterTest, ImgSvgDataUriRejectsInvalidMimeAndEncoding) {
   }
 }
 
+PAG_TEST(PAGXHTMLImporterTest, InvalidSvgImagesCannotBreakTheContainingDocument) {
+  const std::string malformed[] = {"<svg><rect bad/></svg>", "<svg/><svg/>", "<root/>",
+                                   "<!DOCTYPE svg><svg/>"};
+  for (const auto& svg : malformed) {
+    SCOPED_TRACE(svg);
+    std::string uri = "data:image/svg+xml;base64," +
+                      pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+    auto doc = ParseRaw(
+        "<html><body style='width:100px;height:80px'>"
+        "<div style='width:50%;height:60px;background-color:#112233;background-image:url(" +
+        uri + ")'></div><img style='width:40px;height:20px' src='" + uri + "'/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    auto xml = pagx::PAGXExporter::ToXML(*doc);
+    auto reloaded = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_NE(reloaded, nullptr);
+    EXPECT_TRUE(reloaded->errors.empty());
+    EXPECT_NE(xml.find("#112233"), std::string::npos);
+    EXPECT_EQ(FindSvgImportLayer(doc->layers.front()), nullptr);
+    EXPECT_TRUE(HasDiagnosticContaining(doc, "invalid inline SVG"));
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, DimensionlessSvgWithByteOrderMarkIsEmbeddable) {
+  auto doc = ParseRaw(R"HTML(
+    <html><body style="width:100px;height:80px">
+      <img style="width:40px;height:20px" src="data:image/svg+xml,%EF%BB%BF%3Csvg/%3E"/>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_FALSE(doc->layers.empty());
+  auto* svg = FindSvgImportLayer(doc->layers.front());
+  ASSERT_NE(svg, nullptr);
+  EXPECT_EQ(svg->importDirective.content, "<svg/>");
+  EXPECT_NE(pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc)), nullptr);
+}
+
 PAG_TEST(PAGXHTMLImporterTest, SvgDataUriPrologStrippedFromImportDirective) {
   // Hand-exported SVG files (Sketch / Figma / Illustrator) open with an `<?xml ... ?>` prolog, and
   // html-snapshot inlines them verbatim as data URIs. A prolog is only legal at the very start of a

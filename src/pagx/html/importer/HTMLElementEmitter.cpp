@@ -292,16 +292,15 @@ size_t SkipSvgWhitespace(const std::string& text, size_t offset) {
   return offset;
 }
 
-// Removes a leading `<?xml ... ?>` prolog — together with any UTF-8 BOM and whitespace in front of
-// it — from SVG text. Payloads without a prolog are returned untouched.
+// Remove any leading UTF-8 BOM and XML declaration before embedding SVG in another document.
 // A prolog is only legal at the very start of a document, so SVG bytes that keep one cannot be
 // embedded as an inline `<svg>` import directive: the stray declaration makes the entire PAGX
 // unparseable, and `pagx resolve` could never load the document to expand the directive it came
 // from. Hand-exported files (Sketch / Figma / Illustrator) inlined verbatim as data URIs by
 // html-snapshot are the usual source of one.
 std::string StripXmlProlog(std::string svg) {
-  size_t probe = svg.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
-  probe = SkipSvgWhitespace(svg, probe);
+  if (svg.compare(0, 3, "\xEF\xBB\xBF") == 0) svg.erase(0, 3);
+  size_t probe = SkipSvgWhitespace(svg, 0);
   if (svg.compare(probe, 5, "<?xml") != 0) {
     return svg;
   }
@@ -697,7 +696,13 @@ Layer* HTMLParserContext::convertImage(const std::shared_ptr<DOMNode>& element,
     warn("html: <img> missing src; image preserved with unresolved source");
     image = _imageResources->createPlaceholder();
   }
-  auto intrinsic = imageIntrinsicSize(element, image, svgSource, svgContent);
+  auto metadata = readImageMetadata(element, image, svgSource, svgContent);
+  if (metadata.invalidInlineSVG) {
+    svg = false;
+    svgContent.clear();
+    image = _imageResources->createPlaceholder();
+  }
+  const auto& intrinsic = metadata.size;
   auto* layer = _document->makeNode<Layer>();
   _layerBuilder->applySizeAndPosition(layer, box);
   _layerBuilder->applyLayerAttributes(layer, element, box);
@@ -1258,10 +1263,11 @@ HTMLBackgroundImage HTMLParserContext::resolveBackgroundImage(const std::string&
   std::string source;
   if (resolveSvgSource(src, source, svgContent) && IsResolvableSvgSource(src, svgContent)) {
     if (source.empty() && svgContent.empty()) return result;
-    auto intrinsic = imageIntrinsicSize(nullptr, nullptr, source, svgContent);
-    result.intrinsicWidth = intrinsic.width;
-    result.intrinsicHeight = intrinsic.height;
-    result.intrinsicRatio = intrinsic.ratio;
+    auto metadata = readImageMetadata(nullptr, nullptr, source, svgContent);
+    if (metadata.invalidInlineSVG) return result;
+    result.intrinsicWidth = metadata.size.width;
+    result.intrinsicHeight = metadata.size.height;
+    result.intrinsicRatio = metadata.size.ratio;
     if (svgContent.empty()) result.svgSource = std::move(source);
     else
       result.svgContent = std::move(svgContent);
@@ -1272,7 +1278,7 @@ HTMLBackgroundImage HTMLParserContext::resolveBackgroundImage(const std::string&
     return result;
   auto* image = registerImageResource(resolveImageSource(src));
   if (!image) return result;
-  auto size = imageIntrinsicSize(nullptr, image, {}, {});
+  auto size = readImageMetadata(nullptr, image, {}, {}).size;
   result.intrinsicWidth = size.width;
   result.intrinsicHeight = size.height;
   result.color = makeObjectPattern(image, ScaleMode::Stretch);

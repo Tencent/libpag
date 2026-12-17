@@ -53,15 +53,28 @@ static void ReadNaturalDimension(const DOMNode& element, const char* name, float
   if (attr && ParseScalarFloat(*attr, number) && number > 0) value = number;
 }
 
-HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
+// Embedded SVG is written verbatim inside a Layer. Parse in that context so a document-only
+// declaration, a second root or malformed markup cannot invalidate the entire PAGX file.
+static std::shared_ptr<DOMNode> EmbeddedSVGRoot(const std::string& content) {
+  auto fragment = "<Layer>" + content + "</Layer>";
+  auto dom = XMLDOM::Make(reinterpret_cast<const uint8_t*>(fragment.data()), fragment.size());
+  auto root = dom ? dom->getRootNode()->firstChild : nullptr;
+  if (!root || root->type != DOMNodeType::Element || root->name != "svg" || root->nextSibling) {
+    return nullptr;
+  }
+  return root;
+}
+
+HTMLParserContext::ImageMetadata HTMLParserContext::readImageMetadata(
     const std::shared_ptr<DOMNode>& element, Image* image, const std::string& svgSource,
     const std::string& svgContent) {
   if (!image && svgSource.empty() && svgContent.empty()) return {};
   std::string key = image ? "raster:" + image->id
                           : (svgContent.empty() ? "file:" + svgSource : "data:" + svgContent);
-  auto found = _imageIntrinsicSizes.find(key);
-  HTMLImageIntrinsicSize intrinsic;
-  if (found != _imageIntrinsicSizes.end()) intrinsic = found->second;
+  auto found = _imageMetadata.find(key);
+  ImageMetadata metadata;
+  auto& intrinsic = metadata.size;
+  if (found != _imageMetadata.end()) metadata = found->second;
   else {
     if (image) {
       auto size = decodeImageNativeSize(image);
@@ -71,11 +84,17 @@ HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
         intrinsic.ratio = intrinsic.width / intrinsic.height;
       }
     } else {
-      auto dom = svgContent.empty()
-                     ? XMLDOM::MakeFromFile(svgSource)
-                     : XMLDOM::Make(reinterpret_cast<const uint8_t*>(svgContent.data()),
-                                    svgContent.size());
-      auto root = dom ? dom->getRootNode() : nullptr;
+      std::shared_ptr<DOMNode> root;
+      if (svgContent.empty()) {
+        auto dom = XMLDOM::MakeFromFile(svgSource);
+        if (dom) root = dom->getRootNode();
+      } else {
+        root = EmbeddedSVGRoot(svgContent);
+        if (!root) {
+          metadata.invalidInlineSVG = true;
+          warn("html: invalid inline SVG image omitted");
+        }
+      }
       if (root && root->name == "svg") {
         std::unordered_map<std::string, std::string> style;
         if (auto* attr = root->findAttribute("style")) ParseStyleString(*attr, style);
@@ -90,9 +109,9 @@ HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
         }
       }
     }
-    _imageIntrinsicSizes[key] = intrinsic;
+    _imageMetadata.emplace(std::move(key), metadata);
   }
-  if (!element) return intrinsic;
+  if (!element) return metadata;
   // Browser-supplied natural sizes are per instance (density, orientation, and the browser's
   // fallback viewport for dimensionless SVG). They must never replace the cached resource
   // dimensions: a bare SVG viewBox supplies an aspect ratio, not a natural width/height.
@@ -100,7 +119,7 @@ HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
   ReadNaturalDimension(*element, "data-pagx-image-height", intrinsic.height);
   if (intrinsic.width > 0 && intrinsic.height > 0)
     intrinsic.ratio = intrinsic.width / intrinsic.height;
-  return intrinsic;
+  return metadata;
 }
 
 ImagePattern* HTMLParserContext::makeObjectPattern(Image* image, ScaleMode scaleMode) {

@@ -111,9 +111,13 @@ class HTMLParserContext {
   Layer* convertImage(const std::shared_ptr<DOMNode>& element, const HTMLBoxAttributes& box);
 
   ImagePattern* makeObjectPattern(Image* image, ScaleMode scaleMode);
-  HTMLImageIntrinsicSize imageIntrinsicSize(const std::shared_ptr<DOMNode>& element, Image* image,
-                                            const std::string& svgSource,
-                                            const std::string& svgContent);
+  struct ImageMetadata {
+    HTMLImageIntrinsicSize size;
+    // A valid dimensionless SVG also has no intrinsic size, so track syntax separately.
+    bool invalidInlineSVG = false;
+  };
+  ImageMetadata readImageMetadata(const std::shared_ptr<DOMNode>& element, Image* image,
+                                  const std::string& svgSource, const std::string& svgContent);
   void emitImageContent(Layer* layer, const HTMLBoxAttributes& box,
                         const HTMLImageIntrinsicSize& intrinsic, Image* image,
                         const std::string& svgSource, const std::string& svgContent);
@@ -339,7 +343,7 @@ class HTMLParserContext {
     std::string svgContent;
   };
   std::vector<PendingImageLayout> _pendingImageLayouts;
-  std::unordered_map<std::string, HTMLImageIntrinsicSize> _imageIntrinsicSizes;
+  std::unordered_map<std::string, ImageMetadata> _imageMetadata;
 
   // Inline-SVG shape descendants (`<path>`, `<rect>`, …) that declare a CSS animation. The wrapping
   // `<svg>` is serialised into a single import directive that is expanded (resolved) only after the
