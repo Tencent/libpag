@@ -96,11 +96,25 @@ std::optional<Rect> Cover(const Layer* l) {
   return area;
 }
 
-bool Covers(const Rect& outer, const Rect& inner) {
-  // An antialiased shared fractional edge can still reveal the lower layer.
-  auto edge = [](float a, float b) { return b >= a + 1 || (a == b && a == std::floor(a)); };
-  return !inner.isEmpty() && edge(outer.x, inner.x) && edge(outer.y, inner.y) &&
-         edge(-Right(outer), -Right(inner)) && edge(-Bottom(outer), -Bottom(inner));
+enum class PixelGrid { Aligned, Translated, UnknownScale };
+
+bool PixelAligned(float x) {
+  return std::isfinite(x) && x == std::floor(x);
+}
+
+// In a fixed pixel grid the outer paint can only guarantee its fully opaque pixels.
+// The lower layer can contribute to every pixel touched by its geometry.
+bool Covers(const Rect& outer, const Rect& inner, PixelGrid grid) {
+  if (grid == PixelGrid::UnknownScale) return false;
+  if (grid == PixelGrid::Translated) {
+    // A translation can shift the shared grid by any fraction of one CSS pixel.
+    return inner.x - outer.x >= 1 && inner.y - outer.y >= 1 &&
+           Right(outer) - Right(inner) >= 1 && Bottom(outer) - Bottom(inner) >= 1;
+  }
+  return std::ceil(outer.x) <= std::floor(inner.x) &&
+         std::ceil(outer.y) <= std::floor(inner.y) &&
+         std::floor(Right(outer)) >= std::ceil(Right(inner)) &&
+         std::floor(Bottom(outer)) >= std::ceil(Bottom(inner));
 }
 }  // namespace
 
@@ -183,6 +197,7 @@ const Expanded& Converter::expand(const Layer* l) {
 void Converter::resetPage() {
   pageRoot.reset();
   occluded.clear();
+  coverageNotes.clear();
   expanded.clear();
   bounds.clear();
   extents.clear();
@@ -263,7 +278,42 @@ void Converter::cull(const Layer* root) {
     if (l->composition)
       pending.insert(pending.end(), l->composition->layers.begin(), l->composition->layers.end());
   }
+  // Placement inside a reused definition is instance-dependent. Never mark a definition
+  // as covered using only one instance's transform. Likewise, flow can move an entire stack.
+  auto pixelGrid = [&](const Layer* parent) {
+    // A responsive host has no declared minimum width. Even a whole design pixel of
+    // clearance can become a fraction of one pixel on the screen.
+    if (options.fit != HTMLD2CFit::None) return PixelGrid::UnknownScale;
+    auto grid = PixelGrid::Aligned;
+    for (auto* l = parent; l;) {
+      if (l->hasScrollRect && (!PixelAligned(l->scrollRect.x) || !PixelAligned(l->scrollRect.y)))
+        grid = PixelGrid::Translated;
+      if (l == root) {
+        auto origin = localBounds(l);
+        if (!PixelAligned(origin.x) || !PixelAligned(origin.y)) grid = PixelGrid::Translated;
+        break;
+      }
+      auto m = placement(l);
+      if (HasLayer3DTransform(l) || (l->hasConstraints() && !LayoutWrapper(l)) ||
+          m.a != 1 || m.d != 1 || m.b != 0 || m.c != 0)
+        return PixelGrid::UnknownScale;
+      if (l->hasConstraints() || !PixelAligned(m.tx) || !PixelAligned(m.ty) ||
+          m != BuildLayerMatrix(l))
+        grid = PixelGrid::Translated;
+      auto* owner = sourceParents.at(l);
+      if (!owner) break;
+      if (owner == l || owner->nodeType() != NodeType::Layer) return PixelGrid::UnknownScale;
+      auto* next = static_cast<const Layer*>(owner);
+      if (FlowItem(l) && (next->layout != LayoutMode::None || !Metadata(next, "stack-mode").empty()))
+        grid = PixelGrid::Translated;
+      l = next;
+    }
+    return grid;
+  };
+  std::unordered_map<const Layer*, size_t> retained;
   auto siblings = [&](const std::vector<Layer*>& children, const Layer* l) {
+    if (children.size() < 2) return;
+    auto grid = pixelGrid(l);
     bool flowParent = l && (l->layout != LayoutMode::None || !Metadata(l, "stack-mode").empty());
     for (size_t j = 1; j < children.size(); ++j) {
       auto* upper = children[j];
@@ -282,7 +332,7 @@ void Converter::cull(const Layer* root) {
       else if (l && l->clipToBounds)
         clip = {0, 0, l->width, l->height};
       bool clipped = clip.width > 0 && clip.height > 0;
-      bool coversViewport = clipped && Covers(area, clip);
+      bool coversViewport = clipped && Contains(area, clip);
       for (size_t i = j; i > 0; --i) {
         auto* lower = children[i - 1];
         if (!visible(lower)) continue;
@@ -290,24 +340,32 @@ void Converter::cull(const Layer* root) {
         if (lower == root || sourceParents.at(lower) == lower || maskContents.count(lower) ||
             lower->hasConstraints() || (flowParent && FlowItem(lower)))
           continue;
-        if (coversViewport) {
-          marks.insert(lower);
-          continue;
-        }
-        auto extent = painted(lower);
+        auto extent = coversViewport ? std::optional<Rect>(clip) : painted(lower);
         if (!extent) continue;
         auto box = *extent;
-        if (clipped) {
+        if (clipped && !coversViewport) {
           box = Rect::MakeLTRB(std::max(box.x, clip.x), std::max(box.y, clip.y),
                                std::min(Right(box), Right(clip)),
                                std::min(Bottom(box), Bottom(clip)));
         }
-        if (Covers(area, box)) marks.insert(lower);
+        if (box.isEmpty() || !Contains(area, box)) continue;
+        if (Covers(area, box, grid)) {
+          marks.insert(lower);
+        } else if (!marks.count(lower) && retained.emplace(lower, coverageNotes.size()).second) {
+          std::string reason = options.fit != HTMLD2CFit::None ? "responsive fit"
+                               : grid == PixelGrid::UnknownScale ? "ancestor transform"
+                                                                 : "fractional edge";
+          coverageNotes.push_back("kept " + lower->id + " under " + upper->id + " (" + reason +
+                                  ", " + (coversViewport ? "clip " : "paint ") + Number(box.x) +
+                                  "," + Number(box.y) + "," + Number(box.width) + "," +
+                                  Number(box.height) + ")");
+        }
       }
     }
   };
   std::unordered_set<const Layer*> visited;
-  std::unordered_set<const Composition*> compositions;
+  // A shared composition does not have one page-space origin. Its instances may be
+  // covered as whole siblings, but a mark inside it would affect every occurrence.
   if (root) pending.push_back(root);
   else {
     siblings(doc.layers, nullptr);
@@ -319,12 +377,11 @@ void Converter::cull(const Layer* root) {
     if (!visible(layer) || maskContents.count(layer) || !visited.insert(layer).second) continue;
     siblings(layer->children, layer);
     pending.insert(pending.end(), layer->children.begin(), layer->children.end());
-    if (layer->composition && compositions.insert(layer->composition).second) {
-      const auto& children = layer->composition->layers;
-      siblings(children, nullptr);
-      pending.insert(pending.end(), children.begin(), children.end());
-    }
   }
+  for (auto* layer : marks)
+    if (auto it = retained.find(layer); it != retained.end()) coverageNotes[it->second].clear();
+  coverageNotes.erase(std::remove(coverageNotes.begin(), coverageNotes.end(), std::string{}),
+                      coverageNotes.end());
   occluded = std::move(marks);
 }
 

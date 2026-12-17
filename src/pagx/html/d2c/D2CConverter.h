@@ -93,6 +93,9 @@ class Converter {
   bool canReflow() const {
     return staticLayout;
   }
+  const std::vector<std::string>& coverageDiagnostics() const {
+    return coverageNotes;
+  }
   size_t conflicts = 0;
   size_t occludedCount() const {
     return occluded.size();
@@ -106,6 +109,7 @@ class Converter {
   std::unordered_set<const Layer*> masks = {};
   std::optional<const Layer*> pageRoot = {};
   std::unordered_set<const Layer*> occluded = {};
+  std::vector<std::string> coverageNotes = {};
   std::unordered_map<const Layer*, Expanded> expanded = {};
   std::unordered_map<const Layer*, Rect> bounds = {};
   std::unordered_map<const Layer*, Rect> extents = {};

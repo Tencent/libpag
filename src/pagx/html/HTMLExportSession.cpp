@@ -93,7 +93,10 @@ struct Session {
     ctx.report = report ? &stats : nullptr;
     auto drawing =
         converter && options.graphics == HTMLGraphicsMode::Render ? converter->drawingFrame(f) : f;
-    if (converter) converter->selectPage(drawing.layer);
+    if (converter) {
+      converter->selectPage(drawing.layer);
+      if (report) stats.diagnostics = converter->coverageDiagnostics();
+    }
     std::optional<d2c::SourceMap> sources;
     if (options.sourceMap) {
       sources.emplace(converter->sourceRoot(drawing.layer, stats), document.layers, *converter);

@@ -103,6 +103,7 @@ CLI_TEST(PAGXHTMLD2CTest, OverlappingArtboardsCullOnlyInsideTheSelectedPage) {
   ASSERT_TRUE(doc);
   auto path = ProjectPath::Absolute("test/out/OverlappingBoards/page.html");
   pagx::HTMLExportRequest options = pagx::HTMLExportRequest::D2C();
+  options.fit = pagx::HTMLD2CFit::None;
   pagx::HTMLD2CReport report;
   std::vector<std::string> files;
   std::string error;
@@ -123,6 +124,44 @@ CLI_TEST(PAGXHTMLD2CTest, OverlappingArtboardsCullOnlyInsideTheSelectedPage) {
     ASSERT_TRUE(pagx::HTMLExporter::ToFile(*doc, path, options, &report, &error)) << error;
     EXPECT_EQ(report.frames.front().name, "B");
     EXPECT_EQ(report.occluded, 0u);
+  }
+}
+
+CLI_TEST(PAGXHTMLD2CTest, CoverageDependsOnThePageAndAncestorPixelGrid) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="1920" height="460">
+    <Resources><Composition id="shared" width="32" height="32">
+      <Layer id="inInstance"><Rectangle size="32,32" position="16,16"/><Fill color="#FF0000"/></Layer>
+      <Layer><Rectangle size="32,32" position="16,16"/><Fill color="#000000"/></Layer>
+    </Composition></Resources>
+    <Layer id="equal"><Rectangle size="1920,200" position="960,100"/><Fill color="#FF0000"/></Layer>
+    <Layer><Rectangle size="1920,200" position="960,100"/><Fill color="#000000"/></Layer>
+    <Layer y="210.25">
+      <Layer id="inset"><Rectangle size="30,30" position="20,20"/><Fill color="#FF0000"/></Layer>
+      <Layer id="fraction"><Rectangle size="40,40" position="20,20"/><Fill color="#FF0000"/></Layer>
+      <Layer><Rectangle size="40,40" position="20,20"/><Fill color="#000000"/></Layer>
+    </Layer>
+    <Layer matrix="0.5,0,0,0.5,0,260">
+      <Layer id="scaled"><Rectangle size="38,38" position="20,20"/><Fill color="#FF0000"/></Layer>
+      <Layer><Rectangle size="40,40" position="20,20"/><Fill color="#000000"/></Layer>
+    </Layer>
+    <Layer composition="@shared" y="300"/><Layer composition="@shared" y="340.25"/>
+    <Layer y="390" scrollRect="0,0,40,40">
+      <Layer id="clipped"><Text text="Check"/></Layer>
+      <Layer><Rectangle size="40,40" position="20,20"/><Fill color="#000000"/></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  for (auto fit : {pagx::HTMLD2CFit::None, pagx::HTMLD2CFit::Auto, pagx::HTMLD2CFit::Scale,
+                   pagx::HTMLD2CFit::Zoom, pagx::HTMLD2CFit::Rem, pagx::HTMLD2CFit::Vw}) {
+    pagx::HTMLD2COptions options;
+    options.fit = fit;
+    Converter converter(*doc, options);
+    converter.selectPage(nullptr);
+    for (auto id : {"equal", "clipped", "inset"})
+      EXPECT_EQ(converter.visible(doc->findNode<pagx::Layer>(id)), fit != pagx::HTMLD2CFit::None)
+          << id << " fit " << static_cast<int>(fit);
+    for (auto id : {"fraction", "scaled", "inInstance"})
+      EXPECT_TRUE(converter.visible(doc->findNode<pagx::Layer>(id))) << id;
   }
 }
 
@@ -168,6 +207,7 @@ CLI_TEST(PAGXHTMLD2CTest, OcclusionRequiresActualOpaqueGeometry) {
   ASSERT_TRUE(doc);
   doc->applyLayout();
   pagx::HTMLD2COptions options;
+  options.fit = pagx::HTMLD2CFit::None;
   Converter converter(*doc, options);
   converter.selectPage(nullptr);
   EXPECT_FALSE(converter.visible(doc->findNode<pagx::Layer>("covered")));
@@ -410,6 +450,7 @@ CLI_TEST(PAGXHTMLD2CTest, VisibilityKeepsLayoutAndBackdropDependencies) {
   ASSERT_TRUE(doc);
   doc->applyLayout();
   pagx::HTMLD2COptions opts;
+  opts.fit = pagx::HTMLD2CFit::None;
   Converter cv(*doc, opts);
   pagx::HTMLD2CFrameReport report;
   auto page = cv.buildPage(cv.frames(nullptr).front(), report);
@@ -1127,7 +1168,8 @@ CLI_TEST(PAGXHTMLD2CTest, ClippedViewportAndSubpixelCurve) {
   pagx::HTMLD2COptions options;
   Converter cv(*doc, options);
   cv.selectPage(cv.frames(nullptr).front().layer);
-  EXPECT_FALSE(cv.visible(doc->findNode<pagx::Layer>("old")));
+  // The layout and responsive fit can move the shared edge off the pixel grid.
+  EXPECT_TRUE(cv.visible(doc->findNode<pagx::Layer>("old")));
   EXPECT_TRUE(cv.visible(doc->findNode<pagx::Layer>("cover")));
   pagx::HTMLD2CFrameReport report;
   auto page = cv.buildPage(cv.frames(nullptr).front(), report);

@@ -298,6 +298,34 @@ async function visibilityPixels(browser, cli, out) {
   assert(shots[0].equals(shots[1]), 'occlusion changed visible pixels');
 }
 
+// At 375 CSS pixels the shared lower edge is at 39.0625px. Even identical integer
+// design bounds can expose the first fill when the browser composites the scaled page.
+async function scaledCoverage(browser, cli, out) {
+  const src = path.join(out, 'scaled-coverage.pagx');
+  const rect = (id, color) => `<Layer id="${id}" width="1920" height="200">
+    <Rectangle size="1920,200" position="960,100"/><Fill color="${color}"/></Layer>`;
+  fs.writeFileSync(src, `<pagx width="1920" height="240"><Layer data-node-type="15"
+    width="1920" height="240">${rect('first', '#FF0000')}${rect('last', '#123456')}</Layer></pagx>`);
+  const shots = [];
+  for (const cull of [false, true]) {
+    const dst = path.join(out, cull ? 'scaled.html' : 'scaled-full.html');
+    execFileSync(cli, ['export', '--html-profile', 'd2c', '--input', src, '--output', dst,
+      ...(cull ? [] : ['--html-no-cull'])]);
+    const page = await openPage(browser, dst, 375);
+    try {
+      assert.equal(await page.evaluate(() => document.querySelector(
+        'template[data-pagx-source-map]').content.querySelector('[data-node-id="first"]')
+        .hasAttribute('data-pagx-omitted')), false);
+      for (const dpr of [1, 2]) {
+        await page.setViewport({ width: 375, height: 100, deviceScaleFactor: dpr });
+        const image = await page.screenshot({ clip: { x: 0, y: 0, width: 375, height: 50 } });
+        if (cull) assert.deepEqual(image, shots[dpr]);
+        else shots[dpr] = image;
+      }
+    } finally { await page.close(); }
+  }
+}
+
 async function textBoxLayout(browser, cli, out) {
   const src = path.join(out, 'text-boxes.pagx'), dst = path.join(out, 'text-boxes.html');
   const run = (value, size = 14) => `<Text text="${value}" fontSize="${size}"/>`;
@@ -468,6 +496,7 @@ async function responsive(browser, args) {
   await themedPaint(browser, cli, out);
   await visibilityLayout(browser, cli, out);
   await visibilityPixels(browser, cli, out);
+  await scaledCoverage(browser, cli, out);
   await textBoxLayout(browser, cli, out);
   await localFlow(browser, cli, out);
   await paintedLayout(browser, cli, out);
