@@ -553,6 +553,14 @@ jobs:
           cmake -B ./build -DCMAKE_BUILD_TYPE=Release
           cmake --build ./build -- -j 12
 
+      - name: Run a sandboxed ZIP conversion in Docker
+        working-directory: tools/html-snapshot
+        run: |
+          node docker/chromium-seccomp.js > "$RUNNER_TEMP/chromium.json"
+          docker build -t html-snapshot-server .
+          node docker/check-archive.js html-snapshot-server \
+            ../../out/release/linux/x64/pagx "$RUNNER_TEMP/chromium.json"
+
       - name: Save Third-Party Cache
         if: ${{ (github.event_name == 'push') && (steps.third-party-cache.outputs.cache-hit != 'true') }}
         uses: actions/cache/save@v4
