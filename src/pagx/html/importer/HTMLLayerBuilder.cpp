@@ -407,44 +407,17 @@ Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box)
 
 bool HTMLLayerBuilder::applyBackgroundVisuals(Layer* layer, const HTMLBoxAttributes& box,
                                               Fill* foregroundFill) {
-  if (!ClipsBackgroundToText(box) && usesBackgroundLayout(box)) {
-    bool emitted = false;
-    if (needsLayoutSize(layer, box)) {
-      _pendingBackgrounds.push_back({layer, box, foregroundFill});
-    } else {
-      emitted = applyBackgroundPaint(layer, box, foregroundFill);
-    }
-    applyBoxShadows(layer, box, emitted);
-    applyBackdropFilter(layer, box, emitted);
-    return emitted;
-  }
-  // `background-clip: text` redirects the background to descendant text fills (see
-  // `convertTextLeaf` -> `buildTextFill`, and `HTMLStyleCascade::resolveInheritedStyle` for the
-  // gradient / solid channels). Suppress only that box background. Replaced-element foregrounds
-  // and independent box visuals (border, shadow, backdrop filter) must still be emitted.
-  bool clipsBackgroundToText = ClipsBackgroundToText(box);
+  // Styles and the outer shadow wrapper participate in tree construction. The shapes
+  // inside that wrapper can wait for layout without changing the element's layout slot.
   bool emitted = false;
-  // `geometry` is the shape node (Rectangle or Path) that anchors the Fill / Stroke chain
-  // emitted below. We only allocate it when the box actually carries a paintable visual.
-  Element* geometry = nullptr;
-  bool hasBoxBackground =
-      !clipsBackgroundToText && (box.backgroundColorSet || !box.backgroundImage.empty());
-  if (foregroundFill != nullptr || hasBoxBackground || box.borderRadiusSet || box.borderSet) {
-    geometry = buildBackgroundGeometry(box);
-    layer->contents.push_back(geometry);
-    emitted = true;
-  }
-  if (!clipsBackgroundToText) {
-    applyBackgroundFill(layer, box, geometry, emitted);
-  }
-  if (foregroundFill != nullptr) {
-    layer->contents.push_back(foregroundFill);
-    emitted = true;
-  }
-  applyBorderStroke(layer, box, geometry, emitted);
-  applyBoxShadows(layer, box, emitted);
+  auto shadows = prepareBoxShadows(layer, box, emitted);
   applyBackdropFilter(layer, box, emitted);
-  return emitted;
+  if (needsLayoutSize(layer, box) && (box.borderRadiusSet || !shadows.shapes.empty() ||
+                                      (!ClipsBackgroundToText(box) && usesBackgroundLayout(box)))) {
+    _pendingBackgrounds.push_back({layer, box, foregroundFill, std::move(shadows)});
+    return true;
+  }
+  return applyBackgroundPaint(layer, box, foregroundFill, shadows) || emitted;
 }
 
 void HTMLLayerBuilder::setBackgroundImageResolver(
@@ -453,20 +426,39 @@ void HTMLLayerBuilder::setBackgroundImageResolver(
 }
 
 bool HTMLLayerBuilder::applyBackgroundPaint(Layer* layer, const HTMLBoxAttributes& box,
-                                            Fill* foregroundFill) {
-  bool emitted = applyBackgroundLayers(layer, box);
-  // A Layer's contents paint below all of its children. Put replaced content and border
-  // together after the background stack so tiled backgrounds cannot cover the <img>.
+                                            Fill* foregroundFill, const BoxShadows& shadows) {
+  const bool textClip = ClipsBackgroundToText(box);
+  const bool stack = !textClip && usesBackgroundLayout(box);
+  bool emitted = false;
+  Element* geometry = nullptr;
+  if (stack) {
+    emitted = applyBackgroundLayers(layer, box);
+  } else {
+    bool background = !textClip && (box.backgroundColorSet || !box.backgroundImage.empty());
+    if (background || foregroundFill || box.borderRadiusSet || box.borderSet) {
+      geometry = buildBackgroundGeometry(box);
+      layer->contents.push_back(geometry);
+      emitted = true;
+    }
+    if (!textClip) applyBackgroundFill(layer, box, geometry, emitted);
+  }
+
+  // Inset shadows paint above all backgrounds but below borders and replaced content.
+  const auto before = layer->children.size();
+  paintBoxShadows(layer, box, shadows);
   if (foregroundFill || box.borderSet) {
-    auto* foreground = _document->makeNode<Layer>();
-    foreground->includeInLayout = false;
-    foreground->width = box.widthPx;
-    foreground->height = box.heightPx;
-    auto* geometry = buildBackgroundGeometry(box);
-    foreground->contents.push_back(geometry);
+    auto* foreground = layer;
+    if (stack || layer->children.size() != before) {
+      foreground = _document->makeNode<Layer>();
+      foreground->includeInLayout = false;
+      foreground->width = box.widthPx;
+      foreground->height = box.heightPx;
+      geometry = buildBackgroundGeometry(box);
+      foreground->contents.push_back(geometry);
+      layer->children.push_back(foreground);
+    }
     if (foregroundFill) foreground->contents.push_back(foregroundFill);
     applyBorderStroke(foreground, box, geometry, emitted);
-    layer->children.push_back(foreground);
     emitted = true;
   }
   return emitted;
@@ -481,24 +473,21 @@ bool HTMLLayerBuilder::needsLayoutSize(const Layer* layer, const HTMLBoxAttribut
          layer->width != box.widthPx || layer->height != box.heightPx;
 }
 
-void HTMLLayerBuilder::collectBackgroundBounds(std::unordered_map<Layer*, Rect>& bounds) const {
-  for (const auto& pending : _pendingBackgrounds) {
-    bounds.try_emplace(pending.layer);
+void HTMLLayerBuilder::finishBackground(const PendingBackground& pending) {
+  auto* layer = pending.layer;
+  auto children = layer->children.size();
+  auto contents = layer->contents.size();
+  applyBackgroundPaint(layer, pending.box, pending.foreground, pending.shadows);
+  // Only newly emitted decorations reference the border box. Keep the original DOM
+  // children, mask references and text contents in their existing relative order.
+  auto firstPaint = layer->children.begin() + children;
+  if (!layer->padding.isZero()) {
+    for (auto it = firstPaint; it != layer->children.end(); ++it) {
+      (*it)->referencePadding = Padding{};
+    }
   }
-}
-
-void HTMLLayerBuilder::finishBackgrounds(const std::unordered_map<Layer*, Rect>& measurements) {
-  for (auto& pending : _pendingBackgrounds) {
-    auto* layer = pending.layer;
-    const auto& bounds = measurements.at(layer);
-    pending.box.widthPx = bounds.width;
-    pending.box.heightPx = bounds.height;
-    auto content = std::move(layer->children);
-    layer->children.clear();
-    applyBackgroundPaint(layer, pending.box, pending.foreground);
-    layer->children.insert(layer->children.end(), content.begin(), content.end());
-  }
-  _pendingBackgrounds.clear();
+  std::rotate(layer->children.begin(), firstPaint, layer->children.end());
+  std::rotate(layer->contents.begin(), layer->contents.begin() + contents, layer->contents.end());
 }
 
 bool HTMLLayerBuilder::usesBackgroundLayout(const HTMLBoxAttributes& box) {
@@ -971,8 +960,10 @@ void HTMLLayerBuilder::applyBorderStroke(Layer* layer, const HTMLBoxAttributes& 
   emitted = true;
 }
 
-void HTMLLayerBuilder::applyBoxShadows(Layer* layer, const HTMLBoxAttributes& box, bool& emitted) {
-  if (box.boxShadow.empty()) return;
+HTMLLayerBuilder::BoxShadows HTMLLayerBuilder::prepareBoxShadows(Layer* layer,
+                                                                 const HTMLBoxAttributes& box,
+                                                                 bool& emitted) {
+  if (box.boxShadow.empty()) return {};
   // CSS spec defines the `box-shadow` blur-radius as the standard deviation of the Gaussian
   // blur, doubled. PAGX layer-style `blurX/blurY` values flow into tgfx's `ImageFilter::Blur`
   // (and SVG `feGaussianBlur stdDeviation`), both of which take Gaussian σ directly. Halving
@@ -982,97 +973,14 @@ void HTMLLayerBuilder::applyBoxShadows(Layer* layer, const HTMLBoxAttributes& bo
   auto shadows = _valueParser.parseShadowList(box.boxShadow);
   bool hasSpread = false;
   for (const auto& shadow : shadows) hasSpread |= shadow.spread != 0;
-  if (hasSpread && std::isfinite(box.widthPx) && std::isfinite(box.heightPx)) {
-    // A spread applies to the box silhouette, independently of its background
-    // alpha and descendants. Blur that silhouette, then clip it to the outside
-    // of the border box (or the inside of the padding box for inset shadows).
-    // Paint back to front: the first CSS shadow is the topmost one.
-    for (auto it = shadows.rbegin(); it != shadows.rend(); ++it) {
-      const auto& s = *it;
-      const float border = s.inset && box.borderSet ? box.borderWidthPx : 0;
-      const float w = std::max(0.0f, box.widthPx - 2 * border);
-      const float h = std::max(0.0f, box.heightPx - 2 * border);
-      if (w <= 0 || h <= 0) continue;
-      auto radii = InsetCorners(box, {border, border, w, h});
-      const float spread = s.inset ? -s.spread : s.spread;
-      const float sw = std::max(0.0f, w + 2 * spread);
-      const float sh = std::max(0.0f, h + 2 * spread);
-      if (!s.inset && (sw <= 0 || sh <= 0)) continue;
-      auto expanded = radii;
-      for (size_t i = 0; i < 4; ++i) {
-        // The coverage correction is shared by the two axes of this corner.
-        float coverage = std::min({1.0f, 2 * radii.x[i] / w, 2 * radii.y[i] / h});
-        auto expand = [&](float radius) {
-          float adjustment = spread;
-          if (!s.inset && spread > 0 && radius < spread) {
-            adjustment *= 1 - std::pow(1 - radius / spread, 3) * (1 - std::pow(coverage, 3));
-          }
-          return std::max(0.0f, radius + adjustment);
-        };
-        expanded.x[i] = expand(radii.x[i]);
-        expanded.y[i] = expand(radii.y[i]);
-      }
-      expanded.fit(sw, sh);
-      const float extent =
-          std::abs(s.offsetX) + std::abs(s.offsetY) + std::abs(spread) + 2 * s.blur + 1;
-      auto* sourceData = _document->makeNode<PathData>();
-      if (sw > 0 && sh > 0) {
-        BuildRoundedOutline(sourceData, expanded, sw, sh);
-        sourceData->transform(
-            Matrix::Translate(border - spread + s.offsetX, border - spread + s.offsetY));
-      }
-      auto* clipData = _document->makeNode<PathData>();
-      BuildRoundedOutline(clipData, radii, w, h);
-      clipData->transform(Matrix::Translate(border, border));
-      // An even-odd contour represents the complement without relying on the
-      // opacity of the actual element. Its finite outer edge is beyond the
-      // blur kernel, so it cannot affect the visible shadow.
-      auto* complement = s.inset ? sourceData : clipData;
-      complement->moveTo(-extent, -extent);
-      complement->lineTo(box.widthPx + extent, -extent);
-      complement->lineTo(box.widthPx + extent, box.heightPx + extent);
-      complement->lineTo(-extent, box.heightPx + extent);
-      complement->close();
-
-      auto* source = _document->makeNode<Layer>();
-      auto* mask = _document->makeNode<Layer>();
-      mask->id = _idAllocator.generateUnique("shadowClip");
-      auto* clipped = _document->makeNode<Layer>();
-      auto* group = _document->makeNode<Layer>();
-      for (auto* part : {source, mask, clipped, group}) {
-        part->includeInLayout = false;
-        part->width = box.widthPx;
-        part->height = box.heightPx;
-        part->left = 0;
-        part->top = 0;
-      }
-      auto* sourcePath = _document->makeNode<Path>();
-      sourcePath->data = sourceData;
-      auto* sourceFill = buildSolidFill(s.color);
-      sourceFill->fillRule = FillRule::EvenOdd;
-      source->contents = {sourcePath, sourceFill};
-      if (s.blur > 0) {
-        auto* blur = _document->makeNode<BlurFilter>();
-        blur->blurX = blur->blurY = s.blur * 0.5f;
-        source->filters.push_back(blur);
-      }
-      auto* clipPath = _document->makeNode<Path>();
-      clipPath->data = clipData;
-      auto* clipFill = buildSolidFill({1, 1, 1, 1, ColorSpace::SRGB});
-      clipFill->fillRule = FillRule::EvenOdd;
-      mask->contents = {clipPath, clipFill};
-      clipped->children.push_back(source);
-      clipped->mask = mask;
-      clipped->maskType = MaskType::Alpha;
-      group->children = {mask, clipped};
-      if (s.inset) {
-        layer->children.push_back(group);
-      } else {
-        _outerBoxShadows[layer].push_back(group);
-      }
+  if (hasSpread && (box.element || (std::isfinite(box.widthPx) && std::isfinite(box.heightPx)))) {
+    Layer* outer = nullptr;
+    if (std::any_of(shadows.begin(), shadows.end(), [](const auto& s) { return !s.inset; })) {
+      outer = _document->makeNode<Layer>();
+      _outerBoxShadows[layer] = outer;
     }
     emitted = true;
-    return;
+    return {std::move(shadows), outer};
   }
   if (hasSpread) {
     _diagnostics.warn(
@@ -1107,6 +1015,103 @@ void HTMLLayerBuilder::applyBoxShadows(Layer* layer, const HTMLBoxAttributes& bo
     }
   }
   if (!shadows.empty()) emitted = true;
+  return {};
+}
+
+void HTMLLayerBuilder::paintBoxShadows(Layer* layer, const HTMLBoxAttributes& box,
+                                       const BoxShadows& shadows) {
+  // A spread applies to the box silhouette, independently of its background
+  // alpha and descendants. Blur that silhouette, then clip it to the outside
+  // of the border box (or the inside of the padding box for inset shadows).
+  // Paint back to front: the first CSS shadow is the topmost one.
+  for (auto it = shadows.shapes.rbegin(); it != shadows.shapes.rend(); ++it) {
+    const auto& s = *it;
+    const float border = s.inset && box.borderSet ? box.borderWidthPx : 0;
+    const float w = std::max(0.0f, box.widthPx - 2 * border);
+    const float h = std::max(0.0f, box.heightPx - 2 * border);
+    if (w <= 0 || h <= 0) continue;
+    auto radii = InsetCorners(box, {border, border, w, h});
+    const float spread = s.inset ? -s.spread : s.spread;
+    const float sw = std::max(0.0f, w + 2 * spread);
+    const float sh = std::max(0.0f, h + 2 * spread);
+    if (!s.inset && (sw <= 0 || sh <= 0)) continue;
+    auto expanded = radii;
+    for (size_t i = 0; i < 4; ++i) {
+      // The coverage correction is shared by the two axes of this corner.
+      float coverage = std::min({1.0f, 2 * radii.x[i] / w, 2 * radii.y[i] / h});
+      auto expand = [&](float radius) {
+        float adjustment = spread;
+        if (!s.inset && spread > 0 && radius < spread) {
+          adjustment *= 1 - std::pow(1 - radius / spread, 3) * (1 - std::pow(coverage, 3));
+        }
+        return std::max(0.0f, radius + adjustment);
+      };
+      expanded.x[i] = expand(radii.x[i]);
+      expanded.y[i] = expand(radii.y[i]);
+    }
+    expanded.fit(sw, sh);
+    const float extent =
+        std::abs(s.offsetX) + std::abs(s.offsetY) + std::abs(spread) + 2 * s.blur + 1;
+    auto* sourceData = _document->makeNode<PathData>();
+    if (sw > 0 && sh > 0) {
+      BuildRoundedOutline(sourceData, expanded, sw, sh);
+      sourceData->transform(
+          Matrix::Translate(border - spread + s.offsetX, border - spread + s.offsetY));
+    }
+    auto* clipData = _document->makeNode<PathData>();
+    BuildRoundedOutline(clipData, radii, w, h);
+    clipData->transform(Matrix::Translate(border, border));
+    // An even-odd contour represents the complement without relying on the
+    // opacity of the actual element. Its finite outer edge is beyond the
+    // blur kernel, so it cannot affect the visible shadow.
+    auto* complement = s.inset ? sourceData : clipData;
+    complement->moveTo(-extent, -extent);
+    complement->lineTo(box.widthPx + extent, -extent);
+    complement->lineTo(box.widthPx + extent, box.heightPx + extent);
+    complement->lineTo(-extent, box.heightPx + extent);
+    complement->close();
+
+    auto* source = _document->makeNode<Layer>();
+    auto* mask = _document->makeNode<Layer>();
+    mask->id = _idAllocator.generateUnique("shadowClip");
+    auto* clipped = _document->makeNode<Layer>();
+    auto* group = _document->makeNode<Layer>();
+    for (auto* part : {source, mask, clipped, group}) {
+      part->includeInLayout = false;
+      part->width = box.widthPx;
+      part->height = box.heightPx;
+      part->left = 0;
+      part->top = 0;
+    }
+    auto* sourcePath = _document->makeNode<Path>();
+    sourcePath->data = sourceData;
+    auto* sourceFill = buildSolidFill(s.color);
+    sourceFill->fillRule = FillRule::EvenOdd;
+    source->contents = {sourcePath, sourceFill};
+    if (s.blur > 0) {
+      auto* blur = _document->makeNode<BlurFilter>();
+      blur->blurX = blur->blurY = s.blur * 0.5f;
+      source->filters.push_back(blur);
+    }
+    auto* clipPath = _document->makeNode<Path>();
+    clipPath->data = clipData;
+    auto* clipFill = buildSolidFill({1, 1, 1, 1, ColorSpace::SRGB});
+    clipFill->fillRule = FillRule::EvenOdd;
+    mask->contents = {clipPath, clipFill};
+    clipped->children.push_back(source);
+    clipped->mask = mask;
+    clipped->maskType = MaskType::Alpha;
+    group->children = {mask, clipped};
+    if (s.inset) {
+      layer->children.push_back(group);
+    } else {
+      auto& children = shadows.outer->children;
+      // The delayed path has already attached the content layer.
+      auto end = children.end();
+      if (!children.empty() && children.back() == layer) --end;
+      children.insert(end, group);
+    }
+  }
 }
 
 void HTMLLayerBuilder::applyBackdropFilter(Layer* layer, const HTMLBoxAttributes& box,
@@ -1348,7 +1353,7 @@ Layer* HTMLLayerBuilder::maybeSplitBoxShadowFromClip(Layer* inner) {
 
   inner->styles = std::move(kept);
 
-  auto* outer = _document->makeNode<Layer>();
+  auto* outer = hasGeometry ? pending->second : _document->makeNode<Layer>();
 
   // Move the parent-facing layout slot (the wrapper occupies the same space in its parent
   // that `inner` previously held). `width`/`height` are also moved here because the shadow-
@@ -1391,7 +1396,6 @@ Layer* HTMLLayerBuilder::maybeSplitBoxShadowFromClip(Layer* inner) {
   inner->preserve3D = false;
 
   if (hasGeometry) {
-    outer->children = std::move(pending->second);
     _outerBoxShadows.erase(pending);
   }
   outer->children.push_back(inner);

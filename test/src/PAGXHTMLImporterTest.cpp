@@ -802,7 +802,7 @@ PAG_TEST(PAGXHTMLImporterTest, BorderRadiusPercentOnRectangleBecomesEllipse) {
 // A percentage radius on an element whose width/height is not given in px
 // cannot be resolved at parse time (the parent's layout would be needed) — the
 // importer drops the value with a warning rather than rendering a wrong shape.
-PAG_TEST(PAGXHTMLImporterTest, BorderRadiusPercentWithoutFixedSizeIsDropped) {
+PAG_TEST(PAGXHTMLImporterTest, BorderRadiusPercentUsesMeasuredSize) {
   auto doc = ParseFromString(R"HTML(
     <html><body style="width:50px;height:50px">
       <div style="width:50%;height:50%;background-color:#000;border-radius:50%"></div>
@@ -810,9 +810,8 @@ PAG_TEST(PAGXHTMLImporterTest, BorderRadiusPercentWithoutFixedSizeIsDropped) {
   )HTML");
   ASSERT_NE(doc, nullptr);
   auto* div = doc->layers.front()->children.front();
-  auto* rect = FindElementOfType<pagx::Rectangle>(div);
-  ASSERT_NE(rect, nullptr);
-  EXPECT_FLOAT_EQ(rect->roundness, 0.0f);
+  EXPECT_NE(FindElementOfType<pagx::Ellipse>(div), nullptr);
+  EXPECT_FALSE(HasDiagnosticContaining(doc, "percentage border-radius"));
 }
 
 PAG_TEST(PAGXHTMLImporterTest, BorderProducesStroke) {
@@ -7037,7 +7036,8 @@ PAG_TEST(PAGXHTMLImporterTest, SpreadShadowOrderInsetAndCollapsedNegativeSpread)
   }
   auto* content = outer->children.back();
   EXPECT_TRUE(content->clipToBounds);
-  ASSERT_EQ(content->children.size(), 1u);
+  ASSERT_EQ(content->children.size(), 2u);
+  EXPECT_NE(FindElementOfType<pagx::Stroke>(content->children.back()), nullptr);
   auto* inset = content->children.front();
   auto* mask = inset->children.front();
   auto* clip = FindElementOfType<pagx::Path>(mask);
@@ -14804,15 +14804,14 @@ PAG_TEST(PAGXHTMLImporterTest, RawBorderRadiusInvalidPercentTokenWarns) {
 }
 
 PAG_TEST(PAGXHTMLImporterTest, RawBorderRadiusPercentWithoutFixedSizeWarns) {
-  // A percentage border-radius on a box whose matching axis has no fixed px size cannot resolve,
-  // so it is dropped with a diagnostic.
+  // The empty auto-sized box still has no usable dimensions after layout.
   auto doc = ParseRaw(R"HTML(
     <html><body style="width:80px;height:80px">
       <div style="background-color:#000;border-radius:50%"></div>
     </body></html>
   )HTML");
   ASSERT_NE(doc, nullptr);
-  EXPECT_TRUE(HasDiagnosticContaining(doc, "requires fixed px width/height"));
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "requires a positive used width and height"));
 }
 
 PAG_TEST(PAGXHTMLImporterTest, RawVerticalWritingModeFlipsFlexAxis) {
@@ -16035,6 +16034,48 @@ PAG_TEST(PAGXHTMLImporterTest, MeasurementsPreserveExplicitScrollRect) {
   EXPECT_FLOAT_EQ(bounds.at(body).width, 200);
   EXPECT_TRUE(body->hasScrollRect);
   EXPECT_EQ(body->scrollRect, pagx::Rect::MakeXYWH(3, 7, 103, 55));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, BackgroundClipAndSpreadUseTheSameMeasuredCorners) {
+  for (const std::string width : {"100px", "50%"}) {
+    SCOPED_TRACE(width);
+    auto doc = ParseRaw(
+        "<html><body style='width:200px;height:100px'><div style='width:" + width +
+        ";height:80px;background-color:red;background-clip:content-box;border-radius:25% / 10%;"
+        "padding:4px;overflow:hidden;box-shadow:0 0 0 3px blue,inset 0 0 0 5px green'>"
+        "<div style='width:10px;height:10px;background-color:yellow'></div></div></body></html>");
+    ASSERT_NE(doc, nullptr);
+    EXPECT_FALSE(HasDiagnosticContaining(doc, "border-radius"));
+    EXPECT_FALSE(HasDiagnosticContaining(doc, "box-shadow spread"));
+    auto* wrapper = doc->layers.front()->children.front();
+    ASSERT_EQ(wrapper->children.size(), 2u);
+    auto* host = wrapper->children.back();
+    ASSERT_NE(host->mask, nullptr);
+    auto* outline = FindElementOfType<pagx::Path>(host->mask);
+    ASSERT_NE(outline, nullptr);
+    ASSERT_GE(outline->data->points().size(), 5u);
+    EXPECT_FLOAT_EQ(outline->data->points()[0].x, 25);
+    EXPECT_FLOAT_EQ(outline->data->points()[4].y, 8);
+    ASSERT_EQ(host->children.size(), 4u);
+    auto* background = host->children.front();
+    ASSERT_FALSE(background->children.empty());
+    auto* mask = background->children.front()->mask;
+    ASSERT_NE(mask, nullptr);
+    EXPECT_FLOAT_EQ(mask->left, 4);
+    auto* clip = FindElementOfType<pagx::Path>(mask);
+    ASSERT_NE(clip, nullptr);
+    ASSERT_GE(clip->data->points().size(), 5u);
+    EXPECT_FLOAT_EQ(clip->data->points()[0].x, 21);
+    EXPECT_FLOAT_EQ(clip->data->points()[0].y, 0);
+    EXPECT_FLOAT_EQ(clip->data->points()[4].y, 4);
+    doc->applyLayout();
+    for (auto* decoration : {background, host->children[1]}) {
+      EXPECT_FALSE(decoration->includeInLayout);
+      EXPECT_FLOAT_EQ(decoration->layoutBounds().x, 0);
+      EXPECT_FLOAT_EQ(decoration->layoutBounds().width, 100);
+    }
+    EXPECT_FLOAT_EQ(host->children[2]->layoutBounds().x, 4);
+  }
 }
 
 PAG_TEST(PAGXHTMLImporterTest, ImagePercentageCornersResolveAfterLayout) {

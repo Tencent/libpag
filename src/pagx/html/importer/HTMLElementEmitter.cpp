@@ -615,7 +615,7 @@ std::string BuildClipShapeGeometry(const std::string& value, float w, float h) {
 
 bool HTMLParserContext::foldRoundedImageWrapper(const std::shared_ptr<DOMNode>& element,
                                                 const HTMLBoxAttributes& box, Layer* layer) {
-  if (!box.borderRadiusSet || !box.clipOverflow) return false;
+  if (!box.borderRadiusSet || !box.clipOverflow || !box.boxShadow.empty()) return false;
   if (box.borderSet || box.paddingSet) return false;
   if (HTMLLayerBuilder::hasLayoutHostAttributes(box)) return false;
   if (HTMLLayerBuilder::usesBackgroundLayout(box) || HTMLLayerBuilder::needsLayoutSize(layer, box))

@@ -518,6 +518,7 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<
     _document->layers.push_back(bodyLayer);
   }
   finishImageLayouts();
+  if (_diagnostics->hadHardError()) return nullptr;
   // Plan a provisional nonnegative origin before generating keyframes or fill-mode baselines. SVG
   // shapes and ordinary elements can belong to the same timing group. Discarded candidates may
   // affect this origin; finalizeTiming corrects it after the playable objects have been emitted.
@@ -1179,6 +1180,7 @@ Layer* HTMLParserContext::convertContainer(const std::shared_ptr<DOMNode>& eleme
   _layerBuilder->applySizeAndPosition(layer, box);
   _layerBuilder->applyLayerAttributes(layer, element, box);
 
+  const bool deferClip = box.borderRadiusSet && HTMLLayerBuilder::needsLayoutSize(layer, box);
   if (hasBgVisuals) {
     _layerBuilder->applyBackgroundVisuals(layer, box);
   }
@@ -1229,7 +1231,7 @@ Layer* HTMLParserContext::convertContainer(const std::shared_ptr<DOMNode>& eleme
   // Reshape the rectangular `overflow: hidden` clip into the border-radius outline so descendants
   // are rounded-clipped. Runs after `applyMaskOrClip` so its single-mask-slot check is accurate,
   // and is skipped for the folded single-image case (which returned early above).
-  applyRoundedOverflowClip(layer, box);
+  if (!deferClip) applyRoundedOverflowClip(layer, box);
   assignElementId(wrapper, element);
   return wrapper;
 }

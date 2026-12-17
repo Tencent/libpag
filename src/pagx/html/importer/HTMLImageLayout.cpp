@@ -193,7 +193,8 @@ static void CollectImageParents(Layer* parent, std::unordered_map<Layer*, Layer*
 
 void HTMLParserContext::finishImageLayouts() {
   std::unordered_map<Layer*, Rect> measurements;
-  _layerBuilder->collectBackgroundBounds(measurements);
+  auto backgrounds = _layerBuilder->takePendingBackgrounds();
+  for (auto& pending : backgrounds) measurements.try_emplace(pending.layer);
   std::unordered_map<Layer*, Layer*> parents;
   for (const auto& pending : _pendingImageLayouts) {
     if (pending.layer->flex > 0 && parents.empty()) {
@@ -210,14 +211,19 @@ void HTMLParserContext::finishImageLayouts() {
     }
   }
   detail::DocumentAccess::MeasureLayers(*_document, measurements);
-  _layerBuilder->finishBackgrounds(measurements);
+  for (auto& pending : backgrounds) {
+    const auto& bounds = measurements.at(pending.layer);
+    _styleCascade->resolveUsedBoxSize(pending.box, bounds.width, bounds.height);
+    _layerBuilder->finishBackground(pending);
+    applyRoundedOverflowClip(pending.layer, pending.box);
+  }
   for (auto& pending : _pendingImageLayouts) {
     auto it = measurements.find(pending.layer);
     auto bounds = it == measurements.end()
                       ? Rect::MakeXYWH(0, 0, pending.box.widthPx, pending.box.heightPx)
                       : it->second;
     auto box = pending.box;
-    _styleCascade->resolveUsedBoxSize(box, pending.element, bounds.width, bounds.height);
+    _styleCascade->resolveUsedBoxSize(box, bounds.width, bounds.height);
     // Keep the parent's layout slot separate from the fixed captured content and decorations.
     auto* paint = _document->makeNode<Layer>();
     paint->width = bounds.width;

@@ -26,6 +26,7 @@
 #include "pagx/html/importer/HTMLBackgroundLayout.h"
 #include "pagx/html/importer/HTMLBoxAttributes.h"
 #include "pagx/html/importer/HTMLSvgFilterDecoder.h"
+#include "pagx/html/importer/HTMLValueParser.h"
 #include "pagx/types/BlendMode.h"
 #include "pagx/types/Rect.h"
 
@@ -40,7 +41,6 @@ class Fill;
 class HTMLDiagnosticSink;
 class HTMLIdAllocator;
 class HTMLInlineSvgEmitter;
-class HTMLValueParser;
 class Layer;
 class PAGXDocument;
 
@@ -79,8 +79,20 @@ class HTMLLayerBuilder {
   }
   void setBackgroundImageResolver(std::function<HTMLBackgroundImage(const std::string&)> resolver);
   static bool needsLayoutSize(const Layer* layer, const HTMLBoxAttributes& box);
-  void collectBackgroundBounds(std::unordered_map<Layer*, Rect>& bounds) const;
-  void finishBackgrounds(const std::unordered_map<Layer*, Rect>& bounds);
+  struct BoxShadows {
+    std::vector<HTMLValueParser::ShadowSpec> shapes;
+    Layer* outer = nullptr;
+  };
+  struct PendingBackground {
+    Layer* layer;
+    HTMLBoxAttributes box;
+    Fill* foreground;
+    BoxShadows shadows;
+  };
+  std::vector<PendingBackground> takePendingBackgrounds() {
+    return std::move(_pendingBackgrounds);
+  }
+  void finishBackground(const PendingBackground& pending);
   static bool usesBackgroundLayout(const HTMLBoxAttributes& box);
 
   // Geometry / fills ------------------------------------------------------------------
@@ -166,14 +178,10 @@ class HTMLLayerBuilder {
                               float bottom, float centerY);
 
  private:
-  struct PendingBackground {
-    Layer* layer;
-    HTMLBoxAttributes box;
-    Fill* foreground;
-  };
   std::vector<PendingBackground> _pendingBackgrounds;
   Layer* makeVectorTile(const HTMLBackgroundImage& image, float width, float height);
-  bool applyBackgroundPaint(Layer* layer, const HTMLBoxAttributes& box, Fill* foregroundFill);
+  bool applyBackgroundPaint(Layer* layer, const HTMLBoxAttributes& box, Fill* foregroundFill,
+                            const BoxShadows& shadows);
   bool applyBackgroundLayers(Layer* layer, const HTMLBoxAttributes& box);
   void applyBackgroundFill(Layer* layer, const HTMLBoxAttributes& box, Element* geometry,
                            bool& emitted);
@@ -181,7 +189,8 @@ class HTMLLayerBuilder {
                                 const Padding& inset, BlendMode blendMode);
   void applyBorderStroke(Layer* layer, const HTMLBoxAttributes& box, Element* geometry,
                          bool& emitted);
-  void applyBoxShadows(Layer* layer, const HTMLBoxAttributes& box, bool& emitted);
+  BoxShadows prepareBoxShadows(Layer* layer, const HTMLBoxAttributes& box, bool& emitted);
+  void paintBoxShadows(Layer* layer, const HTMLBoxAttributes& box, const BoxShadows& shadows);
   void applyBackdropFilter(Layer* layer, const HTMLBoxAttributes& box, bool& emitted);
 
   HTMLDiagnosticSink& _diagnostics;
@@ -189,7 +198,7 @@ class HTMLLayerBuilder {
   HTMLIdAllocator& _idAllocator;
   HTMLSvgFilterDecoder _filterDecoder;
   PAGXDocument* _document = nullptr;
-  std::unordered_map<Layer*, std::vector<Layer*>> _outerBoxShadows;
+  std::unordered_map<Layer*, Layer*> _outerBoxShadows;
   std::unordered_map<const DOMNode*, SolidColor*> _backgroundPaints;
   std::function<HTMLBackgroundImage(const std::string&)> _backgroundImageResolver;
 };

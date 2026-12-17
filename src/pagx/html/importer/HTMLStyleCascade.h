@@ -119,8 +119,7 @@ class HTMLStyleCascade {
   HTMLBoxAttributes computeBoxAttributes(const std::shared_ptr<DOMNode>& element);
 
   // Re-resolves size-dependent corner geometry after percentage/flex layout.
-  void resolveUsedBoxSize(HTMLBoxAttributes& box, const std::shared_ptr<DOMNode>& element,
-                          float width, float height);
+  void resolveUsedBoxSize(HTMLBoxAttributes& box, float width, float height);
   /**
    * Returns the box size `transform-origin` should resolve against, falling back to an `<svg>`'s
    * `width` / `height` attributes when CSS did not size the element.
@@ -155,8 +154,7 @@ class HTMLStyleCascade {
   void parseBoxPositioning(HTMLBoxAttributes& box, const PropertyMap& props);
   void parseBoxLayout(HTMLBoxAttributes& box, const PropertyMap& props);
   void parseBoxMargin(HTMLBoxAttributes& box, const PropertyMap& props);
-  void parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap& props,
-                       bool deferBorderRadius = false);
+  void parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap& props);
   void parseBoxTransform(HTMLBoxAttributes& box, const PropertyMap& props,
                          const std::string& elementName, float referenceWidthPx,
                          float referenceHeightPx);

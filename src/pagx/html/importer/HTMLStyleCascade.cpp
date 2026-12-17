@@ -639,8 +639,7 @@ HTMLBoxAttributes HTMLStyleCascade::computeBoxAttributes(const std::shared_ptr<D
   }
   parseBoxPositioning(box, props);
   parseBoxLayout(box, props);
-  parseBoxVisuals(box, props,
-                  element->name == "img" && (std::isnan(box.widthPx) || std::isnan(box.heightPx)));
+  parseBoxVisuals(box, props);
   parseBoxTransform(box, props, elementName, reference.widthPx, reference.heightPx);
   return box;
 }
@@ -821,8 +820,7 @@ bool HTMLStyleCascade::resolveBackgroundColor(const PropertyMap& props, Color* o
   return true;
 }
 
-void HTMLStyleCascade::parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap& props,
-                                       bool deferBorderRadius) {
+void HTMLStyleCascade::parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap& props) {
   if (resolveBackgroundColor(props, &box.backgroundColor)) {
     box.backgroundColorSet = true;
   }
@@ -854,8 +852,9 @@ void HTMLStyleCascade::parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap
   }
 
   const std::string& br = LookupProperty(props, "border-radius");
-  if (!br.empty() && !deferBorderRadius) {
-    parseBorderRadius(box, props);
+  if (!br.empty()) {
+    box.borderRadiusSet = true;
+    if (std::isfinite(box.widthPx) && std::isfinite(box.heightPx)) parseBorderRadius(box, props);
   }
 
   const std::string& border = LookupProperty(props, "border");
@@ -1059,9 +1058,9 @@ static bool ResolveBorderRadiusAxis(const std::vector<std::string>& tokens, floa
         diagnostics.warn("html: invalid border-radius token '" + t + "'");
         return false;
       }
-      if (std::isnan(axisLengthPx)) {
+      if (!(axisLengthPx > 0)) {
         diagnostics.warn("html: percentage border-radius '" + t +
-                         "' requires fixed px width/height on the same element; ignored");
+                         "' requires a positive used width and height; ignored");
         return false;
       }
       v = fraction * axisLengthPx;
@@ -1081,13 +1080,10 @@ static bool ResolveBorderRadiusAxis(const std::vector<std::string>& tokens, floa
   return true;
 }
 
-void HTMLStyleCascade::resolveUsedBoxSize(HTMLBoxAttributes& box,
-                                          const std::shared_ptr<DOMNode>& element, float width,
-                                          float height) {
+void HTMLStyleCascade::resolveUsedBoxSize(HTMLBoxAttributes& box, float width, float height) {
   box.widthPx = width;
   box.heightPx = height;
-  const auto& props = getResolvedStyle(element);
-  if (!LookupProperty(props, "border-radius").empty()) parseBorderRadius(box, props);
+  if (box.borderRadiusSet && box.element) parseBorderRadius(box, getResolvedStyle(box.element));
 }
 
 void HTMLCornerRadii::fit(float width, float height) {
@@ -1132,7 +1128,7 @@ void HTMLStyleCascade::parseBorderRadius(HTMLBoxAttributes& box, const PropertyM
                                  pag::FloatNearlyEqual(box.corners.y[i], box.heightPx * .5f);
     }
   }
-  box.corners.fit(box.widthPx, box.heightPx);
+  if (box.widthPx > 0 && box.heightPx > 0) box.corners.fit(box.widthPx, box.heightPx);
 }
 
 void HTMLStyleCascade::parseBorder(HTMLBoxAttributes& box, const std::string& border) {
