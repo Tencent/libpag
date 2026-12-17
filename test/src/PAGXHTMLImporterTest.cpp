@@ -6949,6 +6949,36 @@ PAG_TEST(PAGXHTMLImporterTest, RawLineHeightUnknownUnitWarns) {
   EXPECT_TRUE(warned);
 }
 
+PAG_TEST(PAGXHTMLImporterTest, PercentCornersAndSpreadShadowsRespectBothAxes) {
+  for (auto [radius, x, y] :
+       {std::make_tuple("25%", 25, 20), std::make_tuple("25% / 10%", 25, 8),
+        std::make_tuple("10px / 20px", 10, 20), std::make_tuple("100px / 50px", 50, 25)}) {
+    SCOPED_TRACE(radius);
+    auto doc =
+        ParseRaw(std::string("<html><body style='width:200px;height:100px'>"
+                             "<div style='width:100px;height:80px;background:red;border-radius:") +
+                 radius + ";box-shadow:0 0 0 3px green'></div></body></html>");
+    ASSERT_NE(doc, nullptr);
+    auto* outer = doc->layers.front()->children.front();
+    ASSERT_EQ(outer->children.size(), 2u);
+    auto* shadow = outer->children.front();
+    auto* mask = shadow->children.front();
+    auto* source = shadow->children.back()->children.front();
+    for (auto* layer : {outer->children.back(), mask, source}) {
+      auto* path = FindElementOfType<pagx::Path>(layer);
+      ASSERT_NE(path, nullptr);
+      ASSERT_NE(path->data, nullptr);
+      const int spread = layer == source ? 3 : 0;
+      const auto& points = path->data->points();
+      ASSERT_GE(points.size(), 5u);
+      EXPECT_FLOAT_EQ(points[0].x, x);
+      EXPECT_FLOAT_EQ(points[0].y, -spread);
+      EXPECT_FLOAT_EQ(points[4].x, 100 + spread);
+      EXPECT_FLOAT_EQ(points[4].y, y);
+    }
+  }
+}
+
 PAG_TEST(PAGXHTMLImporterTest, BoxShadowSpreadUsesBoxGeometryAndKnockout) {
   auto doc = ParseRaw(R"HTML(
     <html><body style="width:80px;height:80px">
@@ -14740,8 +14770,7 @@ PAG_TEST(PAGXHTMLImporterTest, RawBorderMultipleColorsWarns) {
   EXPECT_TRUE(HasDiagnosticContaining(doc, "has multiple colour tokens"));
 }
 
-PAG_TEST(PAGXHTMLImporterTest, RawBorderRadiusPercentResolvesAgainstMinDimension) {
-  // 25% (not the 50% inscribed-ellipse case) resolves per corner against min(width, height).
+PAG_TEST(PAGXHTMLImporterTest, RawBorderRadiusPercentOnSquareUsesUniformRoundness) {
   auto doc = ParseRaw(R"HTML(
     <html><body style="width:80px;height:80px">
       <div style="width:40px;height:40px;background-color:#000;border-radius:25%"></div>

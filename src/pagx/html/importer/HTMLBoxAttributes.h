@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -184,6 +185,22 @@ enum class BorderStyle {
   Dotted,
 };
 
+// CSS corner order is top-left, top-right, bottom-right, bottom-left.
+struct HTMLCornerRadii {
+  std::array<float, 4> x = {};
+  std::array<float, 4> y = {};
+
+  bool uniform() const {
+    return x == y && x[0] == x[1] && x[0] == x[2] && x[0] == x[3];
+  }
+
+  bool rounded() const {
+    return x[0] > 0 || x[1] > 0 || x[2] > 0 || x[3] > 0;
+  }
+
+  void fit(float width, float height);
+};
+
 /**
  * Resolved box-model attributes for a single HTML element. Anything left as NaN / empty
  * is "not specified" and falls back to PAGX defaults (which mirror CSS defaults for the
@@ -266,19 +283,8 @@ struct HTMLBoxAttributes {
   // `normal`) means "no blending" and the background paints with its default opaque stacking.
   std::string backgroundBlendMode = {};
 
-  // CSS `border-radius` expanded to four corners (TL, TR, BR, BL) in pixels, after applying the
-  // CSS "edge overlap" scaling clamp (radii are shrunk uniformly so adjacent corner pairs never
-  // exceed the box's edge length). When the input was uniform — or all four resolved values are
-  // equal after clamping — `borderRadiusUniform` is true and the importer emits a single
-  // `Rectangle roundness=...`; otherwise it synthesises a `Path` tracing the per-corner outline.
-  float borderRadiusTLPx = 0.0f;
-  float borderRadiusTRPx = 0.0f;
-  float borderRadiusBRPx = 0.0f;
-  float borderRadiusBLPx = 0.0f;
-  // Vertical radii for the optional second half of the CSS slash syntax.
-  float borderRadiusY[4] = {NAN, NAN, NAN, NAN};
+  HTMLCornerRadii corners;
   bool borderRadiusSet = false;
-  bool borderRadiusUniform = true;
   // True when every corner's horizontal radius equals half the box width and every corner's
   // vertical radius equals half the box height — the exact condition under which a CSS
   // rounded rectangle degenerates into an ellipse inscribed in the box (`border-radius: 50%`

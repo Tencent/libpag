@@ -97,17 +97,6 @@ void BuildPerCornerRoundedRectPathData(PathData& out, float w, float h, float tl
   out.close();
 }
 
-void BuildShadowBoxPath(PathData& out, float width, float height, const float radii[4],
-                        bool ellipse) {
-  if (ellipse) {
-    const float radius = width * 0.5f;
-    BuildPerCornerRoundedRectPathData(out, width, width, radius, radius, radius, radius);
-    out.transform(Matrix::Scale(1, height / width));
-  } else {
-    BuildPerCornerRoundedRectPathData(out, width, height, radii[0], radii[1], radii[2], radii[3]);
-  }
-}
-
 // Hands the parent-facing layout slot (positional anchors, percent sizing, and flex
 // participation) over from `inner` to `outer`. Used by the wrapper helpers that hoist a Layer
 // "out from under" inner so the wrapper occupies the same space `inner` previously held.
@@ -319,41 +308,24 @@ void HTMLLayerBuilder::applyLayoutAttributes(Layer* layer, const HTMLBoxAttribut
   }
 }
 
-static void BuildBackgroundOutline(PathData* data, const HTMLBoxAttributes& box,
-                                   const HTMLBackgroundRect& rect) {
-  // CSS derives each inner corner by subtracting the corresponding two edge insets.
-  float rx[4] = {box.borderRadiusTLPx, box.borderRadiusTRPx, box.borderRadiusBRPx,
-                 box.borderRadiusBLPx};
-  float ry[4] = {};
-  for (int i = 0; i < 4; ++i) {
-    ry[i] = std::isfinite(box.borderRadiusY[i]) ? box.borderRadiusY[i] : rx[i];
-  }
-  if (box.borderRadiusEllipse) {
-    for (int i = 0; i < 4; ++i) {
-      rx[i] = box.widthPx * .5f;
-      ry[i] = box.heightPx * .5f;
-    }
-  }
+static HTMLCornerRadii InsetCorners(const HTMLBoxAttributes& box, const HTMLBackgroundRect& rect) {
+  auto corners = box.corners;
   float right = box.widthPx - rect.x - rect.width;
   float bottom = box.heightPx - rect.y - rect.height;
   float dx[4] = {rect.x, right, right, rect.x};
   float dy[4] = {rect.y, rect.y, bottom, bottom};
   for (int i = 0; i < 4; ++i) {
-    rx[i] = std::max(0.0f, rx[i] - dx[i]);
-    ry[i] = std::max(0.0f, ry[i] - dy[i]);
+    corners.x[i] = std::max(0.0f, corners.x[i] - dx[i]);
+    corners.y[i] = std::max(0.0f, corners.y[i] - dy[i]);
   }
-  float scale = 1;
-  for (auto pair :
-       {std::make_pair(rect.width, rx[0] + rx[1]), std::make_pair(rect.width, rx[2] + rx[3]),
-        std::make_pair(rect.height, ry[0] + ry[3]), std::make_pair(rect.height, ry[1] + ry[2])}) {
-    if (pair.second > 0) scale = std::min(scale, pair.first / pair.second);
-  }
-  for (int i = 0; i < 4; ++i) {
-    rx[i] *= scale;
-    ry[i] *= scale;
-  }
+  corners.fit(rect.width, rect.height);
+  return corners;
+}
 
-  float w = rect.width, h = rect.height, k = 1 - BEZIER_KAPPA;
+static void BuildRoundedOutline(PathData* data, const HTMLCornerRadii& corners, float w, float h) {
+  const auto& rx = corners.x;
+  const auto& ry = corners.y;
+  const float k = 1 - BEZIER_KAPPA;
   data->moveTo(rx[0], 0);
   data->lineTo(w - rx[1], 0);
   data->cubicTo(w - rx[1] * k, 0, w, ry[1] * k, w, ry[1]);
@@ -364,6 +336,11 @@ static void BuildBackgroundOutline(PathData* data, const HTMLBoxAttributes& box,
   data->lineTo(0, ry[0]);
   data->cubicTo(0, ry[0] * k, rx[0] * k, 0, rx[0], 0);
   data->close();
+}
+
+static void BuildBackgroundOutline(PathData* data, const HTMLBoxAttributes& box,
+                                   const HTMLBackgroundRect& rect) {
+  BuildRoundedOutline(data, InsetCorners(box, rect), rect.width, rect.height);
 }
 
 Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box) {
@@ -384,11 +361,11 @@ Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box)
   // percentHeight = 100%` shape that adapts to whatever the parent layer ends up being. This
   // keeps the common case (border-radius: 12px, all-zeros, ...) on the same compact
   // representation older optimisations and tests rely on.
-  if (!box.borderRadiusSet || box.borderRadiusUniform) {
+  if (!box.borderRadiusSet || box.corners.uniform()) {
     auto* rect = _document->makeNode<Rectangle>();
     rect->percentWidth = 100.0f;
     rect->percentHeight = 100.0f;
-    rect->roundness = box.borderRadiusSet ? box.borderRadiusTLPx : 0.0f;
+    rect->roundness = box.borderRadiusSet ? box.corners.x[0] : 0.0f;
     return rect;
   }
 
@@ -400,8 +377,7 @@ Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box)
   // honour the per-corner geometry without a layout pass.
   if (std::isnan(box.widthPx) || std::isnan(box.heightPx) || box.widthPx <= 0.0f ||
       box.heightPx <= 0.0f) {
-    float maxR = std::max(
-        {box.borderRadiusTLPx, box.borderRadiusTRPx, box.borderRadiusBRPx, box.borderRadiusBLPx});
+    float maxR = std::max({box.corners.x[0], box.corners.x[1], box.corners.x[2], box.corners.x[3]});
     _diagnostics.warn(
         "html: per-corner border-radius without fixed px width/height; approximated with the "
         "largest radius (PAGX Path requires concrete dimensions)");
@@ -413,12 +389,11 @@ Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box)
   }
 
   auto* data = _document->makeNode<PathData>();
-  if (std::isfinite(box.borderRadiusY[0])) {
+  if (box.corners.x != box.corners.y) {
     BuildBackgroundOutline(data, box, {0, 0, box.widthPx, box.heightPx});
   } else {
-    BuildPerCornerRoundedRectPathData(*data, box.widthPx, box.heightPx, box.borderRadiusTLPx,
-                                      box.borderRadiusTRPx, box.borderRadiusBRPx,
-                                      box.borderRadiusBLPx);
+    BuildPerCornerRoundedRectPathData(*data, box.widthPx, box.heightPx, box.corners.x[0],
+                                      box.corners.x[1], box.corners.x[2], box.corners.x[3]);
   }
   auto* path = _document->makeNode<Path>();
   path->data = data;
@@ -613,7 +588,7 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
   }
   for (size_t i = images.size(); i-- > 0;) {
     auto value = Trim(images[i]);
-    if (ToLower(value) == "none") continue;
+    if (value.empty() || ToLower(value) == "none") continue;
     HTMLBackgroundImage image;
     if (ToLower(value).rfind("url(", 0) == 0 && _backgroundImageResolver) {
       image = _backgroundImageResolver(value);
@@ -860,7 +835,7 @@ void HTMLLayerBuilder::applyBackgroundFill(Layer* layer, const HTMLBoxAttributes
       useInsetLayers = false;
     }
     if (useInsetLayers && box.borderRadiusSet &&
-        (!box.borderRadiusUniform || box.borderRadiusEllipse)) {
+        (!box.corners.uniform() || box.borderRadiusEllipse)) {
       _diagnostics.warn(
           "html: background-clip padding-box with non-uniform or ellipse border-radius; "
           "clipping to border-box");
@@ -957,7 +932,7 @@ void HTMLLayerBuilder::emitInsetBackgroundLayer(Layer* layer, const HTMLBoxAttri
   // rounded border). With a uniform authored radius a single scalar is exact; the max inset
   // approximates per-side insets on a uniform-radius box.
   rect->roundness = std::max(
-      0.0f, box.borderRadiusTLPx - std::max({inset.top, inset.right, inset.bottom, inset.left}));
+      0.0f, box.corners.x[0] - std::max({inset.top, inset.right, inset.bottom, inset.left}));
   inner->contents.push_back(rect);
   auto* fill = _document->makeNode<Fill>();
   fill->color = color;
@@ -1018,42 +993,36 @@ void HTMLLayerBuilder::applyBoxShadows(Layer* layer, const HTMLBoxAttributes& bo
       const float w = std::max(0.0f, box.widthPx - 2 * border);
       const float h = std::max(0.0f, box.heightPx - 2 * border);
       if (w <= 0 || h <= 0) continue;
-      float radii[] = {std::max(0.0f, box.borderRadiusTLPx - border),
-                       std::max(0.0f, box.borderRadiusTRPx - border),
-                       std::max(0.0f, box.borderRadiusBRPx - border),
-                       std::max(0.0f, box.borderRadiusBLPx - border)};
+      auto radii = InsetCorners(box, {border, border, w, h});
       const float spread = s.inset ? -s.spread : s.spread;
       const float sw = std::max(0.0f, w + 2 * spread);
       const float sh = std::max(0.0f, h + 2 * spread);
       if (!s.inset && (sw <= 0 || sh <= 0)) continue;
-      float expanded[4];
-      for (size_t i = 0; i < 4; i++) {
-        float adjustment = spread;
-        if (!s.inset && spread > 0 && radii[i] < spread) {
-          const float ratio = radii[i] / spread;
-          const float coverage = std::min(1.0f, 2 * radii[i] / std::max(w, h));
-          adjustment *= 1 - std::pow(1 - ratio, 3) * (1 - std::pow(coverage, 3));
-        }
-        expanded[i] = std::max(0.0f, radii[i] + adjustment);
+      auto expanded = radii;
+      for (size_t i = 0; i < 4; ++i) {
+        // The coverage correction is shared by the two axes of this corner.
+        float coverage = std::min({1.0f, 2 * radii.x[i] / w, 2 * radii.y[i] / h});
+        auto expand = [&](float radius) {
+          float adjustment = spread;
+          if (!s.inset && spread > 0 && radius < spread) {
+            adjustment *= 1 - std::pow(1 - radius / spread, 3) * (1 - std::pow(coverage, 3));
+          }
+          return std::max(0.0f, radius + adjustment);
+        };
+        expanded.x[i] = expand(radii.x[i]);
+        expanded.y[i] = expand(radii.y[i]);
       }
-      // CSS scales overlapping corners by one common factor.
-      float scale = 1;
-      const float sums[] = {expanded[0] + expanded[1], expanded[3] + expanded[2],
-                            expanded[0] + expanded[3], expanded[1] + expanded[2]};
-      for (size_t i = 0; i < 4; i++) {
-        if (sums[i] > 0) scale = std::min(scale, (i < 2 ? sw : sh) / sums[i]);
-      }
-      for (auto& radius : expanded) radius *= scale;
+      expanded.fit(sw, sh);
       const float extent =
           std::abs(s.offsetX) + std::abs(s.offsetY) + std::abs(spread) + 2 * s.blur + 1;
       auto* sourceData = _document->makeNode<PathData>();
       if (sw > 0 && sh > 0) {
-        BuildShadowBoxPath(*sourceData, sw, sh, expanded, box.borderRadiusEllipse);
+        BuildRoundedOutline(sourceData, expanded, sw, sh);
         sourceData->transform(
             Matrix::Translate(border - spread + s.offsetX, border - spread + s.offsetY));
       }
       auto* clipData = _document->makeNode<PathData>();
-      BuildShadowBoxPath(*clipData, w, h, radii, box.borderRadiusEllipse);
+      BuildRoundedOutline(clipData, radii, w, h);
       clipData->transform(Matrix::Translate(border, border));
       // An even-odd contour represents the complement without relying on the
       // opacity of the actual element. Its finite outer edge is beyond the

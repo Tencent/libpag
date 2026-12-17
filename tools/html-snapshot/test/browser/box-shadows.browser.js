@@ -104,6 +104,13 @@ describe('CSS spread shadows agree with Chromium', { skip: !fs.existsSync(binary
       'box-shadow:inset 3px 2px 4px 6px red');
   });
 
+  it('uses independent corner axes for the spread source and knockout', async () => {
+    await compare('two-axes', 'border-radius:10px / 26px;box-shadow:0 0 0 7px red');
+    await compare('percent', 'border-radius:25%;background:yellow;box-shadow:inset 3px 2px 0 6px blue');
+    await compare('negative-axes', 'border-radius:25% 15% / 20% 40%;' +
+      'box-shadow:12px 8px 0 -4px blue');
+  });
+
   it('adjusts small, asymmetric corner radii when spread exceeds their radius', async () => {
     await compare('asymmetric', 'border-radius:2px 8px 12px 0;' +
       'box-shadow:1px 3px 0 16px red');

@@ -1165,9 +1165,7 @@ void HTMLParserContext::applyRoundedOverflowClip(Layer* layer, const HTMLBoxAttr
   // `borderRadiusSet` is also true for an explicit all-zero `border-radius: 0`, which rounds
   // nothing. Only a genuinely rounded shape (an inscribed ellipse, or at least one non-zero
   // corner) needs the shaped mask; a zero-radius box keeps the cheaper rectangular clipToBounds.
-  bool rounded = box.borderRadiusEllipse || box.borderRadiusTLPx > 0.0f ||
-                 box.borderRadiusTRPx > 0.0f || box.borderRadiusBRPx > 0.0f ||
-                 box.borderRadiusBLPx > 0.0f;
+  bool rounded = box.corners.rounded();
   if (!rounded) return;
   // `clipToBounds` is the marker that this layer is meant to clip. The fold path clears it after
   // baking the rounded image fill, and other paths never set it; in either case there is nothing

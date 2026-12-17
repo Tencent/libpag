@@ -1090,136 +1090,49 @@ void HTMLStyleCascade::resolveUsedBoxSize(HTMLBoxAttributes& box,
   if (!LookupProperty(props, "border-radius").empty()) parseBorderRadius(box, props);
 }
 
+void HTMLCornerRadii::fit(float width, float height) {
+  float scale = 1;
+  ClampBorderRadiusScale(x[0] + x[1], width, scale);
+  ClampBorderRadiusScale(x[2] + x[3], width, scale);
+  ClampBorderRadiusScale(y[0] + y[3], height, scale);
+  ClampBorderRadiusScale(y[1] + y[2], height, scale);
+  for (size_t i = 0; i < x.size(); ++i) {
+    // A zero radius on either axis makes the whole corner square.
+    if (x[i] <= 0 || y[i] <= 0) x[i] = y[i] = 0;
+    x[i] *= scale;
+    y[i] *= scale;
+  }
+}
+
 void HTMLStyleCascade::parseBorderRadius(HTMLBoxAttributes& box, const PropertyMap& props) {
-  // Both axes use CSS shorthand expansion. An inscribed ellipse can stay a native Ellipse,
-  // while a box with independent corner radii needs a path shared with the clip geometry.
-  const std::string& br = LookupProperty(props, "border-radius");
-
-  // Split the optional '/' into horizontal and vertical token groups; without a '/' the vertical
-  // radii mirror the horizontal ones. Detect the inscribed-ellipse case first, before collapsing
-  // to the single-axis representation that loses the per-axis radii.
-  auto slashPos = br.find('/');
-  std::string hPart = slashPos == std::string::npos ? br : br.substr(0, slashPos);
-  std::string vPart = slashPos == std::string::npos ? br : br.substr(slashPos + 1);
-  auto hTokens = SplitTopLevelWhitespace(hPart);
-  auto vTokens = SplitTopLevelWhitespace(vPart);
-  if (!std::isnan(box.widthPx) && !std::isnan(box.heightPx) && box.widthPx > 0 &&
-      box.heightPx > 0) {
-    FourSidedValue h{};
-    FourSidedValue v{};
-    if (ResolveBorderRadiusAxis(hTokens, box.widthPx, _valueParser, _diagnostics, h) &&
-        ResolveBorderRadiusAxis(vTokens, box.heightPx, _valueParser, _diagnostics, v)) {
-      float halfW = box.widthPx * 0.5f;
-      float halfH = box.heightPx * 0.5f;
-      bool hIsHalf = pag::FloatNearlyEqual(h.top, halfW) && pag::FloatNearlyEqual(h.right, halfW) &&
-                     pag::FloatNearlyEqual(h.bottom, halfW) && pag::FloatNearlyEqual(h.left, halfW);
-      bool vIsHalf = pag::FloatNearlyEqual(v.top, halfH) && pag::FloatNearlyEqual(v.right, halfH) &&
-                     pag::FloatNearlyEqual(v.bottom, halfH) && pag::FloatNearlyEqual(v.left, halfH);
-      if (hIsHalf && vIsHalf) {
-        box.borderRadiusTLPx = halfW;
-        box.borderRadiusTRPx = halfW;
-        box.borderRadiusBRPx = halfW;
-        box.borderRadiusBLPx = halfW;
-        box.borderRadiusUniform = true;
-        box.borderRadiusEllipse = true;
-        box.borderRadiusSet = true;
-        return;
-      }
-      if (slashPos != std::string::npos) {
-        float scale = 1;
-        ClampBorderRadiusScale(h.top + h.right, box.widthPx, scale);
-        ClampBorderRadiusScale(h.bottom + h.left, box.widthPx, scale);
-        ClampBorderRadiusScale(v.top + v.left, box.heightPx, scale);
-        ClampBorderRadiusScale(v.right + v.bottom, box.heightPx, scale);
-        box.borderRadiusTLPx = h.top * scale;
-        box.borderRadiusTRPx = h.right * scale;
-        box.borderRadiusBRPx = h.bottom * scale;
-        box.borderRadiusBLPx = h.left * scale;
-        box.borderRadiusY[0] = v.top * scale;
-        box.borderRadiusY[1] = v.right * scale;
-        box.borderRadiusY[2] = v.bottom * scale;
-        box.borderRadiusY[3] = v.left * scale;
-        box.borderRadiusUniform = false;
-        box.borderRadiusEllipse = false;
-        box.borderRadiusSet = true;
-        return;
-      }
-    }
-  }
-
-  if (slashPos != std::string::npos) {
-    _diagnostics.warn("html: elliptical border-radius '" + br +
-                      "' not supported by PAGX Rectangle; ignored");
+  box.corners = {};
+  box.borderRadiusSet = false;
+  box.borderRadiusEllipse = false;
+  const auto& value = LookupProperty(props, "border-radius");
+  const auto slash = value.find('/');
+  auto horizontal = SplitTopLevelWhitespace(value.substr(0, slash));
+  // Without a slash the tokens repeat, but percentages still use the other axis.
+  auto vertical =
+      slash == std::string::npos ? horizontal : SplitTopLevelWhitespace(value.substr(slash + 1));
+  if (horizontal.empty() || vertical.empty() || horizontal.size() > 4 || vertical.size() > 4) {
+    _diagnostics.warn("html: invalid border-radius '" + value + "'");
     return;
   }
-  auto tokens = hTokens;
-  std::vector<float> nums;
-  nums.reserve(tokens.size());
-  for (auto& t : tokens) {
-    std::string trimmed = Trim(t);
-    float v = NAN;
-    if (!trimmed.empty() && trimmed.back() == '%') {
-      float fraction = NAN;
-      if (!ParseCssPercentage(trimmed, fraction)) {
-        _diagnostics.warn("html: invalid border-radius token '" + t + "'");
-        continue;
-      }
-      if (std::isnan(box.widthPx) || std::isnan(box.heightPx)) {
-        _diagnostics.warn("html: percentage border-radius '" + t +
-                          "' requires fixed px width/height on the same element; ignored");
-        continue;
-      }
-      v = fraction * std::min(box.widthPx, box.heightPx);
-    } else {
-      v = _valueParser.parseAbsoluteLengthPx(trimmed);
-      if (std::isnan(v)) {
-        _diagnostics.warn("html: invalid border-radius token '" + t + "'");
-        continue;
-      }
-    }
-    nums.push_back(v);
-  }
-  if (nums.empty()) {
+  FourSidedValue h{}, v{};
+  if (!ResolveBorderRadiusAxis(horizontal, box.widthPx, _valueParser, _diagnostics, h) ||
+      !ResolveBorderRadiusAxis(vertical, box.heightPx, _valueParser, _diagnostics, v))
     return;
-  }
-
-  // CSS shorthand expansion. We tolerate the irregular 0/empty-token case by padding with 0s
-  // so a malformed input doesn't lose unrelated corner data. Slot mapping for `border-radius`
-  // is top-left / top-right / bottom-right / bottom-left.
-  FourSidedValue rs = ExpandFourSideShorthand(nums);
-  float tl = std::max(rs.top, 0.0f);
-  float tr = std::max(rs.right, 0.0f);
-  float brad = std::max(rs.bottom, 0.0f);
-  float bl = std::max(rs.left, 0.0f);
-
-  // CSS edge-overlap clamp: shrink all radii uniformly so the sum of the two radii on any
-  // edge never exceeds that edge's length. Pre-clamp values like `9999px` collapse to the
-  // box dimension here (so `rounded-bl-full` on a 380x380 box yields BL=380, not 9999).
-  if (!std::isnan(box.widthPx) && !std::isnan(box.heightPx) && box.widthPx > 0 &&
-      box.heightPx > 0) {
-    float scale = 1.0f;
-    ClampBorderRadiusScale(tl + tr, box.widthPx, scale);
-    ClampBorderRadiusScale(bl + brad, box.widthPx, scale);
-    ClampBorderRadiusScale(tl + bl, box.heightPx, scale);
-    ClampBorderRadiusScale(tr + brad, box.heightPx, scale);
-    if (scale < 1.0f) {
-      tl *= scale;
-      tr *= scale;
-      brad *= scale;
-      bl *= scale;
-    }
-  }
-  box.borderRadiusTLPx = tl;
-  box.borderRadiusTRPx = tr;
-  box.borderRadiusBRPx = brad;
-  box.borderRadiusBLPx = bl;
-  box.borderRadiusUniform = (tl == tr) && (tr == brad) && (brad == bl);
-  // Mirror the legacy behaviour: any successfully parsed border-radius (even all zeros)
-  // marks the box as "carrying border-radius styling". Downstream `hasBackgroundVisuals`
-  // uses this to decide whether the layer needs a background geometry; emitting a
-  // `Rectangle roundness=0` for an all-zero shorthand is harmless and keeps the legacy
-  // tests stable.
   box.borderRadiusSet = true;
+  box.corners.x = {h.top, h.right, h.bottom, h.left};
+  box.corners.y = {v.top, v.right, v.bottom, v.left};
+  if (box.widthPx > 0 && box.heightPx > 0) {
+    box.borderRadiusEllipse = true;
+    for (size_t i = 0; i < 4; ++i) {
+      box.borderRadiusEllipse &= pag::FloatNearlyEqual(box.corners.x[i], box.widthPx * .5f) &&
+                                 pag::FloatNearlyEqual(box.corners.y[i], box.heightPx * .5f);
+    }
+  }
+  box.corners.fit(box.widthPx, box.heightPx);
 }
 
 void HTMLStyleCascade::parseBorder(HTMLBoxAttributes& box, const std::string& border) {

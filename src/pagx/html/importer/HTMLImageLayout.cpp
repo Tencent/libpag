@@ -115,9 +115,7 @@ void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& 
     return;
   }
   if (object.width <= 0 || object.height <= 0 || content.width <= 0 || content.height <= 0) return;
-  const bool rounded = box.borderRadiusEllipse || box.borderRadiusTLPx > 0 ||
-                       box.borderRadiusTRPx > 0 || box.borderRadiusBRPx > 0 ||
-                       box.borderRadiusBLPx > 0;
+  const bool rounded = box.corners.rounded();
   if (image && !rounded) {
     auto nativeSize = decodeImageNativeSize(image);
     if (nativeSize.first > 0 && nativeSize.second > 0) {
