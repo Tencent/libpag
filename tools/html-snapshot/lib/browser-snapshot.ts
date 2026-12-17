@@ -1758,6 +1758,7 @@ function buildStyle(left, top, width, height, computed, opts) {
     appendMaskFitting(parts, computed);
   }
 
+  const binding = TEXT_COLOR_OWNERS.get(opts.textElement);
   const animatedColor = TEXT_COLOR_ANIMATIONS.size > 0 &&
     animationNamesFor(computed).some(name => TEXT_COLOR_ANIMATIONS.has(name));
   if (opts.text) {
@@ -1765,11 +1766,10 @@ function buildStyle(left, top, width, height, computed, opts) {
     const ctx = { textColor, textColorOverride: opts.textColorOverride };
     for (const entry of STYLE_SCHEMA_TEXT) {
       if (entry.prop === 'color' && TEXT_COLOR_ANIMATIONS.size) {
-        // The line is a synthetic child of this same animated element. Its computed
-        // resting color must not sever inheritance. Preserve fragment overrides and
-        // explicit static black, even when black matches the schema default.
-        if (opts.suppressAnimation && animatedColor && !ctx.textColorOverride &&
-            textColor === computed.color) continue;
+        // Only elide a synthetic line or a proven descendant of the emitted source.
+        // A fragment or placeholder with its own color keeps its independent paint.
+        if (binding?.owner && (opts.suppressAnimation || binding.owner !== opts.textElement) &&
+            !ctx.textColorOverride && textColor === binding.color) continue;
         appendStyleProp(parts, computed, { ...entry, defaults: null }, ctx);
         continue;
       }
@@ -1796,7 +1796,7 @@ function buildStyle(left, top, width, height, computed, opts) {
     // family must ride along on the wrapper for the importer to see it.
     appendStyleProp(parts, computed, STYLE_SCHEMA_BY_PROP.get('color'));
     appendStyleProp(parts, computed, STYLE_SCHEMA_BY_PROP.get('font-family'));
-  } else if (animatedColor && !opts.suppressAnimation) {
+  } else if ((animatedColor || binding?.owner === null) && !opts.suppressAnimation) {
     appendStyleProp(parts, computed, { ...STYLE_SCHEMA_BY_PROP.get('color'), defaults: null });
   }
 
@@ -3273,7 +3273,7 @@ function emitTextSpans(textNode, parentRect, computed, opts) {
     const tl = line.rect.left - parentRect.left;
     const tt = lt - parentRect.top;
     const base = buildStyle(tl, tt, line.rect.width, lh, lineComputed, {
-      box: false, text: true, suppressAnimation: true,
+      box: false, text: true, suppressAnimation: true, textElement: textNode.parentElement,
     });
     // Force nowrap on every line span so PAGX's text engine never re-breaks.
     let transformed = line.computed ? line.text : applyTextTransform(line.text, lineComputed);
@@ -3338,7 +3338,7 @@ function emitVerticalTextSpans(textNode, parentRect, computed, wm, preserve) {
     const tl = cl - parentRect.left;
     const tt = col.rect.top - parentRect.top;
     const base = buildStyle(tl, tt, cw, col.rect.height, colComputed, {
-      suppressAnimation: true,
+      suppressAnimation: true, textElement: textNode.parentElement,
       box: false, text: true,
     });
     let transformed = col.computed ? col.text : applyTextTransform(col.text, colComputed);
@@ -3927,7 +3927,7 @@ function renderTextInput(el, parentRect, rect, left, top, computed, opts) {
       const lineHeight = readNum(cs, 'line-height');
       if (lineHeight > 0) { y -= (lineHeight - h) / 2; h = lineHeight; }
       const style = buildStyle(fragment.x - bl - pad.left, y, fragment.width, h, cs, {
-        text: true, box: false,
+        text: true, box: false, textElement: el, suppressAnimation: true,
       });
       const text = fragment.text.replace(/^ +| +$| {2,}/g, spaces => BOUNDARY_SPACE.repeat(spaces.length));
       return `<span style="${style}">${escapeHtml(text)}</span>`;
@@ -3944,7 +3944,7 @@ function renderTextInput(el, parentRect, rect, left, top, computed, opts) {
   const padShort = paddingShorthand(pad.top, pad.right, pad.bottom, pad.left);
   const textStyle = buildStyle(0, 0, 0, 0, computed, {
     box: false, text: true, positioned: false,
-    textColorOverride: placeholderColor || undefined,
+    textElement: el, suppressAnimation: true, textColorOverride: placeholderColor || undefined,
   });
   const multiline = el.tagName.toLowerCase() === 'textarea';
   PAINT_CAPTURE.warnings.push('html-snapshot: control text layout unavailable; using CSS text fallback');
@@ -4380,7 +4380,7 @@ function emitInlineRunMarkup(el, parentComputed) {
       const v = resolveInlineTextValue(cs, entry, opacityFactor);
       if (!v) continue;
       const parentV = resolveInlineTextValue(parentComputed, entry, 1);
-      if (v === parentV) continue;
+      if (v === parentV && !(entry.prop === 'color' && TEXT_COLOR_OWNERS.get(c)?.owner === null)) continue;
       const outProp = entry.outProp || entry.prop;
       deltaParts.push(`${outProp}: ${v}`);
     }
@@ -4523,7 +4523,7 @@ function renderTextLeaf(el, parentRect, rect, left, top, computed, directText, o
     }
     const isPure = !opts.flexMainSizePinned && isPureInlineTextLeaf(el, computed);
     const baseTextStyle = buildStyle(0, 0, 0, 0, computed, {
-      box: false, text: true, positioned: false, suppressAnimation: !isPure,
+      box: false, text: true, positioned: false, suppressAnimation: !isPure, textElement: el,
     });
     const textStyle = withNowrap(baseTextStyle);
     // Pure-inline text leaf (no box visuals, no padding, no rounding, no
@@ -4773,7 +4773,7 @@ function renderFlexTextItem(child, parentComputed) {
   const lineHeightPx = readNum(parentComputed, 'line-height');
   const height = lineHeightPx > r.height + 0.1 ? lineHeightPx : r.height;
   const baseStyle = buildStyle(0, 0, 0, 0, parentComputed, {
-    box: false, text: true, positioned: false, suppressAnimation: true,
+    box: false, text: true, positioned: false, suppressAnimation: true, textElement: child.node.parentElement,
   });
   const flexBits = `height: ${px(height)}; flex-shrink: 0`;
   const style = withNowrap([baseStyle, flexBits].filter(Boolean).join('; '));
@@ -5225,7 +5225,7 @@ function withPerspectiveCamera(html, opts, computed, staticCamera, el) {
 }
 
 function renderElementBox(el, parentRect, opts, precomputed) {
-  opts = opts || {};
+  opts = TEXT_COLOR_OWNERS.has(el) ? { ...opts, textElement: el } : (opts || {});
   const computed = precomputed || getComputedStyle(el);
 
   // `display: contents` makes the element generate no box, but its children
@@ -5235,7 +5235,10 @@ function renderElementBox(el, parentRect, opts, precomputed) {
   // Instead, render the children directly into `parentRect` (the element's
   // CSS parent's rect) and drop the host entirely.
   if (computed.display === 'contents') {
-    return renderChildrenInto(el, parentRect, computed);
+    const children = renderChildrenInto(el, parentRect, computed);
+    if (TEXT_COLOR_OWNERS.get(el)?.owner !== el) return children;
+    const style = buildStyle(0, 0, parentRect.width, parentRect.height, computed, opts);
+    return `<div style="${style}">${children}</div>`;
   }
 
   // Generic CSS `transform` preservation. Any non-identity computed
@@ -5648,6 +5651,57 @@ function visibleContentExtent() {
   return { right, bottom };
 }
 
+// Computed resting colors cannot distinguish inheritance from an equal class or
+// inline declaration. Probe all color-track roots in two batches after cancelling
+// animations. A nested track owns its own subtree regardless of its timing.
+function collectTextColorOwners(body) {
+  if (!TEXT_COLOR_ANIMATIONS.size) return;
+  const roots = new Map();
+  const candidates = new Map();
+  for (const el of body.querySelectorAll('*')) {
+    const computed = getComputedStyle(el);
+    const ownTrack = animationNamesFor(computed).some(name => TEXT_COLOR_ANIMATIONS.has(name));
+    const owner = ownTrack ? el : candidates.get(el.parentElement)?.owner;
+    if (!owner) continue;
+    if (ownTrack) roots.set(el, el.getAttribute('style'));
+    candidates.set(el, { owner, color: computed.color, follows: true });
+  }
+  if (!roots.size) return;
+  const blocker = document.createElement('style');
+  blocker.textContent = '* { transition: none !important }';
+  document.head.appendChild(blocker);
+  try {
+    for (const probe of ['rgb(1, 67, 137)', 'rgb(241, 109, 3)']) {
+      for (const el of roots.keys()) el.style.setProperty('color', probe, 'important');
+      for (const [el, record] of candidates) {
+        if (getComputedStyle(el).color !== probe) record.follows = false;
+      }
+    }
+    for (const [el, record] of candidates) {
+      const root = candidates.get(record.owner);
+      if (!root.follows) {
+        if (el === record.owner) PAINT_CAPTURE.warnings.push('html-snapshot: could not verify text color inheritance');
+        continue;
+      }
+      if (record.follows && record.color === root.color &&
+          (el === record.owner || TEXT_COLOR_OWNERS.get(el.parentElement)?.owner === record.owner)) {
+        TEXT_COLOR_OWNERS.set(el, record);
+      } else if (TEXT_COLOR_OWNERS.get(el.parentElement)?.owner) {
+        // Keep the first static override even when its value matches the parent.
+        TEXT_COLOR_OWNERS.set(el, { owner: null, color: record.color });
+      }
+    }
+  } finally {
+    for (const [el, style] of roots) {
+      if (style == null) el.removeAttribute('style');
+      else el.setAttribute('style', style);
+    }
+    // Resolve the restored colors before allowing transitions again.
+    for (const el of roots.keys()) void getComputedStyle(el).color;
+    blocker.remove();
+  }
+}
+
 function snapshotMainImpl(opts) {
   opts = opts || {};
   // Rewrite captured keyframes that carry their own `perspective()` into the camera-wrapper form
@@ -5656,6 +5710,7 @@ function snapshotMainImpl(opts) {
   // Read the sampler's canonical tracks once. Only a color track moves text paint onto
   // a wrapper. Opacity and background-color must leave the text's own paint intact.
   TEXT_COLOR_ANIMATIONS.clear();
+  TEXT_COLOR_OWNERS.clear();
   const sheet = keyframeNode && keyframeNode.tagName === 'STYLE' && keyframeNode.sheet;
   if (sheet) {
     for (const rule of sheet.cssRules) {
@@ -5729,6 +5784,7 @@ function snapshotMainImpl(opts) {
   const measured = measureCanvas();
   const body = document.body;
   beginPaintCapture(body);
+  collectTextColorOwners(body);
   const canvasWidth = (typeof opts.canvasWidth === 'number' && opts.canvasWidth > 0)
     ? opts.canvasWidth : measured.width;
   const canvasHeight = (typeof opts.canvasHeight === 'number' && opts.canvasHeight > 0)
@@ -5993,6 +6049,7 @@ const JUSTIFY_CONTENT_ALIAS = new Map([
 ]);
 
 const TEXT_COLOR_ANIMATIONS = new Set();
+const TEXT_COLOR_OWNERS = new Map();
 const STYLE_SCHEMA = [
   { prop: 'background-color', scope: 'box',  defaults: ['rgba(0, 0, 0, 0)', 'transparent'] },
   { prop: 'background-image', scope: 'box',  defaults: ['none'], normalize: normalizeBackgroundImage },
@@ -6066,6 +6123,7 @@ const HELPER_FNS = [
   cameraRegistry,
   recordCameraSkip,
   animationNamesFor,
+  collectTextColorOwners,
   pagxCameraSkips,
   pagxAnimProjectedNames,
   pagxAnimCameraClones,

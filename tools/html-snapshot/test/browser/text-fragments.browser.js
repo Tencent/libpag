@@ -54,6 +54,21 @@ describe('browser text fragments', () => {
     })()`);
   }
 
+  it('restores author color and priority and keeps vertical line inheritance on repeated capture', async () => {
+    await load('<style id="__pagx_anim_keyframes">@keyframes pagxAnim0{from{color:red}to{color:blue}}</style>' +
+      '<div id="host" style="color:#111!important;animation:pagxAnim0 1s linear;transition:color 1s">' +
+      '<div style="writing-mode:vertical-rl;height:180px">Vertical</div>' +
+      '<div style="color:#111">Fixed</div></div>');
+    const author = () => page.$eval('#host', el => el.getAttribute('style'));
+    const before = await author();
+    for (let i = 0; i < 2; i++) {
+      const { html } = await page.evaluate(takeSnapshot);
+      assert.doesNotMatch(html, /<span[^>]*\bcolor:[^>]*>Vertical</);
+      assert.match(html, /<span[^>]*\bcolor: rgb\(17, 17, 17\)[^>]*>Fixed</);
+      assert.equal(await author(), before);
+    }
+  });
+
   const prose = '当我们在屏幕上读到一个汉字时，很少会去想它从何而来。' +
     '它看起来理所当然：横平竖直，大小一致，排列整齐。'.repeat(2);
   const cap = 'p::first-letter{float:left;font:72px/.9 serif;color:rgb(181,69,42);margin:8px 12px 0 0}';
