@@ -9,13 +9,13 @@ const { runArchiveImport } = require('../dist/lib/archive-import');
 const { handleArchiveHttp } = require('../dist/lib/archive-http');
 const { ZipSourceError } = require('../dist/lib/zip-source');
 const { readZip } = require('./archive-helpers');
-let server, origin, context, work, error, savedEnv;
+let server, origin, context, work, error, savedEnv, readBody;
 beforeEach(async () => {
   jest.resetAllMocks();
   savedEnv = { ...process.env };
   delete process.env.HTML_SNAPSHOT_ARCHIVE_ALLOW_ORIGINS;
   delete process.env.HTML_SNAPSHOT_ARCHIVE_TIMEOUT_MS;
-  error = undefined;
+  error = readBody = undefined;
   context = { pagxBin: process.execPath, scriptDir: path.resolve(__dirname, '..'), browserEngine: 'puppeteer',
     maxBodyBytes: 32, idleTimeoutMs: 1000, log: jest.fn() };
   runArchiveImport.mockImplementation(async opts => {
@@ -27,6 +27,8 @@ beforeEach(async () => {
   });
   server = http.createServer((req, res) => {
     work = handleArchiveHttp(req, res, context).catch(reason => {
+      // Inspect application reads before the HTTP server auto-drains a completed request.
+      readBody = req.readableDidRead;
       error = reason;
       if (!res.headersSent && !res.destroyed) { res.writeHead(reason.status || 500); res.end(reason.message); }
     });
@@ -62,7 +64,7 @@ test('streams final artifacts with status headers and removes all upload files a
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   expect(runArchiveImport).toHaveBeenCalledWith(expect.objectContaining({
     archiveRoot: 'site', keepSubsetHtml: true, doRender: true, waitMs: 0, allowOrigins: ['https://cdn.example'],
-  }), { uploadDigest: require('crypto').createHash('sha256').update('archive bytes').digest('hex') });
+  }), { onConvert: expect.any(Function), uploadDigest: require('crypto').createHash('sha256').update('archive bytes').digest('hex') });
 });
 
 test.each([
@@ -81,6 +83,7 @@ test('missing native binaries fail before reading the upload', async () => {
   context.pagxBin = path.join(os.tmpdir(), 'missing-pagx-archive-binary');
   const response = await post();
   expect(response.status).toBe(503); await response.text();
+  expect(readBody).toBe(false);
   expect(runArchiveImport).not.toHaveBeenCalled();
 });
 
@@ -110,6 +113,7 @@ test('an already cancelled owner never reads or converts an upload', async () =>
   const controller = new AbortController(); controller.abort(new Error('already stopped')); context.signal = controller.signal;
   const response = await post(); await response.text(); await work;
   expect(error.message).toBe('already stopped');
+  expect(readBody).toBe(false);
   expect(runArchiveImport).not.toHaveBeenCalled();
 });
 
@@ -135,13 +139,53 @@ test('a disconnected client cancels conversion and waits for its finalizer befor
   expect(error.message).toBe('Archive client disconnected');
 });
 
+test.each([true, false])('rejects an unfinished oversized upload immediately (declared %s)', async declared => {
+  const headers = { 'Content-Type': 'application/zip' };
+  if (declared) headers['Content-Length'] = '33';
+  const result = await new Promise((resolve, reject) => {
+    const request = http.request(origin + '/snapshot-archive', { method: 'POST', headers }, response => {
+      response.on('error', reject);
+      response.resume();
+      response.on('end', () => { resolve(response); request.destroy(); });
+    });
+    request.on('error', reject);
+    // No terminal chunk. A reader waiting for EOF would hit the idle deadline.
+    if (declared) request.flushHeaders();
+    else request.write(Buffer.alloc(33));
+  });
+  expect(result.statusCode).toBe(413);
+  expect(result.headers.connection).toBe('close');
+  expect(readBody).toBe(!declared);
+  expect(runArchiveImport).not.toHaveBeenCalled();
+});
+
+test('accepts an upload exactly at the limit', async () => {
+  const response = await post('', { body: Buffer.alloc(32) });
+  expect(response.status).toBe(200);
+  await response.arrayBuffer();
+  expect(runArchiveImport).toHaveBeenCalledTimes(1);
+});
+
+test.each(['archive-prepare', 'archive-convert'])('reports deadlines during %s', async stage => {
+  process.env.HTML_SNAPSHOT_ARCHIVE_TIMEOUT_MS = '150';
+  runArchiveImport.mockImplementationOnce(async (opts, runtime) => {
+    if (stage === 'archive-convert') runtime.onConvert();
+    await new Promise(resolve => opts.signal.addEventListener('abort', resolve, { once: true }));
+    opts.signal.throwIfAborted();
+  });
+  const response = await post();
+  expect(response.status).toBe(408);
+  await response.text();
+  expect(error).toMatchObject({ status: 408, stage });
+});
+
 test('the archive deadline interrupts an unfinished upload', async () => {
   process.env.HTML_SNAPSHOT_ARCHIVE_TIMEOUT_MS = '40';
   let entered;
   const started = new Promise(resolve => { entered = resolve; });
   server.once('request', entered);
   const request = http.request(origin + '/snapshot-archive', { method: 'POST',
-    headers: { 'Content-Type': 'application/zip', 'Content-Length': '100' } });
+    headers: { 'Content-Type': 'application/zip', 'Content-Length': '32' } });
   const closed = new Promise(resolve => { request.on('error', resolve); request.on('close', resolve); });
   request.write('incomplete');
   await started; await closed; await work;

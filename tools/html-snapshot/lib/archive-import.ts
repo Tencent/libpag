@@ -145,7 +145,7 @@ function signatureOptions(opts: ArchiveImportOptions): unknown {
 
 // Trusted process state stays separate from the serialized import request.
 export async function runArchiveImport(opts: ArchiveImportOptions,
-    runtime: { uploadDigest?: string; checkBrowser?: () => void } = {}): Promise<RunBatchResult & { manifest: ArchiveManifest; manifestFile: string }> {
+    runtime: { uploadDigest?: string; checkBrowser?: () => void; onConvert?: () => void } = {}): Promise<RunBatchResult & { manifest: ArchiveManifest; manifestFile: string }> {
   const controller = new AbortController();
   const cancel = () => controller.abort(opts.signal?.reason || new Error('ZIP import cancelled'));
   const release = trackCliResource(cancel);
@@ -182,6 +182,7 @@ export async function runArchiveImport(opts: ArchiveImportOptions,
       proxy = await startWebsiteProxy([server.origin, ...websiteOrigins(opts.allowOrigins)]);
       for (const input of plan.inputs) input.input = server.url(input.relative);
     }
+    if (!opts.dryRun) runtime.onConvert?.();
     const result = await runBatchInputs({ ...opts, inputDir: '', outputRoot: plan.outputRoot,
       signal: controller.signal, website: true, embedFonts: true, downloadFonts: true,
       keepSubsetHtml: !!opts.keepSubsetHtml, doRender: !!opts.doRender || !!opts.preview,
