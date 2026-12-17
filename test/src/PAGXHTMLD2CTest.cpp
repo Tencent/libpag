@@ -537,6 +537,8 @@ CLI_TEST(PAGXHTMLD2CTest, ColorFallbackFollowsGraphicsIntentAcrossWriters) {
       data-css-color="var(--tint, #ABCDEF)"/></Layer>
     <Layer x="300"><Text text="Invalid"/><Fill id="invalid" color="#112233"
       data-css-color="color: var(--bad); display: none"/></Layer>
+    <Layer y="50"><Text text="Unresolved"/><Fill id="lost" color="#556677"
+      data-css-color-unresolved="variable"/></Layer>
   </pagx>)xml");
   ASSERT_TRUE(doc);
   for (bool handoff : {false, true}) {
@@ -555,6 +557,7 @@ CLI_TEST(PAGXHTMLD2CTest, ColorFallbackFollowsGraphicsIntentAcrossWriters) {
       auto live = html.substr(0, html.find("<template"));
       EXPECT_EQ(live.find("--bad"), std::string::npos);
       EXPECT_NE(live.find("#112233"), std::string::npos);
+      EXPECT_NE(live.find("#556677"), std::string::npos);
       if (handoff) {
         EXPECT_NE(live.find("color :  var(--brand, var(--light, #123456))"), std::string::npos);
         EXPECT_NE(live.find("color: var(--xxx, #ff)"), std::string::npos);
@@ -568,6 +571,9 @@ CLI_TEST(PAGXHTMLD2CTest, ColorFallbackFollowsGraphicsIntentAcrossWriters) {
       EXPECT_TRUE(std::any_of(notes.begin(), notes.end(), [](const std::string& s) {
         return s.find("invalid data-css-color") != std::string::npos;
       }));
+      EXPECT_EQ(std::count(notes.begin(), notes.end(),
+                           "unresolved data-css-color (variable) on document node lost"),
+                1);
     }
   }
 }

@@ -183,6 +183,8 @@ JS
 
 ### 设计节点来源（#4908）
 
+实例上的 `data-component-properties` 保留上游 JSON。Ardot 以属性定义 ID 为键，条目可含 `name`、`type`、`value`、`source`、`variableId` 或 `variableKey`。`instance` 表示实例赋值，`default` 表示继承的默认值。按字段是否存在判断缺失，保留空字符串、零与布尔假值。共享 Composition 不能代替具体实例的属性。
+
 选板结果决定画板标识、原点和尺寸。绘制和遮挡分析使用当前模式的绘制根。若选中的是无独立设计身份的 `__clip`，来源映射会沿无变换的透明辅助层逐级核对唯一父级及同级蒙版，把所属设计容器纳入定义图。遇到其他画板、可见兄弟、循环或归属不明确时停止向上扩展。这样可以保留「角色分配弹窗」的外层设计节点，同时维持裁剪窗口内的原始内容和坐标。
 
 每个导出画板附带一个不参与布局的 `<template data-pagx-source-map>`。从模板的直接子元素读取根引用与定义，按定义里的 `data-pagx-source-ref` 子元素顺序遍历子层。`data-pagx-composition-ref` 和 `data-pagx-mask-ref` 指向引用合成与蒙版。共享定义只存一次，有环时按定义编号去重。定义保留设计方提供的 `data-node-id`、`data-name`、`data-node-type` 和自定义字段。没有设计字段时采用 PAGX 层的 id、name 和节点类型，缺失的 ID 留空缺。带标识或元数据的绘制元素列在所属层定义内。折叠、资源合并和过滤之后均可从图中读取原始层级。
@@ -226,6 +228,8 @@ const result = await fillHandoff(frame, exportNodes, {
 示例中的 `editor` 为宿主提供的接口。`assetURL` 只处理可信导出目录或资源服务内的文件，先校正原点、裁剪与效果外扩，再返回 URL。默认按导出框的设计尺寸乘倍率检查 PNG 像素尺寸。处理过边界的图片可以返回 `{url, width, height}` 指定解码后的预期尺寸。嵌套实例路径由宿主沿来源图解析，原生局部空间须由宿主确认坐标变换。缺少明确映射时适配器会保留这些占位。
 
 ### CSS 颜色变量（#4907）
+
+Ardot 的 `RenderWithData` 在 Fill、Stroke 或渐变色标上写入 `data-css-color`。变量缺失或名称不可用时，保留解析色。上游可写入 `data-css-color-unresolved="variable"` 或 `"name"`，启用颜色绑定和 `--html-report` 后可查看对应诊断。变量自身的透明度属于颜色值，独立画笔透明度另存为 `alpha`。
 
 D2C 按画笔、共享颜色源的优先级读取 `data-css-color`，渐变色标可单独绑定。支持 `var(--name)`、带颜色或嵌套变量的 fallback，以及单条 `color`、`background-color`、`fill`、`stroke` 或 `stop-color` 声明。例如文本画笔的 `data-css-color="color: var(--brand, #334455)"` 在样式表中输出 `color: var(--brand, #334455)`。独立画笔透明度与变量解析后的颜色透明度相乘。依赖主题的 SVG 在实例中定义渐变，修改某一实例上的变量只影响该实例。
 
