@@ -103,7 +103,8 @@ PAG_TEST(PAGXHTMLParserTest, DiagnosticsBufferAcrossUnbindingWithoutDuplication)
   sink.hardError("between documents");
   sink.bindDocument(second.get());
   sink.bindDocument(second.get());
-  EXPECT_EQ(first->errors, (std::vector<std::string>{"before binding", "first document"}));
+  EXPECT_EQ(first->errors,
+            (std::vector<std::string>{"warning: before binding", "warning: first document"}));
   EXPECT_EQ(second->errors, (std::vector<std::string>{"between documents"}));
   EXPECT_TRUE(sink.hadHardError());
   pagx::HTMLDiagnosticSink strict(true);
