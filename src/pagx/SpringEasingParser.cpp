@@ -18,8 +18,10 @@
 
 #include "pagx/SpringEasingParser.h"
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLDOM.h"
 
@@ -27,10 +29,14 @@ namespace pagx {
 
 namespace {
 
-const ExactDecimal kBounceLowerBound = {true, {}, "5"};
-const ExactDecimal kBounceUpperBound = {false, "1", {}};
+const ExactDecimal BOUNCE_LOWER_BOUND = {true, {}, "5"};
+const ExactDecimal BOUNCE_UPPER_BOUND = {false, "1", {}};
 
 enum class SpringFloatRange { Bounce, Stiffness, Damping, Mass };
+
+float InvalidSpringValue() {
+  return std::numeric_limits<float>::quiet_NaN();
+}
 
 bool IsSpringAttributeName(const std::string& name) {
   return name == "springBounce" || name == "springStiffness" || name == "springDamping" ||
@@ -70,18 +76,10 @@ std::string TrimAsciiWhitespace(const std::string& text) {
   return text.substr(begin, end - begin);
 }
 
-SpringParsingResult MakeInvalidResult(const DOMNode* node, const std::string& error) {
-  SpringParsingResult result = {};
-  result.spring.valid = false;
-  result.raw = MakeRawSpringDeclaration(node);
-  result.errors.push_back(error);
-  return result;
-}
-
 bool IsExactDecimalInRange(const ExactDecimal& value, SpringFloatRange range) {
   switch (range) {
     case SpringFloatRange::Bounce:
-      return value.CompareTo(kBounceLowerBound) >= 0 && value.CompareTo(kBounceUpperBound) <= 0;
+      return value.CompareTo(BOUNCE_LOWER_BOUND) >= 0 && value.CompareTo(BOUNCE_UPPER_BOUND) <= 0;
     case SpringFloatRange::Stiffness:
     case SpringFloatRange::Mass:
       return value.CompareToZero() > 0;
@@ -126,82 +124,104 @@ std::string InvalidSpringValueMessage(const std::string& text, const char* name)
 }
 
 bool ParseSpringFloatAttribute(const DOMNode* node, const char* name, SpringFloatRange range,
-                               std::string* error, float* result) {
+                               std::vector<std::string>* errors, float* result) {
   const std::string* text = node->findAttribute(name);
-  if (text == nullptr || text->empty()) {
-    *error = std::string("Spring interpolation requires a '") + name +
-             "' attribute for this springModel.";
+  if (text == nullptr) {
+    errors->push_back(std::string("Spring interpolation requires a '") + name +
+                      "' attribute for this springModel.");
+    *result = InvalidSpringValue();
+    return false;
+  }
+  const std::string trimmed = TrimAsciiWhitespace(*text);
+  if (trimmed.empty()) {
+    errors->push_back(std::string("Spring attribute '") + name + "' must not be empty.");
+    *result = InvalidSpringValue();
     return false;
   }
   ExactDecimal exact = {};
-  if (!ParseExactDecimal(TrimAsciiWhitespace(*text), &exact)) {
-    *error = InvalidSpringValueMessage(*text, name);
+  if (!ParseExactDecimal(trimmed, &exact)) {
+    errors->push_back(InvalidSpringValueMessage(*text, name));
+    *result = InvalidSpringValue();
     return false;
   }
   float narrowed = 0.0f;
-  if (!exact.ToFloat(&narrowed)) {
-    *error = InvalidSpringValueMessage(*text, name);
+  const auto status = exact.ToFloat(&narrowed);
+  if (status != ExactDecimal::ToFloatStatus::Success) {
+    *result = InvalidSpringValue();
+    switch (status) {
+      case ExactDecimal::ToFloatStatus::Underflow:
+        errors->push_back("Value '" + *text + "' for '" + name + "' is too small to represent.");
+        break;
+      case ExactDecimal::ToFloatStatus::Overflow:
+        errors->push_back("Value '" + *text + "' for '" + name + "' is out of range.");
+        break;
+      default:
+        errors->push_back(InvalidSpringValueMessage(*text, name));
+        break;
+    }
     return false;
   }
-  if (!IsExactDecimalInRange(exact, range)) {
-    *error = SpringRangeErrorMessage(range);
-    return false;
-  }
-  if (!IsFloatInRange(narrowed, range)) {
-    *error = InvalidSpringValueMessage(*text, name);
+  if (!IsExactDecimalInRange(exact, range) || !IsFloatInRange(narrowed, range)) {
+    errors->push_back(SpringRangeErrorMessage(range));
+    *result = InvalidSpringValue();
     return false;
   }
   *result = narrowed;
   return true;
 }
 
-// Reads the spring parameters of one keyframe or transition. Invalid declarations return an
-// invalid placeholder spring with the authored attributes retained verbatim.
+// Reads the spring parameters of one keyframe or transition. Invalid declarations keep the
+// recognized model and successfully parsed fields, write quiet NaN into failed fields, and retain
+// the authored attributes for lossless export.
 SpringParsingResult ParseSpringEasing(const DOMNode* node) {
+  SpringParsingResult result = {};
+  SpringEasing spring = {};
+  std::vector<std::string> errors;
   const std::string* modelText = node->findAttribute("springModel");
   if (modelText != nullptr && *modelText != "normalized-v1" && *modelText != "physical-v1") {
     if (modelText->empty()) {
-      return MakeInvalidResult(node, "springModel must not be empty.");
+      errors.emplace_back("springModel must not be empty.");
+    } else {
+      errors.emplace_back("Unsupported springModel '" + *modelText + "'.");
     }
-    return MakeInvalidResult(node, "Unsupported springModel '" + *modelText + "'.");
+    spring.model = SpringEasingModel::NormalizedV1;
+    spring.bounce = InvalidSpringValue();
+    result.spring = spring;
+    result.raw = MakeRawSpringDeclaration(node);
+    result.errors = std::move(errors);
+    return result;
   }
-  SpringEasing spring = {};
   const bool physical = modelText != nullptr && *modelText == "physical-v1";
   spring.model = physical ? SpringEasingModel::PhysicalV1 : SpringEasingModel::NormalizedV1;
-  std::string error;
   if (!physical) {
+    ParseSpringFloatAttribute(node, "springBounce", SpringFloatRange::Bounce, &errors,
+                              &spring.bounce);
     if (node->findAttribute("springStiffness") != nullptr ||
         node->findAttribute("springDamping") != nullptr ||
         node->findAttribute("springMass") != nullptr) {
-      return MakeInvalidResult(
-          node,
+      errors.emplace_back(
           "springStiffness, springDamping and springMass require springModel=\"physical-v1\".");
+      spring.bounce = InvalidSpringValue();
     }
-    if (!ParseSpringFloatAttribute(node, "springBounce", SpringFloatRange::Bounce, &error,
-                                   &spring.bounce)) {
-      return MakeInvalidResult(node, error);
+  } else {
+    const bool hasBounce = node->findAttribute("springBounce") != nullptr;
+    if (hasBounce) {
+      errors.emplace_back("springBounce requires springModel=\"normalized-v1\".");
     }
-    SpringParsingResult result = {};
-    result.spring = spring;
-    return result;
+    ParseSpringFloatAttribute(node, "springStiffness", SpringFloatRange::Stiffness, &errors,
+                              &spring.stiffness);
+    ParseSpringFloatAttribute(node, "springDamping", SpringFloatRange::Damping, &errors,
+                              &spring.damping);
+    ParseSpringFloatAttribute(node, "springMass", SpringFloatRange::Mass, &errors, &spring.mass);
+    if (hasBounce) {
+      spring.mass = InvalidSpringValue();
+    }
   }
-  if (node->findAttribute("springBounce") != nullptr) {
-    return MakeInvalidResult(node, "springBounce requires springModel=\"normalized-v1\".");
-  }
-  if (!ParseSpringFloatAttribute(node, "springStiffness", SpringFloatRange::Stiffness, &error,
-                                 &spring.stiffness)) {
-    return MakeInvalidResult(node, error);
-  }
-  if (!ParseSpringFloatAttribute(node, "springDamping", SpringFloatRange::Damping, &error,
-                                 &spring.damping)) {
-    return MakeInvalidResult(node, error);
-  }
-  if (!ParseSpringFloatAttribute(node, "springMass", SpringFloatRange::Mass, &error,
-                                 &spring.mass)) {
-    return MakeInvalidResult(node, error);
-  }
-  SpringParsingResult result = {};
   result.spring = spring;
+  if (!errors.empty()) {
+    result.raw = MakeRawSpringDeclaration(node);
+  }
+  result.errors = std::move(errors);
   return result;
 }
 
@@ -216,7 +236,9 @@ SpringParsingResult ParseSpringAttributes(const DOMNode* node,
     return ParseSpringEasing(node);
   }
   if (HasSpringAttributes(node)) {
-    return MakeInvalidResult(node, "Spring attributes require interpolation=\"spring\".");
+    SpringParsingResult result = {};
+    result.errors.emplace_back("Spring attributes require interpolation=\"spring\".");
+    return result;
   }
   return {};
 }

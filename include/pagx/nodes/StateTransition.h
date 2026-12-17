@@ -107,8 +107,9 @@ class StateTransition : public Node {
   std::vector<TransitionCondition*> conditions = {};
 
   /**
-   * The authored spring attributes retained for lossless export only when spring validation
-   * failed; null when the declaration parsed successfully.
+   * The authored spring attributes retained for lossless export when interpolation is Spring and
+   * the spring declaration failed validation; null when the declaration parsed successfully or
+   * the interpolation is not Spring.
    */
   std::shared_ptr<const SpringEasingRawDeclaration> rawSpring = nullptr;
 

@@ -30,6 +30,7 @@
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/Layer.h"
+#include "pagx/runtime/FrameRate.h"
 #include "pagx/utils/StringParser.h"
 
 namespace pagx {
@@ -133,7 +134,8 @@ std::string FormatPercent(Frame time, Frame duration) {
 std::string BuildAnimationShorthand(const Animation* anim, const std::string& kfName,
                                     const BundleTimingInfo& timing, int64_t evalOffsetFrames,
                                     bool compositionMount) {
-  float durationSec = static_cast<float>(timing.effectiveDuration) / anim->frameRate;
+  const float frameRate = NormalizeFrameRate(anim->frameRate);
+  float durationSec = static_cast<float>(timing.effectiveDuration) / frameRate;
   // The shorthand stays linear and every stop declares its own curve, so a rule mixing an eased
   // segment with a sampled one cannot ease a stop twice or lose the curve of the segment it did not
   // sample.
@@ -153,7 +155,7 @@ std::string BuildAnimationShorthand(const Animation* anim, const std::string& kf
     }
   }
   if (totalDelayFrames != 0) {
-    float delaySec = static_cast<float>(totalDelayFrames) / anim->frameRate;
+    float delaySec = static_cast<float>(totalDelayFrames) / frameRate;
     shorthand += " " + CssFloatToString(delaySec) + "s";
   }
 

@@ -86,6 +86,7 @@
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/nodes/ViewModel.h"
 #include "pagx/nodes/ViewModelProperty.h"
+#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Color.h"
@@ -2063,7 +2064,10 @@ static Animation* ParseAnimation(const DOMNode* node, PAGXDocument* doc) {
     return nullptr;
   }
   animation->duration = GetInt64Attribute(node, "duration", 0, doc);
-  animation->frameRate = GetFloatAttribute(node, "frameRate", 60.0f, doc);
+  animation->frameRate = GetFloatAttribute(node, "frameRate", DEFAULT_PAGX_FRAME_RATE, doc);
+  if (!IsValidFrameRate(animation->frameRate)) {
+    ReportError(doc, node, "Animation frameRate must be greater than 0.");
+  }
   auto loop = GetAttribute(node, "loop", "once");
   if (loop == "once") {
     animation->loop = LoopMode::Once;
@@ -2153,8 +2157,8 @@ static StateTransition* ParseTransition(const DOMNode* node, PAGXDocument* doc) 
     return transition;
   }
   transition->duration = GetInt64Attribute(node, "duration", 0, doc);
-  transition->frameRate = GetFloatAttribute(node, "frameRate", 60.0f, doc);
-  if (transition->frameRate <= 0.0f || !std::isfinite(transition->frameRate)) {
+  transition->frameRate = GetFloatAttribute(node, "frameRate", DEFAULT_PAGX_FRAME_RATE, doc);
+  if (!IsValidFrameRate(transition->frameRate)) {
     ReportError(doc, node, "Transition frameRate must be greater than 0.");
   }
   auto interp = GetAttribute(node, "interpolation", "linear");
@@ -2825,9 +2829,8 @@ static float GetFloatAttribute(const DOMNode* node, const std::string& name, flo
   if (!str || str->empty()) {
     return defaultValue;
   }
-  char* endPtr = nullptr;
-  float value = strtof(str->c_str(), &endPtr);
-  if (endPtr == str->c_str()) {
+  float value = defaultValue;
+  if (!ParseFiniteFloat(*str, &value)) {
     if (doc) {
       ReportError(doc, node, "Invalid value '" + *str + "' for '" + name + "' attribute.");
     }

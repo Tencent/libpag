@@ -29,7 +29,9 @@ struct DOMNode;
 
 /**
  * SpringParsingResult carries the parsed spring parameters, the verbatim raw declaration retained
- * for lossless export when validation fails, and diagnostics for the caller to report.
+ * for lossless export, and diagnostics for the caller to report. raw is only populated when
+ * interpolation is Spring and validation failed; validation success and non-Spring interpolation
+ * leave raw null.
  */
 struct SpringParsingResult {
   SpringEasing spring = {};
@@ -38,10 +40,12 @@ struct SpringParsingResult {
 };
 
 /**
- * Parses the spring attributes of a Key or Transition element. When interpolation is Spring,
- * missing, malformed or unsupported spring parameters are reported in errors and the result is an
- * invalid placeholder spring with raw attributes retained. Non-spring elements carrying spring
- * attributes report the mismatch error and also retain the raw attributes.
+ * Parses the spring attributes of a Key or Transition element. For Spring interpolation, missing,
+ * malformed, out-of-range or conflicting parameters are reported in errors; failed fields hold
+ * quiet NaN while successfully parsed fields and the recognized model are preserved, and the
+ * authored spring attributes are retained in raw for lossless export. Non-Spring elements carrying
+ * spring attributes report the mismatch error and keep the default valid spring with no raw
+ * declaration.
  */
 SpringParsingResult ParseSpringAttributes(const DOMNode* node,
                                           KeyframeInterpolationType interpolation);

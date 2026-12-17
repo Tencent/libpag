@@ -31,6 +31,7 @@
 #include "pagx/nodes/StateRegion.h"
 #include "pagx/nodes/StateTransition.h"
 #include "pagx/nodes/TransitionCondition.h"
+#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 
 namespace pagx {
@@ -55,22 +56,36 @@ const State* FindStateByName(const StateRegion* region, const std::string& name)
   return nullptr;
 }
 
-// Non-positive or non-finite frame rates fall back to 60 fps so the crossfade duration and its
-// easing curve share the same time base.
-float EffectiveTransitionFrameRate(float frameRate) {
-  return frameRate > 0.0f && std::isfinite(frameRate) ? frameRate : 60.0f;
-}
-
 float CurveMix(const StateTransition* transition, float t) {
   if (transition == nullptr) {
     return t;
   }
-  float frameRate = EffectiveTransitionFrameRate(transition->frameRate);
+  float frameRate = NormalizeFrameRate(transition->frameRate);
   double durationSeconds =
       static_cast<double>(transition->duration) / static_cast<double>(frameRate);
   return static_cast<float>(EvaluateKeyframeInterpolationProgress(
       transition->interpolation, transition->bezierOut, transition->bezierIn, transition->spring,
       static_cast<double>(t), durationSeconds));
+}
+
+// Returns the peak of the clamped crossfade weight over [0, mix]. Sampling a fixed grid that
+// includes both endpoints keeps the result a pure function of the current mix, so the incoming
+// weight saturates without tracking history across advance() and apply() calls.
+float MonotonicCurveMix(const StateTransition* transition, float mix) {
+  if (!(mix > 0.0f)) {
+    return 0.0f;
+  }
+  constexpr int SAMPLE_SEGMENTS = 64;
+  float upper = std::min(mix, 1.0f);
+  float peak = 0.0f;
+  for (int i = 0; i <= SAMPLE_SEGMENTS; ++i) {
+    float u = (i == SAMPLE_SEGMENTS) ? upper : upper * static_cast<float>(i) / SAMPLE_SEGMENTS;
+    float value = CurveMix(transition, u);
+    if (std::isfinite(value)) {
+      peak = std::max(peak, std::clamp(value, 0.0f, 1.0f));
+    }
+  }
+  return peak;
 }
 
 }  // namespace
@@ -360,7 +375,6 @@ void PAGStateMachine::changeState(RegionInstance& ri, const StateTransition* t) 
   ri.currentTimeline = createTimelineForState(ri.currentState);
   ri.transition = t;
   ri.mix = (t->duration <= 0) ? 1.0f : 0.0f;
-  ri.peakIncomingWeight = 0.0f;
   if (ri.mix >= 1.0f) {
     ri.fadingOut.clear();
     ri.transition = nullptr;
@@ -403,8 +417,9 @@ bool PAGStateMachine::advanceMix(RegionInstance& ri, int64_t deltaUs) {
     return false;
   }
   // The crossfade duration is authored in frames and converted using the transition's own frame
-  // rate, so the crossfade speed does not depend on which state animations it connects.
-  float frameRate = EffectiveTransitionFrameRate(ri.transition->frameRate);
+  // rate (DEFAULT_PAGX_FRAME_RATE when invalid), so the crossfade speed does not depend on which state
+  // animations it connects.
+  float frameRate = NormalizeFrameRate(ri.transition->frameRate);
   int64_t mixDurationUs = FramesToUs(ri.transition->duration, frameRate);
   float previous = ri.mix;
   if (mixDurationUs <= 0) {
@@ -501,13 +516,11 @@ void PAGStateMachine::apply(float smMix) {
       }
       f.timeline->apply(weight);
     }
-    // Spring curves overshoot and ring, so saturate the incoming weight at its high-water mark to
-    // keep the new state from receding and letting the outgoing state bleed back after the peak.
-    float incomingMix = std::clamp(CurveMix(ri.transition, ri.mix), 0.0f, 1.0f);
-    if (incomingMix > ri.peakIncomingWeight) {
-      ri.peakIncomingWeight = incomingMix;
-    }
-    float weight = clamped * ri.peakIncomingWeight;
+    // Spring curves overshoot and ring, so saturate the incoming weight at the peak of the clamped
+    // curve over [0, mix] to keep the new state from receding and letting the outgoing state bleed
+    // back after the peak.
+    float incomingMix = MonotonicCurveMix(ri.transition, ri.mix);
+    float weight = clamped * incomingMix;
     if (weight <= 0.0f || ri.currentTimeline == nullptr) {
       continue;
     }

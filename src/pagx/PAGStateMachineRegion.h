@@ -18,7 +18,9 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -38,12 +40,25 @@
 namespace pagx {
 
 // Converts a frame count to microseconds at the given frame rate. Returns 0 when frameRate is
-// non-positive. Shared by PAGAnimation (duration conversion) and PAGStateMachine (crossfade mix).
+// non-positive or non-finite. Out-of-range results saturate to INT64_MAX / INT64_MIN and NaN maps
+// to 0, so the conversion never invokes undefined float-to-integer behavior. Shared by
+// PAGAnimation (duration conversion) and PAGStateMachine (crossfade mix).
 inline int64_t FramesToUs(Frame frames, float frameRate) {
-  if (frameRate <= 0.0f) {
+  if (!std::isfinite(frameRate) || frameRate <= 0.0f) {
     return 0;
   }
-  return static_cast<int64_t>(static_cast<double>(frames) / frameRate * 1000000.0);
+  const double micros = static_cast<double>(frames) / static_cast<double>(frameRate) * 1000000.0;
+  if (std::isnan(micros)) {
+    return 0;
+  }
+  constexpr double INT64_EXCLUSIVE_BOUND = 9223372036854775808.0;
+  if (micros >= INT64_EXCLUSIVE_BOUND) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  if (micros <= -INT64_EXCLUSIVE_BOUND) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return static_cast<int64_t>(micros);
 }
 
 // Per-region runtime execution state for a PAGStateMachine. Defined in this internal header (not the
@@ -60,9 +75,6 @@ struct PAGStateMachine::RegionInstance {
   const State* currentState = nullptr;
   std::shared_ptr<PAGAnimation> currentTimeline;
   float mix = 1.0f;
-  // High-water mark of the incoming state's crossfade weight; spring curves ring after peaking,
-  // so the applied weight is saturated here to keep the incoming state from receding.
-  float peakIncomingWeight = 0.0f;
   const StateTransition* transition = nullptr;
   std::vector<FadingState> fadingOut;
   std::set<std::string> consumedTriggers;

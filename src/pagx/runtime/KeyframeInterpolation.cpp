@@ -55,7 +55,7 @@ double SolveSpringEasing(const SpringEasing& spring, double progress,
   if (progress <= 0.0) {
     return 0.0;
   }
-  if (!spring.valid) {
+  if (!spring.isValid()) {
     return progress;
   }
   if (spring.model == SpringEasingModel::PhysicalV1) {
@@ -94,6 +94,9 @@ double EvaluateKeyframeInterpolationProgress(KeyframeInterpolationType interpola
                                              const Point& bezierOut, const Point& bezierIn,
                                              const SpringEasing& spring, double progress,
                                              double segmentDurationSeconds) {
+  if (std::isnan(progress)) {
+    return 0.0;
+  }
   switch (interpolation) {
     case KeyframeInterpolationType::None:
     case KeyframeInterpolationType::Hold:
@@ -111,7 +114,7 @@ double EvaluateKeyframeInterpolationProgress(KeyframeInterpolationType interpola
 }
 
 std::optional<double> EvaluateSpringSettleDurationSeconds(const SpringEasing& spring) {
-  if (!spring.valid) {
+  if (!spring.isValid()) {
     return std::nullopt;
   }
   if (spring.model == SpringEasingModel::NormalizedV1) {

@@ -27,6 +27,13 @@
 #include <limits>
 #include <unordered_map>
 #include <utility>
+#if defined(_WIN32)
+#include <locale.h>
+#elif defined(__APPLE__)
+#include <xlocale.h>
+#else
+#include <locale.h>
+#endif
 #include "base/utils/Log.h"
 
 namespace pagx {
@@ -481,6 +488,21 @@ const ExactDecimal& MaxFiniteFloatDecimal() {
   return value;
 }
 
+float ParseFloatInCLocale(const char* text, char** endPtr) {
+#if defined(_WIN32)
+  static const _locale_t locale = _create_locale(LC_NUMERIC, "C");
+  if (locale != nullptr) {
+    return _strtof_l(text, endPtr, locale);
+  }
+#else
+  static const locale_t locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+  if (locale != nullptr) {
+    return strtof_l(text, endPtr, locale);
+  }
+#endif
+  return std::strtof(text, endPtr);
+}
+
 }  // namespace
 
 int ExactDecimal::CompareTo(const ExactDecimal& other) const {
@@ -494,13 +516,13 @@ int ExactDecimal::CompareTo(const ExactDecimal& other) const {
   return negative ? -magnitude : magnitude;
 }
 
-bool ExactDecimal::ToFloat(float* outValue) const {
+ExactDecimal::ToFloatStatus ExactDecimal::ToFloat(float* outValue) const {
   if (outValue == nullptr) {
-    return false;
+    return ToFloatStatus::InvalidFormat;
   }
   if (IsZero()) {
     *outValue = 0.0f;
-    return true;
+    return ToFloatStatus::Success;
   }
   std::string text;
   if (negative) {
@@ -516,13 +538,18 @@ bool ExactDecimal::ToFloat(float* outValue) const {
     text += fractionDigits;
   }
   char* endPtr = nullptr;
-  const float value = std::strtof(text.c_str(), &endPtr);
-  if (endPtr != text.c_str() + text.size() || !std::isfinite(value) || value == 0.0f ||
-      CompareExactDecimalMagnitude(*this, MaxFiniteFloatDecimal()) > 0) {
-    return false;
+  const float value = ParseFloatInCLocale(text.c_str(), &endPtr);
+  if (endPtr != text.c_str() + text.size()) {
+    return ToFloatStatus::InvalidFormat;
+  }
+  if (!std::isfinite(value) || CompareExactDecimalMagnitude(*this, MaxFiniteFloatDecimal()) > 0) {
+    return ToFloatStatus::Overflow;
+  }
+  if (value == 0.0f) {
+    return ToFloatStatus::Underflow;
   }
   *outValue = value;
-  return true;
+  return ToFloatStatus::Success;
 }
 
 Color ParseColor(const std::string& str, bool* outValid) {

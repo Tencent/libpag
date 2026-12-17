@@ -16,6 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -252,8 +253,8 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, SpringAttributesUseStrictDecimalParsin
   auto hugeBounce = pagx::PAGXImporter::FromXML(
       MakeSpringKeyDocument("interpolation=\"spring\" springBounce=\"" + hugeBounceText + "\""));
   ASSERT_NE(hugeBounce, nullptr);
-  EXPECT_TRUE(HasSpringError(
-      hugeBounce, "Invalid value '" + hugeBounceText + "' for 'springBounce' attribute."));
+  EXPECT_TRUE(HasSpringError(hugeBounce,
+                             "Value '" + hugeBounceText + "' for 'springBounce' is out of range."));
 
   auto overflow = pagx::PAGXImporter::FromXML(
       MakeSpringKeyDocument("interpolation=\"spring\" springModel=\"physical-v1\" "
@@ -261,8 +262,8 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, SpringAttributesUseStrictDecimalParsin
                             "springDamping=\"10\" springMass=\"1\""));
   ASSERT_NE(overflow, nullptr);
   EXPECT_TRUE(HasSpringError(overflow,
-                             "Invalid value '999999999999999999999999999999999999999999' for "
-                             "'springStiffness' attribute."));
+                             "Value '999999999999999999999999999999999999999999' for "
+                             "'springStiffness' is out of range."));
 
   const std::string underflowText = "0." + std::string(320, '0') + "1";
   auto underflow = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
@@ -270,7 +271,7 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, SpringAttributesUseStrictDecimalParsin
       "\" springDamping=\"10\" springMass=\"1\""));
   ASSERT_NE(underflow, nullptr);
   EXPECT_TRUE(HasSpringError(
-      underflow, "Invalid value '" + underflowText + "' for 'springStiffness' attribute."));
+      underflow, "Value '" + underflowText + "' for 'springStiffness' is too small to represent."));
 
   const float subnormal = std::numeric_limits<float>::denorm_min();
   const std::string subnormalText = pagx::FloatToString(subnormal);
@@ -296,7 +297,7 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, SpringAttributesUseStrictDecimalParsin
   const auto* normalizedSpring = FirstKeySpring(validNormalized);
   ASSERT_NE(normalizedSpring, nullptr);
   EXPECT_FLOAT_EQ(normalizedSpring->bounce, 0.35f);
-  EXPECT_TRUE(normalizedSpring->valid);
+  EXPECT_TRUE(normalizedSpring->isValid());
 
   auto validPhysical = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
       "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"120\" "
@@ -308,6 +309,73 @@ PAGX_TEST(PAGXSpringFormatRegressionTest, SpringAttributesUseStrictDecimalParsin
   EXPECT_FLOAT_EQ(physicalSpring->stiffness, 120.0f);
   EXPECT_FLOAT_EQ(physicalSpring->damping, 0.35f);
   EXPECT_FLOAT_EQ(physicalSpring->mass, 1.0f);
+  EXPECT_TRUE(physicalSpring->isValid());
+}
+
+PAGX_TEST(PAGXSpringFormatRegressionTest, SpringEmptyAttributeReportsEmptyDiagnostic) {
+  auto emptyBounce = pagx::PAGXImporter::FromXML(
+      MakeSpringKeyDocument("interpolation=\"spring\" springBounce=\"\""));
+  ASSERT_NE(emptyBounce, nullptr);
+  EXPECT_TRUE(HasSpringError(emptyBounce, "Spring attribute 'springBounce' must not be empty."));
+  EXPECT_FALSE(HasSpringError(emptyBounce, "requires a 'springBounce'"));
+  const auto* emptySpring = FirstKeySpring(emptyBounce);
+  ASSERT_NE(emptySpring, nullptr);
+  EXPECT_FALSE(emptySpring->isValid());
+  EXPECT_TRUE(std::isnan(emptySpring->bounce));
+
+  auto whitespaceBounce = pagx::PAGXImporter::FromXML(
+      MakeSpringKeyDocument("interpolation=\"spring\" springBounce=\"   \""));
+  ASSERT_NE(whitespaceBounce, nullptr);
+  EXPECT_TRUE(
+      HasSpringError(whitespaceBounce, "Spring attribute 'springBounce' must not be empty."));
+
+  auto emptyStiffness = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"\" "
+      "springDamping=\"18\" springMass=\"1\""));
+  ASSERT_NE(emptyStiffness, nullptr);
+  EXPECT_TRUE(
+      HasSpringError(emptyStiffness, "Spring attribute 'springStiffness' must not be empty."));
+  const auto* stiffnessSpring = FirstKeySpring(emptyStiffness);
+  ASSERT_NE(stiffnessSpring, nullptr);
+  EXPECT_TRUE(std::isnan(stiffnessSpring->stiffness));
+  EXPECT_FLOAT_EQ(stiffnessSpring->damping, 18.0f);
+  EXPECT_FLOAT_EQ(stiffnessSpring->mass, 1.0f);
+  EXPECT_FALSE(stiffnessSpring->isValid());
+}
+
+PAGX_TEST(PAGXSpringFormatRegressionTest, PhysicalSpringAccumulatesAllAttributeErrors) {
+  auto semanticErrors = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"0\" "
+      "springDamping=\"-1\" springMass=\"0\""));
+  ASSERT_NE(semanticErrors, nullptr);
+  EXPECT_TRUE(HasSpringError(semanticErrors, "springStiffness must be greater than 0."));
+  EXPECT_TRUE(HasSpringError(semanticErrors, "springDamping must be greater than or equal to 0."));
+  EXPECT_TRUE(HasSpringError(semanticErrors, "springMass must be greater than 0."));
+  const auto* semanticSpring = FirstKeySpring(semanticErrors);
+  ASSERT_NE(semanticSpring, nullptr);
+  EXPECT_TRUE(std::isnan(semanticSpring->stiffness));
+  EXPECT_TRUE(std::isnan(semanticSpring->damping));
+  EXPECT_TRUE(std::isnan(semanticSpring->mass));
+  EXPECT_FALSE(semanticSpring->isValid());
+
+  const std::string hugeText(400, '9');
+  const std::string tinyText = "0." + std::string(320, '0') + "1";
+  auto mixedErrors = pagx::PAGXImporter::FromXML(MakeSpringKeyDocument(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"abc\" "
+      "springDamping=\"" +
+      hugeText + "\" springMass=\"" + tinyText + "\""));
+  ASSERT_NE(mixedErrors, nullptr);
+  EXPECT_TRUE(HasSpringError(mixedErrors, "Invalid value 'abc' for 'springStiffness' attribute."));
+  EXPECT_TRUE(
+      HasSpringError(mixedErrors, "Value '" + hugeText + "' for 'springDamping' is out of range."));
+  EXPECT_TRUE(HasSpringError(
+      mixedErrors, "Value '" + tinyText + "' for 'springMass' is too small to represent."));
+  const auto* mixedSpring = FirstKeySpring(mixedErrors);
+  ASSERT_NE(mixedSpring, nullptr);
+  EXPECT_TRUE(std::isnan(mixedSpring->stiffness));
+  EXPECT_TRUE(std::isnan(mixedSpring->damping));
+  EXPECT_TRUE(std::isnan(mixedSpring->mass));
+  EXPECT_FALSE(mixedSpring->isValid());
 }
 
 }  // namespace pag

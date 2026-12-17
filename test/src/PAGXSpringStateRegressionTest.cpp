@@ -18,11 +18,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <string>
+#include "PAGXSpringTestUtils.h"
 #include "base/PAGTest.h"
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGStateMachine.h"
+#include "pagx/PAGStateMachineRegion.h"
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGViewModel.h"
 #include "pagx/PAGViewModelValueColor.h"
@@ -456,7 +460,7 @@ static SpringTransitionFixture MakeSpringTransitionFixture(float frameRate, pagx
 
 /**
  * Test case: a spring state-machine transition applies a monotonic incoming weight that saturates
- * at its high-water mark instead of receding when the spring rings back.
+ * at the curve maximum over [0, mix] instead of receding when the spring rings back.
  */
 #ifdef PAG_TEST_ACCESS_PRIVATE
 PAGX_TEST(PAGXSpringStateRegressionTest, SpringTransitionWeightIsMonotonicAndSaturates) {
@@ -526,6 +530,139 @@ PAGX_TEST(PAGXSpringStateRegressionTest, SpringTransitionNonPositiveFrameRateUse
   }
   EXPECT_GT(alphas[0], 0.0f);
   EXPECT_LT(alphas[0], 1.0f);
+}
+#endif
+
+/**
+ * Test case: rewinding a crossfade mix with a negative delta recomputes the incoming weight from
+ * the current mix.
+ */
+#ifdef PAG_TEST_ACCESS_PRIVATE
+PAGX_TEST(PAGXSpringStateRegressionTest, SpringTransitionNegativeDeltaRecomputesIncomingWeight) {
+  auto spring = MakePhysicalSpring(100.0f, 2.0f, 1.0f);
+  auto rewindFixture = MakeSpringTransitionFixture(60.0f, 60, spring);
+  ASSERT_NE(rewindFixture.scene, nullptr);
+  ASSERT_NE(rewindFixture.timeline, nullptr);
+  ASSERT_NE(rewindFixture.layerView, nullptr);
+  ASSERT_TRUE(rewindFixture.timeline->setBool("go", true));
+  rewindFixture.timeline->advance(0);
+  for (int i = 0; i < 63; ++i) {
+    rewindFixture.timeline->advance(10'000);
+    rewindFixture.timeline->apply(1.0f);
+  }
+  ASSERT_NEAR(rewindFixture.layerView->alpha(), 1.0f, 1.0e-4f);
+  rewindFixture.timeline->advance(-500'000);
+  rewindFixture.timeline->apply(1.0f);
+
+  auto directFixture = MakeSpringTransitionFixture(60.0f, 60, spring);
+  ASSERT_NE(directFixture.scene, nullptr);
+  ASSERT_NE(directFixture.timeline, nullptr);
+  ASSERT_NE(directFixture.layerView, nullptr);
+  ASSERT_TRUE(directFixture.timeline->setBool("go", true));
+  directFixture.timeline->advance(0);
+  directFixture.timeline->advance(130'000);
+  directFixture.timeline->apply(1.0f);
+
+  auto curveValue = pagx::EvaluatePhysicalSpring({100.0, 2.0, 1.0}, 0.13);
+  ASSERT_TRUE(curveValue.has_value());
+  const float expectedWeight = static_cast<float>(std::clamp(*curveValue, 0.0, 1.0));
+  EXPECT_NEAR(rewindFixture.layerView->alpha(), directFixture.layerView->alpha(), 1.0e-4f);
+  EXPECT_NEAR(directFixture.layerView->alpha(), expectedWeight, 1.0e-4f);
+  EXPECT_GT(directFixture.layerView->alpha(), 0.0f);
+  EXPECT_LT(directFixture.layerView->alpha(), 1.0f - 1.0e-4f);
+}
+#endif
+
+/**
+ * Test case: a single apply after advancing a spring crossfade across its overshoot saturates the
+ * incoming weight to 1, matching frame-by-frame advance/apply.
+ */
+#ifdef PAG_TEST_ACCESS_PRIVATE
+PAGX_TEST(PAGXSpringStateRegressionTest, SpringTransitionSingleApplySaturatesPeak) {
+  auto spring = MakePhysicalSpring(100.0f, 2.0f, 1.0f);
+  auto singleFixture = MakeSpringTransitionFixture(60.0f, 60, spring);
+  ASSERT_NE(singleFixture.scene, nullptr);
+  ASSERT_NE(singleFixture.timeline, nullptr);
+  ASSERT_NE(singleFixture.layerView, nullptr);
+  ASSERT_TRUE(singleFixture.timeline->setBool("go", true));
+  singleFixture.timeline->advance(0);
+  singleFixture.timeline->advance(630'000);
+  singleFixture.timeline->apply(1.0f);
+
+  auto stepFixture = MakeSpringTransitionFixture(60.0f, 60, spring);
+  ASSERT_NE(stepFixture.scene, nullptr);
+  ASSERT_NE(stepFixture.timeline, nullptr);
+  ASSERT_NE(stepFixture.layerView, nullptr);
+  ASSERT_TRUE(stepFixture.timeline->setBool("go", true));
+  stepFixture.timeline->advance(0);
+  for (int i = 0; i < 63; ++i) {
+    stepFixture.timeline->advance(10'000);
+    stepFixture.timeline->apply(1.0f);
+  }
+
+  EXPECT_NEAR(singleFixture.layerView->alpha(), 1.0f, 1.0e-4f);
+  EXPECT_NEAR(singleFixture.layerView->alpha(), stepFixture.layerView->alpha(), 1.0e-4f);
+}
+#endif
+
+/**
+ * Test case: applying with a non-positive mix leaves no hidden crossfade state, so a later full
+ * apply reports the same saturated weight as a single full apply.
+ */
+#ifdef PAG_TEST_ACCESS_PRIVATE
+PAGX_TEST(PAGXSpringStateRegressionTest, SpringTransitionNonPositiveMixApplyIsStateless) {
+  auto spring = MakePhysicalSpring(100.0f, 2.0f, 1.0f);
+  auto skippedFixture = MakeSpringTransitionFixture(60.0f, 60, spring);
+  ASSERT_NE(skippedFixture.scene, nullptr);
+  ASSERT_NE(skippedFixture.timeline, nullptr);
+  ASSERT_NE(skippedFixture.layerView, nullptr);
+  ASSERT_TRUE(skippedFixture.timeline->setBool("go", true));
+  skippedFixture.timeline->advance(0);
+  skippedFixture.timeline->advance(630'000);
+  skippedFixture.timeline->apply(0.0f);
+  skippedFixture.timeline->apply(-0.5f);
+  skippedFixture.timeline->apply(1.0f);
+
+  auto directFixture = MakeSpringTransitionFixture(60.0f, 60, spring);
+  ASSERT_NE(directFixture.scene, nullptr);
+  ASSERT_NE(directFixture.timeline, nullptr);
+  ASSERT_NE(directFixture.layerView, nullptr);
+  ASSERT_TRUE(directFixture.timeline->setBool("go", true));
+  directFixture.timeline->advance(0);
+  directFixture.timeline->advance(630'000);
+  directFixture.timeline->apply(1.0f);
+
+  EXPECT_NEAR(skippedFixture.layerView->alpha(), directFixture.layerView->alpha(), 1.0e-6f);
+  EXPECT_NEAR(directFixture.layerView->alpha(), 1.0f, 1.0e-4f);
+}
+#endif
+
+/**
+ * Test case: FramesToUs rejects non-positive or non-finite frame rates and saturates out-of-range
+ * conversions instead of invoking undefined float-to-integer behavior.
+ */
+#ifdef PAG_TEST_ACCESS_PRIVATE
+PAGX_TEST(PAGXSpringStateRegressionTest, FramesToUsSaturatesOutOfRangeConversions) {
+  const float nanRate = std::numeric_limits<float>::quiet_NaN();
+  const float infRate = std::numeric_limits<float>::infinity();
+  const float tinyRate = std::numeric_limits<float>::denorm_min();
+  const int64_t maxFrame = std::numeric_limits<int64_t>::max();
+  const int64_t minFrame = std::numeric_limits<int64_t>::min();
+  const int64_t maxUs = std::numeric_limits<int64_t>::max();
+  const int64_t minUs = std::numeric_limits<int64_t>::min();
+
+  EXPECT_EQ(pagx::FramesToUs(60, 60.0f), 1'000'000);
+  EXPECT_EQ(pagx::FramesToUs(30, 24.0f), 1'250'000);
+  EXPECT_EQ(pagx::FramesToUs(-60, 60.0f), -1'000'000);
+  EXPECT_EQ(pagx::FramesToUs(60, 0.0f), 0);
+  EXPECT_EQ(pagx::FramesToUs(60, -30.0f), 0);
+  EXPECT_EQ(pagx::FramesToUs(60, nanRate), 0);
+  EXPECT_EQ(pagx::FramesToUs(60, infRate), 0);
+  EXPECT_EQ(pagx::FramesToUs(60, -infRate), 0);
+  EXPECT_EQ(pagx::FramesToUs(60, tinyRate), maxUs);
+  EXPECT_EQ(pagx::FramesToUs(-60, tinyRate), minUs);
+  EXPECT_EQ(pagx::FramesToUs(maxFrame, 1.0e-30f), maxUs);
+  EXPECT_EQ(pagx::FramesToUs(minFrame, 1.0e-30f), minUs);
 }
 #endif
 

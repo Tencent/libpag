@@ -53,6 +53,7 @@
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Text.h"
+#include "pagx/runtime/FrameRate.h"
 
 namespace pagx {
 namespace html_animation {
@@ -137,7 +138,7 @@ std::vector<MountGroup> CollectMountGroups(const std::vector<AnimationMount>& mo
   for (const auto& mount : mounts) {
     size_t thisMountIndex = mountIndex++;
     const auto* anim = mount.animation;
-    if (anim->duration <= 0 || anim->frameRate <= 0.0f || anim->objects.empty()) {
+    if (anim->duration <= 0 || anim->objects.empty()) {
       continue;
     }
     // The duration stays out of the key: a timeline that only differs by length shares one rule
@@ -156,8 +157,9 @@ std::vector<MountGroup> CollectMountGroups(const std::vector<AnimationMount>& mo
     } else if (anim->loop != LoopMode::Once) {
       mergeKey = std::max<int64_t>(static_cast<int64_t>(anim->duration), 1);
     }
-    auto key = std::make_tuple(mergeKey, anim->frameRate, static_cast<int>(anim->loop), mount.scope,
-                               mount.offset, mount.playing);
+    auto key =
+        std::make_tuple(mergeKey, NormalizeFrameRate(anim->frameRate), static_cast<int>(anim->loop),
+                        mount.scope, mount.offset, mount.playing);
     auto it = groupIndex.find(key);
     if (it == groupIndex.end()) {
       it = groupIndex.emplace(key, groups.size()).first;
@@ -576,7 +578,7 @@ BundlePlan PrepareBundleChannels(CompileContext& c, const MountGroup& group,
   // rule below collapses onto that frame.
   const bool pausedMount = !group.playing;
   chSet = CollectBundleChannels(c.doc, bundle, c.solidToPainter, c.maskPathToLayer, anim->duration,
-                                anim->frameRate, anim->loop == LoopMode::Once,
+                                NormalizeFrameRate(anim->frameRate), anim->loop == LoopMode::Once,
                                 c.ctx.animation.objectOwner);
   if (bundle.rangeGlyphIndex >= 0) {
     chSet.rangeGlyph = &c.ctx.animation.rangeSelectorGlyphs[bundle.rangeGlyphIndex];
