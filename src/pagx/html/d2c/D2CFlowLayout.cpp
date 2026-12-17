@@ -383,10 +383,13 @@ Run FindRun(const Nodes& nodes, const Rect& viewport, bool row) {
       for (size_t j = 0; j < nodes.size() && isolated; ++j) {
         if (j >= i && j < end) continue;
         auto& other = nodes[j];
-        const auto& r = other.box;
-        isolated = other.transform.empty() && !other.inkBounds &&
-                   (Contains(r, box) || Right(r) <= box.x || Right(box) <= r.x ||
-                    Bottom(r) <= box.y || Bottom(box) <= r.y);
+        // A transformed sibling can stay out of flow without blocking a disjoint run.
+        // Only use a projection when its painted extent is known.
+        const auto& r = other.transformedBounds ? *other.transformedBounds : other.box;
+        const bool disjoint = Right(r) <= box.x || Right(box) <= r.x || Bottom(r) <= box.y ||
+                              Bottom(box) <= r.y;
+        isolated = !other.inkBounds && (other.transform.empty() ? disjoint || Contains(r, box)
+                                                                  : disjoint && other.transformedBounds);
       }
       if (isolated) best = {i, end - i, row, box};
     }

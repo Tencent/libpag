@@ -264,6 +264,15 @@ CLI_TEST(PAGXHTMLD2CTest, LocalFlowRetainsInterleavedPaintOrder) {
   label.runs.emplace_back();
   label.runs.front().text = "Time";
   pagx::HTMLD2CFrameReport report;
+  // An unrelated transformed decoration cannot force the status row out of flow.
+  for (bool intersects : {false, true}) {
+    auto transformed = panel;
+    auto& decoration = transformed.children.front();
+    decoration.transform = "matrix(-1,0,0,-1,28,76)";
+    decoration.transformedBounds = intersects ? pagx::Rect{4, 0, 10, 10} : decoration.box;
+    Flowify(transformed, false, report);
+    EXPECT_EQ(transformed.children.size(), intersects ? 6u : 4u);
+  }
   Flowify(panel, false, report);
   ASSERT_EQ(panel.children.size(), 4u);
   EXPECT_EQ(panel.children[1].box.x, -10);

@@ -40,6 +40,8 @@ async function snapshot(browser, file, width, screenshot) {
         const box = el.getBoundingClientRect();
         const style = getComputedStyle(el);
         tree.push({ tag, parent, text, component: data.compId, name: data.name, ph,
+          id: data.nodeId, ref: data.pagxSourceRef, componentRef: data.pagxComponentRef,
+          instance: data.pagxInstancePath,
           box: [box.x, box.y, box.width, box.height],
           style: Object.fromEntries(properties.map(key => [key, style[key]])) });
         function anchor(kind, value) {
@@ -109,9 +111,101 @@ function compare(reference, native) {
   return { equalTree, missing, extra, geometry, styles, matchedElements: pairs.size, positioning };
 }
 
+// Match anchors across native revisions by their source occurrence. Inserting a recovered
+// caption must not shift every later occurrence of the same text in the MJS comparison.
+function sourceAnchors(snapshot) {
+  const result = new Map(), counts = new Map();
+  for (const a of snapshot.anchors) {
+    const n = snapshot.tree[a.index];
+    const id = a.kind === 'component' ? n.componentRef || n.ref : n.id || n.ref;
+    const key = JSON.stringify([a.kind, id, n.instance]);
+    const occurrence = (counts.get(key) || 0) + 1;
+    counts.set(key, occurrence);
+    result.set(key + ':' + occurrence, a);
+  }
+  return result;
+}
+
+function compareRevision(reference, previous, current, source) {
+  const before = sourceAnchors(previous), after = sourceAnchors(current);
+  const original = new Map(reference.anchors.map(a => [a.key, a]));
+  const paired = new Set(), positions = [], geometry = [], missing = [], extra = [];
+  const restored = [], unexpected = [], changed = [];
+  const slots = new Set(previous.tree.filter(n => n.ph && n.id).map(n => n.id));
+  const oldKeys = new Set(previous.anchors.map(a => a.key));
+  for (const a of reference.anchors) {
+    if (a.kind === 'text' && !oldKeys.has(a.key)) unexpected.push(a.key);
+  }
+  for (const [key, a] of before) {
+    const left = previous.tree[a.index], b = after.get(key);
+    if (!b) {
+      missing.push(key);
+      if (a.kind !== 'ph') unexpected.push(key);
+      continue;
+    }
+    const right = current.tree[b.index];
+    if (a.kind === 'text' && left.text !== right.text) {
+      const entry = source[right.id];
+      // The old writer replaced some NBSPs with ordinary spaces, independently in each run.
+      const restoredSpace = left.text.length === right.text.length &&
+        left.text.split('').every((c, i) => c === right.text[i] || (c === ' ' && right.text[i] === '\u00a0'));
+      if (!entry || entry.text !== right.text || !restoredSpace) unexpected.push(key);
+      changed.push(key);
+    }
+    const origin = original.get(a.key);
+    if (!origin) {
+      if (a.kind === 'text') unexpected.push(key);
+      continue;
+    }
+    const ref = reference.tree[origin.index];
+    const pair = origin.index + '/' + b.index;
+    if (paired.has(pair)) continue;
+    paired.add(pair);
+    if ((ref.style.position === 'absolute') !== (right.style.position === 'absolute'))
+      positions.push({ key, id: right.id, from: ref.style.position, to: right.style.position });
+    const delta = Math.max(...left.box.map((v, i) => Math.abs(v - right.box[i])));
+    if (delta > 0.5) geometry.push({ key, id: right.id, delta, before: left.box, after: right.box });
+  }
+  for (const [key, b] of after) {
+    if (before.has(key)) continue;
+    extra.push(key);
+    if (b.kind !== 'text') continue;
+    const n = current.tree[b.index], entry = source[n.id];
+    if (entry && entry.text === n.text && entry.ancestors.some(id => slots.has(id)))
+      restored.push(n.id);
+    else unexpected.push(key);
+  }
+  return { matched: paired.size, positions, geometry, missing, extra, restored, unexpected, changed };
+}
+
+async function readTextSources(browser, file) {
+  const page = await browser.newPage();
+  try {
+    return await page.evaluate(xml => {
+      const doc = new DOMParser().parseFromString(xml, 'application/xml');
+      if (doc.querySelector('parsererror')) throw Error('Invalid source XML');
+      const entries = Object.create(null);
+      const id = layer => layer.getAttribute('data-node-id') || layer.id;
+      for (const layer of doc.querySelectorAll('Layer')) {
+        if (!id(layer)) continue;
+        const runs = Array.from(layer.querySelectorAll('Text')).filter(t => t.closest('Layer') === layer);
+        if (!runs.length) continue;
+        const ancestors = [];
+        for (let p = layer.parentElement; p; p = p.parentElement) {
+          if (p.tagName === 'Layer' && id(p)) ancestors.push(id(p));
+        }
+        entries[id(layer)] = { text: runs.map(t => t.getAttribute('text')).join(''), ancestors };
+      }
+      return entries;
+    }, fs.readFileSync(file, 'utf8'));
+  } finally { await page.close(); }
+}
+
 async function corpus(browser, args) {
-  const [nativeDir, referenceDir, out, flag] = args;
-  assert(out && (!flag || flag === '--screenshots'), 'compare NATIVE_DIR REFERENCE_DIR OUT [--screenshots]');
+  const [nativeDir, referenceDir, out, flag, baseline, inputs] = args;
+  const revision = flag === '--baseline';
+  assert(out && (!flag || flag === '--screenshots' || (revision && baseline && inputs)),
+    'compare NATIVE_DIR REFERENCE_DIR OUT [--screenshots | --baseline PREVIOUS_NATIVE PAGX_DIRECTORY]');
   fs.mkdirSync(out, { recursive: true });
   const summary = [];
   let failures = 0;
@@ -122,6 +216,7 @@ async function corpus(browser, args) {
     assert.deepEqual(files, pages(referenceDir), mode + ' page selection');
     for (const file of files) {
       const stem = path.basename(file, '.html');
+      const source = revision && await readTextSources(browser, path.join(inputs, stem + '.pagx'));
       const reports = dir => fs.readFileSync(path.join(dir, mode, stem + '.log'), 'utf8');
       const nativeFrame = /^frame=(.*?) width=([\d.]+) height=([\d.]+) fit=(\w+)/m.exec(reports(nativeDir));
       const referenceFrame = /^画板: (.*?)\s+([\d.]+)x([\d.]+)\s+适配: (\w+)/m.exec(reports(referenceDir));
@@ -132,26 +227,32 @@ async function corpus(browser, args) {
       for (const width of new Set([Math.round(Number(nativeFrame[2])), 375])) {
         const prefix = path.join(out, mode + '-' + stem + '-' + width);
         const capture = (dir, label) => snapshot(browser, path.join(dir, mode, file), width,
-          flag ? prefix + '-' + label + '.png' : undefined);
+          flag === '--screenshots' ? prefix + '-' + label + '.png' : undefined);
         const reference = await capture(referenceDir, 'mjs');
         const native = await capture(nativeDir, 'cpp');
         const diff = compare(reference, native);
         const textChanges = [...diff.missing, ...diff.extra].filter(a => a.kind === 'text').length;
-        failures += textChanges + native.broken.length;
+        const audit = revision && compareRevision(reference, await capture(baseline, 'baseline'), native, source);
+        failures += native.broken.length + (audit
+          ? audit.unexpected.length + audit.positions.length + audit.geometry.length
+          : textChanges);
         const row = { mode, frame: stem, width, equalTree: diff.equalTree, textChanges,
           missing: diff.missing.length, extra: diff.extra.length, geometry: diff.geometry.length,
           matchedElements: diff.matchedElements,
           extraAbsolute: diff.positioning.filter(p => p.native === 'absolute').length,
           missingAbsolute: diff.positioning.filter(p => p.reference === 'absolute').length,
           maxDelta: Math.max(0, ...diff.geometry.map(e => e.delta)), broken: native.broken.length };
+        if (audit) Object.assign(row, { retained: audit.matched, restored: audit.restored.length,
+          unexpected: audit.unexpected.length, repositioned: audit.positions.length,
+          moved: audit.geometry.length });
         summary.push(row);
         console.log(JSON.stringify(row));
-        fs.writeFileSync(prefix + '.json', JSON.stringify({ row, diff, reference, native }));
+        fs.writeFileSync(prefix + '.json', JSON.stringify({ row, diff, audit, reference, native }));
       }
     }
   }
   fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify(summary, null, 2));
-  assert.equal(failures, 0, 'text or resource differences; inspect the case reports');
+  assert.equal(failures, 0, 'unexpected differences, inspect the case reports');
 }
 
 async function themedPaint(browser, cli, out) {

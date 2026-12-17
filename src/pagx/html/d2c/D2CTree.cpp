@@ -332,6 +332,9 @@ bool Converter::graphic(D2CNode& n, const Layer* l, const Stats& counts, Point o
         m.tx += offset.x;
         m.ty += offset.y;
         n.transform = MatrixCSS(m);
+        if (!n.inkBounds && l->filters.empty() && l->styles.empty() &&
+            !First<Stroke>(PaintSource(l)->contents, NodeType::Stroke))
+          n.transformedBounds = MapBounds(m, {0, 0, r.width, r.height});
         n.box = {0, 0, r.width, r.height};
       }
       return true;
@@ -491,8 +494,15 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
   auto counts = stats(l);
   // Complexity and font size cannot establish that a subtree is disposable artwork.
   const bool preserve = counts.text || counts.keepStructure || counts.themed || n.sourceId.empty();
+  // A one-shape composition can stay a CSS shape, including its own backdrop filter.
+  // Expanding that shape into another container would prevent background recognition.
+  const bool cssShape = l->composition && preserve && staticLayout && !counts.images &&
+                        !counts.text && ex.children.empty() && SimpleShape(l) &&
+                        PaintSource(l)->children.empty() && !HasInteraction(PaintSource(l)) &&
+                        !PaintSource(l)->mask && placement(PaintSource(l)).isIdentity() &&
+                        !paint(l, r, true).empty();
   const bool expandComposition = l->composition && !l->composition->layers.empty() &&
-                                 (!design || preserve || !ex.children.empty());
+                                 (!design || (preserve && !cssShape) || !ex.children.empty());
   const bool splitPaint = !l->contents.empty() && (expandComposition || !ex.children.empty()) &&
                           (!design || ownText || HasForegroundPainter(l->contents) || expandComposition);
   if (l->mask && Translation(m) && Translation(placement(l->mask)) && !ex.children.empty()) {

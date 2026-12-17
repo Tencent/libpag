@@ -75,6 +75,7 @@ struct D2CNode {
   Rect box = {};
   // Unmeasured design paths can paint outside the slot consumed by flex layout.
   std::optional<Rect> inkBounds = {};
+  std::optional<Rect> transformedBounds = {};
   Sizing widthType = Sizing::Fixed;
   Sizing heightType = Sizing::Fixed;
   bool flow = false;

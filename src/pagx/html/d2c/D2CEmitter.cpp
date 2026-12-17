@@ -22,6 +22,7 @@
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLResourceLocator.h"
 #include "pagx/nodes/Image.h"
+#include "tgfx/core/UTF.h"
 
 namespace pagx::d2c {
 namespace {
@@ -31,6 +32,31 @@ std::string Attr(const char* name, const std::string& value) {
 std::string ViewBox(const Rect& box) {
   return Number(box.x, 3) + " " + Number(box.y, 3) + " " + Number(box.width, 3) + " " +
          Number(box.height, 3);
+}
+bool Space(int32_t c) {
+  return (c >= 9 && c <= 13) || c == 32 || c == 0xa0 || c == 0x1680 ||
+         (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f ||
+         c == 0x3000 || c == 0xfeff;
+}
+// Some design text boxes use NBSP for every word boundary. Keep the original code points in
+// textContent and retain the soft wrap opportunities of the exported, width-constrained box.
+std::string WrappedHTML(const std::string& text) {
+  if (text.find("\xC2\xA0") == std::string::npos) return HTMLBuilder::EscapeHTML(text);
+  std::string result;
+  auto ptr = text.data(), end = ptr + text.size();
+  auto chunk = ptr;
+  int32_t prev = ' ';
+  while (ptr < end) {
+    auto cp = tgfx::UTF::NextUTF8(&ptr, end);
+    if (cp < 0) return HTMLBuilder::EscapeHTML(text);
+    auto lookahead = ptr;
+    if (cp == 0xa0 && !Space(prev) && ptr < end && !Space(tgfx::UTF::NextUTF8(&lookahead, end))) {
+      result += HTMLBuilder::EscapeHTML(std::string(chunk, ptr)) + "<wbr>";
+      chunk = ptr;
+    }
+    prev = cp;
+  }
+  return result + HTMLBuilder::EscapeHTML(std::string(chunk, end));
 }
 std::string FitScript(HTMLD2CFit fit, float width, bool fragment) {
   if (fit != HTMLD2CFit::Scale && fit != HTMLD2CFit::Zoom) return {};
@@ -144,7 +170,7 @@ std::string Emitter::runHTML(const D2CNode& n) {
         auto it = resets.find(kv.first);
         s[kv.first] = kv.first == "color" ? r.color : it == resets.end() ? "initial" : it->second;
       }
-    auto txt = HTMLBuilder::EscapeHTML(r.text);
+    auto txt = n.wrap && n.multiline ? WrappedHTML(r.text) : HTMLBuilder::EscapeHTML(r.text);
     if (s.empty()) {
       out += txt;
     } else {
