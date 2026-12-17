@@ -9,10 +9,10 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const puppeteer = require('puppeteer');
 
-async function openPage(browser, file, width) {
+async function openPage(browser, file, width, height = 900, deviceScaleFactor = 1) {
   const page = await browser.newPage();
   try {
-    await page.setViewport({ width, height: 900, deviceScaleFactor: 1 });
+    await page.setViewport({ width, height, deviceScaleFactor });
     await page.goto(pathToFileURL(path.resolve(file)).href);
     await page.evaluate(() => document.fonts.ready);
     return page;
@@ -438,18 +438,19 @@ async function scaledCoverage(browser, cli, out) {
     const dst = path.join(out, cull ? 'scaled.html' : 'scaled-full.html');
     execFileSync(cli, ['export', '--html-profile', 'd2c', '--input', src, '--output', dst,
       ...(cull ? [] : ['--html-no-cull'])]);
-    const page = await openPage(browser, dst, 375);
-    try {
-      assert.equal(await page.evaluate(() => document.querySelector(
-        'template[data-pagx-source-map]').content.querySelector('[data-node-id="first"]')
-        .hasAttribute('data-pagx-omitted')), false);
-      for (const dpr of [1, 2]) {
-        await page.setViewport({ width: 375, height: 100, deviceScaleFactor: dpr });
+    // Navigate at the final DPR. A live DPR change can re-use tiles from the previous raster.
+    for (const dpr of [1, 2]) {
+      const page = await openPage(browser, dst, 375, 100, dpr);
+      try {
+        assert.equal(await page.evaluate(() => document.querySelector(
+          'template[data-pagx-source-map]').content.querySelector('[data-node-id="first"]')
+          .hasAttribute('data-pagx-omitted')), false);
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
         const image = await page.screenshot({ clip: { x: 0, y: 0, width: 375, height: 50 } });
         if (cull) assert.deepEqual(image, shots[dpr]);
         else shots[dpr] = image;
-      }
-    } finally { await page.close(); }
+      } finally { await page.close(); }
+    }
   }
 }
 
