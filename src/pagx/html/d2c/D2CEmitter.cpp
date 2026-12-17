@@ -285,9 +285,11 @@ void Emitter::emit(const D2CNode& n, const D2CNode& parent, bool relative, bool 
         attrs += Attr("data-ph", n.name);
         if (n.useImageAsset && n.image && !n.image->filePath.empty())
           attrs += Attr("data-src", n.image->filePath);
-        if (n.canExport())
+        if (n.canExport()) {
           attrs += Attr("data-export", n.largeImage || n.image ? "png" : "svg");
-        else
+          attrs += Attr("data-pagx-asset-width", Number(n.box.width)) +
+                   Attr("data-pagx-asset-height", Number(n.box.height));
+        } else
           report.diagnostics.push_back("placeholder without whole-layer export: " + n.name);
         ++report.placeholders;
       }

@@ -209,6 +209,22 @@ JS
 - 默认独立请求。仅在提供 `revision` 与 `appearanceKey(slot)` 并返回相同的非空外观标识时，才合并同一次调用中画板、节点、实例、来源、空间、尺寸、格式和倍率一致的请求。
 - 返回值包含 `requests`、`batches`、`filled`、`failed`、`exportMs` 和 `totalMs`。导出或解码失败时保留原占位。可对 `failed[i].slot` 重试，重复调用会跳过已成功或仍在处理的占位。
 
+[Ardot 适配器](../../../../tools/pagx2html/ardot.mjs) 按相同画板、版本、格式和倍率分批调用 `export_nodes`。支持网关的 `status: pending` 与 `taskId` 轮询、按节点 ID 返回的文件列表和结构化 `exportedFiles`。`revision` 可传实时读取版本的函数，解码后再次检查版本、实例、宿主、外观键和尺寸。文档或主题变化时先换版本，重新导出的占位可以直接发起新请求。
+
+```js
+const exportNodes = createArdotExporter({
+  callTool: request => client.callTool(request),
+  fileUrl,
+  assetURL: (path, request) => editor.importExportedAsset(path, request),
+  resolveNodeId: request => editor.resolveExportId(request),
+});
+const result = await fillHandoff(frame, exportNodes, {
+  revision: () => editor.revision, appearanceKey: slot => editor.appearanceKey(slot), scale: 2,
+});
+```
+
+示例中的 `editor` 为宿主提供的接口。`assetURL` 只处理可信导出目录或资源服务内的文件，先校正原点、裁剪与效果外扩，再返回 URL。默认按导出框的设计尺寸乘倍率检查 PNG 像素尺寸。处理过边界的图片可以返回 `{url, width, height}` 指定解码后的预期尺寸。嵌套实例路径由宿主沿来源图解析，原生局部空间须由宿主确认坐标变换。缺少明确映射时适配器会保留这些占位。
+
 ### CSS 颜色变量（#4907）
 
 D2C 按画笔、共享颜色源的优先级读取 `data-css-color`，渐变色标可单独绑定。支持 `var(--name)`、带颜色或嵌套变量的 fallback，以及单条 `color`、`background-color`、`fill`、`stroke` 或 `stop-color` 声明。例如文本画笔的 `data-css-color="color: var(--brand, #334455)"` 在样式表中输出 `color: var(--brand, #334455)`。独立画笔透明度与变量解析后的颜色透明度相乘。依赖主题的 SVG 在实例中定义渐变，修改某一实例上的变量只影响该实例。

@@ -1153,6 +1153,8 @@ async function handoff(browser, [cli, out]) {
     execFileSync(cli, ['render', src, '--id', slot.id, '-o', image]);
     const adapter = 'data:text/javascript;base64,' + fs.readFileSync(
       path.resolve(__dirname, '../tools/pagx2html/handoff.mjs'), 'base64');
+    const ardot = 'data:text/javascript;base64,' + fs.readFileSync(
+      path.resolve(__dirname, '../tools/pagx2html/ardot.mjs'), 'base64');
     const png = 'data:image/png;base64,' + fs.readFileSync(image, 'base64');
     const sizes = await page.evaluate(async (adapter, png) => {
       const { fillHandoff } = await import(adapter);
@@ -1204,6 +1206,59 @@ async function handoff(browser, [cli, out]) {
         first.failed[0]?.request.instancePath, retry.requests, retry.filled, done.requests];
     }, adapter, png);
     assert.deepEqual(batches, [3, 2, 3, 1, '2', 1, 1, 0]);
+    const bridge = await page.evaluate(async (adapter, ardot, png) => {
+      const { fillHandoff } = await import(adapter);
+      const { createArdotExporter } = await import(ardot);
+      const root = document.querySelector('.page');
+      const template = root.querySelector('[data-export]');
+      const create = () => {
+        const copy = template.cloneNode(false);
+        copy.classList.add('ph', 'ph-img');
+        root.append(copy);
+        return copy;
+      };
+      const slot = create(), calls = [];
+      const client = createArdotExporter({
+        fileUrl: 'https://test.ardot.tencent.com/file/123',
+        callTool: async ({name, arguments: args}) => {
+          calls.push([name, args.nodeIds, args.format, args.scale, args.taskId || '']);
+          return {content: [{type: 'text', text: args.taskId
+            ? 'Exported 1 file(s):\n  20:1 → /art/badge 1.png' : 'status: pending\ntaskId: job-123\nWaiting'}]};
+        },
+        assetURL: file => file === '/art/badge 1.png' ? png : null,
+      });
+      let revision = 1;
+      const options = {revision: () => revision, appearanceKey: el => el.dataset.theme};
+      const stale = [];
+      for (const mutate of [() => ++revision, () => slot.dataset.theme = 'night',
+        () => slot.dataset.pagxOwner = 'new', () => slot.style.width = '79px']) {
+        const r = await fillHandoff(slot, async requests => {
+          mutate();
+          return new Map([[requests[0].key, png]]);
+        }, options);
+        stale.push(r.failed.length === 1 && slot.matches('.ph:empty'));
+      }
+      slot.style.width = '';
+      const pending = create();
+      let finish;
+      const old = fillHandoff(pending, ([r]) => new Promise(resolve => {
+        finish = () => resolve(new Map([[r.key, png]]));
+      }), options);
+      ++revision;
+      const newer = await fillHandoff(pending, async ([r]) => new Map([[r.key, png]]), options);
+      finish();
+      const late = await old;
+      const instance = create();
+      instance.dataset.pagxInstancePath = '2 3';
+      const unresolved = await fillHandoff(instance, client, options);
+      const wrongScale = await fillHandoff(slot, client, { ...options, scale: 2 });
+      const retry = await fillHandoff(slot, client, options);
+      return {stale, calls, unresolved: unresolved.failed.length, filled: retry.filled,
+        wrongScale: wrongScale.failed.length, race: [newer.filled, late.failed.length]};
+    }, adapter, ardot, png);
+    assert.deepEqual(bridge, {stale: [true, true, true, true], unresolved: 1, filled: 1,
+      wrongScale: 1, race: [1, 1], calls: [2, 1].flatMap(scale => ['', 'job-123'].map(task =>
+        ['export_nodes', ['20:1'], 'png', scale, task]))});
     console.log('Passed local compound image handoff, source references, geometry and blended pixels.');
   } finally { await page.close(); }
 }
