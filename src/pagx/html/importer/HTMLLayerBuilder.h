@@ -25,7 +25,6 @@
 #include <vector>
 #include "pagx/html/importer/HTMLBackgroundLayout.h"
 #include "pagx/html/importer/HTMLBoxAttributes.h"
-#include "pagx/html/importer/HTMLPaintTargets.h"
 #include "pagx/html/importer/HTMLSvgFilterDecoder.h"
 #include "pagx/types/BlendMode.h"
 #include "pagx/types/Rect.h"
@@ -33,6 +32,7 @@
 namespace pagx {
 
 struct DOMNode;
+class SolidColor;
 struct Color;
 class ColorSource;
 class Element;
@@ -73,8 +73,9 @@ class HTMLLayerBuilder {
                    HTMLInlineSvgEmitter& svgEmitter, HTMLIdAllocator& idAllocator);
 
   void bindDocument(PAGXDocument* document);
-  HTMLPaintTargets& paintTargets(Layer* layer) {
-    return _paintTargets[layer];
+  SolidColor* backgroundPaint(const DOMNode* element) const {
+    auto it = _backgroundPaints.find(element);
+    return it != _backgroundPaints.end() ? it->second : nullptr;
   }
   void setBackgroundImageResolver(std::function<HTMLBackgroundImage(const std::string&)> resolver);
   static bool needsLayoutSize(const Layer* layer, const HTMLBoxAttributes& box);
@@ -189,7 +190,7 @@ class HTMLLayerBuilder {
   HTMLSvgFilterDecoder _filterDecoder;
   PAGXDocument* _document = nullptr;
   std::unordered_map<Layer*, std::vector<Layer*>> _outerBoxShadows;
-  std::unordered_map<Layer*, HTMLPaintTargets> _paintTargets;
+  std::unordered_map<const DOMNode*, SolidColor*> _backgroundPaints;
   std::function<HTMLBackgroundImage(const std::string&)> _backgroundImageResolver;
 };
 

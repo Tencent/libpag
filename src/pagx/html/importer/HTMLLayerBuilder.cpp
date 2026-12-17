@@ -176,7 +176,7 @@ HTMLLayerBuilder::HTMLLayerBuilder(HTMLDiagnosticSink& sink, HTMLValueParser& va
 void HTMLLayerBuilder::bindDocument(PAGXDocument* document) {
   _document = document;
   _outerBoxShadows.clear();
-  _paintTargets.clear();
+  _backgroundPaints.clear();
   _pendingBackgrounds.clear();
   _filterDecoder.bindDocument(document);
 }
@@ -607,7 +607,7 @@ bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttribut
     geometry->left = geometry->top = 0;
     color->contents.push_back(geometry);
     auto* fill = buildSolidFill(box.backgroundColor);
-    _paintTargets[layer].background = static_cast<SolidColor*>(fill->color);
+    if (box.element) _backgroundPaints[box.element.get()] = static_cast<SolidColor*>(fill->color);
     color->contents.push_back(fill);
     paints.push_back(color);
   }
@@ -782,7 +782,7 @@ void HTMLLayerBuilder::applyBackgroundFill(Layer* layer, const HTMLBoxAttributes
   if (box.backgroundImage.empty() || urlImage) {
     if (box.backgroundColorSet) {
       auto* fill = buildSolidFill(box.backgroundColor);
-      _paintTargets[layer].background = static_cast<SolidColor*>(fill->color);
+      if (box.element) _backgroundPaints[box.element.get()] = static_cast<SolidColor*>(fill->color);
       layer->contents.push_back(fill);
       emitted = true;
     }
@@ -890,7 +890,7 @@ void HTMLLayerBuilder::applyBackgroundFill(Layer* layer, const HTMLBoxAttributes
     bool hasBackdrop = false;
     if ((blend != BlendMode::Normal || anyShowsThrough) && box.backgroundColorSet) {
       auto* fill = buildSolidFill(box.backgroundColor);
-      _paintTargets[layer].background = static_cast<SolidColor*>(fill->color);
+      if (box.element) _backgroundPaints[box.element.get()] = static_cast<SolidColor*>(fill->color);
       layer->contents.push_back(fill);
       hasBackdrop = true;
     }
@@ -930,7 +930,7 @@ void HTMLLayerBuilder::applyBackgroundFill(Layer* layer, const HTMLBoxAttributes
     auto fill = _document->makeNode<Fill>();
     auto solid = _document->makeNode<SolidColor>();
     solid->color = box.backgroundColor;
-    _paintTargets[layer].background = solid;
+    if (box.element) _backgroundPaints[box.element.get()] = solid;
     fill->color = solid;
     layer->contents.push_back(fill);
     emitted = true;
@@ -1426,7 +1426,6 @@ Layer* HTMLLayerBuilder::maybeSplitBoxShadowFromClip(Layer* inner) {
     _outerBoxShadows.erase(pending);
   }
   outer->children.push_back(inner);
-  _paintTargets[outer] = _paintTargets[inner];
   return outer;
 }
 

@@ -8590,6 +8590,46 @@ PAG_TEST(PAGXHTMLImporterTest, AnimationBackgroundColorProducesColorChannel) {
   EXPECT_TRUE(ColorNear(ch->keyframes.back().value, HexColor(0x0000FF)));
 }
 
+PAG_TEST(PAGXHTMLImporterTest, BackgroundAnimationFollowsDeferredPaintThroughShadowWrapper) {
+  for (const std::string width : {"100px", "50%"}) {
+    for (const std::string tag : {"div", "img src='missing.png'"}) {
+      SCOPED_TRACE(width + tag);
+      auto html =
+          "<html><head><style>@keyframes hue {from {background-color:red} "
+          "to {background-color:blue}}</style></head><body style='width:200px;height:100px'><" +
+          tag + " style='width:" + width +
+          ";height:80px;background-color:red;background-clip:content-box;"
+          "animation:hue 1s linear forwards;overflow:hidden;box-shadow:1px 2px 3px blue'/>"
+          "</body></html>";
+      for (auto doc : {ParseRaw(html), ParseFromString(html)}) {
+        ASSERT_NE(doc, nullptr);
+        doc = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
+        ASSERT_NE(doc, nullptr);
+        ASSERT_EQ(doc->animations.size(), 1u);
+        auto* anim = static_cast<pagx::Animation*>(doc->animations.front());
+        ASSERT_EQ(anim->objects.size(), 1u);
+        auto* paint = doc->findNode<pagx::SolidColor>(anim->objects.front()->target);
+        ASSERT_NE(paint, nullptr);
+        EXPECT_EQ(std::count_if(doc->nodes.begin(), doc->nodes.end(),
+                                [paint](const auto& node) {
+                                  return node->nodeType() == pagx::NodeType::Fill &&
+                                         static_cast<pagx::Fill*>(node.get())->color == paint;
+                                }),
+                  1);
+        auto* channel = FindChannel(anim, "color");
+        ASSERT_NE(channel, nullptr);
+        for (int frame : {0, 30, 60}) {
+          float t = frame / 60.0f;
+          auto value = channel->evaluateAt(frame);
+          auto* color = std::get_if<pagx::Color>(&value);
+          ASSERT_NE(color, nullptr);
+          EXPECT_TRUE(ColorNear(*color, {1 - t, 0, t, 1, pagx::ColorSpace::SRGB}));
+        }
+      }
+    }
+  }
+}
+
 PAG_TEST(PAGXHTMLImporterTest, TextAndBackgroundAnimationsBindIndependentPaints) {
   for (const std::string effects : {"", "overflow:hidden;box-shadow:2px 3px 4px black;"}) {
     SCOPED_TRACE(effects);

@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cmath>
+#include <memory>
 #include <string>
 #include <vector>
 #include "pagx/html/importer/HTMLCSSPosition.h"
@@ -189,6 +190,8 @@ enum class BorderStyle {
  * accepted subset).
  */
 struct HTMLBoxAttributes {
+  // Keeps the paint owner stable across delayed emission and layout wrappers.
+  std::shared_ptr<DOMNode> element;
   // Sizing
   float widthPx = NAN;    // explicit px width
   float widthPct = NAN;   // explicit % width (0-100)

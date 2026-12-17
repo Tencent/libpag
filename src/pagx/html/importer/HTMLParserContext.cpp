@@ -531,7 +531,8 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<
   // (including the semantic paints bound to color channels) exists. See spec §13.
   for (auto& entry : _pendingAnimations) {
     const auto& style = _styleCascade->getResolvedStyle(entry.element);
-    auto paints = _layerBuilder->paintTargets(entry.layer);
+    HTMLPaintTargets paints;
+    paints.background = _layerBuilder->backgroundPaint(entry.element.get());
     paints.text = _textFragmentBuilder->animatedTextColor(entry.element.get());
     _animationBuilder->buildForElement(style, entry.layer, paints,
                                        _styleCascade->getTransformReferenceSize(entry.element));

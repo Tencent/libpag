@@ -594,6 +594,7 @@ HTMLTransformReference HTMLStyleCascade::getTransformReferenceSize(
 
 HTMLBoxAttributes HTMLStyleCascade::computeBoxAttributes(const std::shared_ptr<DOMNode>& element) {
   HTMLBoxAttributes box = {};
+  box.element = element;
   const auto& props = getResolvedStyle(element);
   const std::string elementName = element->name;
   parseBoxSizing(box, props);
