@@ -216,3 +216,32 @@ nativeTest('ordinary and batch previews use current outputs and complete-artifac
     expect(manifest).toMatchObject({ status: 'failed', outputs: [], error: expect.stringContaining('SIGTERM') });
   } finally { clearTimeout(timer); }
 });
+
+nativeTest('render and preview preserve inline-only resource policy for prepared HTML', async () => {
+  const png = new PNG({ width: 1, height: 1 });
+  png.data.set([255, 0, 0, 255]);
+  const bytes = PNG.sync.write(png);
+  fs.writeFileSync(path.join(dir, 'local.png'), bytes);
+  png.data.set([0, 0, 255, 255]);
+  const inline = 'data:image/png;base64,' + PNG.sync.write(png).toString('base64');
+  const input = path.join(dir, 'page.html');
+  fs.writeFileSync(input, '<html><body style="width:40px;height:20px">' +
+    '<img style="width:20px;height:20px" src="local.png"/>' +
+    '<img style="position:absolute;left:20px;top:0;width:20px;height:20px" src="' + inline + '"/>' +
+    '</body></html>');
+  for (const [name, flags] of [['plain', []], ['render', ['--render']], ['preview', ['--preview']]]) {
+    const output = path.join(dir, name + '.pagx');
+    await run(['import', input, '--html-no-snapshot', '--inline-resources-only', '--images', 'embed',
+      ...flags, '-o', output]);
+    const xml = fs.readFileSync(output, 'utf8');
+    expect(xml).not.toContain(bytes.toString('base64'));
+    expect(xml).toContain(inline);
+    if (flags.length) {
+      const actual = PNG.sync.read(fs.readFileSync(path.join(dir, name + '.png')));
+      expect(actual.data[(10 * 40 + 10) * 4 + 3]).toBe(0);
+      expect(actual.data[(10 * 40 + 30) * 4 + 2]).toBe(255);
+    }
+  }
+  await run(['import', input, '--html-no-snapshot', '--render', '--images', 'embed', '-o', 'trusted.pagx']);
+  expect(fs.readFileSync(path.join(dir, 'trusted.pagx'), 'utf8')).toContain(bytes.toString('base64'));
+});

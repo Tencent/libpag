@@ -15,7 +15,7 @@ import { convertToArtifacts, isHttpUrl, runHtmlToPagx } from './pipeline';
 import { runScenarioToPagx, type RunScenarioToPagxOptions } from './scenario-pipeline';
 
 export interface ImportRequest extends RunScenarioToPagxOptions {
-  version: 1;
+  version: 1 | 2;
   input: string;
   format: 'html' | 'svg';
   pagxBin: string;
@@ -37,9 +37,17 @@ export function readImportRequest(args: string[]): ImportRequest {
   let request: ImportRequest;
   try { request = JSON.parse(args[1]) as ImportRequest; }
   catch (_) { return invalid('invalid import request JSON'); }
-  if (!request || request.version !== 1 || !['html', 'svg'].includes(request.format) ||
+  if (!request || (request.version !== 1 && request.version !== 2) || !['html', 'svg'].includes(request.format) ||
       typeof request.input !== 'string' || typeof request.pagxBin !== 'string') {
     invalid('unsupported import request');
+  }
+  // v2 is reserved for prepared subsets requiring a policy-aware native conversion.
+  if (request.version === 2) {
+    if (request.inlineResourcesOnly !== true || request.format !== 'html' || request.htmlNoSnapshot !== true) {
+      invalid('restricted imports require a prepared HTML subset');
+    }
+  } else if (request.inlineResourcesOnly !== undefined) {
+    invalid('inlineResourcesOnly requires import protocol v2');
   }
   return request;
 }

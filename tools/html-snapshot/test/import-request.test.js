@@ -60,3 +60,13 @@ test('only page acquisition prepares a browser', () => {
   expect(importNeedsBrowser(request({ htmlNoSnapshot: true, preview: true }))).toBe(false);
   expect(importNeedsBrowser(request({ batchDir: dir, dryRun: true }))).toBe(false);
 });
+
+test('restricted subset imports require a policy-aware runtime and a boolean flag', () => {
+  const read = values => readImportRequest(['--request', JSON.stringify(request(values))]);
+  const options = { version: 2, htmlNoSnapshot: true, inlineResourcesOnly: true };
+  expect(read(options)).toMatchObject(options);
+  for (const override of [{ version: 1 }, { inlineResourcesOnly: 'true' }, { inlineResourcesOnly: undefined },
+    { inlineResourcesOnly: false }, { htmlNoSnapshot: false }, { format: 'svg' }]) {
+    expect(() => read({ ...options, ...override })).toThrow();
+  }
+});

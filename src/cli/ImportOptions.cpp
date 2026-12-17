@@ -464,7 +464,13 @@ std::string ImportRequest(const ImportOptions& o, const std::string& executable)
   std::ostringstream json;
   json.imbue(std::locale::classic());
   json << std::setprecision(std::numeric_limits<double>::max_digits10);
-  json << "{\"version\":1";
+  // An older v1 runtime would silently ignore the resource restriction.
+  if (o.formatOptions.inlineResourcesOnly) {
+    json << "{\"version\":2";
+    WriteFlag(json, "inlineResourcesOnly", true);
+  } else {
+    json << "{\"version\":1";
+  }
   WriteString(json, "pagxBin", executable);
   WriteString(json, "input", o.inputFile);
   WriteString(json, "format", o.format);

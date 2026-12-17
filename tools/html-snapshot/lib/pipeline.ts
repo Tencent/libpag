@@ -298,6 +298,7 @@ export interface RunHtmlToPagxOptions {
   outputFile?: string;
   format?: 'html' | 'svg';
   htmlNoSnapshot?: boolean;
+  inlineResourcesOnly?: boolean;
   svgOptions?: string[];
   verbose?: boolean;
   scale?: number;
@@ -355,7 +356,7 @@ async function convertArtifacts(opts: RunHtmlToPagxOptions, input: string,
   try {
     task.checkpoint('import');
     const result = await runPagxImportToFile({
-      inlineResourcesOnly: isHttpUrl(opts.input!),
+      inlineResourcesOnly: opts.inlineResourcesOnly === true || isHttpUrl(opts.input!),
       task, pagxBin, input, pagxFile, format: opts.format || 'html', resolve: opts.doResolve,
       imageStorage: opts.pagxImages || 'external', deferImageStorage: opts.pagxImages !== 'embed',
       imageBaseDir: opts.pagxImageBaseDir || (isHttpUrl(opts.input!) ? '' : path.dirname(path.resolve(opts.input!))),
