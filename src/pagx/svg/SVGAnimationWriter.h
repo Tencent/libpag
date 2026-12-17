@@ -692,7 +692,7 @@ class SVGAnimationWriter {
   bool _strict = true;
   double _transformExtent = 1.0;
   double _positionTolerance = 0.25;
-  std::unique_ptr<LayerTransformPlan> _pendingLayerTransform = nullptr;
+  std::unique_ptr<LayerTransformPlan> _pendingLayerTransform;
 
   size_t MaxSamplesForTrack() const;
 
