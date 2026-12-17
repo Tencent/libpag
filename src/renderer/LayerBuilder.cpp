@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "LayerBuilder.h"
+#include <cmath>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -63,6 +64,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/runtime/MixUtils.h"
@@ -78,6 +80,7 @@
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/LayerTransformUtils.h"
 #include "pagx/utils/TextUtils.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "renderer/GlyphRunRenderer.h"
 #include "renderer/TextHolder.h"
 #include "tgfx/core/ColorSpace.h"
@@ -102,6 +105,7 @@
 #include "tgfx/layers/filters/InnerShadowFilter.h"
 #include "tgfx/layers/filters/LayerFilter.h"
 #include "tgfx/layers/filters/NoiseFilter.h"
+#include "tgfx/layers/filters/TextureFilter.h"
 #include "tgfx/layers/layerstyles/BackgroundBlurStyle.h"
 #include "tgfx/layers/layerstyles/DropShadowStyle.h"
 #include "tgfx/layers/layerstyles/GlassStyle.h"
@@ -2734,7 +2738,6 @@ class LayerBuilderContext {
     if (node->hasScrollRect) {
       layer->setScrollRect(ToTGFX(node->scrollRect));
     }
-
     // Layer styles
     std::vector<std::shared_ptr<tgfx::LayerStyle>> styles;
     styles.reserve(node->styles.size());
@@ -3459,6 +3462,46 @@ class LayerBuilderContext {
     }
   }
 
+  template <float (tgfx::TextureFilter::*Getter)() const,
+            void (tgfx::TextureFilter::*Setter)(float), int Component>
+  static void WriteTextureFilterParameter(void* object, const KeyValue& value, float mix) {
+    auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    auto* filter = static_cast<tgfx::TextureFilter*>(object);
+    float parameters[3] = {filter->sizeX(), filter->sizeY(), filter->radius()};
+    parameters[Component] = MixFloat((filter->*Getter)(), *v, mix);
+    auto normalized = NormalizeTextureFilterParams(parameters[0], parameters[1], parameters[2]);
+    (filter->*Setter)(Component == 0   ? normalized.sizeX
+                      : Component == 1 ? normalized.sizeY
+                                       : normalized.radius);
+  }
+
+  static void WriteTextureFilterSizeX(void* object, const KeyValue& value, float mix) {
+    WriteTextureFilterParameter<&tgfx::TextureFilter::sizeX, &tgfx::TextureFilter::setSizeX, 0>(
+        object, value, mix);
+  }
+
+  static void WriteTextureFilterSizeY(void* object, const KeyValue& value, float mix) {
+    WriteTextureFilterParameter<&tgfx::TextureFilter::sizeY, &tgfx::TextureFilter::setSizeY, 1>(
+        object, value, mix);
+  }
+
+  static void WriteTextureFilterRadius(void* object, const KeyValue& value, float mix) {
+    WriteTextureFilterParameter<&tgfx::TextureFilter::radius, &tgfx::TextureFilter::setRadius, 2>(
+        object, value, mix);
+  }
+
+  void bindTextureFilterChannels(const pagx::TextureFilter* node) {
+    _result.binding.setAccessor(node, "sizeX", WriteTextureFilterSizeX,
+                                ReadScalar<tgfx::TextureFilter, &tgfx::TextureFilter::sizeX>);
+    _result.binding.setAccessor(node, "sizeY", WriteTextureFilterSizeY,
+                                ReadScalar<tgfx::TextureFilter, &tgfx::TextureFilter::sizeY>);
+    _result.binding.setAccessor(node, "radius", WriteTextureFilterRadius,
+                                ReadScalar<tgfx::TextureFilter, &tgfx::TextureFilter::radius>);
+  }
+
   std::shared_ptr<tgfx::LayerFilter> convertLayerFilter(const LayerFilter* node) {
     if (!node) {
       return nullptr;
@@ -3526,6 +3569,17 @@ class LayerBuilderContext {
         }
         _result.binding.set(filter, tgfxFilter);
         bindNoiseFilterChannels(filter);
+        return tgfxFilter;
+      }
+      case NodeType::TextureFilter: {
+        auto filter = static_cast<const pagx::TextureFilter*>(node);
+        auto normalized =
+            NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+        auto tgfxFilter =
+            tgfx::TextureFilter::Make(normalized.sizeX, normalized.sizeY, normalized.radius,
+                                      filter->seed, filter->clipToShape);
+        _result.binding.set(filter, tgfxFilter);
+        bindTextureFilterChannels(filter);
         return tgfxFilter;
       }
       default:

@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cfloat>
 #include <map>
 #include <optional>
@@ -57,6 +58,17 @@ class PAGStage : public PAGComposition {
    * Returns the first root composition.
    */
   std::shared_ptr<PAGComposition> getRootComposition();
+
+  /**
+   * Returns the published root duration without acquiring rootLocker.
+   */
+  int64_t getRootDuration() const;
+
+  /**
+   * Replaces the first root composition and publishes its final duration. The caller must hold
+   * rootLocker throughout the replacement.
+   */
+  void setRootComposition(std::shared_ptr<PAGComposition> composition);
 
   /**
    * Returns the version of current content.
@@ -110,6 +122,8 @@ class PAGStage : public PAGComposition {
  private:
   float _cacheScale = 1.0f;
   int64_t rootVersion = -1;
+  std::atomic<int64_t> publishedRootDuration = 0;
+  bool rootCompositionChanging = false;
   std::unordered_map<PAGLayer*, Frame> layerStartTimeMap = {};
   std::unordered_map<ID, std::vector<PAGLayer*>> layerReferenceMap = {};
   std::unordered_map<ID, std::pair<float, float>> scaleFactorCache = {};
@@ -119,6 +133,7 @@ class PAGStage : public PAGComposition {
 
   static tgfx::Point GetLayerContentScaleFactor(PAGLayer* pagLayer, bool isPAGImage);
   PAGStage(int width, int height);
+  void updateRootDuration();
   pag::PAGLayer* getLayerFromReferenceMap(ID uniqueID);
   void addToReferenceMap(ID uniqueID, PAGLayer* pagLayer);
   bool removeFromReferenceMap(ID uniqueID, PAGLayer* pagLayer);
@@ -128,6 +143,7 @@ class PAGStage : public PAGComposition {
   void updateLayerStartTime(PAGLayer* pagLayer);
   void updateChildLayerStartTime(PAGComposition* pagComposition);
 
+  friend class PAGComposition;
   friend class RenderCache;
 };
 }  // namespace pag

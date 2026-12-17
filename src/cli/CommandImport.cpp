@@ -239,7 +239,7 @@ int RunImport(int argc, char* argv[]) {
   }
   if (options.verbose) {
     for (auto& warning : result.warnings) {
-      std::cerr << "pagx import: warning: " << warning << "\n";
+      PrintWarning("pagx import", warning);
     }
   }
 
