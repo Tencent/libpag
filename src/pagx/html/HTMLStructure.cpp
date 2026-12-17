@@ -140,10 +140,10 @@ HTMLStructure::HTMLStructure(PAGXDocument& doc, const d2c::Frame& frame, const H
           if (n.email) emailFields.insert(n.source);
         }
         if (o.controls && n.tag == "button") roles[n.source] = "button";
-        if (o.graphics == HTMLGraphicsMode::Handoff && n.kind == d2c::Kind::Placeholder && !n.svg &&
+        if (o.graphics == HTMLGraphicsMode::Handoff && n.canExport() &&
             !(n.useImageAsset && ctx.resources->imageBytes(n.image, &ctx.resourceError))) {
           slots[n.source] = n.largeImage || n.image ? "png" : "svg";
-          if (n.image) slotImages[n.source] = n.image->filePath;
+          if (n.useImageAsset && n.image) slotImages[n.source] = n.image->filePath;
         }
       }
       for (const auto& c : n.children) visit(c);

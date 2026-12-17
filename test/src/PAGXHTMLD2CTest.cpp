@@ -587,7 +587,7 @@ CLI_TEST(PAGXHTMLD2CTest, LocalAssetAndFailedPublication) {
   EXPECT_EQ(exportTo(dir / "page #"), html);
   doc->layers.front()->contents.push_back(doc->layers.front()->contents.back());
   auto composited = exportTo(dir / "composited");
-  EXPECT_NE(composited.find("data-src=\"ABCD1234.png\""), std::string::npos);
+  EXPECT_EQ(composited.find("data-src=\"ABCD1234.png\""), std::string::npos);
   EXPECT_EQ(composited.find("<img "), std::string::npos);
   std::ofstream(dir / "occupied") << "existing";
   EXPECT_TRUE(exportTo(dir / "occupied").empty());
@@ -641,6 +641,106 @@ CLI_TEST(PAGXHTMLD2CTest, HandoffUsesTheSameLocalImageOnDiskAndInZip) {
       EXPECT_FALSE(document->findNode<pagx::Image>("photo")->data);
     }
   }
+}
+
+CLI_TEST(PAGXHTMLD2CTest, ArtworkComplexityCannotAbsorbEditableContent) {
+  std::string artwork = R"(<Layer id="art" name="Backdrop" width="230" height="100">
+    <Layer><Rectangle size="230,100"/><Fill><ImagePattern image="@pic"/></Fill></Layer>)";
+  for (int i = 0; i < 24; ++i)
+    artwork += R"(<Layer><Ellipse size="8,8"/><Fill color="#FFFFFF"/></Layer>)";
+  artwork += R"(</Layer>)";
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="600" height="200"><Resources>
+    <Image id="pic" source="hash:abcdef12"/>
+    <Composition id="shared" width="250" height="100">
+    <Layer id="panel" data-node-type="4" width="250" height="100">)" + artwork +
+    R"(<Layer id="label" data-node-type="13" width="70" height="40">
+        <Text text="A&#160;B" fontSize="10"/><Fill color="#123456"/>
+      </Layer></Layer></Composition></Resources>
+    <Layer data-node-type="15" width="600" height="200">
+    <Layer id="left" composition="@shared" width="250" height="100"/>
+    <Layer id="right" x="300" composition="@shared" width="250" height="100"/></Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  for (bool preset : {false, true}) {
+    auto request = preset ? pagx::HTMLExportRequest::D2C() : pagx::HTMLExportRequest{};
+    request.graphics = pagx::HTMLGraphicsMode::Handoff;
+    if (!preset) request.text = pagx::HTMLTextMode::Editable;
+    for (bool svg : {false, true}) {
+      request.svgIcons = svg;
+      pagx::HTMLD2CReport report;
+      std::string error;
+      auto html = pagx::HTMLExporter::ToHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+          pagx::HTMLOutputMode::Fragment, request, &report, &error);
+      ASSERT_FALSE(html.empty()) << error;
+      auto live = html.substr(0, html.find("<template"));
+      EXPECT_EQ(report.frames.front().placeholders, 2u);
+      size_t start = 0;
+      for (int i = 0; i < 2; ++i) {
+        auto at = live.find("data-export=\"png\"", start);
+        ASSERT_NE(at, std::string::npos) << preset << " " << svg;
+        auto slot = live.substr(live.rfind('<', at), live.find('>', at) - live.rfind('<', at));
+        EXPECT_NE(slot.find("data-node-id=\"art\""), std::string::npos);
+        EXPECT_EQ(slot.find("data-src="), std::string::npos);
+        auto text = live.find("A\xC2\xA0" "B", at);
+        ASSERT_NE(text, std::string::npos) << preset << " " << svg;
+        start = text + 1;
+      }
+    }
+  }
+}
+
+CLI_TEST(PAGXHTMLD2CTest, HandoffNeverRequestsAPartialOrAmbiguousLayer) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="500" height="150"><Resources>
+    <Image id="img" source="hash:abcdef12"/></Resources>
+    <Layer id="host" width="100" height="100"><Rectangle size="100,100"/>
+      <Fill><ImagePattern image="@img"/></Fill>
+      <Layer><Text text="Live"/><Fill color="#123456"/></Layer></Layer>
+    <Layer id="a__slot" x="120" width="100" height="100">
+      <Layer id="2:7"><Rectangle size="40,40"/><Fill><ImagePattern image="@img"/></Fill></Layer>
+    </Layer>
+    <Layer id="b__slot" x="250" width="100" height="100">
+      <Layer id="3:1"><Rectangle size="40,40"/><Fill><ImagePattern image="@img"/></Fill></Layer>
+      <Layer id="3:2"><Rectangle size="40,40"/><Fill><ImagePattern image="@img"/></Fill></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  for (bool preset : {false, true}) {
+    auto request = preset ? pagx::HTMLExportRequest::D2C() : pagx::HTMLExportRequest{};
+    request.graphics = pagx::HTMLGraphicsMode::Handoff;
+    auto html = pagx::HTMLExporter::ToHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+        pagx::HTMLOutputMode::FullDocument, request, nullptr, nullptr);
+    ASSERT_FALSE(html.empty());
+    auto live = html.substr(0, html.find("<template"));
+    EXPECT_NE(live.find("Live"), std::string::npos);
+    for (size_t pos = 0; (pos = live.find("data-export=", pos)) != std::string::npos; ++pos) {
+      auto start = live.rfind('<', pos);
+      auto tag = live.substr(start, live.find('>', pos) - start);
+      EXPECT_EQ(tag.find("__slot"), std::string::npos);
+      EXPECT_EQ(tag.find("data-node-id=\"host\""), std::string::npos);
+    }
+    for (auto id : {"2:7", "3:1", "3:2"})
+      EXPECT_NE(live.find(std::string("data-node-id=\"") + id + "\""), std::string::npos);
+  }
+}
+
+CLI_TEST(PAGXHTMLD2CTest, ArtworkKeepsIndependentControlsAndThemedPaint) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="320" height="140">
+    <Layer data-node-type="15" width="320" height="140">
+      <Layer id="controls" width="100" height="60">
+        <Layer id="control" data-role="button"><Ellipse size="40,40"/><Fill color="#123456"/></Layer>
+        <Layer x="50"><Ellipse size="40,40"/><Fill color="#123456"/></Layer>
+      </Layer>
+      <Layer id="theme" x="140" width="100" height="60">
+        <Layer id="swatch"><Rectangle size="40,40" position="20,20"/>
+          <Fill color="#112233" data-css-color="var(--brand, #112233)"/></Layer>
+        <Layer x="50"><Ellipse size="40,40"/><Fill color="#123456"/></Layer>
+      </Layer>
+    </Layer></pagx>)xml");
+  ASSERT_TRUE(doc);
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                           pagx::HTMLOutputMode::Fragment);
+  auto live = html.substr(0, html.find("<template"));
+  EXPECT_NE(live.find("data-node-id=\"control\""), std::string::npos);
+  EXPECT_NE(live.find("data-node-id=\"swatch\""), std::string::npos);
+  EXPECT_NE(live.find("var(--brand, #112233)"), std::string::npos);
 }
 
 CLI_TEST(PAGXHTMLD2CTest, HandoffKeepsSlotsForMissingInvalidAndCompositedImages) {

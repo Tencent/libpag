@@ -157,21 +157,38 @@ D2CNode Collapse(D2CNode n) {
   if (n.heightType != Sizing::Hug) c.heightType = n.heightType;
   return std::move(c);
 }
-bool ExportId(const std::string& id) {
-  // An editor slot may carry a synthetic id. Only transfer a child's real editor id.
-  auto digit = [](char c) { return c >= '0' && c <= '9'; };
-  size_t p = 0;
-  while (p < id.size()) {
-    auto start = p;
-    while (p < id.size() && digit(id[p])) ++p;
-    if (p == start || p == id.size() || id[p++] != ':') return false;
-    start = p;
-    while (p < id.size() && digit(id[p])) ++p;
-    if (p == start) return false;
-    if (p == id.size()) return true;
-    if (id[p++] != ';') return false;
+bool HasBinding(const std::vector<Element*>& elements) {
+  for (auto* e : elements) {
+    const ColorSource* color = nullptr;
+    if (e->nodeType() == NodeType::Fill)
+      color = static_cast<const Fill*>(e)->color;
+    else if (e->nodeType() == NodeType::Stroke)
+      color = static_cast<const Stroke*>(e)->color;
+    else if (e->nodeType() == NodeType::Group || e->nodeType() == NodeType::TextBox) {
+      if (HasBinding(static_cast<const Group*>(e)->elements)) return true;
+      continue;
+    } else
+      continue;
+    if (ColorBinding::Read(e, color)) return true;
+    if (color && (color->nodeType() == NodeType::LinearGradient ||
+                  color->nodeType() == NodeType::RadialGradient) &&
+        ColorBinding::HasBoundStop(static_cast<const Gradient*>(color)))
+      return true;
   }
   return false;
+}
+
+bool HasInteraction(const Layer* l) {
+  return !Metadata(l, "role").empty() || !Metadata(l, "action").empty() ||
+         !Metadata(l, "href").empty() || Metadata(l, "interactive") == "true";
+}
+
+// A layout slot or generated mask group has no independent editor identity. Traverse its
+// actual children instead of substituting the first child's ID for the whole group.
+bool Synthetic(const Layer* l) {
+  return Metadata(l, "node-id").empty() &&
+         (l->customData.count("layout-slot") || l->id.rfind("__mask_group_", 0) == 0 ||
+          (l->id.size() >= 6 && l->id.compare(l->id.size() - 6, 6, "__slot") == 0));
 }
 }  // namespace
 
@@ -186,13 +203,7 @@ D2CNode Converter::base(const Layer* l, Kind kind, bool flow, Point offset) {
   n.sourceId = id == l->customData.end() ? l->id : id->second;
   n.kind = kind;
   n.flow = flow;
-  if (l->id.size() >= 6 && l->id.compare(l->id.size() - 6, 6, "__slot") == 0) {
-    for (auto* c : l->children)
-      if (visible(c) && ExportId(c->id)) {
-        n.sourceId = c->id;
-        break;
-      }
-  }
+  if (Synthetic(l)) n.sourceId.clear();
   n.box = parentBounds(l);
   n.box.x += offset.x;
   n.box.y += offset.y;
@@ -215,40 +226,32 @@ D2CNode Converter::base(const Layer* l, Kind kind, bool flow, Point offset) {
 Stats Converter::stats(const Layer* l) {
   if (!visible(l)) return {};
   if (auto it = statistics.find(l); it != statistics.end()) return it->second;
-  statistics.emplace(l, Stats{});  // A recursive composition contributes no additional text.
+  // Do not turn a cycle into a supposedly self-contained image. build() reports the cycle.
   Stats st;
-  float fs = TextSize(l->contents);
-  if (Metadata(l, "node-type") == "13" || First<TextBox>(l->contents, NodeType::TextBox) ||
-      fs > 0) {
-    st.text = 1;
-    st.font = fs;
-  } else {
-    if (l->composition || FirstGeometry(l) || First<Group>(l->contents, NodeType::Group) ||
-        First<Element>(l->contents, NodeType::Polystar))
-      ++st.graphics;
-    for (auto* e : l->contents)
-      if (e->nodeType() == NodeType::Fill) {
-        auto* f = static_cast<const Fill*>(e);
-        if (f->color && f->alpha > 0 && f->color->nodeType() == NodeType::ImagePattern) {
-          ++st.images;
-          break;
-        }
-      }
-    for (auto child : expand(l).children) {
-      auto s = stats(child.layer);
-      st.text += s.text;
-      st.images += s.images;
-      st.graphics += s.graphics;
-      st.font = std::max(st.font, s.font);
-    }
-  }
-  if (l->composition) {
-    for (auto* child : l->composition->layers) {
-      auto referenced = stats(child);
-      st.text += referenced.text;
-      st.font = std::max(st.font, referenced.font);
-    }
-  }
+  st.keepStructure = true;
+  statistics.emplace(l, st);
+  auto& ex = expand(l);
+  st.text = Metadata(l, "node-type") == "13" || First<TextBox>(l->contents, NodeType::TextBox) ||
+            TextSize(l->contents) > 0;
+  st.images = FindImage(l->contents) != nullptr;
+  st.graphics = l->composition || FirstGeometry(l) || First<Group>(l->contents, NodeType::Group) ||
+                First<Element>(l->contents, NodeType::Polystar);
+  st.themed = HasBinding(l->contents);
+  st.keepStructure = ex.layout || HasInteraction(l) || !staticLayout ||
+                     std::any_of(l->styles.begin(), l->styles.end(), [](auto* style) {
+                       return style->nodeType() == NodeType::BackgroundBlurStyle;
+                     });
+  auto include = [&](const Layer* child) {
+    auto nested = stats(child);
+    st.text |= nested.text;
+    st.images |= nested.images;
+    st.graphics |= nested.graphics;
+    st.themed |= nested.themed;
+    st.keepStructure |= nested.keepStructure;
+  };
+  for (auto child : ex.children) include(child.layer);
+  if (l->composition)
+    for (auto* child : l->composition->layers) include(child);
   statistics[l] = st;
   return st;
 }
@@ -261,17 +264,6 @@ bool Converter::paintsPixels(const Layer* l, size_t depth) {
       if (visible(c) && paintsPixels(c, depth + 1)) return true;
   for (auto child : expand(l).children)
     if (paintsPixels(child.layer, depth + 1)) return true;
-  return false;
-}
-
-bool Converter::hasPanel(const Layer* l, float area) {
-  for (auto child : expand(l).children) {
-    if (!visible(child.layer) || expand(child.layer).children.empty()) continue;
-    auto r = localBounds(child.layer);
-    if ((r.width * r.height >= area && !paint(child.layer, {0, 0, 1, 1}, false).empty()) ||
-        hasPanel(child.layer, area))
-      return true;
-  }
   return false;
 }
 
@@ -291,15 +283,9 @@ void Converter::imageSource(D2CNode& n, const Layer* l) {
   if (!visible(l)) return;
   const auto* p = FindImage(l->contents);
   if (!p && !design) p = FindImage(PaintSource(l)->contents);
-  if (p) {
-    n.image = p->image;
-    n.scaleMode = p->scaleMode;
-    return;
-  }
-  for (auto child : expand(l).children) {
-    imageSource(n, child.layer);
-    if (n.image) return;
-  }
+  if (!p) return;
+  n.image = p->image;
+  n.scaleMode = p->scaleMode;
 }
 
 bool Converter::graphic(D2CNode& n, const Layer* l, const Stats& counts, Point offset) {
@@ -359,20 +345,18 @@ bool Converter::graphic(D2CNode& n, const Layer* l, const Stats& counts, Point o
     n.kind = Kind::Placeholder;
     n.largeImage = std::max(n.box.width, n.box.height) > options.iconMax;
   }
-  n.paint = paint(l, n.box, false);
-  if (kids.empty()) {
-    Style leaf;
-    auto it = n.paint.find("border-radius");
-    if (it != n.paint.end()) leaf.insert(*it);
-    n.paint = std::move(leaf);
-    if (n.useImageAsset) {
-      auto* g = FirstGeometry(l);
-      if (g->nodeType() == NodeType::Ellipse) n.paint["border-radius"] = "50%";
-      else if (auto r = static_cast<const Rectangle*>(g)->roundness; r > 0)
-        n.paint["border-radius"] = Pixels(r);
-    }
+  // Whole-node assets already include their paint and filters. Only raw images need the
+  // original clipping geometry. Backdrop sampling belongs to the HTML host.
+  auto style = paint(l, n.box, false);
+  if (auto it = style.find("backdrop-filter"); it != style.end()) n.paint.insert(*it);
+  if (n.useImageAsset) {
+    if (auto it = style.find("border-radius"); it != style.end()) n.paint.insert(*it);
+    auto* g = FirstGeometry(l);
+    if (g->nodeType() == NodeType::Ellipse) n.paint["border-radius"] = "50%";
+    else if (auto r = static_cast<const Rectangle*>(g)->roundness; r > 0)
+      n.paint["border-radius"] = Pixels(r);
   }
-  if (!counts.images && options.svgIcons && !(decor && !n.flow && !options.keepDecor)) {
+  if (!counts.images && (options.svgIcons || counts.themed) && !(decor && !n.flow && !options.keepDecor)) {
     n.svg = svg(l);
     if (n.svg) n.paint.clear();
     else {
@@ -506,8 +490,10 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
     return;
   }
   auto counts = stats(l);
+  // Complexity and font size cannot establish that a subtree is disposable artwork.
+  const bool preserve = counts.text || counts.keepStructure || counts.themed || n.sourceId.empty();
   const bool expandComposition = l->composition && !l->composition->layers.empty() &&
-                                 (!design || counts.text || !ex.children.empty());
+                                 (!design || preserve || !ex.children.empty());
   const bool splitPaint = !l->contents.empty() && (expandComposition || !ex.children.empty()) &&
                           (!design || ownText || HasForegroundPainter(l->contents) || expandComposition);
   if (l->mask && Translation(m) && Translation(placement(l->mask)) && !ex.children.empty()) {
@@ -527,29 +513,14 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
       }
     }
   }
-  bool layoutSlots =
-      ex.layout && std::any_of(ex.children.begin(), ex.children.end(), [&](Child child) {
-        return child.inLayout && !visible(child.layer);
-      });
-  if (!counts.text && !expandComposition && !layoutSlots && !splitPaint) {
-    auto icons = std::count_if(ex.children.begin(), ex.children.end(),
-                               [](auto c) { return c.inLayout && FlowItem(c.layer); });
+  if (!expandComposition && !splitPaint && !counts.text && (ex.children.empty() || !preserve)) {
     bool panel =
         !ex.children.empty() && FirstGeometry(PaintSource(l)) && !paint(l, r, false).empty();
     bool nativeContainer = !design && !ex.children.empty();
-    if (imageSlot(l, counts) || (!(ex.layout && icons >= 2) && !panel && !nativeContainer)) {
+    if (imageSlot(l, counts) || (!panel && !nativeContainer)) {
       if (graphic(n, l, counts, offset)) out.push_back(std::move(n));
       return;
     }
-  }
-  if (!splitPaint && !expandComposition && !ex.layout && counts.graphics >= 20 &&
-      (counts.font <= 12 || counts.graphics >= 6 * std::max<size_t>(counts.text, 1)) &&
-      paint(l, {0, 0, 1, 1}, false).empty() && !hasPanel(l, r.width * r.height / 2)) {
-    n.kind = Kind::Placeholder;
-    n.largeImage = true;
-    imageSource(n, l);
-    out.push_back(std::move(n));
-    return;
   }
   n.paint = containerPaint(l, r, splitPaint || expandComposition);
   auto clipBounds = l->hasScrollRect ? l->scrollRect : r;
@@ -563,7 +534,7 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
   }
   if (!flow && !ex.layout && n.paint.empty() && !n.clip && !l->mask && n.blend.empty() &&
       n.opacity == 1 && Translation(m) && n.component.empty() && !ownText && !expandComposition &&
-      !splitPaint) {
+      !HasInteraction(l) && !splitPaint) {
     for (auto c : ex.children) build(out, c.layer, false, {offset.x + m.tx, offset.y + m.ty}, pw);
     return;
   }
@@ -593,7 +564,7 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
   if (staticLayout && !n.layout && !splitPaint && !expandComposition)
     Flowify(n, false, *diagnostics);
   n.fits = n.fits && Fits(n);
-  out.push_back(Collapse(std::move(n)));
+  out.push_back(HasInteraction(l) ? std::move(n) : Collapse(std::move(n)));
 }
 
 void Converter::buildContents(D2CNode& n, const Layer* l, Point childOffset, bool splitPaint,

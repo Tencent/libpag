@@ -22,7 +22,6 @@
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLResourceLocator.h"
 #include "pagx/nodes/Image.h"
-#include "tgfx/core/UTF.h"
 
 namespace pagx::d2c {
 namespace {
@@ -32,29 +31,6 @@ std::string Attr(const char* name, const std::string& value) {
 std::string ViewBox(const Rect& box) {
   return Number(box.x, 3) + " " + Number(box.y, 3) + " " + Number(box.width, 3) + " " +
          Number(box.height, 3);
-}
-bool Space(int32_t c) {
-  return (c >= 9 && c <= 13) || c == 32 || c == 0xa0 || c == 0x1680 ||
-         (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f ||
-         c == 0x3000 || c == 0xfeff;
-}
-std::string WrappedText(const std::string& text) {
-  if (text.find("\xC2\xA0") == std::string::npos) return text;
-  std::string result;
-  auto ptr = text.data(), end = ptr + text.size();
-  int32_t prev = ' ';
-  while (ptr < end) {
-    auto start = ptr;
-    auto cp = tgfx::UTF::NextUTF8(&ptr, end);
-    if (cp < 0) return text;
-    auto lookahead = ptr;
-    if (cp == 0xa0 && !Space(prev) && ptr < end && !Space(tgfx::UTF::NextUTF8(&lookahead, end)))
-      result += ' ';
-    else
-      result.append(start, static_cast<size_t>(ptr - start));
-    prev = cp;
-  }
-  return result;
 }
 std::string FitScript(HTMLD2CFit fit, float width, bool fragment) {
   if (fit != HTMLD2CFit::Scale && fit != HTMLD2CFit::Zoom) return {};
@@ -168,7 +144,7 @@ std::string Emitter::runHTML(const D2CNode& n) {
         auto it = resets.find(kv.first);
         s[kv.first] = kv.first == "color" ? r.color : it == resets.end() ? "initial" : it->second;
       }
-    auto txt = HTMLBuilder::EscapeHTML(n.wrap ? WrappedText(r.text) : r.text);
+    auto txt = HTMLBuilder::EscapeHTML(r.text);
     if (s.empty()) {
       out += txt;
     } else {
@@ -267,11 +243,12 @@ void Emitter::emit(const D2CNode& n, const D2CNode& parent, bool relative, bool 
         tag = n.largeImage ? "div" : "i";
         name = std::string("ph ") + (n.largeImage ? "ph-img " : "ph-icon ") + name;
         attrs += Attr("data-ph", n.name);
-        if (n.image && !n.image->filePath.empty()) attrs += Attr("data-src", n.image->filePath);
-        if (!n.sourceId.empty())
+        if (n.useImageAsset && n.image && !n.image->filePath.empty())
+          attrs += Attr("data-src", n.image->filePath);
+        if (n.canExport())
           attrs += Attr("data-export", n.largeImage || n.image ? "png" : "svg");
         else
-          report.diagnostics.push_back("placeholder without source id: " + n.name);
+          report.diagnostics.push_back("placeholder without whole-layer export: " + n.name);
         ++report.placeholders;
       }
       break;

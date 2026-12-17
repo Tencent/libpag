@@ -124,6 +124,10 @@ struct D2CNode {
   std::string hint = {};
   bool semanticContext = false;
 
+  bool canExport() const {
+    return kind == Kind::Placeholder && !svg && !partialLayerPaint && !sourceId.empty();
+  }
+
   std::string plainText() const {
     std::string result;
     for (const auto& run : runs) result += run.text;

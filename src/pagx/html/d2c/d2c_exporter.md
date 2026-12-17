@@ -188,7 +188,7 @@ flowchart TD
 
     VisCheck -- "是" --> CycleGuard{"深度 &lt; 512 且<br/>当前递归栈未成环?"}
     CycleGuard -- "否" --> DiagCycle(["记录诊断 cyclic/deep layer 并返回"])
-    CycleGuard -- "是" --> InitBase["base() 初始化 D2CNode + expand(layer) 展开包装层<br/>(__slot 层提取首个合法数字编辑器子 ID)"]
+    CycleGuard -- "是" --> InitBase["base() 初始化 D2CNode + expand(layer) 展开包装层<br/>(辅助槽由实际子层提供导出身份)"]
 
     InitBase --> BranchText{"1. 纯文本叶节点?<br/>(node-type=13 / TextBox /<br/>无几何纯文本，且无子层与合成)"}
     BranchText -- "是" --> BuildText(["textNode() (D2CText.cpp)：<br/>收集富文本 TextRun + 渐变字/描边/阴影<br/>按 GlyphRun 恢复隐式换行 → 输出 Kind::Text"])
@@ -196,18 +196,15 @@ flowchart TD
     BranchText -- "否" --> BranchMask{"2. 简单平移蒙版组?<br/>(layer-&gt;mask 且本层与蒙版<br/>均为纯平移且含子层)"}
     BranchMask -- "是" --> BuildMask(["以 mask 包围盒为容器 box，置 clip=true<br/>提取蒙版 border-radius / clip-path<br/>按蒙版原点偏移递归构建子层 → 输出 Kind::Box"])
 
-    BranchMask -- "否" --> CalcStats["stats(layer) 统计子树 {text, images, graphics, font}"]
-    CalcStats --> BranchGraphic{"3. 无文本且无展开合成<br/>且无隐藏布局槽，满足 imageSlot<br/>或非多图标面板容器?"}
+    BranchMask -- "否" --> CalcStats["stats(layer) 汇总可见文字、画笔、主题绑定与独立布局等信息"]
+    CalcStats --> BranchGraphic{"3. 可独立导出的纯图形或单个绘制叶节点?<br/>保留文字、交互、独立布局、动态和主题子层"}
 
     BranchGraphic -- "是" --> GraphicDispatch["Converter::graphic() (D2CTree.cpp / D2CGraphics.cpp)：<br/>· 含图片或非流式重装饰 → Kind::Placeholder (校验纯矩形/椭圆单图置 useImageAsset)<br/>· 无子层且 SimpleShape → 调 paint() 转 CSS (圆角/渐变/阴影/clip-path) → Kind::Shape<br/>  (零尺寸槽外溢路径记入 inkBounds 供 ::before 绘制)<br/>· 其余图形 → Kind::Placeholder (max &gt; iconMax 判大图)<br/>· 若开启 --html-svg-icons 且非位图装饰 → SvgWriter::write() 生成矢量 SvgContent"]
 
-    BranchGraphic -- "否" --> BranchIllus{"4. 复杂插画合并?<br/>(!layout 且 graphics &gt;= 20<br/>且字小/图多且无底板)"}
-    BranchIllus -- "是" --> MergeIllus(["整棵子树合并为单个大图 Kind::Placeholder"])
-
-    BranchIllus -- "否" --> WrapperPenetrate{"5. 无绘制透明包装层?<br/>(!flow 且无 layout/paint/clip/mask/<br/>blend/component 且 alpha=1 纯平移)"}
+    BranchGraphic -- "否" --> WrapperPenetrate{"4. 无绘制透明包装层?<br/>(!flow 且无 layout/paint/clip/mask/<br/>blend/component 且 alpha=1 纯平移)"}
     WrapperPenetrate -- "是" --> PassKids(["不建当前 Box，累加平移 offset<br/>直接将子层递归输出至父级 out"])
 
-    WrapperPenetrate -- "否" --> BuildContainer["6. 构建普通容器 Kind::Box：<br/>· 仅当子项 subtreeExtent 越出裁剪窗或负原点 scrollRect 时置 clip=true<br/>· 全 __wrap_row 横向辅助行自动拍平为 row+wrap 容器<br/>· 原生混合层按 Background → Composition(压入 instances) → Text/Children → Foreground 四阶段保序构建"]
+    WrapperPenetrate -- "否" --> BuildContainer["5. 构建普通容器 Kind::Box：<br/>· 仅当子项 subtreeExtent 越出裁剪窗或负原点 scrollRect 时置 clip=true<br/>· 全 __wrap_row 横向辅助行自动拍平为 row+wrap 容器<br/>· 原生混合层按 Background → Composition(压入 instances) → Text/Children → Foreground 四阶段保序构建"]
     BuildContainer --> SubFlowify["若 staticLayout 且无显式 layout 且无前景绘制阶段：<br/>执行自底向上 Flowify(n, root=false)<br/>计算 Fits(n) 并在满足无损条件时执行 Collapse(n) 单子折叠"]
 ```
 
@@ -311,7 +308,7 @@ flowchart TD
         KindDispatch -- "Placeholder" --> PhRoute{"载荷可用性三路分流"}
         PhRoute -- "含 SvgContent" --> EmitSvg["含 var(--*) 主题变量 → 内联 svg 实例化渐变 ID<br/>静态矢量 → 按 viewBox+body 去重注册 &lt;symbol&gt; 并输出 &lt;use&gt;"]
         PhRoute -- "图片 URL 已解析" --> EmitImg["输出 &lt;img src='...' alt='...'&gt;"]
-        PhRoute -- "未解析资源 / 复杂图形" --> EmitPh["输出 div.ph.ph-img 或 i.ph.ph-icon<br/>挂载 data-ph / data-src / data-export='png|svg'"]
+        PhRoute -- "未解析资源 / 复杂图形" --> EmitPh["输出 div.ph.ph-img 或 i.ph.ph-icon<br/>完整节点可申请 data-export='png|svg'<br/>仅原图可复用时携带 data-src"]
         TagBox --> AttachMeta["挂载 data-comp-id/name + SourceMap::attributes()<br/>若开启 templates 且组件出现 &gt;=2 次，首次输出追加 &lt;template data-comp&gt;"]
         TagText --> AttachMeta
         TagLeaf --> AttachMeta

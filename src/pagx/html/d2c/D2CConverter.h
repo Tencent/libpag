@@ -69,10 +69,11 @@ struct Expanded {
   bool clip = false;
 };
 struct Stats {
-  size_t text = 0;
-  size_t images = 0;
-  size_t graphics = 0;
-  float font = 0;
+  bool text = false;
+  bool images = false;
+  bool graphics = false;
+  bool keepStructure = false;
+  bool themed = false;
 };
 
 class Converter {
@@ -117,7 +118,6 @@ class Converter {
   HTMLD2CFrameReport* diagnostics = nullptr;
   Stats stats(const Layer* layer);
   bool paintsPixels(const Layer* layer, size_t depth = 0);
-  bool hasPanel(const Layer* layer, float area);
   bool imageSlot(const Layer* layer, const Stats& counts);
   void build(std::vector<D2CNode>& out, const Layer* layer, bool flow, Point offset,
              float parentWidth);
