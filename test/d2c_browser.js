@@ -1025,18 +1025,28 @@ async function handoff(browser, [cli, out]) {
       children: ['20:2', '20:3'], caption: 'Badge caption' });
     const image = path.join(out, 'badge.png');
     execFileSync(cli, ['render', src, '--id', slot.id, '-o', image]);
-    const sizes = await page.evaluate(async png => {
+    const adapter = 'data:text/javascript;base64,' + fs.readFileSync(
+      path.resolve(__dirname, '../tools/pagx2html/handoff.mjs'), 'base64');
+    const png = 'data:image/png;base64,' + fs.readFileSync(image, 'base64');
+    const sizes = await page.evaluate(async (adapter, png) => {
+      const { fillHandoff } = await import(adapter);
       const slot = document.querySelector('.page [data-export]');
       const measure = () => [slot.offsetWidth, slot.offsetHeight, slot.nextElementSibling.offsetLeft];
       const before = measure();
-      const img = new Image();
-      img.src = 'data:image/png;base64,' + png;
-      await img.decode();
-      slot.classList.remove('ph', 'ph-img');
-      slot.replaceChildren(img);
-      return [before, measure(), [img.naturalWidth, img.naturalHeight]];
-    }, fs.readFileSync(image, 'base64'));
-    assert.deepEqual(sizes, [[80, 60, 88], [80, 60, 88], [80, 60]]);
+      const failed = await fillHandoff(document, async () => new Map());
+      const untouched = slot.matches('.ph:empty') && failed.failed[0]?.slot === slot;
+      const afterFailure = measure();
+      let request;
+      const success = await fillHandoff(slot, async ([r]) => {
+        request = r;
+        return new Map([[r.key, png]]);
+      });
+      const img = slot.querySelector('img');
+      return { before, afterFailure, untouched, after: measure(), size: [img.naturalWidth, img.naturalHeight],
+        id: request.nodeId, space: request.space, filled: success.filled };
+    }, adapter, png);
+    assert.deepEqual(sizes, { before: [80, 60, 88], afterFailure: [80, 60, 88], untouched: true,
+      after: [80, 60, 88], size: [80, 60], id: '20:1', space: 'bounds', filled: 1 });
     const pixels = await page.screenshot({ clip: { x: 0, y: 0, width: 80, height: 60 }, encoding: 'base64' });
     const samples = await page.evaluate(async png => {
       const img = new Image();
@@ -1048,6 +1058,26 @@ async function handoff(browser, [cli, out]) {
     }, pixels);
     assert.deepEqual(samples.slice(0, 2), [[255, 0, 0, 255], [255, 0, 0, 255]]);
     assert(samples[2].every((v, i) => Math.abs(v - [128, 0, 128, 255][i]) <= 1), JSON.stringify(samples));
+    const batches = await page.evaluate(async (adapter, png) => {
+      const { fillHandoff } = await import(adapter);
+      const root = document.querySelector('.page');
+      const template = root.querySelector('[data-export]');
+      for (const instance of ['1', '1', '2', '3']) {
+        const slot = template.cloneNode(false);
+        slot.dataset.pagxInstancePath = instance;
+        slot.classList.add('ph', 'ph-img');
+        root.append(slot);
+      }
+      const receiver = async requests => new Map(requests.map(r =>
+        [r.key, r.instancePath === '2' ? 'data:image/png;base64,AA==' : png]));
+      const options = { batchSize: 2, revision: 'v1', appearanceKey: () => 'unchanged' };
+      const first = await fillHandoff(root, receiver, options);
+      const retry = await fillHandoff(root, async requests => new Map(requests.map(r => [r.key, png])));
+      const done = await fillHandoff(root, receiver, options);
+      return [first.requests, first.batches, first.filled, first.failed.length,
+        first.failed[0]?.request.instancePath, retry.requests, retry.filled, done.requests];
+    }, adapter, png);
+    assert.deepEqual(batches, [3, 2, 3, 1, '2', 1, 1, 0]);
     console.log('Passed local compound image handoff, source references, geometry and blended pixels.');
   } finally { await page.close(); }
 }
