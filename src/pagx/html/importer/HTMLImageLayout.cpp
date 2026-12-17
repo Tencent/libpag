@@ -103,6 +103,19 @@ HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
   return intrinsic;
 }
 
+ImagePattern* HTMLParserContext::makeObjectPattern(Image* image, ScaleMode scaleMode) {
+  auto* pattern = _document->makeNode<ImagePattern>();
+  pattern->image = image;
+  pattern->scaleMode = scaleMode;
+  // Geometry bounds the painted object (including the explicit intersection for None).
+  // Clamp to avoid blending transparent texels into an upscaled edge. LetterBox needs
+  // transparent space where the image does not cover the geometry.
+  if (scaleMode != ScaleMode::LetterBox) {
+    pattern->tileModeX = pattern->tileModeY = TileMode::Clamp;
+  }
+  return pattern;
+}
+
 void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& box,
                                          const HTMLImageIntrinsicSize& intrinsic, Image* image,
                                          const std::string& svgSource,
@@ -132,9 +145,7 @@ void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& 
       rect->width = right - left;
       rect->height = bottom - top;
       rect->position = {left + rect->width / 2, top + rect->height / 2};
-      auto* pattern = _document->makeNode<ImagePattern>();
-      pattern->image = image;
-      pattern->scaleMode = ScaleMode::None;
+      auto* pattern = makeObjectPattern(image, ScaleMode::None);
       pattern->matrix =
           Matrix::Translate(object.x, object.y) *
           Matrix::Scale(object.width / nativeSize.first, object.height / nativeSize.second);
@@ -169,11 +180,8 @@ void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& 
     auto* rect = _document->makeNode<Rectangle>();
     rect->percentWidth = rect->percentHeight = 100;
     objectLayer->contents.push_back(rect);
-    auto* pattern = _document->makeNode<ImagePattern>();
-    pattern->image = image;
-    pattern->scaleMode = ScaleMode::Stretch;
     auto* fill = _document->makeNode<Fill>();
-    fill->color = pattern;
+    fill->color = makeObjectPattern(image, ScaleMode::Stretch);
     objectLayer->contents.push_back(fill);
   } else {
     // This is an SVG viewport, not a transform of already-imported vector coordinates.

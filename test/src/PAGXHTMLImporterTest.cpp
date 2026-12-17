@@ -5404,6 +5404,8 @@ PAG_TEST(PAGXHTMLImporterTest, ImageObjectFitContainMapsToLetterBox) {
   auto* pattern = As<pagx::ImagePattern>(fill->color);
   ASSERT_NE(pattern, nullptr);
   EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::LetterBox);
+  EXPECT_EQ(pattern->tileModeX, pagx::TileMode::Decal);
+  EXPECT_EQ(pattern->tileModeY, pagx::TileMode::Decal);
 }
 
 PAG_TEST(PAGXHTMLImporterTest, ImageObjectFitCoverMapsToZoom) {
@@ -5419,6 +5421,8 @@ PAG_TEST(PAGXHTMLImporterTest, ImageObjectFitCoverMapsToZoom) {
   auto* pattern = As<pagx::ImagePattern>(fill->color);
   ASSERT_NE(pattern, nullptr);
   EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::Zoom);
+  EXPECT_EQ(pattern->tileModeX, pagx::TileMode::Clamp);
+  EXPECT_EQ(pattern->tileModeY, pagx::TileMode::Clamp);
 }
 
 PAG_TEST(PAGXHTMLImporterTest, ImagePreservesBorderEffectsAndTransform) {
@@ -5862,6 +5866,8 @@ PAG_TEST(PAGXHTMLImporterTest, RoundedImageWrapperRespectsObjectFit) {
   auto* pattern = As<pagx::ImagePattern>(fill->color);
   ASSERT_NE(pattern, nullptr);
   EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::Zoom);
+  EXPECT_EQ(pattern->tileModeX, pagx::TileMode::Clamp);
+  EXPECT_EQ(pattern->tileModeY, pagx::TileMode::Clamp);
 }
 
 // Sibling assertion: the fold only kicks in when the wrapper is purely an image

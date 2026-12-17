@@ -668,10 +668,7 @@ bool HTMLParserContext::foldRoundedImageWrapper(const std::shared_ptr<DOMNode>& 
   layer->clipToBounds = false;
 
   auto fill = _document->makeNode<Fill>();
-  auto pattern = _document->makeNode<ImagePattern>();
-  pattern->image = imageNode;
-  pattern->scaleMode = ResolveImageScaleMode(imgBox.objectFit);
-  fill->color = pattern;
+  fill->color = makeObjectPattern(imageNode, ResolveImageScaleMode(imgBox.objectFit));
   layer->contents.push_back(fill);
 
   // The fold collapses the wrapper + inner `<img>` into a single layer. The wrapper's own
@@ -712,10 +709,7 @@ Layer* HTMLParserContext::convertImage(const std::shared_ptr<DOMNode>& element,
                  !HTMLLayerBuilder::needsLayoutSize(layer, box);
   if (compact) {
     auto* fill = _document->makeNode<Fill>();
-    auto* pattern = _document->makeNode<ImagePattern>();
-    pattern->image = image;
-    pattern->scaleMode = ResolveImageScaleMode(box.objectFit);
-    fill->color = pattern;
+    fill->color = makeObjectPattern(image, ResolveImageScaleMode(box.objectFit));
     _layerBuilder->applyBackgroundVisuals(layer, box, fill);
     _layerBuilder->applyBoxTransform(layer, box, element->name);
     auto* wrapper = _layerBuilder->maybeSplitBoxShadowFromClip(layer);
@@ -1281,14 +1275,7 @@ HTMLBackgroundImage HTMLParserContext::resolveBackgroundImage(const std::string&
   auto size = imageIntrinsicSize(nullptr, image, {}, {});
   result.intrinsicWidth = size.width;
   result.intrinsicHeight = size.height;
-  auto* pattern = _document->makeNode<ImagePattern>();
-  pattern->image = image;
-  pattern->scaleMode = ScaleMode::Stretch;
-  // The tile geometry supplies the image's boundary. Clamp sampling inside it so bilinear
-  // filtering does not mix transparent decal texels into the first/last source pixels.
-  pattern->tileModeX = TileMode::Clamp;
-  pattern->tileModeY = TileMode::Clamp;
-  result.color = pattern;
+  result.color = makeObjectPattern(image, ScaleMode::Stretch);
   return result;
 }
 

@@ -41,10 +41,12 @@
 #include "pagx/html/importer/HTMLTextFragmentBuilder.h"
 #include "pagx/html/importer/HTMLValueParser.h"
 #include "pagx/types/Color.h"
+#include "pagx/types/ScaleMode.h"
 
 namespace pagx {
 
 class Image;
+class ImagePattern;
 class Layer;
 struct DOMNode;
 class XMLDOM;
@@ -108,6 +110,7 @@ class HTMLParserContext {
   // <img> conversion.
   Layer* convertImage(const std::shared_ptr<DOMNode>& element, const HTMLBoxAttributes& box);
 
+  ImagePattern* makeObjectPattern(Image* image, ScaleMode scaleMode);
   HTMLImageIntrinsicSize imageIntrinsicSize(const std::shared_ptr<DOMNode>& element, Image* image,
                                             const std::string& svgSource,
                                             const std::string& svgContent);

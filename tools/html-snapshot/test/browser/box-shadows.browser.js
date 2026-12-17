@@ -114,13 +114,17 @@ describe('CSS spread shadows agree with Chromium', { skip: !fs.existsSync(binary
   });
 
   it('paints replaced content above inset shadows with fixed and measured sizes', async () => {
-    const png = new PNG({ width: 120, height: 80 });
-    png.data.fill(255);
-    const src = 'data:image/png;base64,' + PNG.sync.write(png).toString('base64');
+    const sources = [[120, 80], [2, 2]].map(([width, height]) => {
+      const png = new PNG({ width, height });
+      png.data.fill(255);
+      return 'data:image/png;base64,' + PNG.sync.write(png).toString('base64');
+    });
     for (const width of ['120px', '50%']) {
       const box = `position:absolute;left:50px;top:40px;width:${width};height:80px;`;
-      await compare('image-order', '', '', `<img src="${src}" style="${box}background-color:red;` +
-        'background-clip:content-box;box-shadow:inset 0 0 0 8px lime"/>');
+      for (const src of sources) {
+        await compare('image-order', '', '', `<img src="${src}" style="${box}background-color:red;` +
+          'background-clip:content-box;box-shadow:inset 0 0 0 8px lime"/>');
+      }
       await compare('delayed-padding', '', '', `<div style="${box}padding:6px;border-radius:25% / 15%;` +
         'overflow:hidden;background-color:red;background-clip:content-box;' +
         'box-shadow:0 0 0 4px blue,inset 0 0 0 8px lime"></div>');
