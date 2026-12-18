@@ -27,9 +27,19 @@ jobs:
         run: |
           mkdir -p lib-webgpu
           cp "$RUNNER_TEMP"/original/lib-webgpu/libpag.{umd.js,wasm} lib-webgpu/
+          cp -R "$RUNNER_TEMP/original/demo/assets/." demo/assets/
+          cp -R "$RUNNER_TEMP/original/cypress/assets/." cypress/assets/
           cat > "$RUNNER_TEMP/sdk.sha" <<'HASH'
           91e90bb4ac20c90f819f2d030751711ea82059267ddc72db7559932ecc50199d  lib-webgpu/libpag.umd.js
           8d20c3c5e231c0dd67f4113db8bd2d84cdd30bca6efdd90ba49898a593fa453d  lib-webgpu/libpag.wasm
+          1897038e23497ac8cf15b5c37e38c1c7d971da00440db0681dc50cb82e2df574  demo/assets/AudioMarker.pag
+          da293f645cabeaba88468ef3aab9d0326a679fc0c3539cbf0797c6f5c0121f80  demo/assets/SourceHanSerifCN-Regular.ttf
+          306da1a1728b24dd6c2b6e818866e7d63d37072bf7a3c9b0fcfb412e458c2715  demo/assets/cat.png
+          bc40511dc95bf2452a89fda2d494e2d3c3d74aacf39623fcbe22f7a242bbe1b0  demo/assets/like.pag
+          7f04a2aa28b3e9ddd3d4eef548ae9e7a4cbc05f4f106a6d80d77e1dc0779970f  demo/assets/particle_video.pag
+          68312618dc50af3daf3efb97ccabe809c177fc5de91b37229fc54619f4679304  demo/assets/test.pag
+          06167989adeca658c5df71d59ba3c828a7c6448b74a4f51a213d5d1ed790a938  demo/assets/test2.pag
+          bc40511dc95bf2452a89fda2d494e2d3c3d74aacf39623fcbe22f7a242bbe1b0  cypress/assets/like.pag
           HASH
           sha256sum -c "$RUNNER_TEMP/sdk.sha"
           google-chrome --version
