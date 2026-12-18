@@ -225,8 +225,8 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
     child = child->getNextSibling();
   }
 
-  // Parse <style> elements (can be in defs or directly under svg).
-  CollectSvgClassRules(root, &_cssClassRules);
+  // Parse <style> elements anywhere in the document.
+  CollectSvgStyleRules(root, &_cssStyleRules);
   collectWoff2FontFaces(root);
 
   // Second pass: count references to gradients/patterns.
@@ -882,6 +882,23 @@ static bool SoftLightParseInnerShadowGroup(
   return !result->shadows.empty();
 }
 
+static Matrix ComputeViewBoxMatrix(const std::vector<float>& viewBox, float vpW, float vpH,
+                                   const std::string& preserveAspectRatio);
+
+// An SVG filter with no fe* primitive produces empty output, which hides the filtered element.
+static bool IsEmptySvgFilter(const std::shared_ptr<DOMNode>& filterElement) {
+  if (filterElement == nullptr) {
+    return true;
+  }
+  for (auto child = filterElement->getFirstChild(); child; child = child->getNextSibling()) {
+    if (child->type == DOMNodeType::Element && child->name.size() >= 2 &&
+        child->name.compare(0, 2, "fe") == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
                                         const InheritedStyle& parentStyle, int depth) {
   if (depth >= MAX_SVG_RECURSION_DEPTH) {
@@ -917,14 +934,52 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
 
   // Parse data-* custom attributes.
   parseCustomData(element, layer);
+  Matrix viewportMatrix = Matrix::Identity();
+  bool overrideNestedViewBox = false;
+  float nestedViewBoxWidth = _viewBoxWidth;
+  float nestedViewBoxHeight = _viewBoxHeight;
   if (tag == "svg") {
     parseNestedSvgDimensions(element, layer);
+    float viewportX = parseLength(getAttribute(element, "x", "0"), _viewBoxWidth);
+    float viewportY = parseLength(getAttribute(element, "y", "0"), _viewBoxHeight);
+    if (!std::isfinite(viewportX)) {
+      viewportX = 0.0f;
+    }
+    if (!std::isfinite(viewportY)) {
+      viewportY = 0.0f;
+    }
+    float viewportWidth = _viewBoxWidth;
+    float viewportHeight = _viewBoxHeight;
+    std::string widthAttr = getAttribute(element, "width");
+    float parsedWidth = 0.0f;
+    if (!widthAttr.empty() && parseExplicitDimension(widthAttr, _viewBoxWidth, &parsedWidth) &&
+        parsedWidth > 0.0f) {
+      viewportWidth = parsedWidth;
+    }
+    std::string heightAttr = getAttribute(element, "height");
+    float parsedHeight = 0.0f;
+    if (!heightAttr.empty() && parseExplicitDimension(heightAttr, _viewBoxHeight, &parsedHeight) &&
+        parsedHeight > 0.0f) {
+      viewportHeight = parsedHeight;
+    }
+    auto nestedViewBox = parseViewBox(getAttribute(element, "viewBox"));
+    viewportMatrix = Matrix::Translate(viewportX, viewportY);
+    if (nestedViewBox.size() >= 4 && std::isfinite(nestedViewBox[2]) &&
+        std::isfinite(nestedViewBox[3]) && nestedViewBox[2] > 0.0f && nestedViewBox[3] > 0.0f &&
+        std::isfinite(viewportWidth) && std::isfinite(viewportHeight) && viewportWidth > 0.0f &&
+        viewportHeight > 0.0f) {
+      Matrix fitMatrix = ComputeViewBoxMatrix(nestedViewBox, viewportWidth, viewportHeight,
+                                              getAttribute(element, "preserveAspectRatio"));
+      viewportMatrix = viewportMatrix * fitMatrix;
+      nestedViewBoxWidth = nestedViewBox[2];
+      nestedViewBoxHeight = nestedViewBox[3];
+      overrideNestedViewBox = true;
+    }
   }
 
   std::string transform = getAttribute(element, "transform");
-  if (!transform.empty()) {
-    layer->matrix = MatrixFromSVGTransform(transform);
-  }
+  Matrix elementMatrix = transform.empty() ? Matrix::Identity() : MatrixFromSVGTransform(transform);
+  layer->matrix = elementMatrix * viewportMatrix;
 
   std::string opacity = getAttribute(element, "opacity");
   if (!opacity.empty()) {
@@ -1090,6 +1145,9 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     std::string filterId = resolveUrl(filterAttr);
     auto filterIt = _defs.find(filterId);
     if (filterIt != _defs.end()) {
+      if (IsEmptySvgFilter(filterIt->second)) {
+        return nullptr;
+      }
       bool filterConverted =
           convertFilterElement(filterIt->second, layer->filters, layer->styles, &shadowOnlyType);
       if (!filterConverted) {
@@ -1109,6 +1167,13 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
 
   // Convert contents.
   if (tag == "g" || tag == "svg") {
+    // Nested <svg> children resolve percentages against the nested viewBox while converting.
+    float savedViewBoxWidth = _viewBoxWidth;
+    float savedViewBoxHeight = _viewBoxHeight;
+    if (overrideNestedViewBox) {
+      _viewBoxWidth = nestedViewBoxWidth;
+      _viewBoxHeight = nestedViewBoxHeight;
+    }
     // Group: convert children as child layers.
     auto child = element->getFirstChild();
     while (child) {
@@ -1117,6 +1182,10 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
         layer->children.push_back(childLayer);
       }
       child = child->getNextSibling();
+    }
+    if (overrideNestedViewBox) {
+      _viewBoxWidth = savedViewBoxWidth;
+      _viewBoxHeight = savedViewBoxHeight;
     }
     // Skip empty <g> elements that have no renderable content and no visual effects.
     if (tag == "g" && layer->children.empty() && layer->contents.empty() &&
@@ -1445,6 +1514,14 @@ Layer* SVGParserContext::createMarkerLayer(const std::string& markerId, const Ma
   std::string orientStr = getAttribute(markerDef, "orient", "0");
   std::string markerUnitsStr = getAttribute(markerDef, "markerUnits", "strokeWidth");
 
+  auto viewBox = parseViewBox(getAttribute(markerDef, "viewBox"));
+  Matrix viewBoxMatrix = Matrix::Identity();
+  if (viewBox.size() >= 4 && std::isfinite(viewBox[2]) && std::isfinite(viewBox[3]) &&
+      viewBox[2] > 0.0f && viewBox[3] > 0.0f && markerWidth > 0.0f && markerHeight > 0.0f) {
+    viewBoxMatrix = ComputeViewBoxMatrix(viewBox, markerWidth, markerHeight,
+                                         getAttribute(markerDef, "preserveAspectRatio"));
+  }
+
   float angle = 0;
   if (orientStr == "auto" || orientStr == "auto-start-reverse") {
     angle = point.angle;
@@ -1452,20 +1529,13 @@ Layer* SVGParserContext::createMarkerLayer(const std::string& markerId, const Ma
     angle = strtof(orientStr.c_str(), nullptr) * 3.14159265358979323846f / 180.0f;
   }
 
-  float cosA = std::cos(angle);
-  float sinA = std::sin(angle);
-
-  // Build marker transform: translate(point) * rotate(angle) * scale * translate(-refX, -refY)
-  // For markerUnits="strokeWidth" (default), scale by strokeWidth.
-  float scale = (markerUnitsStr != "userSpaceOnUse") ? strokeWidth : 1.0f;
-
-  Matrix markerMatrix = {};
-  markerMatrix.a = cosA * scale;
-  markerMatrix.b = sinA * scale;
-  markerMatrix.c = -sinA * scale;
-  markerMatrix.d = cosA * scale;
-  markerMatrix.tx = point.x - (cosA * scale * refX - sinA * scale * refY);
-  markerMatrix.ty = point.y - (sinA * scale * refX + cosA * scale * refY);
+  // The marker's own coordinates are fitted from its viewBox into the marker viewport, scaled by
+  // markerUnits, then rotated and anchored so (refX, refY) lands on the path point.
+  float unitScale = (markerUnitsStr != "userSpaceOnUse") ? strokeWidth : 1.0f;
+  Matrix markerMatrix = Matrix::Translate(point.x, point.y) *
+                        Matrix::Rotate(angle * 180.0f / 3.14159265358979323846f) *
+                        Matrix::Scale(unitScale, unitScale) * viewBoxMatrix *
+                        Matrix::Translate(-refX, -refY);
 
   auto markerLayer = _document->makeNode<Layer>();
   markerLayer->matrix = markerMatrix;
@@ -3181,43 +3251,139 @@ Element* SVGParserContext::convertImage(const std::shared_ptr<DOMNode>& element)
   float height = parseLength(getAttribute(element, "height"), _viewBoxHeight);
   return buildImageGroup(imageHref, x, y, width, height);
 }
+
+static float SanitizeGradientCoordinate(float value, float defaultValue) {
+  return std::isfinite(value) ? value : defaultValue;
+}
+
+// objectBoundingBox maps gradient space through the shape bounds before gradientTransform.
+static Matrix BuildGradientMappingMatrix(const std::string& gradientUnits,
+                                         const std::string& gradientTransform,
+                                         const Rect& shapeBounds) {
+  Matrix mapping = Matrix::Identity();
+  if (gradientUnits == "objectBoundingBox") {
+    mapping = Matrix::Translate(shapeBounds.x, shapeBounds.y) *
+              Matrix::Scale(shapeBounds.width, shapeBounds.height);
+  }
+  return mapping * MatrixFromSVGTransform(gradientTransform);
+}
+
+static bool HasDirectStopElement(const std::shared_ptr<DOMNode>& element) {
+  for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+    if (child->type == DOMNodeType::Element && child->name == "stop") {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::shared_ptr<DOMNode> SVGParserContext::resolveGradientReference(
+    const std::shared_ptr<DOMNode>& element) {
+  if (element == nullptr) {
+    return nullptr;
+  }
+  std::string href = TrimWhitespace(getHrefAttribute(element));
+  if (href.size() < 2 || href[0] != '#') {
+    return nullptr;
+  }
+  auto it = _elementsById.find(href.substr(1));
+  if (it == _elementsById.end() || it->second == nullptr) {
+    return nullptr;
+  }
+  const auto& name = it->second->name;
+  if (name != "linearGradient" && name != "radialGradient") {
+    return nullptr;
+  }
+  return it->second;
+}
+
+std::string SVGParserContext::getGradientAttribute(const std::shared_ptr<DOMNode>& element,
+                                                   const std::string& name,
+                                                   const std::string& defaultValue) {
+  std::unordered_set<const DOMNode*> visited = {};
+  auto current = element;
+  for (int depth = 0; current != nullptr && depth < MAX_SVG_RECURSION_DEPTH; depth++) {
+    if (!visited.insert(current.get()).second) {
+      break;
+    }
+    std::string value = getAttribute(current, name);
+    if (!value.empty()) {
+      return value;
+    }
+    current = resolveGradientReference(current);
+  }
+  return defaultValue;
+}
+
+void SVGParserContext::collectGradientStops(const std::shared_ptr<DOMNode>& element,
+                                            std::vector<ColorStop*>& colorStops) {
+  std::unordered_set<const DOMNode*> visited = {};
+  auto current = element;
+  for (int depth = 0; current != nullptr && depth < MAX_SVG_RECURSION_DEPTH; depth++) {
+    if (!visited.insert(current.get()).second) {
+      return;
+    }
+    if (HasDirectStopElement(current)) {
+      parseGradientStops(current, colorStops);
+      return;
+    }
+    current = resolveGradientReference(current);
+  }
+}
+
 LinearGradient* SVGParserContext::convertLinearGradient(const std::shared_ptr<DOMNode>& element,
                                                         const Rect& shapeBounds) {
   auto gradient = _document->makeNode<LinearGradient>();
 
   gradient->id = getAttribute(element, "id");
 
-  // Check gradientUnits - determines how gradient coordinates are interpreted.
-  // Default is objectBoundingBox, meaning values are 0-1 ratios of the shape bounds.
-  std::string gradientUnits = getAttribute(element, "gradientUnits", "objectBoundingBox");
-  bool useObjectBoundingBox = (gradientUnits == "objectBoundingBox");
+  std::string gradientUnits = getGradientAttribute(element, "gradientUnits", "objectBoundingBox");
+  float x1 = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "x1", "0%"), 1.0f), 0.0f);
+  float y1 = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "y1", "0%"), 1.0f), 0.0f);
+  float x2 = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "x2", "100%"), 1.0f), 1.0f);
+  float y2 = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "y2", "0%"), 1.0f), 0.0f);
+  std::string gradientTransform = getGradientAttribute(element, "gradientTransform", "");
 
-  // Parse gradient coordinates.
-  float x1 = parseLength(getAttribute(element, "x1", "0%"), 1.0f);
-  float y1 = parseLength(getAttribute(element, "y1", "0%"), 1.0f);
-  float x2 = parseLength(getAttribute(element, "x2", "100%"), 1.0f);
-  float y2 = parseLength(getAttribute(element, "y2", "0%"), 1.0f);
+  Matrix matrix = BuildGradientMappingMatrix(gradientUnits, gradientTransform, shapeBounds);
 
-  // Parse gradientTransform.
-  std::string gradientTransform = getAttribute(element, "gradientTransform");
-  Matrix transformMatrix = MatrixFromSVGTransform(gradientTransform);
+  Point start = matrix.mapPoint(Point{x1, y1});
+  if (!std::isfinite(start.x) || !std::isfinite(start.y)) {
+    start = {x1, y1};
+  }
+  Point end = matrix.mapPoint(Point{x2, y2});
+  if (!std::isfinite(end.x) || !std::isfinite(end.y)) {
+    end = {x2, y2};
+  }
+  float dx = x2 - x1;
+  float dy = y2 - y1;
+  float lenSq = dx * dx + dy * dy;
+  float det = matrix.a * matrix.d - matrix.b * matrix.c;
+  if (lenSq > 1e-12f && std::isfinite(det) && std::fabs(det) > 1e-12f) {
+    // Under an affine mapping the level sets of the gradient field stay correct when the PAGX end
+    // point is derived from L^-T * d scaled to |end - start| instead of mapping (x2, y2) directly.
+    float cx = (matrix.d * dx - matrix.b * dy) / det / lenSq;
+    float cy = (-matrix.c * dx + matrix.a * dy) / det / lenSq;
+    float coeffSq = cx * cx + cy * cy;
+    if (std::isfinite(coeffSq) && coeffSq > 1e-20f) {
+      float endX = start.x + cx / coeffSq;
+      float endY = start.y + cy / coeffSq;
+      if (std::isfinite(endX) && std::isfinite(endY)) {
+        end = {endX, endY};
+      }
+    }
+  }
+  gradient->startPoint = start;
+  gradient->endPoint = end;
 
-  Point start = useObjectBoundingBox ? Point{shapeBounds.x + x1 * shapeBounds.width,
-                                             shapeBounds.y + y1 * shapeBounds.height}
-                                     : Point{x1, y1};
-  Point end = useObjectBoundingBox ? Point{shapeBounds.x + x2 * shapeBounds.width,
-                                           shapeBounds.y + y2 * shapeBounds.height}
-                                   : Point{x2, y2};
-  gradient->startPoint = transformMatrix.mapPoint(start);
-  gradient->endPoint = transformMatrix.mapPoint(end);
-
-  // SVG gradients are already resolved into absolute coordinates above (the parent container's
-  // (Layer or Group) coordinate space in PAGX), so disable per-geometry fitting instead of
-  // using the default normalized 0-1 space.
+  // SVG gradients are resolved into the parent container's coordinate space above, so disable
+  // per-geometry fitting instead of using the default normalized 0-1 space.
   gradient->fitsToGeometry = false;
 
-  // Parse stops.
-  parseGradientStops(element, gradient->colorStops);
+  collectGradientStops(element, gradient->colorStops);
 
   return gradient;
 }
@@ -3227,42 +3393,23 @@ RadialGradient* SVGParserContext::convertRadialGradient(const std::shared_ptr<DO
 
   gradient->id = getAttribute(element, "id");
 
-  // Check gradientUnits - determines how gradient coordinates are interpreted.
-  std::string gradientUnits = getAttribute(element, "gradientUnits", "objectBoundingBox");
-  bool useObjectBoundingBox = (gradientUnits == "objectBoundingBox");
+  std::string gradientUnits = getGradientAttribute(element, "gradientUnits", "objectBoundingBox");
+  float cx = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "cx", "50%"), 1.0f), 0.5f);
+  float cy = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "cy", "50%"), 1.0f), 0.5f);
+  float r = SanitizeGradientCoordinate(parseLength(getGradientAttribute(element, "r", "50%"), 1.0f),
+                                       0.5f);
+  std::string gradientTransform = getGradientAttribute(element, "gradientTransform", "");
 
-  // Parse gradient coordinates.
-  float cx = parseLength(getAttribute(element, "cx", "50%"), 1.0f);
-  float cy = parseLength(getAttribute(element, "cy", "50%"), 1.0f);
-  float r = parseLength(getAttribute(element, "r", "50%"), 1.0f);
-
-  // Parse gradientTransform.
-  std::string gradientTransform = getAttribute(element, "gradientTransform");
-  Matrix transformMatrix = MatrixFromSVGTransform(gradientTransform);
-
-  if (useObjectBoundingBox) {
-    // For objectBoundingBox, convert normalized coordinates to actual coordinates.
-    gradient->center = {shapeBounds.x + cx * shapeBounds.width,
-                        shapeBounds.y + cy * shapeBounds.height};
-    // Radius is scaled by the average of width and height.
-    gradient->radius = r * (shapeBounds.width + shapeBounds.height) / 2.0f;
-  } else {
-    // For userSpaceOnUse, coordinates are in user space.
-    gradient->center = {cx, cy};
-    gradient->radius = r;
-  }
-
-  if (!transformMatrix.isIdentity()) {
-    gradient->matrix = transformMatrix;
-  }
-
-  // SVG gradients are already resolved into absolute coordinates above (the parent container's
-  // (Layer or Group) coordinate space in PAGX), so disable per-geometry fitting instead of
-  // using the default normalized 0-1 space.
+  // Center and radius stay in gradient space; the matrix carries objectBoundingBox scaling
+  // (including non-uniform bounds) and gradientTransform so the gradient stays elliptical.
+  gradient->center = {cx, cy};
+  gradient->radius = r;
+  gradient->matrix = BuildGradientMappingMatrix(gradientUnits, gradientTransform, shapeBounds);
   gradient->fitsToGeometry = false;
 
-  // Parse stops.
-  parseGradientStops(element, gradient->colorStops);
+  collectGradientStops(element, gradient->colorStops);
 
   return gradient;
 }
@@ -4722,6 +4869,13 @@ static void ParseStyleString(const std::string& styleStr,
     }
     if (!propName.empty() && !propValue.empty()) {
       out[propName] = propValue;
+      // The `marker` shorthand sets every marker position; explicit longhands declared later in
+      // source order overwrite their own key.
+      if (propName == "marker") {
+        out["marker-start"] = propValue;
+        out["marker-mid"] = propValue;
+        out["marker-end"] = propValue;
+      }
     }
     pos = semicolonPos + 1;
   }
@@ -4729,9 +4883,9 @@ static void ParseStyleString(const std::string& styleStr,
 std::string SVGParserContext::getAttribute(const std::shared_ptr<DOMNode>& node,
                                            const std::string& name,
                                            const std::string& defaultValue) {
-  // CSS priority: style attribute > presentation attribute > CSS class rules
-  // The cached style properties map merges both style attribute and class rules,
-  // with style attribute values overriding class rule values.
+  // CSS priority: style attribute > presentation attribute > CSS style rules. The cached style
+  // properties map merges both style rules and the style attribute, with inline style values
+  // overriding rule values.
   const auto& styleProps = getStyleProperties(node);
   auto styleIt = styleProps.find(name);
   if (styleIt != styleProps.end()) {
@@ -4753,24 +4907,22 @@ const std::unordered_map<std::string, std::string>& SVGParserContext::getStylePr
     return cacheIt->second;
   }
 
-  auto* classPtr = node->findAttribute("class");
   auto* stylePtr = node->findAttribute("style");
-  bool hasClass = classPtr && !classPtr->empty();
   bool hasStyle = stylePtr && !stylePtr->empty();
+  std::string cssDeclarations = CollectSvgStyleDeclarations(_cssStyleRules, node);
+  bool hasCssDeclarations = !cssDeclarations.empty();
 
-  if (!hasClass && !hasStyle) {
+  if (!hasCssDeclarations && !hasStyle) {
     return _stylePropertiesCache[node.get()];
   }
 
   auto& result = _stylePropertiesCache[node.get()];
 
-  // CSS class rules (lowest priority): parse all matching classes. The concatenated declarations
-  // parse the same as applying each class rule in order.
-  if (hasClass) {
-    ParseStyleString(CollectSvgClassDeclarations(_cssClassRules, node), result);
+  if (hasCssDeclarations) {
+    ParseStyleString(cssDeclarations, result);
   }
 
-  // Style attribute (highest priority): overwrites class rules.
+  // Inline style has the highest priority and overwrites matching CSS rule declarations.
   if (hasStyle) {
     ParseStyleString(*stylePtr, result);
   }
