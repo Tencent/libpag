@@ -196,13 +196,36 @@ class HTMLImporter {
                                                    const Options& options = Options());
 
   /**
-   * These overloads clear error on success. On failure they return nullptr and report the first
-   * fatal diagnostic, including option errors that occur before a document can be created.
+   * Parses an HTML file and resolves relative resources from its parent directory.
+   * @param filePath path to the HTML file
+   * @param options settings for HTML conversion and resource access
+   * @param error optional output for the first fatal error, including invalid options. Cleared on
+   *              success. Pass nullptr to omit the diagnostic.
+   * @return the imported PAGX document, or nullptr on failure
    */
   static std::shared_ptr<PAGXDocument> Parse(const std::string& filePath, const Options& options,
                                              std::string* error);
+
+  /**
+   * Parses HTML from a byte buffer.
+   * @param data pointer to the first byte of the HTML input
+   * @param length number of bytes to read from data
+   * @param options settings for HTML conversion and resource access, including the base path
+   * @param error optional output for the first fatal error, including invalid options. Cleared on
+   *              success. Pass nullptr to omit the diagnostic.
+   * @return the imported PAGX document, or nullptr on failure
+   */
   static std::shared_ptr<PAGXDocument> Parse(const uint8_t* data, size_t length,
                                              const Options& options, std::string* error);
+
+  /**
+   * Parses an HTML string.
+   * @param htmlContent UTF-8 encoded HTML input
+   * @param options settings for HTML conversion and resource access, including the base path
+   * @param error optional output for the first fatal error, including invalid options. Cleared on
+   *              success. Pass nullptr to omit the diagnostic.
+   * @return the imported PAGX document, or nullptr on failure
+   */
   static std::shared_ptr<PAGXDocument> ParseString(const std::string& htmlContent,
                                                    const Options& options, std::string* error);
 };
