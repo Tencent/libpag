@@ -28,16 +28,57 @@
 
 namespace pagx {
 
+enum class SvgCssCombinator {
+  Descendant,
+  Child,
+  AdjacentSibling,
+  GeneralSibling,
+};
+
+enum class SvgCssAttributeOperator {
+  Exists,
+  Equals,
+  Includes,
+  DashMatch,
+  Prefix,
+  Suffix,
+  Substring,
+};
+
+enum class SvgCssPseudoClass {
+  FirstChild,
+  LastChild,
+};
+
+struct SvgCssAttributeSelector {
+  std::string name = {};
+  SvgCssAttributeOperator op = SvgCssAttributeOperator::Exists;
+  std::string value = {};
+};
+
 /**
- * One parsed <style> rule: optional tag or "*" plus any mix of .class and #id parts.
+ * One compound selector: an optional type or "*" plus any mix of #id, .class, attribute selectors
+ * and pseudo-classes. An empty tag represents "*" or an omitted type selector.
+ */
+struct SvgCssCompoundSelector {
+  std::string tag = {};
+  std::vector<std::string> ids = {};
+  std::vector<std::string> classes = {};
+  std::vector<SvgCssAttributeSelector> attributes = {};
+  std::vector<SvgCssPseudoClass> pseudoClasses = {};
+};
+
+/**
+ * One parsed CSS rule: compounds left to right, with combinators[i] joining compounds[i] and
+ * compounds[i + 1]. Selector lists are split into one rule per selector.
  */
 struct SvgCssRule {
-  std::string tag = {};
-  std::string id = {};
-  std::vector<std::string> classes = {};
+  std::vector<SvgCssCompoundSelector> compounds = {};
+  std::vector<SvgCssCombinator> combinators = {};
   int specificity = 0;
   size_t order = 0;
   std::string declarations = {};
+  std::string importantDeclarations = {};
 };
 
 /**
@@ -46,7 +87,8 @@ struct SvgCssRule {
 void CollectSvgStyleRules(const std::shared_ptr<DOMNode>& svgRoot, std::vector<SvgCssRule>* rules);
 
 /**
- * Returns declarations of rules matching node ordered by specificity, then source order.
+ * Returns declarations of rules matching node ordered by importance, specificity, then source
+ * order.
  */
 std::string CollectSvgStyleDeclarations(const std::vector<SvgCssRule>& rules,
                                         const std::shared_ptr<DOMNode>& node);

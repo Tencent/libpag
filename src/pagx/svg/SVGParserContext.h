@@ -93,6 +93,9 @@ struct InheritedStyle {
   std::string strokeLinecap = {};     // Empty means not set.
   std::string strokeLinejoin = {};    // Empty means not set.
   std::string strokeMiterlimit = {};  // Empty means not set.
+  std::string color = {};             // Empty means not set.
+  std::string stopColor = {};         // Empty means not set.
+  std::string stopOpacity = {};       // Empty means not set.
   // Text properties.
   std::string fontFamily = {};      // Empty means not set.
   std::string fontSize = {};        // Empty means not set.
@@ -121,6 +124,10 @@ class SVGParserContext {
 
   void parseDefs(const std::shared_ptr<DOMNode>& defsNode);
 
+  bool isElementHidden(const std::shared_ptr<DOMNode>& element);
+  bool isElementHiddenIncludingAncestors(const std::shared_ptr<DOMNode>& element);
+  bool isUseTargetHidden(const std::shared_ptr<DOMNode>& element);
+
   Layer* convertToLayer(const std::shared_ptr<DOMNode>& element, const InheritedStyle& parentStyle,
                         int depth = 0);
   // Instantiates a <use> that references a container element (<symbol>/<g>/<svg>) as a group layer.
@@ -133,6 +140,8 @@ class SVGParserContext {
   void convertChildren(const std::shared_ptr<DOMNode>& element, std::vector<Element*>& contents,
                        const InheritedStyle& inheritedStyle,
                        ShadowOnlyType shadowOnlyType = ShadowOnlyType::None);
+  std::shared_ptr<DOMNode> selectSwitchChild(const std::shared_ptr<DOMNode>& element);
+  bool evaluateSwitchConditions(const std::shared_ptr<DOMNode>& element);
   Element* convertElement(const std::shared_ptr<DOMNode>& element);
   Element* convertRect(const std::shared_ptr<DOMNode>& element);
   Element* convertCircle(const std::shared_ptr<DOMNode>& element);
@@ -186,11 +195,12 @@ class SVGParserContext {
     std::string textContent = {};
     std::shared_ptr<DOMNode> textPathElement = nullptr;
   };
-  // Recursively walks <text> children and nested <tspan> elements, tracking explicit x/y
-  // (absolute) and dx/dy (relative) pen positioning, and splits content into lines on
-  // baseline jumps larger than half the font size.
+  // Recursively walks <text> children, nested <tspan> elements and inline wrappers such as <a>,
+  // tracking explicit x/y (absolute) and dx/dy (relative) pen positioning, and splits content into
+  // lines on baseline jumps larger than half the font size.
   void collectTextRuns(const std::shared_ptr<DOMNode>& element, TextWalkState* state,
-                       const InheritedStyle& parentStyle);
+                       const InheritedStyle& parentStyle, int depth = 0);
+  void advanceTextPosition(const std::shared_ptr<DOMNode>& element, TextWalkState* state);
   TextPath* convertTextPath(const std::shared_ptr<DOMNode>& textPathElement,
                             const std::shared_ptr<DOMNode>& textElement);
   Element* convertUse(const std::shared_ptr<DOMNode>& element);
@@ -240,8 +250,10 @@ class SVGParserContext {
 
   InheritedStyle computeInheritedStyle(const std::shared_ptr<DOMNode>& element,
                                        const InheritedStyle& parentStyle);
+  InheritedStyle computeInheritedStyleFromRoot(const std::shared_ptr<DOMNode>& element);
 
   Color parseColor(const std::string& value);
+  Color parseColorWithStyle(const std::string& value, const InheritedStyle& inheritedStyle);
   float parseLength(const std::string& value, float containerSize);
   void parseGradientStops(const std::shared_ptr<DOMNode>& element,
                           std::vector<ColorStop*>& colorStops);

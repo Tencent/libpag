@@ -67,6 +67,40 @@ static bool ParseInternalFloat(const std::string& value, float* result) {
   return true;
 }
 
+static constexpr const char* SVG_NAMESPACE_URI = "http://www.w3.org/2000/svg";
+
+static bool IsSvgElement(const std::shared_ptr<DOMNode>& node) {
+  if (node == nullptr || node->type != DOMNodeType::Element) {
+    return false;
+  }
+  return node->namespaceUri.empty() || node->namespaceUri == SVG_NAMESPACE_URI;
+}
+
+struct DomNodeBorrowedDeleter {
+  void operator()(DOMNode*) const {
+  }
+};
+
+// Non-owning shared_ptr view for walking DOM parent chains during parsing.
+static std::shared_ptr<DOMNode> BorrowDomNode(const DOMNode* node) {
+  if (node == nullptr) {
+    return nullptr;
+  }
+  return std::shared_ptr<DOMNode>(const_cast<DOMNode*>(node), DomNodeBorrowedDeleter{});
+}
+
+static bool IsInheritValue(const std::string& value);
+
+static std::string ResolveStyleValue(const std::string& value, const std::string& inheritedValue);
+
+static std::string ToLowerAscii(std::string value);
+
+static Matrix ComputeViewBoxMatrix(const std::vector<float>& viewBox, float vpW, float vpH,
+                                   const std::string& preserveAspectRatio);
+
+static std::string ResolveImageHref(const std::shared_ptr<DOMNode>& imageElement,
+                                    const std::string& href);
+
 std::shared_ptr<PAGXDocument> SVGImporter::Parse(const std::string& filePath,
                                                  const Options& options) {
   SVGParserContext parser(options);
@@ -154,7 +188,7 @@ static void BakeMaskOwnerSpace(Layer* layer, const Matrix& parentMatrix) {
 
 std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<XMLDOM>& dom) {
   auto root = dom->getRootNode();
-  if (!root || root->name != "svg") {
+  if (!root || root->name != "svg" || !IsSvgElement(root)) {
     return nullptr;
   }
 
@@ -183,7 +217,7 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   // <defs>, a common pattern in snapshotted HTML) is legal but paints nothing.
   // Return an empty document rather than failing the whole import: the caller
   // gets a valid result with no layers, and any visible siblings still resolve.
-  if (sourceW <= 0 || sourceH <= 0) {
+  if (!std::isfinite(sourceW) || !std::isfinite(sourceH) || sourceW <= 0 || sourceH <= 0) {
     return PAGXDocument::Make(0, 0);
   }
 
@@ -204,7 +238,7 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
     }
   }
 
-  if (targetW <= 0 || targetH <= 0) {
+  if (!std::isfinite(targetW) || !std::isfinite(targetH) || targetW <= 0 || targetH <= 0) {
     return PAGXDocument::Make(0, 0);
   }
 
@@ -219,7 +253,7 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   // First pass: collect defs.
   auto child = root->getFirstChild();
   while (child) {
-    if (child->name == "defs") {
+    if (IsSvgElement(child) && child->name == "defs") {
       parseDefs(child);
     }
     child = child->getNextSibling();
@@ -238,22 +272,17 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   // create Groups accordingly.
   collectSMILAnimations(root);
 
-  // Compute content transform matrix for viewBox mapping.
-  // This handles viewBox origin offset, uniform scaling, and centering in one matrix.
-  float viewBoxX = (viewBox.size() >= 4) ? viewBox[0] : 0;
-  float viewBoxY = (viewBox.size() >= 4) ? viewBox[1] : 0;
-  bool needsContentTransform = false;
+  // Map viewBox coordinates into the target viewport honoring the root preserveAspectRatio value.
+  // The mapping is folded into a single converted layer below or carried by a root wrapper layer.
+  const std::string preserveAspectRatio = getAttribute(root, "preserveAspectRatio");
   Matrix contentMatrix = Matrix::Identity();
-
-  if (targetW != sourceW || targetH != sourceH || viewBoxX != 0 || viewBoxY != 0) {
-    float scaleX = targetW / sourceW;
-    float scaleY = targetH / sourceH;
-    float scale = std::min(scaleX, scaleY);
-    float offsetX = (targetW - sourceW * scale) / 2.0f - viewBoxX * scale;
-    float offsetY = (targetH - sourceH * scale) / 2.0f - viewBoxY * scale;
-    contentMatrix = {scale, 0, 0, scale, offsetX, offsetY};
-    needsContentTransform = !contentMatrix.isIdentity();
+  if (viewBox.size() >= 4) {
+    contentMatrix = ComputeViewBoxMatrix(viewBox, targetW, targetH, preserveAspectRatio);
+  } else if (targetW != sourceW || targetH != sourceH) {
+    contentMatrix =
+        ComputeViewBoxMatrix({0, 0, sourceW, sourceH}, targetW, targetH, preserveAspectRatio);
   }
+  bool needsContentTransform = !contentMatrix.isIdentity();
 
   // Compute initial inherited style from the root <svg> element.
   InheritedStyle rootStyle = {};
@@ -263,7 +292,7 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   std::vector<Layer*> convertedLayers;
   child = root->getFirstChild();
   while (child) {
-    if (child->name != "defs") {
+    if (IsSvgElement(child) && child->name != "defs") {
       auto layer = convertToLayer(child, rootStyle);
       if (layer) {
         convertedLayers.push_back(layer);
@@ -343,15 +372,19 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   return _document;
 }
 void SVGParserContext::parseDefs(const std::shared_ptr<DOMNode>& defsNode) {
+  if (!IsSvgElement(defsNode)) {
+    return;
+  }
   auto child = defsNode->getFirstChild();
   while (child) {
-    std::string id = getAttribute(child, "id");
-    if (!id.empty()) {
-      _defs[id] = child;
-    }
-    // Also handle nested defs.
-    if (child->name == "defs") {
-      parseDefs(child);
+    if (IsSvgElement(child)) {
+      std::string id = getAttribute(child, "id");
+      if (!id.empty()) {
+        _defs[id] = child;
+      }
+      if (child->name == "defs") {
+        parseDefs(child);
+      }
     }
     child = child->getNextSibling();
   }
@@ -468,7 +501,7 @@ static bool SoftLightParseLocalUrlReference(const std::string& raw, std::string*
 
 static bool SoftLightDomReferencesFilter(const std::shared_ptr<DOMNode>& node,
                                          const std::string& filterId) {
-  if (node == nullptr) {
+  if (node == nullptr || !IsSvgElement(node)) {
     return false;
   }
   if (node->type == DOMNodeType::Element) {
@@ -564,7 +597,7 @@ static bool SoftLightParseShadowFilter(const std::shared_ptr<DOMNode>& filter,
   std::vector<std::shared_ptr<DOMNode>> primitives = {};
   auto child = filter->getFirstChild();
   while (child) {
-    if (child->type != DOMNodeType::Element) {
+    if (!IsSvgElement(child)) {
       return false;
     }
     primitives.push_back(child);
@@ -729,6 +762,9 @@ static bool SoftLightValidateShapeTransform(const std::string& value) {
 }
 
 static bool SoftLightValidateShapeChild(const std::shared_ptr<DOMNode>& child) {
+  if (!IsSvgElement(child)) {
+    return false;
+  }
   static const char* const shapeTags[] = {"path", "rect",     "circle", "ellipse",
                                           "line", "polyline", "polygon"};
   bool isShape = false;
@@ -765,7 +801,8 @@ static bool SoftLightParseInnerShadowGroup(
     const std::unordered_map<std::string, std::shared_ptr<DOMNode>>& defs,
     const std::unordered_map<std::string, std::shared_ptr<DOMNode>>& elementsById,
     SoftLightInnerShadowGroupData* result) {
-  if (element == nullptr || (element->name != "g" && element->name != "svg") || result == nullptr) {
+  if (element == nullptr || !IsSvgElement(element) ||
+      (element->name != "g" && element->name != "svg") || result == nullptr) {
     return false;
   }
   std::shared_ptr<DOMNode> sourceGroup = nullptr;
@@ -773,7 +810,7 @@ static bool SoftLightParseInnerShadowGroup(
   auto child = element->getFirstChild();
   size_t childIndex = 0;
   while (child) {
-    if (child->type != DOMNodeType::Element) {
+    if (!IsSvgElement(child)) {
       return false;
     }
     if (childIndex == 0) {
@@ -882,26 +919,186 @@ static bool SoftLightParseInnerShadowGroup(
   return !result->shadows.empty();
 }
 
-static Matrix ComputeViewBoxMatrix(const std::vector<float>& viewBox, float vpW, float vpH,
-                                   const std::string& preserveAspectRatio);
-
 // An SVG filter with no fe* primitive produces empty output, which hides the filtered element.
 static bool IsEmptySvgFilter(const std::shared_ptr<DOMNode>& filterElement) {
   if (filterElement == nullptr) {
     return true;
   }
   for (auto child = filterElement->getFirstChild(); child; child = child->getNextSibling()) {
-    if (child->type == DOMNodeType::Element && child->name.size() >= 2 &&
-        child->name.compare(0, 2, "fe") == 0) {
+    if (IsSvgElement(child) && child->name.size() >= 2 && child->name.compare(0, 2, "fe") == 0) {
       return false;
     }
   }
   return true;
 }
 
+bool SVGParserContext::isElementHidden(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return true;
+  }
+  std::string display = getAttribute(element, "display");
+  if (display == "none") {
+    return true;
+  }
+  std::string visibility = getAttribute(element, "visibility");
+  return visibility == "hidden";
+}
+
+bool SVGParserContext::isElementHiddenIncludingAncestors(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return true;
+  }
+  std::unordered_set<const DOMNode*> visited = {};
+  bool visibilityResolved = false;
+  bool visibilityHidden = false;
+  const DOMNode* current = element.get();
+  for (int depth = 0; current != nullptr && depth < MAX_SVG_RECURSION_DEPTH; ++depth) {
+    if (!visited.insert(current).second) {
+      break;
+    }
+    if (current->type == DOMNodeType::Element) {
+      auto node = BorrowDomNode(current);
+      if (getAttribute(node, "display") == "none") {
+        return true;
+      }
+      if (!visibilityResolved) {
+        std::string visibility = getAttribute(node, "visibility");
+        if (!visibility.empty() && !IsInheritValue(visibility)) {
+          visibilityResolved = true;
+          visibilityHidden = visibility == "hidden" || visibility == "collapse";
+        }
+      }
+    }
+    current = current->parent;
+  }
+  return visibilityHidden;
+}
+
+bool SVGParserContext::isUseTargetHidden(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return true;
+  }
+  std::unordered_set<const DOMNode*> visited = {};
+  auto current = element;
+  for (int depth = 0; current != nullptr && depth < MAX_SVG_RECURSION_DEPTH; ++depth) {
+    if (!IsSvgElement(current) || !visited.insert(current.get()).second) {
+      return false;
+    }
+    if (isElementHiddenIncludingAncestors(current)) {
+      return true;
+    }
+    if (current->name != "use") {
+      return false;
+    }
+    std::string refId = resolveUrl(getHrefAttribute(current));
+    if (refId.empty()) {
+      return false;
+    }
+    auto it = _elementsById.find(refId);
+    if (it == _elementsById.end() || !IsSvgElement(it->second) || it->second == current) {
+      return false;
+    }
+    current = it->second;
+  }
+  return false;
+}
+
+static bool IsSupportedSvgFeature(const std::string& feature) {
+  static const std::string prefix = "http://www.w3.org/TR/SVG11/feature#";
+  if (feature.compare(0, prefix.size(), prefix) != 0) {
+    return false;
+  }
+  auto name = feature.substr(prefix.size());
+  // clang-format off
+  static const std::unordered_set<std::string> supportedFeatures = {
+      "SVG", "SVG-static", "SVGDOM", "SVG-static-DOM", "SVG-animation", "SVG-dynamic",
+      "Animation", "BasicClip", "BasicFonts", "BasicGraphics", "BasicPaint", "BasicStructure",
+      "BasicText", "Clipping", "ColorProfile", "ConditionalProcessing", "Cursors", "DOM",
+      "DOMSubtree", "DocumentEvents", "Extensibility", "Filter", "Filters", "Font", "Fonts",
+      "Gradient", "Hyperlinking", "Image", "Interaction", "Link", "Marker", "Masking", "Metadata",
+      "Motion", "PaintServers", "Pattern", "Script", "Scripting", "Shape", "Structure", "Style",
+      "Styling", "Text", "TextContent", "Transforms", "Units", "View", "Viewer", "Views", "XLink"};
+  // clang-format on
+  return supportedFeatures.count(name) > 0;
+}
+
+static bool AllRequiredFeaturesSupported(const std::string& value) {
+  std::istringstream stream(value);
+  std::string feature;
+  while (stream >> feature) {
+    if (!IsSupportedSvgFeature(feature)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool MatchesSystemLanguage(const std::string& tag) {
+  auto lower = ToLowerAscii(tag);
+  return lower == "en" || (lower.size() > 3 && lower.compare(0, 3, "en-") == 0);
+}
+
+static bool EvaluateSystemLanguageAttribute(const std::string& value) {
+  std::string token = {};
+  for (size_t index = 0; index <= value.size(); ++index) {
+    char ch = index < value.size() ? value[index] : ',';
+    if (ch == ',' || std::isspace(static_cast<unsigned char>(ch)) != 0) {
+      if (!token.empty()) {
+        if (MatchesSystemLanguage(token)) {
+          return true;
+        }
+        token.clear();
+      }
+      continue;
+    }
+    token.push_back(ch);
+  }
+  return false;
+}
+
+bool SVGParserContext::evaluateSwitchConditions(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return false;
+  }
+  const std::string* requiredFeatures = element->findAttribute("requiredFeatures");
+  if (requiredFeatures != nullptr && !AllRequiredFeaturesSupported(*requiredFeatures)) {
+    return false;
+  }
+  const std::string* requiredExtensions = element->findAttribute("requiredExtensions");
+  if (requiredExtensions != nullptr && !TrimWhitespace(*requiredExtensions).empty()) {
+    return false;
+  }
+  const std::string* systemLanguage = element->findAttribute("systemLanguage");
+  if (systemLanguage != nullptr && !EvaluateSystemLanguageAttribute(*systemLanguage)) {
+    return false;
+  }
+  const std::string* requiredFormats = element->findAttribute("requiredFormats");
+  if (requiredFormats != nullptr && !TrimWhitespace(*requiredFormats).empty()) {
+    return false;
+  }
+  const std::string* requiredFonts = element->findAttribute("requiredFonts");
+  if (requiredFonts != nullptr && !TrimWhitespace(*requiredFonts).empty()) {
+    return false;
+  }
+  return true;
+}
+
+std::shared_ptr<DOMNode> SVGParserContext::selectSwitchChild(
+    const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return nullptr;
+  }
+  for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+    if (IsSvgElement(child) && evaluateSwitchConditions(child)) {
+      return child;
+    }
+  }
+  return nullptr;
+}
+
 Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
                                         const InheritedStyle& parentStyle, int depth) {
-  if (depth >= MAX_SVG_RECURSION_DEPTH) {
+  if (!IsSvgElement(element) || depth >= MAX_SVG_RECURSION_DEPTH) {
     return nullptr;
   }
   const auto& tag = element->name;
@@ -915,12 +1112,10 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
 
   // Skip invisible elements (display:none or visibility:hidden).
   // Mask layers are handled separately via convertMaskElement.
-  std::string display = getAttribute(element, "display");
-  if (display == "none") {
+  if (isElementHidden(element)) {
     return nullptr;
   }
-  std::string visibility = getAttribute(element, "visibility");
-  if (visibility == "hidden") {
+  if (tag == "use" && isUseTargetHidden(element)) {
     return nullptr;
   }
 
@@ -1092,7 +1287,8 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
       // applies scrollRect as a content translation, so a non-zero origin would move the clipped
       // content instead of just clipping it. Everything else uses the contour mask.
       bool mappedToScrollRect = false;
-      if (firstChild && !firstChild->getNextSibling() && firstChild->name == "rect" &&
+      if (firstChild && IsSvgElement(firstChild) && !firstChild->getNextSibling() &&
+          firstChild->name == "rect" && !isElementHiddenIncludingAncestors(firstChild) &&
           getAttribute(firstChild, "transform").empty() && getAttribute(firstChild, "rx").empty() &&
           getAttribute(firstChild, "ry").empty() &&
           getAttribute(clipElement, "clipPathUnits") != "objectBoundingBox") {
@@ -1166,7 +1362,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
   }
 
   // Convert contents.
-  if (tag == "g" || tag == "svg") {
+  if (tag == "g" || tag == "svg" || tag == "switch") {
     // Nested <svg> children resolve percentages against the nested viewBox while converting.
     float savedViewBoxWidth = _viewBoxWidth;
     float savedViewBoxHeight = _viewBoxHeight;
@@ -1174,14 +1370,24 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
       _viewBoxWidth = nestedViewBoxWidth;
       _viewBoxHeight = nestedViewBoxHeight;
     }
-    // Group: convert children as child layers.
-    auto child = element->getFirstChild();
-    while (child) {
-      auto childLayer = convertToLayer(child, inheritedStyle, depth + 1);
-      if (childLayer) {
-        layer->children.push_back(childLayer);
+    if (tag == "switch") {
+      auto selectedChild = selectSwitchChild(element);
+      if (selectedChild) {
+        auto childLayer = convertToLayer(selectedChild, inheritedStyle, depth + 1);
+        if (childLayer) {
+          layer->children.push_back(childLayer);
+        }
       }
-      child = child->getNextSibling();
+    } else {
+      // Group: convert children as child layers.
+      auto child = element->getFirstChild();
+      while (child) {
+        auto childLayer = convertToLayer(child, inheritedStyle, depth + 1);
+        if (childLayer) {
+          layer->children.push_back(childLayer);
+        }
+        child = child->getNextSibling();
+      }
     }
     if (overrideNestedViewBox) {
       _viewBoxWidth = savedViewBoxWidth;
@@ -1252,7 +1458,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     auto refIt = refId.empty() ? _elementsById.end() : _elementsById.find(refId);
     bool handledAsContainer = false;
     if (_options.expandUseReferences && refIt != _elementsById.end() &&
-        _useStack.count(refId) == 0 &&
+        IsSvgElement(refIt->second) && _useStack.count(refId) == 0 &&
         (refIt->second->name == "symbol" || refIt->second->name == "g" ||
          refIt->second->name == "svg")) {
       auto* useGroup = convertUseContainer(element, refIt->second, inheritedStyle, depth);
@@ -1266,7 +1472,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
       // A <use> referencing a shape converts that shape's content into this layer, so the
       // referenced element's SMIL animations belong to this instance as well. Registering them on
       // the <use> element itself would find nothing: the animations live on the referenced node.
-      if (refIt != _elementsById.end() && refIt->second != element) {
+      if (refIt != _elementsById.end() && IsSvgElement(refIt->second) && refIt->second != element) {
         registerAnimatedElement(refIt->second, layer);
       }
     }
@@ -1350,7 +1556,7 @@ static MarkerPoint GetPathStartPoint(const PathData* pathData) {
   if (verbs.size() >= 2 && points.size() >= 2) {
     float dx = points[1].x - points[0].x;
     float dy = points[1].y - points[0].y;
-    result.angle = std::atan2(dy, dx);
+    result.angle = (dx == 0.0f && dy == 0.0f) ? 0.0f : std::atan2(dy, dx);
   }
   return result;
 }
@@ -1388,7 +1594,7 @@ static MarkerPoint GetPathEndPoint(const PathData* pathData) {
     }
     float dx = points[endIdx].x - points[prevIdx].x;
     float dy = points[endIdx].y - points[prevIdx].y;
-    result.angle = std::atan2(dy, dx);
+    result.angle = (dx == 0.0f && dy == 0.0f) ? 0.0f : std::atan2(dy, dx);
   }
   return result;
 }
@@ -1452,15 +1658,34 @@ std::vector<Layer*> SVGParserContext::expandMarkers(const std::shared_ptr<DOMNod
   if (shapeElement && shapeElement->nodeType() == NodeType::Path) {
     pathData = static_cast<Path*>(shapeElement)->data;
   }
+  PathData fallbackPathData = {};
+  if (!pathData) {
+    if (element->name == "line") {
+      float x1 = parseLength(getAttribute(element, "x1"), _viewBoxWidth);
+      float y1 = parseLength(getAttribute(element, "y1"), _viewBoxHeight);
+      float x2 = parseLength(getAttribute(element, "x2"), _viewBoxWidth);
+      float y2 = parseLength(getAttribute(element, "y2"), _viewBoxHeight);
+      fallbackPathData.moveTo(x1, y1);
+      fallbackPathData.lineTo(x2, y2);
+    } else if (element->name == "path") {
+      auto d = getAttribute(element, "d");
+      if (!d.empty()) {
+        fallbackPathData = PathDataFromSVGString(d);
+      }
+    } else if (element->name == "polyline" || element->name == "polygon") {
+      fallbackPathData = parsePoints(getAttribute(element, "points"), element->name == "polygon");
+    }
+    if (!fallbackPathData.isEmpty()) {
+      pathData = &fallbackPathData;
+    }
+  }
   if (!pathData) {
     return markerLayers;
   }
 
   // Get the stroke width from the referencing element for markerUnits="strokeWidth".
-  std::string strokeWidthStr = getAttribute(element, "stroke-width");
-  if (strokeWidthStr.empty()) {
-    strokeWidthStr = inheritedStyle.strokeWidth;
-  }
+  std::string strokeWidthStr =
+      ResolveStyleValue(getAttribute(element, "stroke-width"), inheritedStyle.strokeWidth);
   float strokeWidth = strokeWidthStr.empty() ? 1.0f : parseLength(strokeWidthStr, _viewBoxWidth);
 
   // Create marker-start layer.
@@ -1503,7 +1728,7 @@ Layer* SVGParserContext::createMarkerLayer(const std::string& markerId, const Ma
     return nullptr;
   }
   auto markerDef = markerIt->second;
-  if (markerDef->name != "marker") {
+  if (!IsSvgElement(markerDef) || markerDef->name != "marker") {
     return nullptr;
   }
 
@@ -1576,7 +1801,13 @@ void SVGParserContext::convertChildren(const std::shared_ptr<DOMNode>& element,
                                        std::vector<Element*>& contents,
                                        const InheritedStyle& inheritedStyle,
                                        ShadowOnlyType shadowOnlyType) {
+  if (!IsSvgElement(element)) {
+    return;
+  }
   const auto& tag = element->name;
+  if (tag == "use" && isUseTargetHidden(element)) {
+    return;
+  }
 
   // Handle text element specially - it returns a Group with Text.
   if (tag == "text") {
@@ -1596,7 +1827,7 @@ void SVGParserContext::convertChildren(const std::shared_ptr<DOMNode>& element,
   } else if (tag == "use") {
     std::string refId = resolveUrl(getHrefAttribute(element));
     auto it = _elementsById.find(refId);
-    if (it != _elementsById.end() && it->second->name == "image") {
+    if (it != _elementsById.end() && IsSvgElement(it->second) && it->second->name == "image") {
       skipFillStroke = true;
     }
   }
@@ -1629,16 +1860,12 @@ void SVGParserContext::convertChildren(const std::shared_ptr<DOMNode>& element,
       InheritedStyle effectiveStyle = inheritedStyle;
       if (tag == "use") {
         std::string refId = resolveUrl(getHrefAttribute(element));
-        auto it = _defs.find(refId);
-        if (it != _defs.end()) {
-          std::string refFill = getAttribute(it->second, "fill");
-          if (!refFill.empty()) {
-            effectiveStyle.fill = refFill;
-          }
-          std::string refStroke = getAttribute(it->second, "stroke");
-          if (!refStroke.empty()) {
-            effectiveStyle.stroke = refStroke;
-          }
+        auto it = _elementsById.find(refId);
+        if (it != _elementsById.end() && IsSvgElement(it->second)) {
+          InheritedStyle refStyle = computeInheritedStyle(it->second, effectiveStyle);
+          effectiveStyle.fill = refStyle.fill;
+          effectiveStyle.stroke = refStyle.stroke;
+          effectiveStyle.color = refStyle.color;
         }
       }
       addFillStroke(element, contents, effectiveStyle);
@@ -1646,6 +1873,9 @@ void SVGParserContext::convertChildren(const std::shared_ptr<DOMNode>& element,
   }
 }
 Element* SVGParserContext::convertElement(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return nullptr;
+  }
   const auto& tag = element->name;
 
   Element* result = nullptr;
@@ -1949,6 +2179,20 @@ static std::string ToLowerAscii(std::string value) {
   return value;
 }
 
+static bool IsInheritValue(const std::string& value) {
+  return ToLowerAscii(TrimWhitespace(value)) == "inherit";
+}
+
+static std::string ResolveStyleValue(const std::string& value, const std::string& inheritedValue) {
+  if (!value.empty() && !IsInheritValue(value)) {
+    return value;
+  }
+  if (!inheritedValue.empty() && !IsInheritValue(inheritedValue)) {
+    return inheritedValue;
+  }
+  return {};
+}
+
 static TextAnchor ParseTextAnchor(const std::string& value) {
   std::string anchor = ToLowerAscii(TrimWhitespace(value));
   if (anchor == "middle") {
@@ -1977,7 +2221,7 @@ static void AppendStyleElementText(const std::shared_ptr<DOMNode>& styleNode, st
 }
 
 static void CollectWoff2StyleText(const std::shared_ptr<DOMNode>& node, std::string* output) {
-  if (node == nullptr || output == nullptr) {
+  if (node == nullptr || output == nullptr || !IsSvgElement(node)) {
     return;
   }
   if (node->name == "style") {
@@ -2171,7 +2415,7 @@ static void ParseWoff2FontFaceRules(const std::string& cssContent,
 }
 
 void SVGParserContext::collectWoff2FontFaces(const std::shared_ptr<DOMNode>& root) {
-  if (root == nullptr) {
+  if (root == nullptr || !IsSvgElement(root)) {
     return;
   }
   std::string cssText = {};
@@ -2285,7 +2529,7 @@ bool SVGParserContext::hasWoff2TextFont(const std::shared_ptr<DOMNode>& element,
     return true;
   }
   for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
-    if (child->type != DOMNodeType::Element || child->name != "tspan") {
+    if (!IsSvgElement(child) || child->name != "tspan") {
       continue;
     }
     std::string tspanFamily = getAttribute(child, "font-family");
@@ -2306,7 +2550,7 @@ static void CollectTextRunContent(const std::shared_ptr<DOMNode>& node, std::str
   for (auto child = node->getFirstChild(); child; child = child->getNextSibling()) {
     if (child->type == DOMNodeType::Text) {
       output->append(child->name);
-    } else if (child->name == "tspan") {
+    } else if (IsSvgElement(child) && child->name == "tspan") {
       CollectTextRunContent(child, output);
     }
   }
@@ -2317,7 +2561,7 @@ static bool HasDirectChild(const std::shared_ptr<DOMNode>& element, const std::s
     return false;
   }
   for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
-    if (child->type == DOMNodeType::Element && child->name == name) {
+    if (IsSvgElement(child) && child->name == name) {
       return true;
     }
   }
@@ -2390,7 +2634,7 @@ Group* SVGParserContext::convertWoff2Text(const std::shared_ptr<DOMNode>& elemen
   if (hasTspan) {
     for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
       Woff2TextRunSpec spec = {};
-      if (child->type == DOMNodeType::Element && child->name == "tspan") {
+      if (IsSvgElement(child) && child->name == "tspan") {
         spec.node = child;
         CollectTextRunContent(child, &spec.rawText);
         if (spec.rawText.empty()) {
@@ -2600,10 +2844,7 @@ Group* SVGParserContext::convertWoff2Text(const std::shared_ptr<DOMNode>& elemen
   }
 
   group->elements.push_back(text);
-  std::string fillValue = getAttribute(element, "fill");
-  if (fillValue.empty()) {
-    fillValue = inheritedStyle.fill;
-  }
+  std::string fillValue = ResolveStyleValue(getAttribute(element, "fill"), inheritedStyle.fill);
   addFillStroke(element, group->elements, inheritedStyle, fillValue != "none");
   return group;
 }
@@ -2723,10 +2964,7 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
     const auto textAnchorValue = ParseTextAnchor(anchor);
 
     // Element-level fill; SVG defaults to black when nothing is specified.
-    std::string elementFill = getAttribute(element, "fill");
-    if (elementFill.empty()) {
-      elementFill = inheritedStyle.fill;
-    }
+    std::string elementFill = ResolveStyleValue(getAttribute(element, "fill"), inheritedStyle.fill);
     if (elementFill.empty()) {
       elementFill = "#000000";
     }
@@ -2793,7 +3031,7 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
           fillNode->color = getColorSourceForRef(resolveUrl(fill), textBounds);
         } else {
           auto solidColor = _document->makeNode<SolidColor>();
-          solidColor->color = parseColor(fill);
+          solidColor->color = parseColorWithStyle(fill, inheritedStyle);
           fillNode->color = solidColor;
         }
         fillNode->alpha = run.fillOpacity;
@@ -2817,10 +3055,8 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
     // Runs may be the only place a paint is declared (a tspan fill with no <text> fill). When
     // every run agrees, use that paint for the group instead of the element default.
     if (uniformFill && !firstFill.empty()) {
-      std::string elementFill = getAttribute(element, "fill");
-      if (elementFill.empty()) {
-        elementFill = inheritedStyle.fill;
-      }
+      std::string elementFill =
+          ResolveStyleValue(getAttribute(element, "fill"), inheritedStyle.fill);
       if (elementFill.empty()) {
         elementFill = "#000000";
       }
@@ -2828,10 +3064,8 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
       // different colour, or the same colour with a different opacity (the element-level
       // addFillStroke would otherwise swallow the tspan's fill-opacity).
       float elementFillOpacity = 1.0f;
-      std::string elementOpacityAttr = getAttribute(element, "fill-opacity");
-      if (elementOpacityAttr.empty()) {
-        elementOpacityAttr = inheritedStyle.fillOpacity;
-      }
+      std::string elementOpacityAttr =
+          ResolveStyleValue(getAttribute(element, "fill-opacity"), inheritedStyle.fillOpacity);
       if (!elementOpacityAttr.empty()) {
         elementFillOpacity = std::strtof(elementOpacityAttr.c_str(), nullptr);
       }
@@ -2849,7 +3083,7 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
   if (!groupFill.empty()) {
     auto fillNode = _document->makeNode<Fill>();
     auto solidColor = _document->makeNode<SolidColor>();
-    solidColor->color = parseColor(groupFill);
+    solidColor->color = parseColorWithStyle(groupFill, inheritedStyle);
     fillNode->color = solidColor;
     fillNode->alpha = groupFillOpacity;
     group->elements.push_back(fillNode);
@@ -2868,8 +3102,31 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
   return group;
 }
 
+void SVGParserContext::advanceTextPosition(const std::shared_ptr<DOMNode>& element,
+                                           TextWalkState* state) {
+  if (element == nullptr || state == nullptr) {
+    return;
+  }
+  auto xAttribute = getAttribute(element, "x");
+  auto yAttribute = getAttribute(element, "y");
+  if (!xAttribute.empty()) {
+    state->currentX = parseLength(xAttribute, _viewBoxWidth);
+  } else {
+    state->currentX += parseLengthEm(getAttribute(element, "dx"), _viewBoxWidth, state->fontSize);
+  }
+  if (!yAttribute.empty()) {
+    state->currentY = parseLength(yAttribute, _viewBoxHeight);
+  } else {
+    state->currentY += parseLengthEm(getAttribute(element, "dy"), _viewBoxHeight, state->fontSize);
+  }
+}
+
 void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
-                                       TextWalkState* state, const InheritedStyle& parentStyle) {
+                                       TextWalkState* state, const InheritedStyle& parentStyle,
+                                       int depth) {
+  if (!IsSvgElement(element) || state == nullptr || depth >= MAX_SVG_RECURSION_DEPTH) {
+    return;
+  }
   // Only an explicit x on THIS element anchors the text that follows: a tspan without x continues
   // the previous run's advance, which the importer cannot measure, so a fill split there would
   // start the new run at a stale pen position and overlap the previous one.
@@ -2889,10 +3146,8 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       // A fill change inside one visual line also opens a run, so each Text keeps one paint.
       // fill-opacity lives on the element that owns the run (the <text> or <tspan>), not on the
       // text node being visited.
-      std::string fillOpacityAttr = getAttribute(element, "fill-opacity");
-      if (fillOpacityAttr.empty()) {
-        fillOpacityAttr = parentStyle.fillOpacity;
-      }
+      std::string fillOpacityAttr =
+          ResolveStyleValue(getAttribute(element, "fill-opacity"), parentStyle.fillOpacity);
       float fillOpacity = 1.0f;
       if (!fillOpacityAttr.empty()) {
         fillOpacity = std::strtof(fillOpacityAttr.c_str(), nullptr);
@@ -2911,26 +3166,14 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       }
       currentLine->text += child->name;
       state->textContent += child->name;
-    } else if (child->name == "tspan") {
+    } else if (IsSvgElement(child) && child->name == "tspan") {
       // A tspan's explicit x/y replace the pen position (absolute in the <text> element's
       // coordinate space); dx/dy shift it. Nested tspans continue the walk: Illustrator wraps
       // whole lines in an outer tspan while the inner ones carry the actual positions.
       InheritedStyle childStyle = computeInheritedStyle(child, parentStyle);
-      auto xAttribute = getAttribute(child, "x");
-      auto yAttribute = getAttribute(child, "y");
-      if (!xAttribute.empty()) {
-        state->currentX = parseLength(xAttribute, _viewBoxWidth);
-      } else {
-        state->currentX += parseLengthEm(getAttribute(child, "dx"), _viewBoxWidth, state->fontSize);
-      }
-      if (!yAttribute.empty()) {
-        state->currentY = parseLength(yAttribute, _viewBoxHeight);
-      } else {
-        state->currentY +=
-            parseLengthEm(getAttribute(child, "dy"), _viewBoxHeight, state->fontSize);
-      }
-      collectTextRuns(child, state, childStyle);
-    } else if (child->name == "textPath") {
+      advanceTextPosition(child, state);
+      collectTextRuns(child, state, childStyle, depth + 1);
+    } else if (IsSvgElement(child) && child->name == "textPath") {
       // <textPath> places the run along a referenced path; SVG ignores x/y on its inner
       // tspans, so no line splitting applies. Reuse the recursive walk to collect every
       // descendant text node into the combined content buffer; line entries it may produce
@@ -2938,7 +3181,14 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       // only. The path geometry and offset descriptors are converted separately into a
       // TextPath modifier sibling below.
       state->textPathElement = child;
-      collectTextRuns(child, state, computeInheritedStyle(child, parentStyle));
+      collectTextRuns(child, state, computeInheritedStyle(child, parentStyle), depth + 1);
+    } else if (IsSvgElement(child)) {
+      // Inline wrappers such as <a> keep their text inside the surrounding <text> run.
+      if (!isElementHidden(child)) {
+        InheritedStyle childStyle = computeInheritedStyle(child, parentStyle);
+        advanceTextPosition(child, state);
+        collectTextRuns(child, state, childStyle, depth + 1);
+      }
     }
     child = child->getNextSibling();
   }
@@ -2951,7 +3201,7 @@ TextPath* SVGParserContext::convertTextPath(const std::shared_ptr<DOMNode>& text
     return nullptr;
   }
   auto it = _elementsById.find(refId);
-  if (it == _elementsById.end() || it->second->name != "path") {
+  if (it == _elementsById.end() || !IsSvgElement(it->second) || it->second->name != "path") {
     return nullptr;
   }
   std::string d = getAttribute(it->second, "d");
@@ -2995,12 +3245,15 @@ TextPath* SVGParserContext::convertTextPath(const std::shared_ptr<DOMNode>& text
   return textPath;
 }
 Element* SVGParserContext::convertUse(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element) || isUseTargetHidden(element)) {
+    return nullptr;
+  }
   std::string refId = resolveUrl(getHrefAttribute(element));
   if (refId.empty() || _useStack.count(refId) > 0) {
     return nullptr;
   }
   auto it = _elementsById.find(refId);
-  if (it == _elementsById.end()) {
+  if (it == _elementsById.end() || !IsSvgElement(it->second)) {
     return nullptr;
   }
 
@@ -3010,7 +3263,7 @@ Element* SVGParserContext::convertUse(const std::shared_ptr<DOMNode>& element) {
 
   // Check if referenced element is an image.
   if (it->second->name == "image") {
-    std::string imageHref = getHrefAttribute(it->second);
+    std::string imageHref = ResolveImageHref(it->second, getHrefAttribute(it->second));
     if (imageHref.empty()) {
       return nullptr;
     }
@@ -3050,6 +3303,11 @@ Element* SVGParserContext::convertUse(const std::shared_ptr<DOMNode>& element) {
 // matrix converts points from viewBox coordinates into the viewport's local space.
 static Matrix ComputeViewBoxMatrix(const std::vector<float>& viewBox, float vpW, float vpH,
                                    const std::string& preserveAspectRatio) {
+  if (viewBox.size() < 4 || !std::isfinite(viewBox[0]) || !std::isfinite(viewBox[1]) ||
+      !std::isfinite(viewBox[2]) || !std::isfinite(viewBox[3]) || viewBox[2] <= 0 ||
+      viewBox[3] <= 0 || !std::isfinite(vpW) || !std::isfinite(vpH) || vpW <= 0 || vpH <= 0) {
+    return Matrix::Identity();
+  }
   float vbX = viewBox[0];
   float vbY = viewBox[1];
   float vbW = viewBox[2];
@@ -3101,6 +3359,10 @@ static Matrix ComputeViewBoxMatrix(const std::vector<float>& viewBox, float vpW,
 Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& useElement,
                                              const std::shared_ptr<DOMNode>& refElement,
                                              const InheritedStyle& inheritedStyle, int depth) {
+  if (!IsSvgElement(useElement) || !IsSvgElement(refElement) ||
+      isElementHiddenIncludingAncestors(refElement)) {
+    return nullptr;
+  }
   std::string refId = resolveUrl(getHrefAttribute(useElement));
   float x = parseLength(getAttribute(useElement, "x"), _viewBoxWidth);
   float y = parseLength(getAttribute(useElement, "y"), _viewBoxHeight);
@@ -3205,6 +3467,51 @@ Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& use
 
   return group;
 }
+// Resolves an image href against the xml:base chain inherited from the image element and its
+// ancestors. Absolute URLs, rooted paths and fragment references are used as-is.
+static std::string ResolveImageHref(const std::shared_ptr<DOMNode>& imageElement,
+                                    const std::string& href) {
+  if (imageElement == nullptr || href.empty()) {
+    return href;
+  }
+  if (!IsRelativeFilePath(href) || href[0] == '#') {
+    return href;
+  }
+  std::vector<std::string> bases = {};
+  const DOMNode* current = imageElement.get();
+  for (int depth = 0; current != nullptr && depth < MAX_SVG_RECURSION_DEPTH; ++depth) {
+    const std::string* baseAttr = current->findAttribute("xml:base");
+    if (baseAttr != nullptr && !baseAttr->empty()) {
+      bases.push_back(*baseAttr);
+    }
+    current = current->parent;
+  }
+  std::string base = {};
+  for (auto it = bases.rbegin(); it != bases.rend(); ++it) {
+    std::string value = TrimWhitespace(*it);
+    if (value.empty()) {
+      continue;
+    }
+    if (!IsRelativeFilePath(value)) {
+      base = value;
+    } else if (base.empty()) {
+      base = value;
+    } else {
+      if (base.back() != '/') {
+        base += '/';
+      }
+      base += value;
+    }
+  }
+  if (base.empty()) {
+    return href;
+  }
+  if (base.back() != '/') {
+    base += '/';
+  }
+  return base + href;
+}
+
 // Builds a Rectangle + ImagePattern fill group rendering an image at the given box. Shared by the
 // direct <image> element and <use> references to an image. The box (x, y, width, height) is in the
 // element's own coordinate space; any transform on the host element is applied by the parent Layer.
@@ -3241,7 +3548,7 @@ Group* SVGParserContext::buildImageGroup(const std::string& imageHref, float x, 
 // Converts a direct <image> element into a Rectangle + ImagePattern fill group. The element's
 // transform / clip-path / mask are handled by convertToLayer on the owning Layer.
 Element* SVGParserContext::convertImage(const std::shared_ptr<DOMNode>& element) {
-  std::string imageHref = getHrefAttribute(element);
+  std::string imageHref = ResolveImageHref(element, getHrefAttribute(element));
   if (imageHref.empty()) {
     return nullptr;
   }
@@ -3270,7 +3577,7 @@ static Matrix BuildGradientMappingMatrix(const std::string& gradientUnits,
 
 static bool HasDirectStopElement(const std::shared_ptr<DOMNode>& element) {
   for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
-    if (child->type == DOMNodeType::Element && child->name == "stop") {
+    if (IsSvgElement(child) && child->name == "stop") {
       return true;
     }
   }
@@ -3287,7 +3594,7 @@ std::shared_ptr<DOMNode> SVGParserContext::resolveGradientReference(
     return nullptr;
   }
   auto it = _elementsById.find(href.substr(1));
-  if (it == _elementsById.end() || it->second == nullptr) {
+  if (it == _elementsById.end() || it->second == nullptr || !IsSvgElement(it->second)) {
     return nullptr;
   }
   const auto& name = it->second->name;
@@ -3453,13 +3760,14 @@ ImagePattern* SVGParserContext::convertPattern(const std::shared_ptr<DOMNode>& e
   // Look for image reference inside the pattern.
   auto child = element->getFirstChild();
   while (child) {
-    if (child->name == "use") {
+    if (IsSvgElement(child) && child->name == "use") {
       std::string imageId = resolveUrl(getHrefAttribute(child));
 
       // Find the referenced image in defs.
       auto imgIt = _elementsById.find(imageId);
-      if (imgIt != _elementsById.end() && imgIt->second->name == "image") {
-        std::string imageHref = getHrefAttribute(imgIt->second);
+      if (imgIt != _elementsById.end() && IsSvgElement(imgIt->second) &&
+          imgIt->second->name == "image") {
+        std::string imageHref = ResolveImageHref(imgIt->second, getHrefAttribute(imgIt->second));
 
         // Register the image resource and use the reference pointer.
         auto imageNode = registerImageResource(imageHref);
@@ -3498,9 +3806,9 @@ ImagePattern* SVGParserContext::convertPattern(const std::shared_ptr<DOMNode>& e
 
         pattern->matrix = forwardMatrix;
       }
-    } else if (child->name == "image") {
+    } else if (IsSvgElement(child) && child->name == "image") {
       // Direct image element inside pattern.
-      std::string imageHref = getHrefAttribute(child);
+      std::string imageHref = ResolveImageHref(child, getHrefAttribute(child));
 
       // Register the image resource and use the reference pointer.
       auto imageNode = registerImageResource(imageHref);
@@ -3575,12 +3883,12 @@ static bool IsClipPathShape(const std::shared_ptr<DOMNode>& node) {
 
 bool SVGParserContext::clipPathContentHasStroke(const std::shared_ptr<DOMNode>& element,
                                                 bool inheritedStroke) {
-  if (element == nullptr) {
+  if (!IsSvgElement(element)) {
     return false;
   }
   bool stroked = inheritedStroke;
   std::string stroke = getAttribute(element, "stroke");
-  if (!stroke.empty()) {
+  if (!stroke.empty() && !IsInheritValue(stroke)) {
     stroked = stroke != "none";
   }
   if (IsClipPathShape(element)) {
@@ -3599,7 +3907,7 @@ bool SVGParserContext::clipPathContentHasStroke(const std::shared_ptr<DOMNode>& 
 }
 
 MaskType SVGParserContext::clipPathMaskType(const std::shared_ptr<DOMNode>& clipElement) {
-  if (clipElement == nullptr) {
+  if (!IsSvgElement(clipElement)) {
     return MaskType::Alpha;
   }
   if (getAttribute(clipElement, "clipPathUnits") == "objectBoundingBox") {
@@ -3610,6 +3918,9 @@ MaskType SVGParserContext::clipPathMaskType(const std::shared_ptr<DOMNode>& clip
 
 Layer* SVGParserContext::convertMaskElement(const std::shared_ptr<DOMNode>& maskElement,
                                             const InheritedStyle& parentStyle) {
+  if (!IsSvgElement(maskElement)) {
+    return nullptr;
+  }
   auto maskLayer = _document->makeNode<Layer>();
   maskLayer->id = getAttribute(maskElement, "id");
   maskLayer->name = maskLayer->id;
@@ -3630,6 +3941,11 @@ void SVGParserContext::parseMaskChildren(const std::shared_ptr<DOMNode>& parent,
                                          const Matrix& parentMatrix) {
   auto child = parent->getFirstChild();
   while (child) {
+    if (!IsSvgElement(child) || isElementHidden(child) ||
+        (child->name == "use" && isUseTargetHidden(child))) {
+      child = child->getNextSibling();
+      continue;
+    }
     if (child->name == "rect" || child->name == "circle" || child->name == "ellipse" ||
         child->name == "path" || child->name == "polygon" || child->name == "polyline" ||
         child->name == "use" || child->name == "image") {
@@ -3683,6 +3999,21 @@ void SVGParserContext::parseMaskChildren(const std::shared_ptr<DOMNode>& parent,
     child = child->getNextSibling();
   }
 }
+static bool IsEmptyGradientColorSource(const ColorSource* source) {
+  if (source == nullptr) {
+    return true;
+  }
+  switch (source->nodeType()) {
+    case NodeType::LinearGradient:
+    case NodeType::RadialGradient:
+    case NodeType::ConicGradient:
+    case NodeType::DiamondGradient:
+      return static_cast<const Gradient*>(source)->colorStops.empty();
+    default:
+      return false;
+  }
+}
+
 bool SVGParserContext::convertFilterElement(const std::shared_ptr<DOMNode>& filterElement,
                                             std::vector<LayerFilter*>& filters,
                                             std::vector<LayerStyle*>& styles,
@@ -3699,21 +4030,23 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
   Rect shapeBounds = {};
 
   // Determine effective fill value (element attribute overrides inherited).
-  std::string fill = getAttribute(element, "fill");
-  if (fill.empty()) {
-    fill = inheritedStyle.fill;
-  }
+  std::string fill = ResolveStyleValue(getAttribute(element, "fill"), inheritedStyle.fill);
 
   // Determine the effective fill-rule once so it applies to every fill branch below. Inside a
   // <clipPath> the winding rule is carried by `clip-rule` rather than `fill-rule`, and a clip
   // child usually has no `fill` attribute (taking the default-black branch), so honour either
   // spelling here to keep an even-odd clip's interior hole intact.
   std::string fillRule = getAttribute(element, "fill-rule");
-  if (fillRule.empty()) {
-    fillRule = getAttribute(element, "clip-rule");
-  }
-  if (fillRule.empty()) {
+  if (IsInheritValue(fillRule)) {
     fillRule = inheritedStyle.fillRule;
+  } else if (fillRule.empty()) {
+    fillRule = getAttribute(element, "clip-rule");
+    if (fillRule.empty() || IsInheritValue(fillRule)) {
+      fillRule = inheritedStyle.fillRule;
+    }
+  }
+  if (IsInheritValue(fillRule)) {
+    fillRule.clear();
   }
   FillRule effectiveFillRule = (fillRule == "evenodd") ? FillRule::EvenOdd : FillRule::Winding;
 
@@ -3738,41 +4071,40 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
       fillNode->fillRule = effectiveFillRule;
       contents.push_back(fillNode);
     } else if (fill.compare(0, 4, "url(") == 0) {
-      auto fillNode = _document->makeNode<Fill>();
-      fillNode->id = fillId;
       std::string refId = resolveUrl(fill);
       // Use getColorSourceForRef which handles reference counting.
       if (!boundsComputed) {
         shapeBounds = getShapeBounds(element);
         boundsComputed = true;
       }
-      fillNode->color = getColorSourceForRef(refId, shapeBounds);
-      // Apply fill-opacity even for url() fills.
-      std::string fillOpacity = getAttribute(element, "fill-opacity");
-      if (fillOpacity.empty()) {
-        fillOpacity = inheritedStyle.fillOpacity;
+      ColorSource* colorSource = getColorSourceForRef(refId, shapeBounds);
+      if (!IsEmptyGradientColorSource(colorSource)) {
+        auto fillNode = _document->makeNode<Fill>();
+        fillNode->id = fillId;
+        fillNode->color = colorSource;
+        // Apply fill-opacity even for url() fills.
+        std::string fillOpacity =
+            ResolveStyleValue(getAttribute(element, "fill-opacity"), inheritedStyle.fillOpacity);
+        if (!fillOpacity.empty()) {
+          fillNode->alpha = strtof(fillOpacity.c_str(), nullptr);
+        }
+        fillNode->fillRule = effectiveFillRule;
+        contents.push_back(fillNode);
       }
-      if (!fillOpacity.empty()) {
-        fillNode->alpha = strtof(fillOpacity.c_str(), nullptr);
-      }
-      fillNode->fillRule = effectiveFillRule;
-      contents.push_back(fillNode);
     } else {
       auto fillNode = _document->makeNode<Fill>();
       fillNode->id = fillId;
 
       // Determine effective fill-opacity.
-      std::string fillOpacity = getAttribute(element, "fill-opacity");
-      if (fillOpacity.empty()) {
-        fillOpacity = inheritedStyle.fillOpacity;
-      }
+      std::string fillOpacity =
+          ResolveStyleValue(getAttribute(element, "fill-opacity"), inheritedStyle.fillOpacity);
       if (!fillOpacity.empty()) {
         fillNode->alpha = strtof(fillOpacity.c_str(), nullptr);
       }
 
       // Convert color to SolidColor for PAGX compatibility.
       // SolidColor is always inlined (no id).
-      Color parsedColor = parseColor(fill);
+      Color parsedColor = parseColorWithStyle(fill, inheritedStyle);
       auto solidColor = _document->makeNode<SolidColor>();
       solidColor->color = parsedColor;
       fillNode->color = solidColor;
@@ -3783,50 +4115,52 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
   }
 
   // Determine effective stroke value (element attribute overrides inherited).
-  std::string stroke = getAttribute(element, "stroke");
-  if (stroke.empty()) {
-    stroke = inheritedStyle.stroke;
-  }
+  std::string stroke = ResolveStyleValue(getAttribute(element, "stroke"), inheritedStyle.stroke);
 
   if (!stroke.empty() && stroke != "none") {
     // Check stroke width first. A zero-width stroke is invisible and should be skipped.
-    std::string strokeWidth = getAttribute(element, "stroke-width");
-    if (strokeWidth.empty()) {
-      strokeWidth = inheritedStyle.strokeWidth;
-    }
+    std::string strokeWidth =
+        ResolveStyleValue(getAttribute(element, "stroke-width"), inheritedStyle.strokeWidth);
     float parsedStrokeWidth = 1;
     if (!strokeWidth.empty()) {
       parsedStrokeWidth = parseLength(strokeWidth, _viewBoxWidth);
     }
-    if (parsedStrokeWidth <= 0) {
+    if (!std::isfinite(parsedStrokeWidth) || parsedStrokeWidth <= 0) {
       // Skip creating an invisible zero-width stroke.
       return;
     }
 
-    auto strokeNode = _document->makeNode<Stroke>();
-    strokeNode->id = strokeId;
-
-    // Determine effective stroke-opacity. Applies to both url() and solid color strokes.
-    std::string strokeOpacity = getAttribute(element, "stroke-opacity");
-    if (strokeOpacity.empty()) {
-      strokeOpacity = inheritedStyle.strokeOpacity;
-    }
-    if (!strokeOpacity.empty()) {
-      strokeNode->alpha = strtof(strokeOpacity.c_str(), nullptr);
-    }
-
-    if (stroke.compare(0, 4, "url(") == 0) {
+    ColorSource* strokeColorSource = nullptr;
+    bool isUrlStroke = stroke.compare(0, 4, "url(") == 0;
+    if (isUrlStroke) {
       std::string refId = resolveUrl(stroke);
       // Use getColorSourceForRef which handles reference counting.
       if (!boundsComputed) {
         shapeBounds = getShapeBounds(element);
         boundsComputed = true;
       }
-      strokeNode->color = getColorSourceForRef(refId, shapeBounds);
+      strokeColorSource = getColorSourceForRef(refId, shapeBounds);
+      if (IsEmptyGradientColorSource(strokeColorSource)) {
+        return;
+      }
+    }
+
+    auto strokeNode = _document->makeNode<Stroke>();
+    strokeNode->id = strokeId;
+
+    // Determine effective stroke-opacity. Applies to both url() and solid color strokes.
+    std::string strokeOpacity =
+        ResolveStyleValue(getAttribute(element, "stroke-opacity"), inheritedStyle.strokeOpacity);
+    if (!strokeOpacity.empty()) {
+      strokeNode->alpha = strtof(strokeOpacity.c_str(), nullptr);
+    }
+
+    if (isUrlStroke) {
+      strokeNode->color = strokeColorSource;
     } else {
       // Convert color to SolidColor for PAGX compatibility.
       // SolidColor is always inlined (no id).
-      Color parsedColor = parseColor(stroke);
+      Color parsedColor = parseColorWithStyle(stroke, inheritedStyle);
       auto solidColor = _document->makeNode<SolidColor>();
       solidColor->color = parsedColor;
       strokeNode->color = solidColor;
@@ -3834,34 +4168,35 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
 
     strokeNode->width = parsedStrokeWidth;
 
-    std::string strokeLinecap = getAttribute(element, "stroke-linecap");
-    if (strokeLinecap.empty()) {
-      strokeLinecap = inheritedStyle.strokeLinecap;
-    }
+    std::string strokeLinecap =
+        ResolveStyleValue(getAttribute(element, "stroke-linecap"), inheritedStyle.strokeLinecap);
     if (!strokeLinecap.empty()) {
-      strokeNode->cap = LineCapFromString(strokeLinecap);
+      std::string normalizedCap = ToLowerAscii(strokeLinecap);
+      if (IsValidLineCapString(normalizedCap)) {
+        strokeNode->cap = LineCapFromString(normalizedCap);
+      }
     }
 
-    std::string strokeLinejoin = getAttribute(element, "stroke-linejoin");
-    if (strokeLinejoin.empty()) {
-      strokeLinejoin = inheritedStyle.strokeLinejoin;
-    }
+    std::string strokeLinejoin =
+        ResolveStyleValue(getAttribute(element, "stroke-linejoin"), inheritedStyle.strokeLinejoin);
     if (!strokeLinejoin.empty()) {
-      strokeNode->join = LineJoinFromString(strokeLinejoin);
+      std::string normalizedJoin = ToLowerAscii(strokeLinejoin);
+      if (IsValidLineJoinString(normalizedJoin)) {
+        strokeNode->join = LineJoinFromString(normalizedJoin);
+      }
     }
 
-    std::string strokeMiterlimit = getAttribute(element, "stroke-miterlimit");
-    if (strokeMiterlimit.empty()) {
-      strokeMiterlimit = inheritedStyle.strokeMiterlimit;
-    }
+    std::string strokeMiterlimit = ResolveStyleValue(getAttribute(element, "stroke-miterlimit"),
+                                                     inheritedStyle.strokeMiterlimit);
     if (!strokeMiterlimit.empty()) {
-      strokeNode->miterLimit = strtof(strokeMiterlimit.c_str(), nullptr);
+      float miterLimit = 0.0f;
+      if (ParseInternalFloat(TrimWhitespace(strokeMiterlimit), &miterLimit) && miterLimit > 0.0f) {
+        strokeNode->miterLimit = miterLimit;
+      }
     }
 
-    std::string dashArray = getAttribute(element, "stroke-dasharray");
-    if (dashArray.empty()) {
-      dashArray = inheritedStyle.strokeDasharray;
-    }
+    std::string dashArray = ResolveStyleValue(getAttribute(element, "stroke-dasharray"),
+                                              inheritedStyle.strokeDasharray);
     if (!dashArray.empty() && dashArray != "none") {
       // Parse dash array values, which may contain units (e.g., "2px,2px" or "2,2").
       // Use parseLength to handle both numeric values and values with units.
@@ -3879,10 +4214,8 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
       }
     }
 
-    std::string dashOffset = getAttribute(element, "stroke-dashoffset");
-    if (dashOffset.empty()) {
-      dashOffset = inheritedStyle.strokeDashoffset;
-    }
+    std::string dashOffset = ResolveStyleValue(getAttribute(element, "stroke-dashoffset"),
+                                               inheritedStyle.strokeDashoffset);
     if (!dashOffset.empty()) {
       strokeNode->dashOffset = parseLength(dashOffset, _viewBoxWidth);
     }
@@ -3998,7 +4331,7 @@ static float CollectTextAdvanceEm(const std::shared_ptr<DOMNode>& node) {
       for (size_t index = 0; index < text.size();) {
         advance += Utf8AdvanceEm(text, &index);
       }
-    } else {
+    } else if (IsSvgElement(child)) {
       advance += CollectTextAdvanceEm(child);
     }
     child = child->getNextSibling();
@@ -4068,7 +4401,7 @@ Rect SVGParserContext::getShapeBounds(const std::shared_ptr<DOMNode>& element) {
       return Rect::MakeXYWH(0, 0, 0, 0);
     }
     auto it = _elementsById.find(refId);
-    if (it != _elementsById.end()) {
+    if (it != _elementsById.end() && IsSvgElement(it->second)) {
       _useStack.insert(refId);
       Rect refBounds = getShapeBounds(it->second);
       _useStack.erase(refId);
@@ -4165,6 +4498,9 @@ float SVGParserContext::computePathTotalLength(const std::shared_ptr<DOMNode>& e
 InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOMNode>& element,
                                                        const InheritedStyle& parentStyle) {
   InheritedStyle style = parentStyle;
+  if (element == nullptr) {
+    return style;
+  }
 
   static const std::pair<const char*, std::string InheritedStyle::*> StyleProperties[] = {
       {"fill", &InheritedStyle::fill},
@@ -4178,6 +4514,9 @@ InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOM
       {"stroke-linecap", &InheritedStyle::strokeLinecap},
       {"stroke-linejoin", &InheritedStyle::strokeLinejoin},
       {"stroke-miterlimit", &InheritedStyle::strokeMiterlimit},
+      {"color", &InheritedStyle::color},
+      {"stop-color", &InheritedStyle::stopColor},
+      {"stop-opacity", &InheritedStyle::stopOpacity},
       {"font-family", &InheritedStyle::fontFamily},
       {"font-size", &InheritedStyle::fontSize},
       {"font-weight", &InheritedStyle::fontWeight},
@@ -4190,11 +4529,32 @@ InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOM
 
   for (const auto& [propName, memberPtr] : StyleProperties) {
     auto value = getAttribute(element, propName);
-    if (!value.empty()) {
+    if (!value.empty() && !IsInheritValue(value)) {
       style.*memberPtr = value;
     }
   }
 
+  return style;
+}
+
+InheritedStyle SVGParserContext::computeInheritedStyleFromRoot(
+    const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return {};
+  }
+  std::vector<const DOMNode*> chain = {};
+  std::unordered_set<const DOMNode*> visited = {};
+  for (const DOMNode* node = element.get();
+       node != nullptr && chain.size() < MAX_SVG_RECURSION_DEPTH; node = node->parent) {
+    if (!visited.insert(node).second) {
+      break;
+    }
+    chain.push_back(node);
+  }
+  InheritedStyle style = {};
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    style = computeInheritedStyle(BorrowDomNode(*it), style);
+  }
   return style;
 }
 
@@ -4280,9 +4640,48 @@ static Color ParseCSSColorFunction(const std::string& value) {
   }
   return {0, 0, 0, -1};
 }
+static bool LookupSystemColor(const std::string& name, uint32_t* rgb) {
+  // clang-format off
+  static const std::unordered_map<std::string, uint32_t> systemColors = {
+      {"activeborder", 0xB4B4B4},       {"activecaption", 0x99B4D1},
+      {"activecaptiontext", 0x101010},  {"appworkspace", 0xABABAB},
+      {"background", 0x3A6EA5},         {"buttonface", 0xF0F0F0},
+      {"buttonhighlight", 0xFFFFFF},    {"buttonshadow", 0xA0A0A0},
+      {"buttontext", 0x101010},         {"captiontext", 0x101010},
+      {"graytext", 0x6D6D6D},           {"highlight", 0x3399FF},
+      {"highlighttext", 0xFFFFFF},      {"inactiveborder", 0xD0D0D0},
+      {"inactivecaption", 0xBFCDDB},    {"inactivecaptiontext", 0x6A6A6A},
+      {"infobackground", 0xFFFFE1},     {"infotext", 0x1A1A1A},
+      {"menu", 0xF0F0F0},               {"menutext", 0x181818},
+      {"scrollbar", 0xC8C8C8},          {"threeddarkshadow", 0x404040},
+      {"threedface", 0xF0F0F0},         {"threedhighlight", 0xFFFFFF},
+      {"threedlightshadow", 0xC0C0C0},  {"threedshadow", 0x808080},
+      {"window", 0xFFFFFF},             {"windowframe", 0x666666},
+      {"windowtext", 0x121212},         {"canvas", 0xFFFFFF},
+      {"canvastext", 0x121212},         {"linktext", 0x0000EE},
+      {"visitedtext", 0x551A8B},        {"activetext", 0xEE0000},
+      {"field", 0xFFFFFF},              {"fieldtext", 0x121212},
+      {"mark", 0xFFFF00},               {"marktext", 0x101010},
+      {"buttonborder", 0x808080},       {"selecteditem", 0x3399FF},
+      {"selecteditemtext", 0xFFFFFF},   {"accentcolor", 0x3399FF},
+      {"accentcolortext", 0xFFFFFF},
+  };
+  // clang-format on
+  auto it = systemColors.find(name);
+  if (it == systemColors.end()) {
+    return false;
+  }
+  *rgb = it->second;
+  return true;
+}
+
 Color SVGParserContext::parseColor(const std::string& value) {
   if (value.empty() || value == "none") {
     return {0, 0, 0, 0, ColorSpace::SRGB};
+  }
+  std::string loweredValue = ToLowerAscii(TrimWhitespace(value));
+  if (loweredValue == "currentcolor") {
+    return {0, 0, 0, 1, ColorSpace::SRGB};
   }
 
   if (value[0] == '#') {
@@ -4513,19 +4912,42 @@ Color SVGParserContext::parseColor(const std::string& value) {
   };
   // clang-format on
 
-  auto it = namedColors.find(value);
+  uint32_t systemHex = 0;
+  if (LookupSystemColor(loweredValue, &systemHex)) {
+    Color color = {};
+    color.red = static_cast<float>((systemHex >> 16) & 0xFF) / 255.0f;
+    color.green = static_cast<float>((systemHex >> 8) & 0xFF) / 255.0f;
+    color.blue = static_cast<float>(systemHex & 0xFF) / 255.0f;
+    color.alpha = 1.0f;
+    color.colorSpace = ColorSpace::SRGB;
+    return color;
+  }
+
+  auto it = namedColors.find(loweredValue);
   if (it != namedColors.end()) {
     uint32_t hex = it->second;
     Color color = {};
     color.red = static_cast<float>((hex >> 16) & 0xFF) / 255.0f;
     color.green = static_cast<float>((hex >> 8) & 0xFF) / 255.0f;
     color.blue = static_cast<float>(hex & 0xFF) / 255.0f;
-    color.alpha = (value == "transparent") ? 0.0f : 1.0f;
+    color.alpha = (loweredValue == "transparent") ? 0.0f : 1.0f;
     color.colorSpace = ColorSpace::SRGB;
     return color;
   }
 
   return {0, 0, 0, 1, ColorSpace::SRGB};
+}
+
+Color SVGParserContext::parseColorWithStyle(const std::string& value,
+                                            const InheritedStyle& inheritedStyle) {
+  std::string resolved = TrimWhitespace(value);
+  if (ToLowerAscii(resolved) == "currentcolor") {
+    resolved = TrimWhitespace(inheritedStyle.color);
+    if (resolved.empty() || IsInheritValue(resolved) || ToLowerAscii(resolved) == "currentcolor") {
+      resolved = "#000000";
+    }
+  }
+  return parseColor(resolved);
 }
 float SVGParserContext::parseLength(const std::string& value, float containerSize) {
   if (value.empty()) {
@@ -4567,13 +4989,34 @@ float SVGParserContext::parseLength(const std::string& value, float containerSiz
 }
 void SVGParserContext::parseGradientStops(const std::shared_ptr<DOMNode>& element,
                                           std::vector<ColorStop*>& colorStops) {
+  if (!IsSvgElement(element)) {
+    return;
+  }
+  InheritedStyle gradientStyle = computeInheritedStyleFromRoot(element);
   auto child = element->getFirstChild();
   while (child) {
-    if (child->name == "stop") {
+    if (IsSvgElement(child) && child->name == "stop") {
+      InheritedStyle stopStyle = computeInheritedStyle(child, gradientStyle);
       auto stop = _document->makeNode<ColorStop>();
       stop->offset = parseLength(getAttribute(child, "offset", "0"), 1.0f);
-      stop->color = parseColor(getAttribute(child, "stop-color", "#000000"));
-      float opacity = parseLength(getAttribute(child, "stop-opacity", "1"), 1.0f);
+      if (!std::isfinite(stop->offset)) {
+        stop->offset = 0.0f;
+      }
+      std::string stopColor =
+          ResolveStyleValue(getAttribute(child, "stop-color"), stopStyle.stopColor);
+      if (stopColor.empty()) {
+        stopColor = "#000000";
+      }
+      stop->color = parseColorWithStyle(stopColor, stopStyle);
+      std::string stopOpacity =
+          ResolveStyleValue(getAttribute(child, "stop-opacity"), stopStyle.stopOpacity);
+      float opacity = 1.0f;
+      if (!stopOpacity.empty()) {
+        float parsedOpacity = parseLength(stopOpacity, 1.0f);
+        if (std::isfinite(parsedOpacity)) {
+          opacity = std::clamp(parsedOpacity, 0.0f, 1.0f);
+        }
+      }
       stop->color.alpha = opacity;
       colorStops.push_back(stop);
     }
@@ -5117,7 +5560,7 @@ void SVGParserContext::mergeAdjacentLayers(std::vector<Layer*>& layers) {
   layers = std::move(merged);
 }
 void SVGParserContext::collectAllIds(const std::shared_ptr<DOMNode>& node) {
-  if (!node) {
+  if (!IsSvgElement(node)) {
     return;
   }
 
@@ -5147,7 +5590,7 @@ void SVGParserContext::countColorSourceReferences(const std::shared_ptr<DOMNode>
   // Traverse all elements and count references to gradients/patterns.
   auto child = root->getFirstChild();
   while (child) {
-    if (child->name != "defs") {
+    if (IsSvgElement(child) && child->name != "defs") {
       countColorSourceReferencesInElement(child);
     }
     child = child->getNextSibling();
@@ -5155,7 +5598,7 @@ void SVGParserContext::countColorSourceReferences(const std::shared_ptr<DOMNode>
 }
 void SVGParserContext::countColorSourceReferencesInElement(
     const std::shared_ptr<DOMNode>& element) {
-  if (!element) {
+  if (!IsSvgElement(element)) {
     return;
   }
 
@@ -5211,7 +5654,7 @@ void SVGParserContext::parseCustomData(const std::shared_ptr<DOMNode>& element, 
 ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
                                                     const Rect& shapeBounds) {
   auto defIt = _defs.find(refId);
-  if (defIt == _defs.end()) {
+  if (defIt == _defs.end() || !IsSvgElement(defIt->second)) {
     return nullptr;
   }
 
@@ -5257,7 +5700,7 @@ ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
     colorSource = convertPattern(defNode, shapeBounds);
   }
 
-  if (!colorSource) {
+  if (!colorSource || IsEmptyGradientColorSource(colorSource)) {
     return nullptr;
   }
 
@@ -5273,7 +5716,7 @@ ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
 }
 
 void SVGParserContext::collectSMILAnimations(const std::shared_ptr<DOMNode>& node) {
-  if (!node) {
+  if (!IsSvgElement(node)) {
     return;
   }
 
@@ -5301,19 +5744,21 @@ void SVGParserContext::collectSMILAnimations(const std::shared_ptr<DOMNode>& nod
   bool hasAnimation = false;
   auto child = node->getFirstChild();
   while (child) {
-    const auto& childName = child->name;
-    if (childName == "animate") {
-      group.animates.push_back(child);
-      hasAnimation = true;
-    } else if (!isFilterPrimitive && childName == "animateTransform") {
-      group.animateTransforms.push_back(child);
-      hasAnimation = true;
-    } else if (!isFilterPrimitive && childName == "animateMotion") {
-      group.animateMotions.push_back(child);
-      hasAnimation = true;
-    } else if (childName == "set") {
-      group.sets.push_back(child);
-      hasAnimation = true;
+    if (IsSvgElement(child)) {
+      const auto& childName = child->name;
+      if (childName == "animate") {
+        group.animates.push_back(child);
+        hasAnimation = true;
+      } else if (!isFilterPrimitive && childName == "animateTransform") {
+        group.animateTransforms.push_back(child);
+        hasAnimation = true;
+      } else if (!isFilterPrimitive && childName == "animateMotion") {
+        group.animateMotions.push_back(child);
+        hasAnimation = true;
+      } else if (childName == "set") {
+        group.sets.push_back(child);
+        hasAnimation = true;
+      }
     }
     child = child->getNextSibling();
   }

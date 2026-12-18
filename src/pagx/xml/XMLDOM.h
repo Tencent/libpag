@@ -53,6 +53,10 @@ struct DOMNode {
   DOMNodeType type = DOMNodeType::Element;
   int line = 0;
   int endLine = -1;
+  // Non-owning back pointer; tree ownership stays in the shared_ptr child/sibling links.
+  DOMNode* parent = nullptr;
+  // Resolved XML namespace URI for elements; empty when the element has no namespace.
+  std::string namespaceUri = {};
 
   ~DOMNode();
 
