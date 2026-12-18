@@ -1,0 +1,90 @@
+name: WebGPU Chrome 159 same-runner A-B
+on:
+  push:
+    branches: [codex/webgpu-3887-ab-c053bae51]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50252281538
+          name: web_webgpu_build
+          path: ${{ runner.temp }}/original
+      - name: Verify original SDK and install Cypress once
+        working-directory: web
+        run: |
+          mkdir -p lib-webgpu
+          cp "$RUNNER_TEMP"/original/lib-webgpu/libpag.{umd.js,wasm} lib-webgpu/
+          cat > "$RUNNER_TEMP/sdk.sha" <<'HASH'
+          91e90bb4ac20c90f819f2d030751711ea82059267ddc72db7559932ecc50199d  lib-webgpu/libpag.umd.js
+          8d20c3c5e231c0dd67f4113db8bd2d84cdd30bca6efdd90ba49898a593fa453d  lib-webgpu/libpag.wasm
+          HASH
+          sha256sum -c "$RUNNER_TEMP/sdk.sha"
+          google-chrome --version
+          npm install --no-package-lock --no-audit --no-fund cypress@15.21.2
+          npx --no-install cypress verify
+          mkdir -p "$RUNNER_TEMP/ab"
+          cp cypress.config.ts "$RUNNER_TEMP/B.ts"
+          sed '/launchOptions.args.push(.*--enable-unsafe-swiftshader/d' "$RUNNER_TEMP/B.ts" > "$RUNNER_TEMP/A.ts"
+          test "$(wc -l < "$RUNNER_TEMP/B.ts")" -eq "$(( $(wc -l < "$RUNNER_TEMP/A.ts") + 1 ))"
+          diff -u "$RUNNER_TEMP/A.ts" "$RUNNER_TEMP/B.ts" || test $? = 1
+      - name: Four full Cypress runs on one VM
+        working-directory: web
+        env:
+          CYPRESS_WEBGPU_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          npm run server:cypress > "$RUNNER_TEMP/server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8080/cypress/index-webgpu.html >/dev/null
+          for trial in A1 B1 B2 A2; do
+            echo "Starting $trial on $(hostname) image ${ImageVersion:-unknown}"
+            sha256sum -c "$RUNNER_TEMP/sdk.sha"
+            cp "$RUNNER_TEMP/${trial:0:1}.ts" cypress.config.ts
+            mkdir "$RUNNER_TEMP/ab/$trial"
+            code=0
+            npm run cypress:webgpu > "$RUNNER_TEMP/$trial.log" 2>&1 || code=$?
+            tail -27 "$RUNNER_TEMP/$trial.log"
+            test -f cypress/results/webgpu/summary.json
+            mv cypress/results/webgpu "$RUNNER_TEMP/ab/$trial/results"
+            echo "$code" > "$RUNNER_TEMP/ab/$trial/exit"
+            node -e 'const r=require(process.argv[1]);console.log(process.argv[2],r.browserVersion,r.cypressVersion,r.totalPassed,r.totalFailed,r.totalPending,r.totalSkipped)' "$RUNNER_TEMP/ab/$trial/results/summary.json" "$trial"
+          done
+      - name: Check both reversals and the direct adapter assertion
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,xml.etree.ElementTree as ET
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'ab'
+          versions=set()
+          verdict=[]
+          for trial in ['A1','B1','B2','A2']:
+              path=root/trial
+              r=json.loads((path/'results/summary.json').read_text())
+              versions.add((r['browserVersion'],r['cypressVersion']))
+              errors=[e.get('message','').splitlines()[0] for p in (path/'results').glob('*.xml') for e in ET.parse(p).iter('failure')]
+              null=any('a GPU adapter must be available: expected null' in e for e in errors)
+              exitcode=int((path/'exit').read_text())
+              print(trial, exitcode, r['totalTests'], r['totalPassed'], r['totalFailed'], r['totalPending'], r['totalSkipped'],set(errors))
+              verdict.append(r['totalTests']==184 and ((exitcode!=0 and null) if trial.startswith('A') else (exitcode==0 and r['totalPassed']==172 and r['totalFailed']==0)))
+          print('Versions:',versions,'matches hypothesis:',verdict)
+          assert len(versions)==1 and all(verdict)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: webgpu-ab-results
+          path: ${{ runner.temp }}/ab/
+          retention-days: 7
