@@ -113,6 +113,34 @@ static bool CompareSourceSpans(const TextLayoutSourceSpan& a, const TextLayoutSo
   return a.end < b.end;
 }
 
+static std::vector<TextLayoutSourceSpan> NormalizeSourceSpans(
+    const std::vector<TextLayoutSourceSpan>& spans, uint32_t sourceSize) {
+  std::vector<TextLayoutSourceSpan> validSpans = {};
+  validSpans.reserve(spans.size());
+  for (const auto& span : spans) {
+    if (span.end <= span.start) {
+      continue;
+    }
+    uint32_t start = std::min(span.start, sourceSize);
+    uint32_t end = std::min(span.end, sourceSize);
+    if (end <= start) {
+      continue;
+    }
+    validSpans.push_back({start, end});
+  }
+  std::sort(validSpans.begin(), validSpans.end(), CompareSourceSpans);
+  std::vector<TextLayoutSourceSpan> uniqueSpans = {};
+  uniqueSpans.reserve(validSpans.size());
+  for (const auto& span : validSpans) {
+    if (!uniqueSpans.empty() && uniqueSpans.back().start == span.start) {
+      uniqueSpans.back().end = std::max(uniqueSpans.back().end, span.end);
+      continue;
+    }
+    uniqueSpans.push_back(span);
+  }
+  return uniqueSpans;
+}
+
 static bool IsLayoutGapWhitespace(int32_t unichar) {
   return unichar == '\n' || unichar == '\r' || LineBreaker::IsWhitespace(unichar);
 }
@@ -136,9 +164,28 @@ static void AppendGapWhitespace(const std::string& sourceText, uint32_t start, u
   }
 }
 
-void BuildLayoutGlyphRunText(const std::string& sourceText,
-                             const std::vector<TextLayoutSourceSpan>& spans,
-                             std::string* actualText, std::string* mappingText) {
+static bool FindLeadingGapStart(const std::vector<TextLayoutSourceSpan>& globalSpans,
+                                uint32_t runFirstStart, uint32_t* leadingGapStart) {
+  for (size_t i = 0; i < globalSpans.size(); i++) {
+    if (globalSpans[i].start < runFirstStart) {
+      continue;
+    }
+    if (globalSpans[i].start != runFirstStart || i == 0) {
+      return false;
+    }
+    if (globalSpans[i - 1].end >= runFirstStart) {
+      return false;
+    }
+    *leadingGapStart = globalSpans[i - 1].end;
+    return true;
+  }
+  return false;
+}
+
+static void BuildLayoutGlyphRunTextInternal(const std::string& sourceText,
+                                            const std::vector<TextLayoutSourceSpan>& spans,
+                                            std::string* actualText, std::string* mappingText,
+                                            bool hasLeadingGap, uint32_t leadingGapStart) {
   if (actualText != nullptr) {
     actualText->clear();
   }
@@ -149,31 +196,12 @@ void BuildLayoutGlyphRunText(const std::string& sourceText,
     return;
   }
   const uint32_t sourceSize = ClampByteOffset(sourceText.size(), sourceText.size());
-  std::vector<TextLayoutSourceSpan> validSpans = {};
-  validSpans.reserve(spans.size());
-  for (const auto& span : spans) {
-    if (span.end <= span.start) {
-      continue;
-    }
-    uint32_t start = std::min(span.start, sourceSize);
-    uint32_t end = std::min(span.end, sourceSize);
-    if (end <= start) {
-      continue;
-    }
-    validSpans.push_back({start, end});
-  }
-  if (validSpans.empty()) {
+  auto uniqueSpans = NormalizeSourceSpans(spans, sourceSize);
+  if (uniqueSpans.empty()) {
     return;
   }
-  std::sort(validSpans.begin(), validSpans.end(), CompareSourceSpans);
-  std::vector<TextLayoutSourceSpan> uniqueSpans = {};
-  uniqueSpans.reserve(validSpans.size());
-  for (const auto& span : validSpans) {
-    if (!uniqueSpans.empty() && uniqueSpans.back().start == span.start) {
-      uniqueSpans.back().end = std::max(uniqueSpans.back().end, span.end);
-      continue;
-    }
-    uniqueSpans.push_back(span);
+  if (hasLeadingGap && leadingGapStart < uniqueSpans.front().start) {
+    AppendGapWhitespace(sourceText, leadingGapStart, uniqueSpans.front().start, actualText);
   }
   for (size_t i = 0; i < uniqueSpans.size(); i++) {
     const auto& span = uniqueSpans[i];
@@ -189,6 +217,38 @@ void BuildLayoutGlyphRunText(const std::string& sourceText,
       actualText->append(clusterData, clusterLength);
     }
   }
+}
+
+void BuildLayoutGlyphRunText(const std::string& sourceText,
+                             const std::vector<TextLayoutSourceSpan>& spans,
+                             std::string* actualText, std::string* mappingText) {
+  BuildLayoutGlyphRunTextInternal(sourceText, spans, actualText, mappingText, false, 0);
+}
+
+template <typename GlyphType>
+static std::vector<TextLayoutSourceSpan> CollectNormalizedGlyphSpans(
+    const std::vector<GlyphType>& glyphs, uint32_t sourceSize) {
+  std::vector<TextLayoutSourceSpan> spans = {};
+  spans.reserve(glyphs.size());
+  for (const auto& glyph : glyphs) {
+    spans.push_back({glyph.clusterStart, glyph.clusterEnd});
+  }
+  return NormalizeSourceSpans(spans, sourceSize);
+}
+
+static void BuildRunTextWithLeadingGap(const std::string& content,
+                                       const std::vector<TextLayoutSourceSpan>& globalSpans,
+                                       const std::vector<TextLayoutSourceSpan>& runSpans,
+                                       uint32_t sourceSize, TextLayoutGlyphRun* run) {
+  auto normalizedSpans = NormalizeSourceSpans(runSpans, sourceSize);
+  bool hasLeadingGap = false;
+  uint32_t leadingGapStart = 0;
+  if (!normalizedSpans.empty()) {
+    hasLeadingGap =
+        FindLeadingGapStart(globalSpans, normalizedSpans.front().start, &leadingGapStart);
+  }
+  BuildLayoutGlyphRunTextInternal(content, runSpans, &run->actualText, &run->mappingText,
+                                  hasLeadingGap, leadingGapStart);
 }
 
 // Build context that maintains state during text layout
@@ -919,6 +979,8 @@ class TextLayoutContext {
       }
       auto& runs = result.layoutGlyphRuns[text];
       const std::string& content = glyphContent(text);
+      const uint32_t sourceSize = ClampByteOffset(content.size(), content.size());
+      auto globalSpans = CollectNormalizedGlyphSpans(glyphs, sourceSize);
       size_t runStart = 0;
       while (runStart < glyphs.size()) {
         auto& runFont = glyphs[runStart].font;
@@ -940,7 +1002,7 @@ class TextLayoutContext {
           run.positions.push_back(tgfx::Point::Make(glyphs[i].x, glyphs[i].y));
           AppendRunGlyphSource(&run, &spans, glyphs[i]);
         }
-        BuildLayoutGlyphRunText(content, spans, &run.actualText, &run.mappingText);
+        BuildRunTextWithLeadingGap(content, globalSpans, spans, sourceSize, &run);
         runs.push_back(std::move(run));
         runStart = runEnd;
       }
@@ -952,6 +1014,8 @@ class TextLayoutContext {
       }
       auto& runs = result.layoutGlyphRuns[text];
       const std::string& content = glyphContent(text);
+      const uint32_t sourceSize = ClampByteOffset(content.size(), content.size());
+      auto globalSpans = CollectNormalizedGlyphSpans(glyphs, sourceSize);
       size_t runStart = 0;
       while (runStart < glyphs.size()) {
         auto& runFont = glyphs[runStart].font;
@@ -983,7 +1047,7 @@ class TextLayoutContext {
             run.positions.push_back(glyphs[i].position);
           }
         }
-        BuildLayoutGlyphRunText(content, spans, &run.actualText, &run.mappingText);
+        BuildRunTextWithLeadingGap(content, globalSpans, spans, sourceSize, &run);
         runs.push_back(std::move(run));
         runStart = runEnd;
       }
