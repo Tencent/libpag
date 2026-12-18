@@ -81,10 +81,12 @@
 #include "pagx/nodes/TextPath.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TrimPath.h"
+#include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGCoverageLedger.h"
 #include "pagx/svg/SVGExportSession.h"
+#include "pagx/svg/SVGNativeTrim.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/svg/SVGPreparedEmitter.h"
 #include "pagx/svg/SVGPreparedTrackCompiler.h"
@@ -92,14 +94,20 @@
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLBuilder.h"
+#include "pagx/xml/XMLDOM.h"
 #include "renderer/FontEmbedder.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/core/Data.h"
+#include "tgfx/core/Path.h"
+#include "tgfx/core/Point.h"
 #include "tgfx/core/Stream.h"
 #include "tgfx/core/Surface.h"
 #include "tgfx/core/Typeface.h"
 #include "tgfx/layers/DisplayList.h"
 #include "tgfx/layers/Layer.h"
+#include "tgfx/layers/VectorLayer.h"
+#include "tgfx/layers/vectors/ShapePath.h"
+#include "tgfx/layers/vectors/TrimPath.h"
 #include "utils/Baseline.h"
 #include "utils/PAGXImageTestUtils.h"
 #include "utils/PAGXTestUtils.h"
@@ -19983,6 +19991,1325 @@ PAGX_TEST(PAGXSVGTest, SVGImport_EmptyFilterHidesElement) {
   auto doc = pagx::SVGImporter::ParseString(svg);
   ASSERT_NE(doc, nullptr);
   EXPECT_EQ(FindSvgLayerById(doc->layers, "hidden"), nullptr);
+}
+
+//==============================================================================
+// Native trim reveal SVG coverage and Path+Trim runtime geometry
+//==============================================================================
+
+static const char* const NATIVE_TRIM_REVEAL_DRAW_ID =
+    "root/layer[0]/source/element[0]/painter/element[2]/origin/element[0]/glyph[0]/base";
+
+struct RevealFixtureNodes {
+  std::shared_ptr<pagx::PAGXDocument> document = nullptr;
+  pagx::Layer* layer = nullptr;
+  pagx::Rectangle* rectangle = nullptr;
+  pagx::TrimPath* trim = nullptr;
+  pagx::Stroke* stroke = nullptr;
+  pagx::SolidColor* solidColor = nullptr;
+  pagx::Animation* animation = nullptr;
+  pagx::AnimationObject* object = nullptr;
+  pagx::TypedChannel<float>* endChannel = nullptr;
+  std::vector<const pagx::Node*> nodes = {};
+};
+
+static std::vector<const pagx::Node*> DocumentNodePointers(const pagx::PAGXDocument& document) {
+  std::vector<const pagx::Node*> pointers = {};
+  pointers.reserve(document.nodes.size());
+  for (const auto& node : document.nodes) {
+    pointers.push_back(node.get());
+  }
+  return pointers;
+}
+
+static void CollectDomElements(const pagx::DOMNode& node,
+                               std::vector<const pagx::DOMNode*>* elements) {
+  for (auto child = node.firstChild; child != nullptr; child = child->nextSibling) {
+    if (child->type != pagx::DOMNodeType::Element) {
+      continue;
+    }
+    elements->push_back(child.get());
+    CollectDomElements(*child, elements);
+  }
+}
+
+static void ExpectDomAttributes(const pagx::DOMNode& node, const std::vector<std::string>& allowed,
+                                const std::string& svg) {
+  EXPECT_EQ(node.attributes.size(), allowed.size()) << node.name << "\n" << svg;
+  for (const auto& attribute : node.attributes) {
+    bool found = false;
+    for (const auto& name : allowed) {
+      found = found || name == attribute.name;
+    }
+    EXPECT_TRUE(found) << node.name << "." << attribute.name << "\n" << svg;
+  }
+}
+
+static void ExpectDomAttributeValue(const pagx::DOMNode& node, const std::string& name,
+                                    const std::string& expected, const std::string& svg) {
+  const auto* value = node.findAttribute(name);
+  ASSERT_NE(value, nullptr) << node.name << "." << name << "\n" << svg;
+  EXPECT_EQ(*value, expected) << node.name << "." << name << "\n" << svg;
+}
+
+static bool RevealPathDataIsRectangle(const std::string& pathData, float left, float top,
+                                      float right, float bottom) {
+  auto data = pagx::PathDataFromSVGString(pathData);
+  const auto& verbs = data.verbs();
+  const auto& points = data.points();
+  if (verbs.size() < 5 || verbs.size() > 6 || points.size() != verbs.size() - 1) {
+    return false;
+  }
+  if (verbs.front() != pagx::PathVerb::Move || verbs.back() != pagx::PathVerb::Close) {
+    return false;
+  }
+  const size_t lineCount = verbs.size() - 2;
+  if (lineCount != 3 && lineCount != 4) {
+    return false;
+  }
+  for (size_t index = 1; index <= lineCount; index++) {
+    if (verbs[index] != pagx::PathVerb::Line) {
+      return false;
+    }
+  }
+  const pagx::Point expected[] = {{right, top}, {right, bottom}, {left, bottom}, {left, top}};
+  for (size_t index = 0; index < 4; index++) {
+    if (index >= points.size() || points[index].x != expected[index].x ||
+        points[index].y != expected[index].y) {
+      return false;
+    }
+  }
+  if (lineCount == 4 &&
+      (points.size() <= 4 || points[4].x != points[0].x || points[4].y != points[0].y)) {
+    return false;
+  }
+  auto bounds = data.getBounds();
+  return bounds.x == left && bounds.y == top && bounds.right == right && bounds.bottom == bottom;
+}
+
+static bool RevealPathDataIsFullRectangle(const std::string& pathData) {
+  return RevealPathDataIsRectangle(pathData, 60.0f, 60.0f, 140.0f, 140.0f);
+}
+
+static void ExpectNativeTrimRevealSvg(const std::string& svg, bool expectProvenance,
+                                      std::string* outPathData = nullptr,
+                                      const std::string& expectedDuration = "1s",
+                                      const std::string& expectedCloseBegin = "1s") {
+  auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  ASSERT_NE(dom, nullptr) << svg;
+  auto root = dom->getRootNode();
+  ASSERT_NE(root, nullptr) << svg;
+  EXPECT_EQ(root->name, "svg") << svg;
+  ExpectDomAttributes(*root, {"xmlns", "width", "height", "viewBox"}, svg);
+  ExpectDomAttributeValue(*root, "xmlns", "http://www.w3.org/2000/svg", svg);
+  ExpectDomAttributeValue(*root, "width", "200", svg);
+  ExpectDomAttributeValue(*root, "height", "200", svg);
+  ExpectDomAttributeValue(*root, "viewBox", "0 0 200 200", svg);
+
+  std::vector<const pagx::DOMNode*> rootChildren = {};
+  for (auto child = root->firstChild; child != nullptr; child = child->nextSibling) {
+    if (child->type == pagx::DOMNodeType::Element) {
+      rootChildren.push_back(child.get());
+    }
+  }
+  ASSERT_EQ(rootChildren.size(), 1u) << svg;
+  const pagx::DOMNode* pathNode = rootChildren[0];
+  EXPECT_EQ(pathNode->name, "path") << svg;
+
+  std::vector<const pagx::DOMNode*> descendants = {};
+  CollectDomElements(*root, &descendants);
+  ASSERT_EQ(descendants.size(), 3u) << svg;
+  const pagx::DOMNode* animateNode = nullptr;
+  const pagx::DOMNode* setNode = nullptr;
+  for (const auto* element : descendants) {
+    if (element == pathNode) {
+      continue;
+    }
+    if (element->name == "animate") {
+      EXPECT_EQ(animateNode, nullptr) << svg;
+      animateNode = element;
+    } else if (element->name == "set") {
+      EXPECT_EQ(setNode, nullptr) << svg;
+      setNode = element;
+    } else {
+      ADD_FAILURE() << element->name << "\n" << svg;
+    }
+  }
+  ASSERT_NE(animateNode, nullptr) << svg;
+  ASSERT_NE(setNode, nullptr) << svg;
+
+  std::vector<const pagx::DOMNode*> pathChildren = {};
+  for (auto child = pathNode->firstChild; child != nullptr; child = child->nextSibling) {
+    if (child->type == pagx::DOMNodeType::Element) {
+      pathChildren.push_back(child.get());
+    }
+  }
+  ASSERT_EQ(pathChildren.size(), 2u) << svg;
+  EXPECT_EQ(pathChildren[0], animateNode) << svg;
+  EXPECT_EQ(pathChildren[1], setNode) << svg;
+
+  std::vector<std::string> pathAttributes = {"d",
+                                             "fill",
+                                             "stroke",
+                                             "stroke-width",
+                                             "stroke-linecap",
+                                             "stroke-linejoin",
+                                             "stroke-dasharray",
+                                             "stroke-dashoffset"};
+  if (expectProvenance) {
+    pathAttributes.push_back("data-pagx-draw-id");
+  }
+  ExpectDomAttributes(*pathNode, pathAttributes, svg);
+  ExpectDomAttributeValue(*pathNode, "fill", "none", svg);
+  ExpectDomAttributeValue(*pathNode, "stroke", "#CC2200", svg);
+  ExpectDomAttributeValue(*pathNode, "stroke-width", "6", svg);
+  ExpectDomAttributeValue(*pathNode, "stroke-linecap", "butt", svg);
+  ExpectDomAttributeValue(*pathNode, "stroke-linejoin", "miter", svg);
+  ExpectDomAttributeValue(*pathNode, "stroke-dasharray", "320 320", svg);
+  ExpectDomAttributeValue(*pathNode, "stroke-dashoffset", "320", svg);
+  if (expectProvenance) {
+    ExpectDomAttributeValue(*pathNode, "data-pagx-draw-id", NATIVE_TRIM_REVEAL_DRAW_ID, svg);
+  }
+  const auto* pathData = pathNode->findAttribute("d");
+  ASSERT_NE(pathData, nullptr) << svg;
+  EXPECT_TRUE(RevealPathDataIsFullRectangle(*pathData)) << *pathData << "\n" << svg;
+  if (outPathData != nullptr) {
+    *outPathData = *pathData;
+  }
+
+  ExpectDomAttributes(*animateNode,
+                      {"attributeName", "values", "keyTimes", "begin", "dur", "calcMode", "fill"},
+                      svg);
+  ExpectDomAttributeValue(*animateNode, "attributeName", "stroke-dashoffset", svg);
+  ExpectDomAttributeValue(*animateNode, "values", "320;0", svg);
+  ExpectDomAttributeValue(*animateNode, "keyTimes", "0;1", svg);
+  ExpectDomAttributeValue(*animateNode, "begin", "0s", svg);
+  ExpectDomAttributeValue(*animateNode, "dur", expectedDuration, svg);
+  ExpectDomAttributeValue(*animateNode, "calcMode", "linear", svg);
+  ExpectDomAttributeValue(*animateNode, "fill", "freeze", svg);
+
+  ExpectDomAttributes(*setNode, {"attributeName", "to", "begin", "dur", "fill"}, svg);
+  ExpectDomAttributeValue(*setNode, "attributeName", "stroke-dasharray", svg);
+  ExpectDomAttributeValue(*setNode, "to", "none", svg);
+  ExpectDomAttributeValue(*setNode, "begin", expectedCloseBegin, svg);
+  ExpectDomAttributeValue(*setNode, "dur", "indefinite", svg);
+  ExpectDomAttributeValue(*setNode, "fill", "freeze", svg);
+  EXPECT_EQ(svg.find("attributeName=\"d\""), std::string::npos) << svg;
+}
+
+static void ExpectNotNativeTrimRevealSvg(const std::string& svg,
+                                         const std::vector<std::string>& warnings,
+                                         const std::vector<pagx::SVGDiagnostic>& diagnostics) {
+  EXPECT_EQ(svg.find("attributeName=\"stroke-dashoffset\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("attributeName=\"stroke-dasharray\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("stroke-dasharray=\"320 320\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("stroke-dashoffset=\"320\""), std::string::npos) << svg;
+  if (svg.empty()) {
+    EXPECT_TRUE(!warnings.empty() || !diagnostics.empty());
+    return;
+  }
+  auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  ASSERT_NE(dom, nullptr) << svg;
+  auto root = dom->getRootNode();
+  ASSERT_NE(root, nullptr) << svg;
+  EXPECT_EQ(root->name, "svg") << svg;
+}
+
+static RevealFixtureNodes LoadRevealFixture(
+    const std::string& relativePath = "resources/cli/svg_browser_trim_reveal_anim.pagx") {
+  RevealFixtureNodes fixture = {};
+  fixture.document = pagx::PAGXImporter::FromFile(ProjectPath::Absolute(relativePath));
+  if (fixture.document == nullptr) {
+    return fixture;
+  }
+  auto* document = fixture.document.get();
+  if (document->layers.size() == 1) {
+    fixture.layer = document->layers[0];
+  }
+  if (fixture.layer != nullptr && fixture.layer->contents.size() == 3) {
+    auto* rectangle = fixture.layer->contents[0];
+    auto* trim = fixture.layer->contents[1];
+    auto* stroke = fixture.layer->contents[2];
+    if (rectangle != nullptr && rectangle->nodeType() == pagx::NodeType::Rectangle) {
+      fixture.rectangle = static_cast<pagx::Rectangle*>(rectangle);
+    }
+    if (trim != nullptr && trim->nodeType() == pagx::NodeType::TrimPath) {
+      fixture.trim = static_cast<pagx::TrimPath*>(trim);
+    }
+    if (stroke != nullptr && stroke->nodeType() == pagx::NodeType::Stroke) {
+      fixture.stroke = static_cast<pagx::Stroke*>(stroke);
+      if (fixture.stroke->color != nullptr &&
+          fixture.stroke->color->nodeType() == pagx::NodeType::SolidColor) {
+        fixture.solidColor = static_cast<pagx::SolidColor*>(fixture.stroke->color);
+      }
+    }
+  }
+  if (document->animations.size() == 1 && document->animations[0] != nullptr &&
+      document->animations[0]->nodeType() == pagx::NodeType::Animation) {
+    fixture.animation = static_cast<pagx::Animation*>(document->animations[0]);
+    if (fixture.animation->objects.size() == 1 && fixture.animation->objects[0] != nullptr) {
+      fixture.object = fixture.animation->objects[0];
+      if (fixture.object->channels.size() == 1 && fixture.object->channels[0] != nullptr &&
+          fixture.object->channels[0]->valueType() == pagx::ChannelValueType::Float) {
+        fixture.endChannel = static_cast<pagx::TypedChannel<float>*>(fixture.object->channels[0]);
+      }
+    }
+  }
+  fixture.nodes = DocumentNodePointers(*document);
+  return fixture;
+}
+
+static void ExpectRevealFixtureUnchanged(const RevealFixtureNodes& fixture,
+                                         pagx::Frame expectedDuration = 60) {
+  ASSERT_NE(fixture.document, nullptr);
+  auto& document = *fixture.document;
+  EXPECT_FALSE(document.isLayoutApplied());
+  EXPECT_EQ(document.width, 200.0f);
+  EXPECT_EQ(document.height, 200.0f);
+  EXPECT_TRUE(document.dataBinds.empty());
+  EXPECT_EQ(document.viewModel, nullptr);
+  ASSERT_NE(fixture.layer, nullptr);
+  ASSERT_NE(fixture.rectangle, nullptr);
+  ASSERT_NE(fixture.trim, nullptr);
+  ASSERT_NE(fixture.stroke, nullptr);
+  ASSERT_NE(fixture.solidColor, nullptr);
+  ASSERT_NE(fixture.animation, nullptr);
+  ASSERT_NE(fixture.object, nullptr);
+  ASSERT_NE(fixture.endChannel, nullptr);
+
+  ASSERT_EQ(document.layers.size(), 1u);
+  EXPECT_EQ(document.layers[0], fixture.layer);
+  EXPECT_TRUE(document.animations.size() == 1u);
+  EXPECT_EQ(document.animations[0], fixture.animation);
+  EXPECT_TRUE(fixture.layer->children.empty());
+  EXPECT_TRUE(fixture.layer->timelines.empty());
+  EXPECT_TRUE(fixture.layer->visible);
+  EXPECT_EQ(fixture.layer->alpha, 1.0f);
+  EXPECT_EQ(fixture.layer->x, 0.0f);
+  EXPECT_EQ(fixture.layer->y, 0.0f);
+  EXPECT_EQ(fixture.layer->width, 200.0f);
+  EXPECT_EQ(fixture.layer->height, 200.0f);
+  EXPECT_EQ(fixture.layer->blendMode, pagx::BlendMode::Normal);
+  EXPECT_TRUE(fixture.layer->matrix.isIdentity());
+  EXPECT_TRUE(fixture.layer->matrix3D.isIdentity());
+  ASSERT_EQ(fixture.layer->contents.size(), 3u);
+  EXPECT_EQ(fixture.layer->contents[0], fixture.rectangle);
+  EXPECT_EQ(fixture.layer->contents[1], fixture.trim);
+  EXPECT_EQ(fixture.layer->contents[2], fixture.stroke);
+
+  EXPECT_EQ(fixture.rectangle->id, "rect");
+  EXPECT_FLOAT_EQ(fixture.rectangle->position.x, 100.0f);
+  EXPECT_FLOAT_EQ(fixture.rectangle->position.y, 100.0f);
+  EXPECT_FLOAT_EQ(fixture.rectangle->size.width, 80.0f);
+  EXPECT_FLOAT_EQ(fixture.rectangle->size.height, 80.0f);
+  EXPECT_FLOAT_EQ(fixture.rectangle->roundness, 0.0f);
+  EXPECT_FALSE(fixture.rectangle->reversed);
+
+  EXPECT_EQ(fixture.trim->id, "trim");
+  EXPECT_FLOAT_EQ(fixture.trim->start, 0.0f);
+  EXPECT_FLOAT_EQ(fixture.trim->end, 0.0f);
+  EXPECT_FLOAT_EQ(fixture.trim->offset, 0.0f);
+  EXPECT_EQ(fixture.trim->type, pagx::TrimType::Separate);
+
+  EXPECT_EQ(fixture.stroke->color, fixture.solidColor);
+  EXPECT_FLOAT_EQ(fixture.stroke->width, 6.0f);
+  EXPECT_FLOAT_EQ(fixture.stroke->alpha, 1.0f);
+  EXPECT_EQ(fixture.stroke->blendMode, pagx::BlendMode::Normal);
+  EXPECT_EQ(fixture.stroke->cap, pagx::LineCap::Butt);
+  EXPECT_EQ(fixture.stroke->join, pagx::LineJoin::Miter);
+  EXPECT_FLOAT_EQ(fixture.stroke->miterLimit, 4.0f);
+  EXPECT_TRUE(fixture.stroke->dashes.empty());
+  EXPECT_FLOAT_EQ(fixture.stroke->dashOffset, 0.0f);
+  EXPECT_FALSE(fixture.stroke->dashAdaptive);
+  EXPECT_EQ(fixture.stroke->align, pagx::StrokeAlign::Center);
+  EXPECT_EQ(fixture.stroke->placement, pagx::LayerPlacement::Background);
+  EXPECT_FLOAT_EQ(fixture.solidColor->color.red, 204.0f / 255.0f);
+  EXPECT_FLOAT_EQ(fixture.solidColor->color.green, 34.0f / 255.0f);
+  EXPECT_FLOAT_EQ(fixture.solidColor->color.blue, 0.0f);
+  EXPECT_FLOAT_EQ(fixture.solidColor->color.alpha, 1.0f);
+  EXPECT_EQ(fixture.solidColor->color.colorSpace, pagx::ColorSpace::SRGB);
+
+  EXPECT_EQ(fixture.animation->id, "reveal");
+  EXPECT_EQ(fixture.animation->duration, expectedDuration);
+  EXPECT_FLOAT_EQ(fixture.animation->frameRate, 60.0f);
+  EXPECT_EQ(fixture.animation->loop, pagx::LoopMode::Once);
+  ASSERT_EQ(fixture.animation->objects.size(), 1u);
+  EXPECT_EQ(fixture.animation->objects[0], fixture.object);
+  EXPECT_EQ(fixture.object->target, "trim");
+  ASSERT_EQ(fixture.object->channels.size(), 1u);
+  EXPECT_EQ(fixture.object->channels[0], fixture.endChannel);
+  EXPECT_EQ(fixture.endChannel->name, "end");
+  EXPECT_EQ(fixture.endChannel->valueType(), pagx::ChannelValueType::Float);
+  ASSERT_EQ(fixture.endChannel->keyframes.size(), 2u);
+  EXPECT_EQ(fixture.endChannel->keyframes[0].time, 0);
+  EXPECT_FLOAT_EQ(fixture.endChannel->keyframes[0].value, 0.0f);
+  EXPECT_EQ(fixture.endChannel->keyframes[0].interpolation,
+            pagx::KeyframeInterpolationType::Linear);
+  EXPECT_EQ(fixture.endChannel->keyframes[1].time, expectedDuration);
+  EXPECT_FLOAT_EQ(fixture.endChannel->keyframes[1].value, 1.0f);
+  EXPECT_EQ(fixture.endChannel->keyframes[1].interpolation,
+            pagx::KeyframeInterpolationType::Linear);
+
+  ASSERT_EQ(document.nodes.size(), fixture.nodes.size());
+  for (size_t index = 0; index < fixture.nodes.size(); index++) {
+    EXPECT_EQ(document.nodes[index].get(), fixture.nodes[index]);
+  }
+}
+
+struct RevealVariantOptions {
+  float start = 0.0f;
+  float end = 0.0f;
+  float offset = 0.0f;
+  pagx::TrimType type = pagx::TrimType::Separate;
+  float roundness = 0.0f;
+  bool reversed = false;
+  std::vector<float> dashes = {};
+  bool animateTrim = true;
+  bool animateStrokeWidth = false;
+  bool animateStrokeColor = false;
+  bool addExtraLayer = false;
+  bool addEllipse = false;
+  bool attachTimeline = false;
+  bool antiAlias = true;
+  bool passThroughBackground = true;
+  bool groupOpacity = true;
+  float rectX = 100.0f;
+  float rectY = 100.0f;
+  float rectWidth = 80.0f;
+  float rectHeight = 80.0f;
+  pagx::Frame durationFrames = 60;
+  float frameRate = 60.0f;
+  float keyStart = 0.0f;
+  float keyEnd = 1.0f;
+};
+
+static std::shared_ptr<pagx::PAGXDocument> MakeRevealVariantDocument(
+    const RevealVariantOptions& variant) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->antiAlias = variant.antiAlias;
+  layer->passThroughBackground = variant.passThroughBackground;
+  layer->groupOpacity = variant.groupOpacity;
+  auto* rectangle = doc->makeNode<pagx::Rectangle>("rect");
+  rectangle->position = {variant.rectX, variant.rectY};
+  rectangle->size = {variant.rectWidth, variant.rectHeight};
+  rectangle->roundness = variant.roundness;
+  rectangle->reversed = variant.reversed;
+  auto* trim = doc->makeNode<pagx::TrimPath>("trim");
+  trim->start = variant.start;
+  trim->end = variant.end;
+  trim->offset = variant.offset;
+  trim->type = variant.type;
+  const bool animatedStroke = variant.animateStrokeWidth || variant.animateStrokeColor;
+  auto* stroke = doc->makeNode<pagx::Stroke>(animatedStroke ? "stroke" : "");
+  stroke->width = 6;
+  stroke->dashes = variant.dashes;
+  auto* solidColor = doc->makeNode<pagx::SolidColor>();
+  solidColor->color = {204.0f / 255.0f, 34.0f / 255.0f, 0.0f, 1.0f};
+  stroke->color = solidColor;
+  if (variant.addEllipse) {
+    auto* ellipse = doc->makeNode<pagx::Ellipse>();
+    ellipse->position = {100, 100};
+    ellipse->size = {40, 40};
+    layer->contents = {rectangle, ellipse, trim, stroke};
+  } else {
+    layer->contents = {rectangle, trim, stroke};
+  }
+  doc->layers.push_back(layer);
+  if (variant.addExtraLayer) {
+    auto* extraLayer = doc->makeNode<pagx::Layer>();
+    auto* extraRectangle = doc->makeNode<pagx::Rectangle>();
+    extraRectangle->position = {20, 20};
+    extraRectangle->size = {10, 10};
+    extraLayer->contents = {extraRectangle, MakeSolidFillSVG(doc.get(), 0.0f, 0.5f, 0.0f)};
+    doc->layers.push_back(extraLayer);
+  }
+  if (variant.animateTrim || animatedStroke) {
+    auto* animation =
+        MakeAnimation(doc.get(), variant.durationFrames, pagx::LoopMode::Once, variant.frameRate);
+    if (variant.animateTrim) {
+      auto* object = MakeAnimationObject(doc.get(), animation, "trim");
+      auto* channel = MakeChannel<float>(doc.get(), object, "end");
+      channel->keyframes.push_back(
+          {0, variant.keyStart, pagx::KeyframeInterpolationType::Linear, {}, {}});
+      channel->keyframes.push_back({variant.durationFrames,
+                                    variant.keyEnd,
+                                    pagx::KeyframeInterpolationType::Linear,
+                                    {},
+                                    {}});
+    }
+    if (variant.animateStrokeWidth) {
+      auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+      auto* channel = MakeChannel<float>(doc.get(), object, "width");
+      channel->keyframes.push_back({0, 6.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+      channel->keyframes.push_back({60, 18.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    }
+    if (variant.animateStrokeColor) {
+      auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+      auto* channel = MakeChannel<pagx::Color>(doc.get(), object, "color");
+      channel->keyframes.push_back({0,
+                                    pagx::Color{204.0f / 255.0f, 34.0f / 255.0f, 0.0f, 1.0f},
+                                    pagx::KeyframeInterpolationType::Linear,
+                                    {},
+                                    {}});
+      channel->keyframes.push_back({60,
+                                    pagx::Color{0.0f, 0.0f, 1.0f, 1.0f},
+                                    pagx::KeyframeInterpolationType::Linear,
+                                    {},
+                                    {}});
+    }
+    if (variant.attachTimeline) {
+      AttachTimeline(layer, "anim");
+    }
+  }
+  return doc;
+}
+
+static std::string ExportNonNativeRevealVariant(const std::shared_ptr<pagx::PAGXDocument>& doc,
+                                                bool requireOutput) {
+  std::vector<std::string> warnings = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
+  ExpectNotNativeTrimRevealSvg(svg, warnings, diagnostics);
+  if (requireOutput) {
+    EXPECT_FALSE(svg.empty());
+  }
+  EXPECT_FALSE(doc->isLayoutApplied());
+  return svg;
+}
+
+static void ExpectRevealBudgetDiagnostic(const std::vector<pagx::SVGDiagnostic>& diagnostics,
+                                         const std::string& expectedMessagePart) {
+  bool matched = false;
+  for (const auto& diagnostic : diagnostics) {
+    matched = matched || (diagnostic.reasonCode == "budget-exceeded" &&
+                          diagnostic.message.find(expectedMessagePart) != std::string::npos);
+  }
+  EXPECT_TRUE(matched) << expectedMessagePart;
+}
+
+static const pagx::Color& SentinelRevealColor() {
+  static const pagx::Color color = {0.25f, 0.5f, 0.75f, 1.0f};
+  return color;
+}
+
+static void FillSentinelPlan(pagx::SVGNativeTrimPlan* plan) {
+  plan->pathData = "sentinel-path";
+  plan->strokeWidth = -7.0f;
+  plan->measuredLength = -11.0f;
+  plan->strokeColor = SentinelRevealColor();
+  plan->durationUs = -1;
+  plan->closeAtUs = -2;
+  plan->provenanceDrawId = "sentinel-provenance";
+}
+
+static void ExpectPlanUnchanged(const pagx::SVGNativeTrimPlan& plan) {
+  EXPECT_EQ(plan.pathData, "sentinel-path");
+  EXPECT_FLOAT_EQ(plan.strokeWidth, -7.0f);
+  EXPECT_FLOAT_EQ(plan.measuredLength, -11.0f);
+  EXPECT_TRUE(plan.strokeColor == SentinelRevealColor());
+  EXPECT_EQ(plan.durationUs, -1);
+  EXPECT_EQ(plan.closeAtUs, -2);
+  EXPECT_EQ(plan.provenanceDrawId, "sentinel-provenance");
+}
+
+static void ExpectDocumentNodesUnchanged(const pagx::PAGXDocument& document,
+                                         const std::vector<const pagx::Node*>& nodes) {
+  ASSERT_EQ(document.nodes.size(), nodes.size());
+  for (size_t index = 0; index < nodes.size(); index++) {
+    EXPECT_EQ(document.nodes[index].get(), nodes[index]);
+  }
+}
+
+struct NativeTrimPlanProbe {
+  pagx::SVGNativeTrimStatus status = pagx::SVGNativeTrimStatus::NotApplicable;
+  pagx::SVGNativeTrimPlan plan = {};
+  std::vector<std::string> warnings = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  std::shared_ptr<pagx::SVGExportBudget> budget = nullptr;
+};
+
+static NativeTrimPlanProbe ProbeNativeTrimPlan(pagx::PAGXDocument* document,
+                                               pagx::SVGBudget budgetLimits = {}) {
+  NativeTrimPlanProbe probe = {};
+  probe.budget = std::make_shared<pagx::SVGExportBudget>(budgetLimits);
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &probe.diagnostics;
+  FillSentinelPlan(&probe.plan);
+  probe.status =
+      pagx::PlanNativeTrimReveal(document, options, probe.budget, &probe.warnings, &probe.plan);
+  return probe;
+}
+
+static void ExpectRevealPlannerNotApplicable(pagx::PAGXDocument* document) {
+  ASSERT_NE(document, nullptr);
+  ASSERT_TRUE(document->isLayoutApplied());
+  const auto nodes = DocumentNodePointers(*document);
+  auto probe = ProbeNativeTrimPlan(document);
+  EXPECT_EQ(probe.status, pagx::SVGNativeTrimStatus::NotApplicable);
+  ASSERT_NE(probe.budget, nullptr);
+  EXPECT_EQ(probe.budget->used(pagx::SVGBudgetKind::GeometryPoints), 0u);
+  EXPECT_EQ(probe.budget->used(pagx::SVGBudgetKind::GeneratedElements), 0u);
+  EXPECT_FALSE(probe.budget->failed());
+  EXPECT_TRUE(probe.warnings.empty());
+  EXPECT_TRUE(probe.diagnostics.empty());
+  ExpectPlanUnchanged(probe.plan);
+  ExpectDocumentNodesUnchanged(*document, nodes);
+  EXPECT_TRUE(document->isLayoutApplied());
+}
+
+static void ExpectRevealVariantNotApplicable(const RevealVariantOptions& variant) {
+  auto doc = MakeRevealVariantDocument(variant);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_FALSE(doc->isLayoutApplied());
+  doc->applyReachableLayout();
+  ASSERT_TRUE(doc->isLayoutApplied());
+  ExpectRevealPlannerNotApplicable(doc.get());
+}
+
+static NativeTrimPlanProbe ExpectRevealPlannerReady(pagx::PAGXDocument* document) {
+  NativeTrimPlanProbe probe = {};
+  if (document == nullptr) {
+    ADD_FAILURE() << "document is null";
+    return probe;
+  }
+  EXPECT_TRUE(document->isLayoutApplied());
+  const auto nodes = DocumentNodePointers(*document);
+  probe = ProbeNativeTrimPlan(document);
+  EXPECT_EQ(probe.status, pagx::SVGNativeTrimStatus::Ready);
+  if (probe.budget == nullptr) {
+    ADD_FAILURE() << "budget is null";
+    return probe;
+  }
+  EXPECT_EQ(probe.budget->used(pagx::SVGBudgetKind::GeometryPoints), 4u);
+  EXPECT_EQ(probe.budget->used(pagx::SVGBudgetKind::GeneratedElements), 4u);
+  EXPECT_FALSE(probe.budget->failed());
+  EXPECT_TRUE(probe.warnings.empty());
+  EXPECT_TRUE(probe.diagnostics.empty());
+  EXPECT_FALSE(probe.plan.pathData.empty());
+  EXPECT_NE(probe.plan.pathData, "sentinel-path");
+  EXPECT_TRUE(probe.plan.provenanceDrawId.empty());
+  ExpectDocumentNodesUnchanged(*document, nodes);
+  EXPECT_TRUE(document->isLayoutApplied());
+  return probe;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_NativeTrimRevealStructure) {
+  auto fixture = LoadRevealFixture();
+  ASSERT_NE(fixture.document, nullptr);
+  ExpectRevealFixtureUnchanged(fixture);
+
+  std::vector<std::string> warnings = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*fixture.document, options, &warnings);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(svg.rfind("<?xml", 0), 0u) << svg;
+  std::string defaultPathData = {};
+  ExpectNativeTrimRevealSvg(svg, false, &defaultPathData);
+  EXPECT_TRUE(warnings.empty());
+  EXPECT_TRUE(diagnostics.empty());
+  ExpectRevealFixtureUnchanged(fixture);
+
+  pagx::SVGExportOptions provenanceOptions = {};
+  provenanceOptions.includeProvenance = true;
+  auto provenanceSvg = pagx::SVGExporter::ToSVG(*fixture.document, provenanceOptions);
+  ASSERT_FALSE(provenanceSvg.empty());
+  std::string provenancePathData = {};
+  ExpectNativeTrimRevealSvg(provenanceSvg, true, &provenancePathData);
+  EXPECT_EQ(provenancePathData, defaultPathData);
+  ExpectRevealFixtureUnchanged(fixture);
+
+  pagx::SVGExportOptions noDeclarationOptions = {};
+  noDeclarationOptions.xmlDeclaration = false;
+  auto noDeclarationSvg = pagx::SVGExporter::ToSVG(*fixture.document, noDeclarationOptions);
+  ASSERT_FALSE(noDeclarationSvg.empty());
+  EXPECT_EQ(noDeclarationSvg.find("<?xml"), std::string::npos);
+  EXPECT_EQ(noDeclarationSvg.rfind("<svg", 0), 0u) << noDeclarationSvg;
+  std::string noDeclarationPathData = {};
+  ExpectNativeTrimRevealSvg(noDeclarationSvg, false, &noDeclarationPathData);
+  EXPECT_EQ(noDeclarationPathData, defaultPathData);
+  ExpectRevealFixtureUnchanged(fixture);
+
+  pagx::SVGExportOptions flatIndentOptions = {};
+  flatIndentOptions.indent = 0;
+  auto flatIndentSvg = pagx::SVGExporter::ToSVG(*fixture.document, flatIndentOptions);
+  ASSERT_FALSE(flatIndentSvg.empty());
+  std::string flatIndentPathData = {};
+  ExpectNativeTrimRevealSvg(flatIndentSvg, false, &flatIndentPathData);
+  EXPECT_EQ(flatIndentPathData, defaultPathData);
+  ExpectRevealFixtureUnchanged(fixture);
+
+  pagx::SVGExportOptions wideIndentOptions = {};
+  wideIndentOptions.indent = 4;
+  auto wideIndentSvg = pagx::SVGExporter::ToSVG(*fixture.document, wideIndentOptions);
+  ASSERT_FALSE(wideIndentSvg.empty());
+  std::string wideIndentPathData = {};
+  ExpectNativeTrimRevealSvg(wideIndentSvg, false, &wideIndentPathData);
+  EXPECT_EQ(wideIndentPathData, defaultPathData);
+  ExpectRevealFixtureUnchanged(fixture);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_NativeTrimRevealSelectionAndAnimationDisabled) {
+  auto fixture = LoadRevealFixture();
+  ASSERT_NE(fixture.document, nullptr);
+  ExpectRevealFixtureUnchanged(fixture);
+
+  std::vector<std::string> warnings = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions namedOptions = {};
+  namedOptions.animation.selection = pagx::SVGAnimationSelection::Named;
+  namedOptions.animation.animationId = "reveal";
+  namedOptions.diagnostics = &diagnostics;
+  auto namedSvg = pagx::SVGExporter::ToSVG(*fixture.document, namedOptions, &warnings);
+  ASSERT_FALSE(namedSvg.empty());
+  ExpectNativeTrimRevealSvg(namedSvg, false);
+  EXPECT_TRUE(warnings.empty());
+  EXPECT_TRUE(diagnostics.empty());
+  ExpectRevealFixtureUnchanged(fixture);
+
+  warnings.clear();
+  diagnostics.clear();
+  pagx::SVGExportOptions missingOptions = {};
+  missingOptions.animation.selection = pagx::SVGAnimationSelection::Named;
+  missingOptions.animation.animationId = "missing";
+  missingOptions.diagnostics = &diagnostics;
+  auto missingSvg = pagx::SVGExporter::ToSVG(*fixture.document, missingOptions, &warnings);
+  EXPECT_TRUE(missingSvg.empty());
+  ExpectNotNativeTrimRevealSvg(missingSvg, warnings, diagnostics);
+  EXPECT_FALSE(warnings.empty());
+  bool missingDiagnosed = false;
+  for (const auto& diagnostic : diagnostics) {
+    missingDiagnosed = missingDiagnosed || diagnostic.reasonCode == "invalid-input" ||
+                       diagnostic.reasonCode == "animation-selection-failed";
+  }
+  EXPECT_TRUE(missingDiagnosed);
+  ExpectRevealFixtureUnchanged(fixture);
+
+  warnings.clear();
+  diagnostics.clear();
+  pagx::SVGExportOptions allOptions = {};
+  allOptions.animation.selection = pagx::SVGAnimationSelection::All;
+  allOptions.diagnostics = &diagnostics;
+  auto allSvg = pagx::SVGExporter::ToSVG(*fixture.document, allOptions, &warnings);
+  ExpectNotNativeTrimRevealSvg(allSvg, warnings, diagnostics);
+  ExpectRevealFixtureUnchanged(fixture);
+
+  warnings.clear();
+  diagnostics.clear();
+  pagx::SVGExportOptions staticOptions = {};
+  staticOptions.exportAnimation = false;
+  staticOptions.diagnostics = &diagnostics;
+  auto staticSvg = pagx::SVGExporter::ToSVG(*fixture.document, staticOptions, &warnings);
+  ASSERT_FALSE(staticSvg.empty());
+  auto staticDom =
+      pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(staticSvg.data()), staticSvg.size());
+  ASSERT_NE(staticDom, nullptr) << staticSvg;
+  auto staticRoot = staticDom->getRootNode();
+  ASSERT_NE(staticRoot, nullptr) << staticSvg;
+  EXPECT_EQ(staticRoot->name, "svg");
+  std::vector<const pagx::DOMNode*> staticElements = {};
+  CollectDomElements(*staticRoot, &staticElements);
+  for (const auto* element : staticElements) {
+    EXPECT_NE(element->name, "path") << staticSvg;
+    EXPECT_NE(element->name, "animate") << staticSvg;
+    EXPECT_NE(element->name, "set") << staticSvg;
+    EXPECT_EQ(element->findAttribute("stroke"), nullptr) << staticSvg;
+    EXPECT_EQ(element->findAttribute("stroke-width"), nullptr) << staticSvg;
+    EXPECT_EQ(element->findAttribute("stroke-dasharray"), nullptr) << staticSvg;
+    EXPECT_EQ(element->findAttribute("stroke-dashoffset"), nullptr) << staticSvg;
+  }
+  EXPECT_EQ(staticSvg.find("#CC2200"), std::string::npos) << staticSvg;
+  ExpectRevealFixtureUnchanged(fixture);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_NativeTrimRevealBudgets) {
+  {
+    auto fixture = LoadRevealFixture();
+    ASSERT_NE(fixture.document, nullptr);
+    std::vector<std::string> warnings = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions options = {};
+    options.budget.maxGeometryPoints = 3;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*fixture.document, options, &warnings);
+    EXPECT_TRUE(svg.empty());
+    EXPECT_FALSE(warnings.empty());
+    ASSERT_EQ(diagnostics.size(), 1u);
+    EXPECT_EQ(diagnostics[0].channelOrOutput, "geometry");
+    ExpectRevealBudgetDiagnostic(diagnostics, "maxGeometryPoints");
+    ExpectRevealFixtureUnchanged(fixture);
+  }
+  {
+    auto fixture = LoadRevealFixture();
+    ASSERT_NE(fixture.document, nullptr);
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions options = {};
+    options.budget.maxGeometryPoints = 4;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*fixture.document, options);
+    ASSERT_FALSE(svg.empty());
+    ExpectNativeTrimRevealSvg(svg, false);
+    EXPECT_TRUE(diagnostics.empty());
+    ExpectRevealFixtureUnchanged(fixture);
+  }
+  {
+    auto fixture = LoadRevealFixture();
+    ASSERT_NE(fixture.document, nullptr);
+    std::vector<std::string> warnings = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions options = {};
+    options.budget.maxGeneratedElements = 3;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*fixture.document, options, &warnings);
+    EXPECT_TRUE(svg.empty());
+    EXPECT_FALSE(warnings.empty());
+    ASSERT_EQ(diagnostics.size(), 1u);
+    EXPECT_EQ(diagnostics[0].channelOrOutput, "generatedElements");
+    ExpectRevealBudgetDiagnostic(diagnostics, "maxGeneratedElements");
+    ExpectRevealFixtureUnchanged(fixture);
+  }
+  {
+    auto fixture = LoadRevealFixture();
+    ASSERT_NE(fixture.document, nullptr);
+    pagx::SVGExportOptions options = {};
+    options.budget.maxGeneratedElements = 4;
+    auto svg = pagx::SVGExporter::ToSVG(*fixture.document, options);
+    ASSERT_FALSE(svg.empty());
+    ExpectNativeTrimRevealSvg(svg, false);
+    ExpectRevealFixtureUnchanged(fixture);
+  }
+  {
+    auto fixture = LoadRevealFixture();
+    ASSERT_NE(fixture.document, nullptr);
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions options = {};
+    options.budget.maxOutputBytes = 20;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*fixture.document, options);
+    EXPECT_TRUE(svg.empty());
+    ExpectRevealBudgetDiagnostic(diagnostics, "maxOutputBytes");
+    ExpectRevealFixtureUnchanged(fixture);
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_NativeTrimRevealPlannerStatesAndSingleConditionGates) {
+  {
+    auto doc = MakeRevealVariantDocument({});
+    ASSERT_NE(doc, nullptr);
+    doc->applyReachableLayout();
+    ASSERT_TRUE(doc->isLayoutApplied());
+    auto probe = ExpectRevealPlannerReady(doc.get());
+    EXPECT_TRUE(RevealPathDataIsFullRectangle(probe.plan.pathData));
+    EXPECT_FLOAT_EQ(probe.plan.strokeWidth, 6.0f);
+    EXPECT_FLOAT_EQ(probe.plan.measuredLength, 320.0f);
+    EXPECT_EQ(probe.plan.durationUs, 1000000);
+    EXPECT_EQ(probe.plan.closeAtUs, 1000000);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.rectX = 100.5f;
+    variant.rectY = 100.5f;
+    variant.rectWidth = 80.5f;
+    variant.rectHeight = 80.25f;
+    auto doc = MakeRevealVariantDocument(variant);
+    ASSERT_NE(doc, nullptr);
+    doc->applyReachableLayout();
+    ASSERT_TRUE(doc->isLayoutApplied());
+    auto probe = ExpectRevealPlannerReady(doc.get());
+    EXPECT_FLOAT_EQ(probe.plan.measuredLength, 321.5f);
+    EXPECT_TRUE(RevealPathDataIsRectangle(probe.plan.pathData, 60.25f, 60.375f, 140.75f, 140.625f));
+    EXPECT_EQ(probe.plan.durationUs, 1000000);
+    EXPECT_EQ(probe.plan.closeAtUs, 1000000);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.durationFrames = 30;
+    variant.frameRate = 30.0f;
+    auto doc = MakeRevealVariantDocument(variant);
+    ASSERT_NE(doc, nullptr);
+    doc->applyReachableLayout();
+    ASSERT_TRUE(doc->isLayoutApplied());
+    auto probe = ExpectRevealPlannerReady(doc.get());
+    EXPECT_FLOAT_EQ(probe.plan.measuredLength, 320.0f);
+    EXPECT_EQ(probe.plan.durationUs, 1000000);
+    EXPECT_EQ(probe.plan.closeAtUs, 1000000);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.durationFrames = 490973406940LL;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.frameRate = 29.97f;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.start = 0.1f;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.end = 0.5f;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.offset = 90.0f;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.dashes = {2.0f, 2.0f};
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.roundness = 10.0f;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.reversed = true;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.type = pagx::TrimType::Continuous;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.animateStrokeWidth = true;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.animateStrokeColor = true;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.addExtraLayer = true;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.addEllipse = true;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.attachTimeline = true;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.antiAlias = false;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.passThroughBackground = false;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.groupOpacity = false;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.rectWidth = 1.0f;
+    variant.rectHeight = 16777216.0f;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.rectX = 3.0e38f;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.animateTrim = false;
+    ExpectRevealVariantNotApplicable(variant);
+  }
+  {
+    auto doc = MakeRevealVariantDocument({});
+    ASSERT_NE(doc, nullptr);
+    doc->applyReachableLayout();
+    ASSERT_TRUE(doc->isLayoutApplied());
+    const auto nodes = DocumentNodePointers(*doc);
+    pagx::SVGBudget geometryLimits = {};
+    geometryLimits.maxGeometryPoints = 3;
+    auto probe = ProbeNativeTrimPlan(doc.get(), geometryLimits);
+    EXPECT_EQ(probe.status, pagx::SVGNativeTrimStatus::Failed);
+    ASSERT_EQ(probe.warnings.size(), 1u);
+    ASSERT_EQ(probe.diagnostics.size(), 1u);
+    EXPECT_EQ(probe.diagnostics[0].reasonCode, "budget-exceeded");
+    EXPECT_EQ(probe.diagnostics[0].instancePath, "root/layer[0]");
+    EXPECT_EQ(probe.diagnostics[0].nodeId, "rect");
+    EXPECT_EQ(probe.diagnostics[0].channelOrOutput, "geometry");
+    EXPECT_NE(probe.diagnostics[0].message.find("maxGeometryPoints"), std::string::npos);
+    ExpectRevealBudgetDiagnostic(probe.diagnostics, "maxGeometryPoints");
+    ExpectPlanUnchanged(probe.plan);
+    ASSERT_NE(probe.budget, nullptr);
+    EXPECT_TRUE(probe.budget->failed());
+    EXPECT_EQ(probe.budget->used(pagx::SVGBudgetKind::GeometryPoints), 0u);
+    EXPECT_EQ(probe.budget->used(pagx::SVGBudgetKind::GeneratedElements), 0u);
+    ExpectDocumentNodesUnchanged(*doc, nodes);
+  }
+  {
+    auto doc = MakeRevealVariantDocument({});
+    ASSERT_NE(doc, nullptr);
+    doc->applyReachableLayout();
+    ASSERT_TRUE(doc->isLayoutApplied());
+    const auto nodes = DocumentNodePointers(*doc);
+    pagx::SVGBudget elementLimits = {};
+    elementLimits.maxGeneratedElements = 3;
+    auto probe = ProbeNativeTrimPlan(doc.get(), elementLimits);
+    EXPECT_EQ(probe.status, pagx::SVGNativeTrimStatus::Failed);
+    ASSERT_EQ(probe.warnings.size(), 1u);
+    ASSERT_EQ(probe.diagnostics.size(), 1u);
+    EXPECT_EQ(probe.diagnostics[0].reasonCode, "budget-exceeded");
+    EXPECT_EQ(probe.diagnostics[0].instancePath, "root/layer[0]");
+    EXPECT_TRUE(probe.diagnostics[0].nodeId.empty());
+    EXPECT_EQ(probe.diagnostics[0].channelOrOutput, "generatedElements");
+    EXPECT_NE(probe.diagnostics[0].message.find("maxGeneratedElements"), std::string::npos);
+    ExpectRevealBudgetDiagnostic(probe.diagnostics, "maxGeneratedElements");
+    ExpectPlanUnchanged(probe.plan);
+    ASSERT_NE(probe.budget, nullptr);
+    EXPECT_TRUE(probe.budget->failed());
+    EXPECT_EQ(probe.budget->used(pagx::SVGBudgetKind::GeometryPoints), 0u);
+    EXPECT_EQ(probe.budget->used(pagx::SVGBudgetKind::GeneratedElements), 0u);
+    ExpectDocumentNodesUnchanged(*doc, nodes);
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_NativeTrimRevealLeavesNonMatchingInputsToLegacyPath) {
+  {
+    RevealVariantOptions variant = {};
+    variant.end = 0.5f;
+    variant.offset = 90.0f;
+    variant.animateTrim = false;
+    auto doc = MakeRevealVariantDocument(variant);
+    auto svg = ExportNonNativeRevealVariant(doc, true);
+    EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+  }
+  {
+    RevealVariantOptions variant = {};
+    variant.end = 0.3f;
+    variant.keyStart = 0.3f;
+    variant.keyEnd = 0.9f;
+    variant.attachTimeline = true;
+    auto doc = MakeRevealVariantDocument(variant);
+    ASSERT_NE(doc, nullptr);
+    std::vector<std::string> warnings = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
+    ASSERT_FALSE(svg.empty()) << svg;
+    ExpectNotNativeTrimRevealSvg(svg, warnings, diagnostics);
+    EXPECT_NE(svg.find("attributeName=\"d\""), std::string::npos) << svg;
+    auto values = CollectAnimateValues(svg, "attributeName=\"d\"");
+    ASSERT_FALSE(values.empty()) << svg;
+    EXPECT_NE(JoinAnimateValues(values).find(';'), std::string::npos);
+    EXPECT_FALSE(doc->isLayoutApplied());
+  }
+}
+
+class TrimPathRuntimeSink final : public tgfx::VectorDrawSink {
+ public:
+  void drawShape(const tgfx::VectorDrawOp& op) override {
+    shapeCount++;
+    if (op.shape != nullptr) {
+      shapes.push_back(op.shape->getPath());
+    }
+  }
+
+  void drawGlyphRun(const tgfx::VectorDrawOp& /*op*/) override {
+  }
+
+  void drawOwnGeometry(const tgfx::VectorDrawOp& /*op*/) override {
+  }
+
+  size_t shapeCount = 0;
+  std::vector<tgfx::Path> shapes = {};
+};
+
+static bool TrimPathRuntimeLastPoint(const tgfx::Path& path, tgfx::Point* outPoint) {
+  if (outPoint == nullptr) {
+    return false;
+  }
+  bool hasPoint = false;
+  tgfx::Point last = {};
+  for (const auto& segment : path) {
+    switch (segment.verb) {
+      case tgfx::PathVerb::Move:
+        last = segment.points[0];
+        hasPoint = true;
+        break;
+      case tgfx::PathVerb::Line:
+        last = segment.points[1];
+        hasPoint = true;
+        break;
+      case tgfx::PathVerb::Quad:
+      case tgfx::PathVerb::Conic:
+        last = segment.points[2];
+        hasPoint = true;
+        break;
+      case tgfx::PathVerb::Cubic:
+        last = segment.points[3];
+        hasPoint = true;
+        break;
+      default:
+        break;
+    }
+  }
+  if (hasPoint) {
+    *outPoint = last;
+  }
+  return hasPoint;
+}
+
+static bool TrimPathRuntimeHasCloseVerb(const tgfx::Path& path) {
+  for (const auto& segment : path) {
+    if (segment.verb == tgfx::PathVerb::Close) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool SampleRevealRuntimeTrimmedPath(pagx::PAGXDocument* document, pagx::Animation* animation,
+                                           pagx::RuntimeBinding* binding,
+                                           const std::shared_ptr<tgfx::VectorLayer>& vectorLayer,
+                                           const std::shared_ptr<tgfx::TrimPath>& runtimeTrim,
+                                           int64_t elapsedUs, float* outTrimEnd,
+                                           tgfx::Path* outPath) {
+  if (document == nullptr || animation == nullptr || binding == nullptr || vectorLayer == nullptr ||
+      runtimeTrim == nullptr || outTrimEnd == nullptr || outPath == nullptr) {
+    return false;
+  }
+  if (!pagx::ApplyAnimationToBinding(animation, binding, document, elapsedUs, 0, 1.0f)) {
+    return false;
+  }
+  *outTrimEnd = runtimeTrim->end();
+  TrimPathRuntimeSink sink = {};
+  if (!vectorLayer->prepareDraws(&sink, tgfx::VectorPrepareLimits{})) {
+    return false;
+  }
+  if (sink.shapeCount != 1 || sink.shapes.size() != 1) {
+    return false;
+  }
+  *outPath = sink.shapes[0];
+  return true;
+}
+
+static void ExpectRuntimeTrimmedEndpoint(pagx::PAGXDocument* document, pagx::Animation* animation,
+                                         pagx::RuntimeBinding* binding,
+                                         const std::shared_ptr<tgfx::VectorLayer>& vectorLayer,
+                                         const std::shared_ptr<tgfx::ShapePath>& shapePath,
+                                         const std::shared_ptr<tgfx::TrimPath>& runtimeTrim,
+                                         int64_t elapsedUs, float expectedSourceBottom,
+                                         float expectedTrimEnd, float expectedEndX,
+                                         float expectedEndY) {
+  ASSERT_TRUE(pagx::ApplyAnimationToBinding(animation, binding, document, elapsedUs, 0, 1.0f));
+  EXPECT_FLOAT_EQ(runtimeTrim->end(), expectedTrimEnd);
+  auto sourceBounds = shapePath->path().getBounds();
+  EXPECT_NEAR(sourceBounds.bottom, expectedSourceBottom, 0.01f);
+  EXPECT_NEAR(sourceBounds.right, 100.0f, 0.01f);
+  TrimPathRuntimeSink sink = {};
+  ASSERT_TRUE(vectorLayer->prepareDraws(&sink, tgfx::VectorPrepareLimits{}));
+  ASSERT_EQ(sink.shapeCount, 1u);
+  ASSERT_EQ(sink.shapes.size(), 1u);
+  tgfx::Point endpoint = {};
+  ASSERT_TRUE(TrimPathRuntimeLastPoint(sink.shapes[0], &endpoint));
+  EXPECT_NEAR(endpoint.x, expectedEndX, 0.01f);
+  EXPECT_NEAR(endpoint.y, expectedEndY, 0.01f);
+  // Trimming never rewrites the untrimmed source path.
+  EXPECT_NEAR(shapePath->path().getBounds().bottom, expectedSourceBottom, 0.01f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_PathPointTrimRuntimeRebuildsPerFrame) {
+  auto doc = pagx::PAGXImporter::FromFile(
+      ProjectPath::Absolute("resources/cli/svg_browser_path_point_trim_anim.pagx"));
+  ASSERT_NE(doc, nullptr);
+  EXPECT_FALSE(doc->isLayoutApplied());
+  ASSERT_EQ(doc->layers.size(), 1u);
+  ASSERT_NE(doc->layers[0], nullptr);
+  auto* layer = doc->layers[0];
+  auto* pathNode = doc->findNode("morphPath");
+  auto* trimNode = doc->findNode("trim");
+  ASSERT_NE(pathNode, nullptr);
+  ASSERT_NE(trimNode, nullptr);
+  ASSERT_EQ(pathNode->nodeType(), pagx::NodeType::Path);
+  ASSERT_EQ(trimNode->nodeType(), pagx::NodeType::TrimPath);
+  auto* path = static_cast<pagx::Path*>(pathNode);
+  auto* trim = static_cast<pagx::TrimPath*>(trimNode);
+  ASSERT_EQ(trim->type, pagx::TrimType::Separate);
+  EXPECT_FLOAT_EQ(trim->start, 0.0f);
+  EXPECT_FLOAT_EQ(trim->end, 0.5f);
+  EXPECT_FLOAT_EQ(trim->offset, 0.0f);
+  ASSERT_EQ(doc->animations.size(), 1u);
+  ASSERT_NE(doc->animations[0], nullptr);
+  ASSERT_EQ(doc->animations[0]->nodeType(), pagx::NodeType::Animation);
+  auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+  ASSERT_EQ(animation->objects.size(), 1u);
+  ASSERT_NE(animation->objects[0], nullptr);
+  EXPECT_EQ(animation->objects[0]->target, "morphPath");
+  ASSERT_EQ(animation->objects[0]->channels.size(), 1u);
+  ASSERT_NE(animation->objects[0]->channels[0], nullptr);
+  EXPECT_EQ(animation->objects[0]->channels[0]->name, "point2.y");
+
+  doc->applyLayout();
+  ASSERT_TRUE(doc->isLayoutApplied());
+  auto build = pagx::LayerBuilder::BuildForRuntime(doc.get(), true);
+  ASSERT_NE(build.root, nullptr);
+  auto vectorLayer = build.binding.get<tgfx::VectorLayer>(layer);
+  ASSERT_NE(vectorLayer, nullptr);
+  auto shapePath = build.binding.get<tgfx::ShapePath>(path);
+  ASSERT_NE(shapePath, nullptr);
+  auto runtimeTrim = build.binding.get<tgfx::TrimPath>(trim);
+  ASSERT_NE(runtimeTrim, nullptr);
+  EXPECT_TRUE(build.binding.hasWriter(path, "point2.y"));
+  EXPECT_TRUE(build.binding.hasWriter(trim, "end"));
+  EXPECT_FLOAT_EQ(shapePath->path().getBounds().bottom, 100.0f);
+  EXPECT_FLOAT_EQ(runtimeTrim->end(), 0.5f);
+
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &build.binding, vectorLayer, shapePath,
+                               runtimeTrim, 0, 100.0f, 0.5f, 100.0f, 0.0f);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &build.binding, vectorLayer, shapePath,
+                               runtimeTrim, 500000, 150.0f, 0.5f, 100.0f, 25.0f);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &build.binding, vectorLayer, shapePath,
+                               runtimeTrim, 1000000, 200.0f, 0.5f, 100.0f, 50.0f);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &build.binding, vectorLayer, shapePath,
+                               runtimeTrim, 500000, 150.0f, 0.5f, 100.0f, 25.0f);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &build.binding, vectorLayer, shapePath,
+                               runtimeTrim, 0, 100.0f, 0.5f, 100.0f, 0.0f);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &build.binding, vectorLayer, shapePath,
+                               runtimeTrim, 1000000, 200.0f, 0.5f, 100.0f, 50.0f);
+
+  auto* trimObject = MakeAnimationObject(doc.get(), animation, "trim");
+  auto* endChannel = MakeChannel<float>(doc.get(), trimObject, "end");
+  endChannel->keyframes.push_back({0, 0.5f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  endChannel->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto trackedBuild = pagx::LayerBuilder::BuildForRuntime(doc.get(), true);
+  ASSERT_NE(trackedBuild.root, nullptr);
+  auto trackedLayer = trackedBuild.binding.get<tgfx::VectorLayer>(layer);
+  ASSERT_NE(trackedLayer, nullptr);
+  auto trackedShapePath = trackedBuild.binding.get<tgfx::ShapePath>(path);
+  ASSERT_NE(trackedShapePath, nullptr);
+  auto trackedTrim = trackedBuild.binding.get<tgfx::TrimPath>(trim);
+  ASSERT_NE(trackedTrim, nullptr);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &trackedBuild.binding, trackedLayer,
+                               trackedShapePath, trackedTrim, 0, 100.0f, 0.5f, 100.0f, 0.0f);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &trackedBuild.binding, trackedLayer,
+                               trackedShapePath, trackedTrim, 500000, 150.0f, 0.75f, 100.0f, 87.5f);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &trackedBuild.binding, trackedLayer,
+                               trackedShapePath, trackedTrim, 1000000, 200.0f, 1.0f, 100.0f,
+                               200.0f);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &trackedBuild.binding, trackedLayer,
+                               trackedShapePath, trackedTrim, 500000, 150.0f, 0.75f, 100.0f, 87.5f);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &trackedBuild.binding, trackedLayer,
+                               trackedShapePath, trackedTrim, 0, 100.0f, 0.5f, 100.0f, 0.0f);
+  ExpectRuntimeTrimmedEndpoint(doc.get(), animation, &trackedBuild.binding, trackedLayer,
+                               trackedShapePath, trackedTrim, 1000000, 200.0f, 1.0f, 100.0f,
+                               200.0f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_NativeTrimRevealLongClockClosesBeforeFinalFrame) {
+  auto fixture = LoadRevealFixture("resources/cli/svg_browser_trim_reveal_long_anim.pagx");
+  ASSERT_NE(fixture.document, nullptr);
+  ExpectRevealFixtureUnchanged(fixture, 120);
+  ASSERT_NE(fixture.animation, nullptr);
+  EXPECT_EQ(fixture.animation->duration, 120);
+  EXPECT_FLOAT_EQ(fixture.animation->frameRate, 60.0f);
+
+  std::vector<std::string> warnings = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*fixture.document, options, &warnings);
+  ASSERT_FALSE(svg.empty());
+  ExpectNativeTrimRevealSvg(svg, false, nullptr, "2s", "1.999999s");
+  EXPECT_TRUE(warnings.empty());
+  EXPECT_TRUE(diagnostics.empty());
+  ExpectRevealFixtureUnchanged(fixture, 120);
+
+  auto runtimeDoc = pagx::PAGXImporter::FromFile(
+      ProjectPath::Absolute("resources/cli/svg_browser_trim_reveal_long_anim.pagx"));
+  ASSERT_NE(runtimeDoc, nullptr);
+  EXPECT_FALSE(runtimeDoc->isLayoutApplied());
+  runtimeDoc->applyLayout();
+  ASSERT_TRUE(runtimeDoc->isLayoutApplied());
+  ASSERT_EQ(runtimeDoc->layers.size(), 1u);
+  ASSERT_NE(runtimeDoc->layers[0], nullptr);
+  auto* layer = runtimeDoc->layers[0];
+  auto* trimNode = runtimeDoc->findNode("trim");
+  ASSERT_NE(trimNode, nullptr);
+  ASSERT_EQ(trimNode->nodeType(), pagx::NodeType::TrimPath);
+  auto* trim = static_cast<pagx::TrimPath*>(trimNode);
+  ASSERT_EQ(trim->type, pagx::TrimType::Separate);
+  ASSERT_EQ(runtimeDoc->animations.size(), 1u);
+  ASSERT_NE(runtimeDoc->animations[0], nullptr);
+  ASSERT_EQ(runtimeDoc->animations[0]->nodeType(), pagx::NodeType::Animation);
+  auto* animation = static_cast<pagx::Animation*>(runtimeDoc->animations[0]);
+  auto build = pagx::LayerBuilder::BuildForRuntime(runtimeDoc.get(), true);
+  ASSERT_NE(build.root, nullptr);
+  auto vectorLayer = build.binding.get<tgfx::VectorLayer>(layer);
+  ASSERT_NE(vectorLayer, nullptr);
+  auto runtimeTrim = build.binding.get<tgfx::TrimPath>(trim);
+  ASSERT_NE(runtimeTrim, nullptr);
+
+  float trimEnd = 0.0f;
+  tgfx::Path path = {};
+  ASSERT_TRUE(SampleRevealRuntimeTrimmedPath(runtimeDoc.get(), animation, &build.binding,
+                                             vectorLayer, runtimeTrim, 1999998, &trimEnd, &path));
+  EXPECT_LT(trimEnd, 1.0f);
+  EXPECT_NEAR(trimEnd, 0.999999f, 2e-6f);
+  EXPECT_FALSE(TrimPathRuntimeHasCloseVerb(path));
+  // The open prefix stops on the final top edge just before the start corner.
+  tgfx::Point endpoint = {};
+  ASSERT_TRUE(path.getLastPoint(&endpoint));
+  EXPECT_NEAR(endpoint.x, 140.0f, 0.01f);
+  EXPECT_LT(endpoint.x, 140.0f);
+  EXPECT_NEAR(endpoint.y, 60.0f, 0.01f);
+
+  path = {};
+  ASSERT_TRUE(SampleRevealRuntimeTrimmedPath(runtimeDoc.get(), animation, &build.binding,
+                                             vectorLayer, runtimeTrim, 1999999, &trimEnd, &path));
+  EXPECT_LT(trimEnd, 1.0f);
+  EXPECT_NEAR(trimEnd, 0.9999995f, 1e-7f);
+  EXPECT_TRUE(TrimPathRuntimeHasCloseVerb(path));
+  // getLastPoint reads the stored top-edge point before the early close chord to the start corner.
+  endpoint = {};
+  ASSERT_TRUE(path.getLastPoint(&endpoint));
+  EXPECT_NEAR(endpoint.x, 140.0f, 0.01f);
+  EXPECT_LT(endpoint.x, 140.0f);
+  EXPECT_NEAR(endpoint.y, 60.0f, 0.01f);
+
+  path = {};
+  ASSERT_TRUE(SampleRevealRuntimeTrimmedPath(runtimeDoc.get(), animation, &build.binding,
+                                             vectorLayer, runtimeTrim, 2000000, &trimEnd, &path));
+  EXPECT_FLOAT_EQ(trimEnd, 1.0f);
+  EXPECT_TRUE(TrimPathRuntimeHasCloseVerb(path));
+  // The original three-line rectangle stores its top-left corner as the last point before close.
+  endpoint = {};
+  ASSERT_TRUE(path.getLastPoint(&endpoint));
+  EXPECT_FLOAT_EQ(endpoint.x, 60.0f);
+  EXPECT_FLOAT_EQ(endpoint.y, 60.0f);
+  const auto bounds = path.getBounds();
+  EXPECT_NEAR(bounds.left, 60.0f, 0.01f);
+  EXPECT_NEAR(bounds.top, 60.0f, 0.01f);
+  EXPECT_NEAR(bounds.right, 140.0f, 0.01f);
+  EXPECT_NEAR(bounds.bottom, 140.0f, 0.01f);
 }
 
 PAGX_TEST(PAGXSVGTest, SVGImport_NamespaceFiltersForeignElements) {

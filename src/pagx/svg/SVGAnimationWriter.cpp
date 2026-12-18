@@ -69,6 +69,28 @@
 
 namespace pagx {
 
+std::string FormatMicroseconds(int64_t microseconds) {
+  bool negative = microseconds < 0;
+  uint64_t magnitude = negative ? static_cast<uint64_t>(-(microseconds + 1)) + 1
+                                : static_cast<uint64_t>(microseconds);
+  uint64_t seconds = magnitude / 1000000;
+  uint64_t fraction = magnitude % 1000000;
+  std::string result = negative ? "-" : "";
+  result += std::to_string(seconds);
+  if (fraction != 0) {
+    char digits[7] = {};
+    snprintf(digits, sizeof(digits), "%06llu", static_cast<unsigned long long>(fraction));
+    size_t length = 6;
+    while (length > 0 && digits[length - 1] == '0') {
+      --length;
+    }
+    result += '.';
+    result.append(digits, length);
+  }
+  result += 's';
+  return result;
+}
+
 static bool SameSourceClock(const SVGAnimationBinding* left, const SVGAnimationBinding* right);
 
 namespace {
@@ -290,28 +312,6 @@ std::string FormatTimeNumber(double value) {
   char buffer[64] = {};
   snprintf(buffer, sizeof(buffer), "%.17g", value);
   return ExpandExponent(buffer);
-}
-
-std::string FormatMicroseconds(int64_t microseconds) {
-  bool negative = microseconds < 0;
-  uint64_t magnitude = negative ? static_cast<uint64_t>(-(microseconds + 1)) + 1
-                                : static_cast<uint64_t>(microseconds);
-  uint64_t seconds = magnitude / 1000000;
-  uint64_t fraction = magnitude % 1000000;
-  std::string result = negative ? "-" : "";
-  result += std::to_string(seconds);
-  if (fraction != 0) {
-    char digits[7] = {};
-    snprintf(digits, sizeof(digits), "%06llu", static_cast<unsigned long long>(fraction));
-    size_t length = 6;
-    while (length > 0 && digits[length - 1] == '0') {
-      --length;
-    }
-    result += '.';
-    result.append(digits, length);
-  }
-  result += 's';
-  return result;
 }
 
 std::string FormatSeconds(double value) {

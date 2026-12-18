@@ -90,6 +90,7 @@
 #include "pagx/svg/SVGExportBudget.h"
 #include "pagx/svg/SVGExportSession.h"
 #include "pagx/svg/SVGFeatureProbe.h"
+#include "pagx/svg/SVGNativeTrim.h"
 #include "pagx/svg/SVGNoiseUtils.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/svg/SVGPreparedEmitter.h"
@@ -8682,6 +8683,107 @@ SVGExportOptions NormalizeSVGExportOptions(const SVGExportOptions& options) {
 
 }  // namespace
 
+static std::shared_ptr<SVGBuilder::Budget> CreateSVGXMLBudget(const SVGBudget& budget) {
+  auto xmlBudget = std::make_shared<SVGBuilder::Budget>();
+  xmlBudget->maxOutputBytes = budget.maxOutputBytes;
+  xmlBudget->maxGeneratedElements = budget.maxGeneratedElements;
+  xmlBudget->maxTagDepth = 512;
+  return xmlBudget;
+}
+
+static void OpenSVGRoot(SVGBuilder& svg, const PAGXDocument& doc, const SVGExportOptions& options) {
+  if (options.xmlDeclaration) {
+    svg.appendDeclaration();
+  }
+  svg.openElement("svg");
+  svg.addAttribute("xmlns", "http://www.w3.org/2000/svg");
+  svg.addRequiredAttribute("width", doc.width);
+  svg.addRequiredAttribute("height", doc.height);
+  std::string viewBox = "0 0 " + FloatToString(doc.width) + " " + FloatToString(doc.height);
+  svg.addAttribute("viewBox", viewBox);
+  svg.closeElementStart();
+}
+
+static std::string NativeTrimProvenanceDrawId(const PAGXDocument& doc) {
+  size_t layerIndex = 0;
+  for (size_t index = 0; index < doc.layers.size(); index++) {
+    if (doc.layers[index] != nullptr) {
+      layerIndex = index;
+    }
+  }
+  // Ready requires one root layer with [Rectangle, TrimPath, Stroke] contents: the rectangle is
+  // element[0], the stroke is element[2], and the rectangle is the draw's origin.
+  SVGPreparedDrawIdentityParts parts = {};
+  parts.layerPath = "root/layer[" + std::to_string(layerIndex) + "]";
+  parts.sourcePath = "/element[0]";
+  parts.painterPath = "/element[2]";
+  SVGProvenanceOriginRef origin = {};
+  origin.path = "/element[0]";
+  parts.origins.push_back(origin);
+  return FormatSVGPreparedDrawIdentity(parts);
+}
+
+static void WriteNativeTrimReveal(SVGBuilder& body, const PAGXDocument& doc,
+                                  const SVGExportOptions& options, SVGNativeTrimPlan* plan) {
+  const std::string length = FloatToString(plan->measuredLength);
+  body.openElement("path");
+  body.addRequiredAttribute("d", plan->pathData);
+  body.addAttribute("fill", "none");
+  body.addAttribute("stroke", ColorToSVGString(plan->strokeColor));
+  body.addRequiredAttribute("stroke-width", plan->strokeWidth);
+  body.addAttribute("stroke-linecap", "butt");
+  body.addAttribute("stroke-linejoin", "miter");
+  body.addAttribute("stroke-dasharray", length + " " + length);
+  body.addAttribute("stroke-dashoffset", length);
+  if (options.includeProvenance) {
+    plan->provenanceDrawId = NativeTrimProvenanceDrawId(doc);
+    body.addRequiredAttribute("data-pagx-draw-id", plan->provenanceDrawId);
+  }
+  body.closeElementStart();
+  body.openElement("animate");
+  body.addAttribute("attributeName", "stroke-dashoffset");
+  body.addAttribute("values", length + ";0");
+  body.addAttribute("keyTimes", "0;1");
+  body.addAttribute("begin", "0s");
+  body.addAttribute("dur", FormatMicroseconds(plan->durationUs));
+  body.addAttribute("calcMode", "linear");
+  body.addAttribute("fill", "freeze");
+  body.closeElementSelfClosing();
+  body.openElement("set");
+  body.addAttribute("attributeName", "stroke-dasharray");
+  body.addAttribute("to", "none");
+  body.addAttribute("begin", FormatMicroseconds(plan->closeAtUs));
+  body.addAttribute("dur", "indefinite");
+  body.addAttribute("fill", "freeze");
+  body.closeElementSelfClosing();
+  body.closeElement();
+}
+
+static std::string FinishSVGOutput(SVGBuilder& svg,
+                                   const std::shared_ptr<SVGBuilder::Budget>& xmlBudget,
+                                   const std::shared_ptr<SVGExportBudget>& sharedBudget,
+                                   const SVGBudget& budget, const SVGExportOptions& options) {
+  std::string result = svg.release();
+  if (xmlBudget->failed || sharedBudget->failed() || result.size() > budget.maxOutputBytes) {
+    if (options.diagnostics != nullptr) {
+      const auto& failureReason = sharedBudget->failureReason();
+      bool budgetFailure = result.size() > budget.maxOutputBytes || failureReason.empty() ||
+                           failureReason.find("budget") != std::string::npos;
+      SVGDiagnostic diagnostic = {};
+      diagnostic.reasonCode = budgetFailure ? "budget-exceeded" : "animation-rejected";
+      diagnostic.channelOrOutput = budgetFailure ? "totalOutputBytes" : "export";
+      diagnostic.outputClass = "none";
+      diagnostic.stateSource = "template-static";
+      diagnostic.message =
+          budgetFailure ? "SVG output exceeded maxOutputBytes; nothing is emitted." : failureReason;
+      diagnostic.action = SVGDiagnosticAction::Rejected;
+      options.diagnostics->push_back(std::move(diagnostic));
+    }
+    return {};
+  }
+  return result;
+}
+
 std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
                                std::vector<std::string>* warnings) {
   const auto normalized = NormalizeSVGExportOptions(options);
@@ -8759,10 +8861,23 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // away from float→int implementation-defined behaviour on huge canvases. Range matches
   // HTMLExportOptions::rasterScale.
   float safeRasterScale = std::clamp(normalized.rasterScale, 0.01f, 4.0f);
-  auto xmlBudget = std::make_shared<SVGBuilder::Budget>();
-  xmlBudget->maxOutputBytes = budget.maxOutputBytes;
-  xmlBudget->maxGeneratedElements = budget.maxGeneratedElements;
-  xmlBudget->maxTagDepth = 512;
+  SVGNativeTrimPlan nativeTrimPlan = {};
+  const SVGNativeTrimStatus nativeTrimStatus =
+      PlanNativeTrimReveal(&doc, normalized, sharedBudget, warnings, &nativeTrimPlan);
+  if (nativeTrimStatus == SVGNativeTrimStatus::Failed) {
+    return {};
+  }
+  if (nativeTrimStatus == SVGNativeTrimStatus::Ready) {
+    auto nativeXMLBudget = CreateSVGXMLBudget(budget);
+    SVGBuilder nativeSVG(true, normalized.indent, 0, 4096, nativeXMLBudget);
+    SVGBuilder nativeBody(true, normalized.indent, 1, 4096, nativeXMLBudget);
+    OpenSVGRoot(nativeSVG, doc, normalized);
+    WriteNativeTrimReveal(nativeBody, doc, normalized, &nativeTrimPlan);
+    nativeSVG.addRawContent(nativeBody.release());
+    nativeSVG.closeElement();  // </svg>
+    return FinishSVGOutput(nativeSVG, nativeXMLBudget, sharedBudget, budget, normalized);
+  }
+  auto xmlBudget = CreateSVGXMLBudget(budget);
   SVGBuilder svg(true, normalized.indent, 0, 4096, xmlBudget);
   SVGBuilder defs(true, normalized.indent, 2, 4096, xmlBudget);
   SVGWriterContext context;
@@ -8909,17 +9024,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
     return {};
   }
 
-  if (normalized.xmlDeclaration) {
-    svg.appendDeclaration();
-  }
-
-  svg.openElement("svg");
-  svg.addAttribute("xmlns", "http://www.w3.org/2000/svg");
-  svg.addRequiredAttribute("width", doc.width);
-  svg.addRequiredAttribute("height", doc.height);
-  std::string viewBox = "0 0 " + FloatToString(doc.width) + " " + FloatToString(doc.height);
-  svg.addAttribute("viewBox", viewBox);
-  svg.closeElementStart();
+  OpenSVGRoot(svg, doc, normalized);
 
   SVGBuilder bodyContent(true, normalized.indent, 1, 4096, xmlBudget);
   for (size_t index = 0; index < doc.layers.size(); index++) {
@@ -9016,26 +9121,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   svg.addRawContent(bodyContent.release());
 
   svg.closeElement();  // </svg>
-
-  std::string result = svg.release();
-  if (xmlBudget->failed || sharedBudget->failed() || result.size() > budget.maxOutputBytes) {
-    if (normalized.diagnostics != nullptr) {
-      const auto& failureReason = sharedBudget->failureReason();
-      bool budgetFailure = result.size() > budget.maxOutputBytes || failureReason.empty() ||
-                           failureReason.find("budget") != std::string::npos;
-      SVGDiagnostic diagnostic = {};
-      diagnostic.reasonCode = budgetFailure ? "budget-exceeded" : "animation-rejected";
-      diagnostic.channelOrOutput = budgetFailure ? "totalOutputBytes" : "export";
-      diagnostic.outputClass = "none";
-      diagnostic.stateSource = "template-static";
-      diagnostic.message =
-          budgetFailure ? "SVG output exceeded maxOutputBytes; nothing is emitted." : failureReason;
-      diagnostic.action = SVGDiagnosticAction::Rejected;
-      normalized.diagnostics->push_back(std::move(diagnostic));
-    }
-    return {};
-  }
-  return result;
+  return FinishSVGOutput(svg, xmlBudget, sharedBudget, budget, normalized);
 }
 
 bool SVGExporter::ToFile(PAGXDocument& document, const std::string& filePath,

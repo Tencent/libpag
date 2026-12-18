@@ -1349,7 +1349,296 @@ function inspectSourceDraws(options) {
     rgba[3] = Math.round(rgba[3] * alpha);
     return rgba;
   }
-  const leaves = Array.from(svg.querySelectorAll('path,rect,circle,ellipse,line,polyline,polygon,text,image,use,foreignObject')).filter(visible);
+  function parseDashPair(value) {
+    if (typeof value !== 'string') return null;
+    const number = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
+    const match = value.match(new RegExp('^\\s*(' + number + ')(?:px)?(?:\\s*,\\s*|\\s+)(' +
+      number + ')(?:px)?\\s*$'));
+    if (!match) return null;
+    const first = Number(match[1]), second = Number(match[2]);
+    if (!Number.isFinite(first) || !Number.isFinite(second) || first <= 0 || second <= 0) return null;
+    return [first, second];
+  }
+  function parseDashOffset(value) {
+    if (typeof value !== 'string') return null;
+    const match = value.match(/^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?:px)?\s*$/);
+    if (!match) return null;
+    const number = Number(match[1]);
+    return Number.isFinite(number) ? number : null;
+  }
+  function parseClosedFourEdgePolyline(data) {
+    if (typeof data !== 'string' || !data.trim()) return null;
+    const tokenPattern = /[a-zA-Z]|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g;
+    const tokens = data.match(tokenPattern) || [];
+    if (!tokens.length || data.replace(tokenPattern, '').replace(/[\s,]/g, '') !== '') return null;
+    const numberPattern = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+    let index = 0;
+    function nextNumber() {
+      if (index >= tokens.length || !numberPattern.test(tokens[index])) return null;
+      const value = Number(tokens[index++]);
+      return Number.isFinite(value) ? value : null;
+    }
+    if (tokens[index++] !== 'M') return null;
+    const firstX = nextNumber(), firstY = nextNumber();
+    if (firstX === null || firstY === null) return null;
+    const points = [{ x: firstX, y: firstY }];
+    while (tokens[index] === 'L') {
+      index++;
+      const x = nextNumber(), y = nextNumber();
+      if (x === null || y === null) return null;
+      points.push({ x, y });
+    }
+    if (tokens[index++] !== 'Z' || index !== tokens.length) return null;
+    if (points.length === 5) {
+      const closing = points.pop();
+      if (closing.x !== points[0].x || closing.y !== points[0].y) return null;
+    } else if (points.length !== 4) return null;
+    const edges = [];
+    let length = 0;
+    for (let vertex = 0; vertex < 4; vertex++) {
+      const current = points[vertex], next = points[(vertex + 1) % 4];
+      const edgeLength = Math.hypot(next.x - current.x, next.y - current.y);
+      if (!Number.isFinite(edgeLength) || edgeLength <= 0) return null;
+      edges.push(edgeLength);
+      length += edgeLength;
+    }
+    if (!Number.isFinite(length) || length <= 0) return null;
+    return { points, edges, length };
+  }
+  function directElementChildren(element) {
+    const raw = element.children !== undefined ? element.children : element.childNodes;
+    const result = [];
+    if (!raw) return result;
+    for (let index = 0; index < raw.length; index++) {
+      const child = raw[index];
+      if (child && typeof child.localName === 'string') result.push(child);
+    }
+    return result;
+  }
+  function hasNativeRevealSmil(element) {
+    const children = directElementChildren(element);
+    if (children.length !== 2) return false;
+    const numberPattern = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+    const secondsPattern = /^\d+(?:\.\d+)?s$/;
+    let animateFound = false, setFound = false;
+    for (let index = 0; index < children.length; index++) {
+      const child = children[index];
+      const attribute = function attribute(name) { return child.getAttribute(name); };
+      if (child.localName === 'animate') {
+        if (animateFound) return false;
+        animateFound = true;
+        if (attribute('attributeName') !== 'stroke-dashoffset' ||
+            attribute('calcMode') !== 'linear' || attribute('fill') !== 'freeze' ||
+            attribute('keyTimes') !== '0;1' || attribute('begin') !== '0s' ||
+            !secondsPattern.test(attribute('dur') || '')) return false;
+        const values = attribute('values');
+        if (typeof values !== 'string') return false;
+        const parts = values.split(';');
+        if (parts.length !== 2) return false;
+        const first = parts[0].trim(), second = parts[1].trim();
+        if (!numberPattern.test(first) || !numberPattern.test(second)) return false;
+        const start = Number(first), end = Number(second);
+        if (!Number.isFinite(start) || start <= 0 || end !== 0) return false;
+      } else if (child.localName === 'set') {
+        if (setFound) return false;
+        setFound = true;
+        if (attribute('attributeName') !== 'stroke-dasharray' ||
+            attribute('to') !== 'none' || attribute('dur') !== 'indefinite' ||
+            attribute('fill') !== 'freeze' ||
+            !secondsPattern.test(attribute('begin') || '')) return false;
+      } else {
+        return false;
+      }
+    }
+    return animateFound && setFound;
+  }
+  function isAxisAlignedRectangle(outline) {
+    if (!outline || !outline.points || outline.points.length !== 4) return false;
+    const points = outline.points, xs = [], ys = [];
+    for (let index = 0; index < 4; index++) {
+      const x = points[index].x, y = points[index].y;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+      if (!xs.includes(x)) xs.push(x);
+      if (!ys.includes(y)) ys.push(y);
+      for (let previous = 0; previous < index; previous++) {
+        if (points[previous].x === x && points[previous].y === y) return false;
+      }
+    }
+    if (xs.length !== 2 || ys.length !== 2) return false;
+    let previousHorizontal = null;
+    for (let index = 0; index < 4; index++) {
+      const current = points[index], next = points[(index + 1) % 4];
+      const horizontal = current.y === next.y;
+      const vertical = current.x === next.x;
+      if (horizontal === vertical) return false;
+      if (previousHorizontal !== null && previousHorizontal === horizontal) return false;
+      previousHorizontal = horizontal;
+    }
+    return true;
+  }
+  function parseSourcePathTopology(data) {
+    if (typeof data !== 'string' || !data.trim()) return null;
+    const tokenPattern = /[a-zA-Z]|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g;
+    const tokens = data.match(tokenPattern) || [];
+    if (!tokens.length || data.replace(tokenPattern, '').replace(/[\s,]/g, '') !== '') return null;
+    const numberPattern = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+    let index = 0, contours = 0, currentClosed = false;
+    function nextNumber() {
+      if (index >= tokens.length || !numberPattern.test(tokens[index])) return null;
+      const value = Number(tokens[index++]);
+      return Number.isFinite(value) ? value : null;
+    }
+    function trailingNumbersValid(pair) {
+      let count = 0;
+      while (index < tokens.length && numberPattern.test(tokens[index])) {
+        if (nextNumber() === null) return false;
+        count++;
+      }
+      return pair ? count % 2 === 0 : true;
+    }
+    while (index < tokens.length) {
+      const command = tokens[index++];
+      if (!/^[a-zA-Z]$/.test(command)) return null;
+      const upper = command.toUpperCase();
+      if (upper === 'Z') {
+        if (contours === 0 || currentClosed) return null;
+        currentClosed = true;
+        if (index < tokens.length && !/^[a-zA-Z]$/.test(tokens[index])) return null;
+        continue;
+      }
+      if (upper === 'M') {
+        if (currentClosed) return { singleContour: false, closed: false };
+        if (nextNumber() === null || nextNumber() === null) return null;
+        contours++;
+        if (contours > 1) return { singleContour: false, closed: false };
+        if (!trailingNumbersValid(true)) return null;
+        continue;
+      }
+      if (upper === 'L' || upper === 'H' || upper === 'V') {
+        if (contours !== 1 || currentClosed) return null;
+        if (nextNumber() === null) return null;
+        if (upper === 'L') {
+          if (nextNumber() === null || !trailingNumbersValid(true)) return null;
+        } else if (!trailingNumbersValid(false)) return null;
+        continue;
+      }
+      return null;
+    }
+    if (contours !== 1) return null;
+    return { singleContour: true, closed: currentClosed };
+  }
+  function narrowStrokeShape(element) {
+    if (element.localName !== 'path' || !visible(element)) return null;
+    const style = getComputedStyle(element);
+    if (style.fill !== 'none') return null;
+    if (style.strokeLinecap !== 'butt' || style.strokeLinejoin !== 'miter') return null;
+    if (Number(style.strokeMiterlimit) !== 4) return null;
+    if (Number(style.strokeOpacity) !== 1 || Number(style.fillOpacity) !== 1) return null;
+    if (style.vectorEffect !== 'none') return null;
+    if (style.markerStart !== 'none' || style.markerMid !== 'none' || style.markerEnd !== 'none') return null;
+    const strokeWidth = parseFloat(style.strokeWidth);
+    if (!Number.isFinite(strokeWidth) || strokeWidth <= 0) return null;
+    const pathLength = element.getAttribute('pathLength');
+    if (pathLength !== null && pathLength !== '') return null;
+    for (let current = element; current; current = current.parentElement) {
+      const currentStyle = getComputedStyle(current);
+      if (currentStyle.filter !== 'none' || currentStyle.maskImage !== 'none' ||
+          currentStyle.clipPath !== 'none' || currentStyle.mixBlendMode !== 'normal') return null;
+      if (Number(currentStyle.opacity) !== 1) return null;
+      if (current === svg) break;
+    }
+    const outline = parseClosedFourEdgePolyline(pathOf(element));
+    if (!outline || !isAxisAlignedRectangle(outline)) return null;
+    if (paintOf(element, 'stroke') === null) return null;
+    return { outline, style };
+  }
+  function narrowDashReconstruction(element) {
+    if (element.localName !== 'path' || !visible(element)) return null;
+    if (!hasNativeRevealSmil(element)) return null;
+    if (getComputedStyle(element).strokeDasharray === 'none') return null;
+    const shape = narrowStrokeShape(element);
+    if (!shape) return null;
+    const style = shape.style, outline = shape.outline;
+    const dashPair = parseDashPair(style.strokeDasharray);
+    if (!dashPair) return null;
+    const offset = parseDashOffset(style.strokeDashoffset);
+    if (offset === null) return null;
+    if (!(offset >= 0 && offset <= outline.length)) return null;
+    const on = dashPair[0], off = dashPair[1];
+    const candidateTolerance = 1e-4 * outline.length;
+    // Candidate admission only; visibility below always uses the real computed on/off values.
+    if (on !== off || Math.abs(on - outline.length) > candidateTolerance ||
+        Math.abs(off - outline.length) > candidateTolerance) return null;
+    const period = on + off;
+    if (!Number.isFinite(period) || period <= 0) return null;
+    const phase = offset % period;
+    let visibleLength = 0;
+    // phase(s) = (s + offset) mod period; certify only one on-interval prefix from s = 0 or a
+    // provably empty on-interval gap over [0, L).
+    if (phase < on) {
+      const remaining = on - phase;
+      if (!(remaining > 0)) return null;
+      if (period - phase < outline.length) return null;
+      visibleLength = Math.min(outline.length, remaining);
+    } else {
+      if (period - phase < outline.length) return null;
+      visibleLength = 0;
+    }
+    if (visibleLength < 0 || visibleLength > outline.length) return null;
+    let maxCoordinate = 0;
+    for (let index = 0; index < outline.points.length; index++) {
+      maxCoordinate = Math.max(maxCoordinate, Math.abs(outline.points[index].x),
+        Math.abs(outline.points[index].y));
+    }
+    // Double-precision rounding bound for parsed coordinates, edge lengths, dash phase and prefix interpolation.
+    const magnitude = maxCoordinate + outline.length + on + off + Math.abs(offset) + visibleLength;
+    const errorBound = 128 * (Number.EPSILON / 2) * magnitude;
+    if (!Number.isFinite(errorBound) || errorBound < 0) return null;
+    return { points: outline.points, edges: outline.edges, length: outline.length,
+      visibleLength, errorBound };
+  }
+  function visibleDashPrefix(outline, visibleLength) {
+    if (visibleLength >= outline.length) {
+      return [outline.points[0], outline.points[1], outline.points[2], outline.points[3],
+        outline.points[0]];
+    }
+    const points = [outline.points[0]];
+    let consumed = 0;
+    for (let edge = 0; edge < 4; edge++) {
+      const edgeLength = outline.edges[edge];
+      const start = outline.points[edge], end = outline.points[(edge + 1) % 4];
+      if (consumed + edgeLength < visibleLength) {
+        points.push(end);
+        consumed += edgeLength;
+        continue;
+      }
+      const fraction = (visibleLength - consumed) / edgeLength;
+      if (fraction >= 1) points.push(end);
+      else if (fraction > 0) points.push({ x: start.x + (end.x - start.x) * fraction,
+        y: start.y + (end.y - start.y) * fraction });
+      break;
+    }
+    return points;
+  }
+  function pathDataFromPoints(points) {
+    let data = '';
+    for (let index = 0; index < points.length; index++) {
+      const point = points[index];
+      if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return null;
+      data += (index === 0 ? 'M' : 'L') + point.x + ' ' + point.y;
+    }
+    return data;
+  }
+  const narrowLeaves = new Map();
+  const leaves = Array.from(svg.querySelectorAll('path,rect,circle,ellipse,line,polyline,polygon,text,image,use,foreignObject'))
+    .filter(function visibleLeaf(element) {
+      if (!visible(element)) return false;
+      const narrow = narrowDashReconstruction(element);
+      if (!narrow) return true;
+      if (narrow.visibleLength <= 0) return false;
+      narrowLeaves.set(element, narrow);
+      return true;
+    });
   const byId = new Map(), covered = new Set(), witnesses = [], errors = [], sourceOrder = [];
   let dependentPaint = options.source.draws.some(function dependent(draw) { return draw.dependentPaint; });
   for (const leaf of leaves) {
@@ -1389,6 +1678,34 @@ function inspectSourceDraws(options) {
       }
     }
     let actualPath = pathOf(element);
+    const narrow = narrowLeaves.get(element) || null;
+    let closureError = null;
+    if (element.localName === 'path' && draw.pathData) {
+      const sourceTopology = parseSourcePathTopology(draw.pathData);
+      if (sourceTopology && sourceTopology.singleContour) {
+        if (narrow) {
+          if (sourceTopology.closed) {
+            closureError = 'source path is closed while the computed dash pattern still paints a dashed contour';
+          }
+        } else if (hasNativeRevealSmil(element)) {
+          const runnerShape = narrowStrokeShape(element);
+          if (runnerShape) {
+            if (style.strokeDasharray === 'none') {
+              if (!sourceTopology.closed) {
+                closureError = 'source path is open while the DOM paints a closed non-dashed narrow contour';
+              }
+            } else {
+              closureError = 'source path cannot be certified while the narrow runner dash pattern is not a provable single prefix';
+            }
+          }
+        }
+      }
+    }
+    if (narrow && actualPath !== null) {
+      const prefix = pathDataFromPoints(visibleDashPrefix(narrow, narrow.visibleLength));
+      if (prefix === null) closureError = closureError || 'reconstructed dash prefix is not finite';
+      else actualPath = prefix;
+    }
     if (draw.kind === 'raster' && element.localName === 'image') {
       const x = element.x.animVal.value, y = element.y.animVal.value;
       const width = element.width.animVal.value, height = element.height.animVal.value;
@@ -1445,12 +1762,17 @@ function inspectSourceDraws(options) {
       certificate = { passed: nativeTextIdentity, bound: nativeTextIdentity ? nativeTextPlacementError : null,
         method: 'native-text-grid-fit' };
     } else if (actualPath !== null && draw.pathData) {
+      const narrowError = narrow ? narrow.errorBound *
+        Math.max(1, Math.hypot(actualMatrix[0], actualMatrix[1], actualMatrix[2], actualMatrix[3])) : 0;
       certificate = globalThis.svgGateCertifySegmentContours(
         globalThis.svgGateFlattenContour(actualPath, actualMatrix),
         globalThis.svgGateFlattenContour(draw.pathData, draw.matrix), options.maxEdgeDistance,
-        0, draw.pathErrorBound);
+        narrowError, draw.pathErrorBound);
     } else if (draw.pathData === '' && actualPath === '') {
       certificate = { passed: true, bound: 0, method: 'empty-glyph' };
+    }
+    if (closureError !== null) {
+      certificate = { passed: false, bound: null, reason: closureError };
     }
     const strokeWidth = style.stroke === 'none' ? null : parseFloat(style.strokeWidth);
     const strokeError = draw.strokeWidth === null ? (strokeWidth === null ? 0 : Infinity) :
@@ -1463,7 +1785,15 @@ function inspectSourceDraws(options) {
     if (certificate && Number.isFinite(paintedBound)) certificate.bound = paintedBound;
     witnesses.push({ id: draw.id, kind: draw.kind, certificate, paintError: Number.isFinite(paintError) ? paintError : null,
       strokeError: Number.isFinite(strokeError) ? strokeError : null, passed: Boolean(passed) });
-    if (!passed) errors.push(`source geometry glyph or paint correspondence failed: ${draw.id}`);
+    if (!passed) {
+      errors.push(`source geometry glyph or paint correspondence failed: ${draw.id}` +
+        (closureError !== null ? ` (${closureError})` : ''));
+    }
+  }
+  for (const leaf of leaves) {
+    if (covered.has(leaf)) continue;
+    const identity = leaf.getAttribute('data-pagx-draw-id');
+    if (identity) errors.push(`visible SVG leaf has no actual source draw: ${identity}`);
   }
   if (sourceOrder.length === leaves.length && sourceOrder.some(function outOfOrder(element, index) {
     return element !== leaves[index];
@@ -2145,12 +2475,61 @@ function effectivePixelMetrics(metrics, checks) {
     fullFrame: { meanRgbDelta: metrics.meanRgbDelta, ssim: metrics.ssim } };
 }
 
-function gitSha(directory) {
-  return execFileSync('git', ['-C', directory, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+function gitRepoReport(directory, runGit) {
+  const git = runGit || function defaultGit(args) {
+    return execFileSync('git', ['-C', directory].concat(args), {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  };
+  try {
+    const top = String(git(['rev-parse', '--show-toplevel']) || '').trim();
+    if (!top) return { sha: null, dirty: null };
+    if (fs.realpathSync(directory) !== fs.realpathSync(top)) return { sha: null, dirty: null };
+    const sha = String(git(['rev-parse', '--verify', 'HEAD^{commit}']) || '').trim();
+    if (!/^[0-9a-f]{40,64}$/i.test(sha)) return { sha: null, dirty: null };
+    const dirty = String(git(['status', '--porcelain']) || '').trim() !== '';
+    return { sha, dirty };
+  } catch (error) {
+    return { sha: null, dirty: null };
+  }
 }
 
-function gitDirty(directory) {
-  return execFileSync('git', ['-C', directory, 'status', '--porcelain'], { encoding: 'utf8' }).trim() !== '';
+function unknownTgfxSourceMetadata(reason) {
+  return { source: 'unknown', sha: null, dirty: null, archive: null, include: null,
+    directory: null, runtimeWorkspace: false,
+    provenance: reason || 'unknown; no explicit build source metadata was provided' };
+}
+
+async function tgfxSourceMetadata(environment, options = {}) {
+  const env = environment || {};
+  const fingerprintFile = options.fingerprint || fingerprint;
+  const gitReport = options.gitReport || gitRepoReport;
+  if (env.SVG_GATE_TGFX_SOURCE === 'prebuilt') {
+    const libPath = env.SVG_GATE_TGFX_LIB, includePath = env.SVG_GATE_TGFX_INCLUDE;
+    if (typeof libPath !== 'string' || !libPath || typeof includePath !== 'string' || !includePath) {
+      return unknownTgfxSourceMetadata('unknown; prebuilt source metadata was incomplete');
+    }
+    try {
+      const archive = await fingerprintFile(libPath);
+      return { source: 'prebuilt', sha: null, dirty: null, archive, include: includePath,
+        directory: null, runtimeWorkspace: false,
+        provenance: 'external prebuilt archive fingerprint; not a signature or binary provenance proof' };
+    } catch (error) {
+      return unknownTgfxSourceMetadata('unknown; external prebuilt archive could not be fingerprinted');
+    }
+  }
+  if (env.SVG_GATE_TGFX_SOURCE === 'source') {
+    const directory = env.SVG_GATE_TGFX_DIR;
+    if (typeof directory !== 'string' || !directory) {
+      return unknownTgfxSourceMetadata('unknown; source workspace metadata was incomplete');
+    }
+    const identity = gitReport(directory);
+    return { source: 'source',
+      sha: identity && typeof identity.sha === 'string' ? identity.sha : null,
+      dirty: identity && typeof identity.dirty === 'boolean' ? identity.dirty : null,
+      archive: null, include: null, directory, runtimeWorkspace: true,
+      provenance: 'runtime workspace metadata; not a signature or binary provenance proof' };
+  }
+  return unknownTgfxSourceMetadata();
 }
 
 async function runCase(args, item, time, browser, environment) {
@@ -2371,9 +2750,16 @@ async function main() {
   try {
     const version = browser.version();
     if (version !== locked.expectedVersion) throw new Error('actual Chromium version does not match the locked browser manifest');
+    const repoReport = gitRepoReport(repoRoot);
+    const tgfxReport = await tgfxSourceMetadata(process.env);
     environment = { ...locked.environment, browserVersion: version, nodeVersion: process.version,
-      platform: process.platform, architecture: process.arch, repoSha: gitSha(repoRoot), repoDirty: gitDirty(repoRoot),
-      tgfxSha: gitSha(path.join(repoRoot, 'third_party/tgfx')), tgfxDirty: gitDirty(path.join(repoRoot, 'third_party/tgfx')),
+      platform: process.platform, architecture: process.arch,
+      repoSha: repoReport.sha, repoDirty: repoReport.dirty,
+      tgfxSha: tgfxReport.sha, tgfxDirty: tgfxReport.dirty,
+      tgfxSource: tgfxReport.source, tgfxArchive: tgfxReport.archive,
+      tgfxInclude: tgfxReport.include, tgfxWorkspaceDirectory: tgfxReport.directory,
+      tgfxRuntimeWorkspace: tgfxReport.runtimeWorkspace,
+      tgfxProvenance: tgfxReport.provenance,
       pagxExecutable: await fingerprint(args.pagxBin) };
     for (const item of cases) {
       try {
@@ -2440,7 +2826,7 @@ module.exports = { parseArgs, normalizeCase, loadCases, buildCommands, parseRefe
   certifyArcContour, certifySegmentContours, flattenContour,
   contourDistance, contourSegments, animationMetadata, animationTimeMatrix, clockContentTime,
   validateSourceFrame, inspectSourceDraws, inspectSvgGeometry, effectiveMicroseconds,
-  closeGlyphContours, writeMarkdownReport };
+  closeGlyphContours, writeMarkdownReport, gitRepoReport, tgfxSourceMetadata };
 if (require.main === module) {
   main().then(function finished(status) { process.exitCode = status; }, function failed(error) {
     console.error('svg_browser_gate: ' + error.message);

@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <string>
@@ -134,6 +135,9 @@ struct SVGClockIdPool {
   const std::unordered_set<std::string>* reserved = nullptr;
   std::unordered_set<std::string>* used = nullptr;
 };
+
+/** Formats integer microseconds as exact SVG seconds without exponent notation. */
+std::string FormatMicroseconds(int64_t microseconds);
 
 /**
  * SVGAnimationWriter turns the channel bindings collected by SVGAnimationPlan into SMIL elements.

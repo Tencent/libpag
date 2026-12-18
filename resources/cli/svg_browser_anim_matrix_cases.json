@@ -211,6 +211,34 @@
       "category": "geometry",
       "expectedEmpty": false,
       "coverage": ["once", "nested-positive-offset", "nested-paused", "key-neighbours-us"]
+    },
+    {
+      "id": "anim-trim-reveal-empty",
+      "pagx": "svg_browser_trim_reveal_anim.pagx",
+      "mode": "animated",
+      "times": [0],
+      "category": "geometry",
+      "pixelPolicy": "strict",
+      "expectedEmpty": true
+    },
+    {
+      "id": "anim-trim-reveal-nonempty",
+      "pagx": "svg_browser_trim_reveal_anim.pagx",
+      "mode": "animated",
+      "times": [0.125, 0.25, 0.5, 0.75, 0.9999995, 1, 1.0000011, 1.5],
+      "category": "geometry",
+      "pixelPolicy": "strict",
+      "expectedEmpty": false
+    },
+    {
+      "id": "anim-trim-reveal-long-nonempty",
+      "pagx": "svg_browser_trim_reveal_long_anim.pagx",
+      "mode": "animated",
+      "times": [1.99999857, 1.9999995, 2, 2.5],
+      "category": "geometry",
+      "pixelPolicy": "strict",
+      "expectedEmpty": false,
+      "coverage": ["long-clock", "preclose-1999998us", "early-close-1999999us", "closed-hold"]
     }
   ]
 }

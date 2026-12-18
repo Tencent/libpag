@@ -527,3 +527,544 @@ test('CI summary fails when a gate never produced results', function missingCIRe
   assert.equal(result.status, 1);
   assert.match(result.stdout, /::error::missing/);
 });
+
+function dashColorBytes(color) {
+  if (typeof color !== 'string') return [0, 0, 0, 255];
+  const hex = color.match(/^#([0-9a-fA-F]{6})$/);
+  if (hex) {
+    const value = parseInt(hex[1], 16);
+    return [(value >> 16) & 255, (value >> 8) & 255, value & 255, 255];
+  }
+  const rgb = color.match(/^rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)(?:[,\s/]+([0-9.]+))?\s*\)$/);
+  if (rgb) {
+    return [Math.round(Number(rgb[1])), Math.round(Number(rgb[2])), Math.round(Number(rgb[3])),
+      rgb[4] === undefined ? 255 : Math.round(Number(rgb[4]) * 255)];
+  }
+  return [0, 0, 0, 255];
+}
+
+function trimmedDraw(values = {}) {
+  return { ...draw(), id: 'rect-draw', pathData: 'M140 60L140 140L60 140',
+    inkPathData: 'M140 60L140 140L60 140',
+    bounds: { x: 60, y: 60, width: 80, height: 80 },
+    inkBounds: { x: 60, y: 60, width: 80, height: 80 },
+    fillRGBA: null, strokeRGBA: [204, 34, 0, 255], strokeWidth: 6, ...values };
+}
+
+function dashLeaf(values = {}) {
+  return { id: 'rect-draw', localName: 'path',
+    pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
+    fill: 'none', stroke: 'rgb(204, 34, 0)', strokeWidth: '6',
+    fillOpacity: '1', strokeOpacity: '1', opacity: '1', fillRule: 'nonzero',
+    strokeLinecap: 'butt', strokeLinejoin: 'miter', strokeMiterlimit: '4',
+    strokeDasharray: '320px, 320px', strokeDashoffset: '160px',
+    vectorEffect: 'none', markerStart: 'none', markerMid: 'none', markerEnd: 'none',
+    pathLength: null, children: nativeRevealSmil(), ...values };
+}
+
+function nativeRevealSmil() {
+  return [
+    { localName: 'animate', attributes: { attributeName: 'stroke-dashoffset', values: '320;0',
+      keyTimes: '0;1', begin: '0s', dur: '2s', calcMode: 'linear', fill: 'freeze' } },
+    { localName: 'set', attributes: { attributeName: 'stroke-dasharray', to: 'none',
+      begin: '1.999999s', dur: 'indefinite', fill: 'freeze' } }
+  ];
+}
+
+function withDashSourceDOM(sourceDraws, leafValues, run, options = {}) {
+  const saved = { document: global.document, getComputedStyle: global.getComputedStyle,
+    flatten: global.svgGateFlattenContour, certify: global.svgGateCertifySegmentContours };
+  const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0,
+    inverse: function inverse() { return this; }, multiply: function multiply(other) { return other; } };
+  const svg = { localName: 'svg', parentElement: null,
+    getScreenCTM: function matrix() { return identity; },
+    style: { display: 'inline', visibility: 'visible', opacity: '1', filter: 'none',
+      maskImage: 'none', clipPath: 'none', mixBlendMode: 'normal' } };
+  const leaves = leafValues.map(function buildLeaf(value) {
+    function read(name, fallback) { return value[name] === undefined ? fallback : value[name]; }
+    const children = (value.children || []).map(function buildChild(child) {
+      return { localName: child.localName,
+        getAttribute: function attribute(name) {
+          return child.attributes && Object.prototype.hasOwnProperty.call(child.attributes, name) ?
+            child.attributes[name] : null;
+        } };
+    });
+    return { localName: read('localName', 'path'), parentElement: svg,
+      getScreenCTM: function matrix() { return identity; },
+      getAttribute: function attribute(name) {
+        if (name === 'data-pagx-draw-id') return value.id;
+        if (name === 'd') return value.pathData;
+        if (name === 'pathLength') return read('pathLength', null);
+        return null;
+      },
+      children,
+      style: { display: 'inline', visibility: 'visible', opacity: read('opacity', '1'),
+        fill: read('fill', 'none'), stroke: read('stroke', 'rgb(204, 34, 0)'),
+        strokeWidth: read('strokeWidth', '6'), fillOpacity: read('fillOpacity', '1'),
+        strokeOpacity: read('strokeOpacity', '1'), fillRule: read('fillRule', 'nonzero'),
+        strokeLinecap: read('strokeLinecap', 'butt'), strokeLinejoin: read('strokeLinejoin', 'miter'),
+        strokeMiterlimit: read('strokeMiterlimit', '4'),
+        strokeDasharray: read('strokeDasharray', '320px, 320px'),
+        strokeDashoffset: read('strokeDashoffset', '160px'),
+        vectorEffect: read('vectorEffect', 'none'), markerStart: read('markerStart', 'none'),
+        markerMid: read('markerMid', 'none'), markerEnd: read('markerEnd', 'none'),
+        filter: read('filter', 'none'), maskImage: read('maskImage', 'none'),
+        clipPath: read('clipPath', 'none'), mixBlendMode: read('mixBlendMode', 'normal'),
+        d: `path("${value.pathData}")` } };
+  });
+  svg.querySelectorAll = function all() { return leaves; };
+  global.document = { querySelector: function rootSvg() { return svg; },
+    createElementNS: function canvas() { return { getContext: function context() {
+      return { fillStyle: '#000000', fillRect: function fill() {},
+        getImageData: function color() { return { data: dashColorBytes(this.fillStyle) }; } };
+    } }; } };
+  global.getComputedStyle = function style(element) { return element.style; };
+  global.svgGateFlattenContour = gate.flattenContour;
+  global.svgGateCertifySegmentContours = gate.certifySegmentContours;
+  try {
+    const result = gate.inspectSourceDraws({ source: frame({ draws: sourceDraws }),
+      glyphCandidates: options.glyphCandidates || [], sourceEdges: [],
+      maxEdgeDistance: options.maxEdgeDistance || 0.25, maxChannelDelta: options.maxChannelDelta || 1,
+      nativeText: Boolean(options.nativeText) });
+    run(result);
+  } finally {
+    global.document = saved.document;
+    global.getComputedStyle = saved.getComputedStyle;
+    global.svgGateFlattenContour = saved.flatten;
+    global.svgGateCertifySegmentContours = saved.certify;
+  }
+}
+
+test('narrow dashed closed polyline rebuilds the visible prefix for the source draw', function narrowDashPositive() {
+  const halfDraw = trimmedDraw();
+  withDashSourceDOM([halfDraw], [dashLeaf()], function halfPrefix(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.errors.length, 0);
+    assert.equal(result.sourceDraws.length, 1);
+    assert.equal(result.sourceDraws[0].passed, true);
+    assert.equal(result.sourceDraws[0].certificate.passed, true);
+    assert.ok(result.sourceDraws[0].certificate.bound <= 0.25);
+  });
+  withDashSourceDOM([halfDraw], [dashLeaf({ pathData: 'M140 60L140 140L60 140L60 60Z' })],
+    function implicitClosure(result) {
+      assert.equal(result.sourceComplete, true);
+    });
+  withDashSourceDOM([halfDraw], [dashLeaf({ strokeDasharray: '320px 320px' })],
+    function spaceSeparatedDash(result) {
+      assert.equal(result.sourceComplete, true);
+    });
+  const fullDraw = trimmedDraw({ pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
+    inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z' });
+  withDashSourceDOM([fullDraw], [dashLeaf({ strokeDashoffset: '0px' })], function fullOffsetZero(result) {
+    // offset=0 with a non-none dash pattern is complete but still dashed, not the closed state.
+    assert.equal(result.sourceComplete, false);
+    assert.equal(result.sourceDraws[0].passed, false);
+    assert.match(result.errors.join(' '), /correspondence failed/);
+  });
+  withDashSourceDOM([fullDraw], [dashLeaf({ strokeDasharray: 'none', strokeDashoffset: '0px' })],
+    function fullNoDash(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+    });
+});
+
+test('narrow zero-length dash leaf is excluded only when the source has no draw', function narrowDashEmpty() {
+  const emptyLeaf = dashLeaf({ strokeDashoffset: '320px' });
+  withDashSourceDOM([], [emptyLeaf], function emptyFrame(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.errors.length, 0);
+    assert.equal(result.sourceDraws.length, 0);
+  });
+  withDashSourceDOM([trimmedDraw()], [emptyLeaf], function fakeDraw(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.equal(result.sourceDraws.length, 0);
+    assert.match(result.errors.join(' '), /missing actual source draw/);
+  });
+});
+
+test('narrow dash reconstruction rejects a shifted first corner or wrong offset', function narrowDashMismatch() {
+  const expected = trimmedDraw();
+  withDashSourceDOM([expected], [dashLeaf({
+    pathData: 'M140 140L60 140L60 60L140 60L140 140Z' })], function shiftedStart(result) {
+      assert.equal(result.sourceComplete, false);
+      assert.equal(result.sourceDraws[0].passed, false);
+      assert.match(result.errors.join(' '), /correspondence failed/);
+    });
+  withDashSourceDOM([expected], [dashLeaf({ strokeDashoffset: '120px' })], function shiftedOffset(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.equal(result.sourceDraws[0].passed, false);
+    assert.match(result.errors.join(' '), /correspondence failed/);
+  });
+});
+
+test('dash reconstruction stays disabled unless the DOM proves the narrow polyline form', function narrowDashRejected() {
+  const expected = trimmedDraw();
+  const variants = [
+    { name: 'unequal dash pair', leaf: dashLeaf({ strokeDasharray: '40px, 20px' }) },
+    { name: 'percentage dash', leaf: dashLeaf({ strokeDasharray: '50%' }) },
+    { name: 'negative offset', leaf: dashLeaf({ strokeDashoffset: '-10px' }) },
+    { name: 'offset past perimeter', leaf: dashLeaf({ strokeDashoffset: '400px' }) },
+    { name: 'pathLength normalisation', leaf: dashLeaf({ pathLength: '100' }) },
+    { name: 'curve path', leaf: dashLeaf({ pathData: 'M140 60C140 140 60 140 60 60Z' }) },
+    { name: 'multiple subpaths', leaf: dashLeaf({
+      pathData: 'M140 60L140 140L60 140L60 60L140 60ZM0 0L10 0L10 10L0 10Z' }) },
+    { name: 'triangle prefix', leaf: dashLeaf({ pathData: 'M140 60L140 140L60 140Z' }) },
+    { name: 'five edges', leaf: dashLeaf({
+      pathData: 'M140 60L140 140L60 140L60 60L100 60L140 60Z' }) },
+    { name: 'extra closing point', leaf: dashLeaf({
+      pathData: 'M140 60L140 140L60 140L60 60L140 60L140 60Z' }) },
+    { name: 'zero-length edge', leaf: dashLeaf({
+      pathData: 'M140 60L140 140L140 140L60 60L140 60Z' }) },
+    { name: 'visible fill', leaf: dashLeaf({ fill: 'rgb(0, 0, 0)' }) },
+    { name: 'round cap', leaf: dashLeaf({ strokeLinecap: 'round' }) },
+    { name: 'non-default miter limit', leaf: dashLeaf({ strokeMiterlimit: '10' }) },
+    { name: 'non-scaling vector effect', leaf: dashLeaf({ vectorEffect: 'non-scaling-stroke' }) },
+    { name: 'marker paint', leaf: dashLeaf({ markerStart: 'url(#arrow)' }) },
+    { name: 'leaf filter', leaf: dashLeaf({ filter: 'blur(1px)' }) },
+    { name: 'non-path leaf', leaf: dashLeaf({ localName: 'line' }) }
+  ];
+  for (const variant of variants) {
+    withDashSourceDOM([expected], [variant.leaf], function rejected(result) {
+      assert.equal(result.sourceComplete, false, variant.name);
+      assert.ok(result.errors.length > 0, variant.name);
+    });
+  }
+});
+
+test('narrow dash frames keep identity paint stroke width and fill rule checks', function narrowDashChecksStayStrict() {
+  const expected = trimmedDraw();
+  withDashSourceDOM([expected], [dashLeaf()], function baseline(result) {
+    assert.equal(result.sourceComplete, true);
+  });
+  withDashSourceDOM([expected], [dashLeaf({ id: 'foreign-draw' })], function identity(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.match(result.errors.join(' '), /missing actual source draw/);
+  });
+  withDashSourceDOM([expected], [dashLeaf({ stroke: 'rgb(0, 0, 0)' })], function paint(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.equal(result.sourceDraws[0].passed, false);
+    assert.match(result.errors.join(' '), /correspondence failed/);
+  });
+  withDashSourceDOM([expected], [dashLeaf({ strokeWidth: '8' })], function width(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.equal(result.sourceDraws[0].passed, false);
+  });
+  withDashSourceDOM([expected], [dashLeaf({ fillRule: 'evenodd' })], function rule(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.equal(result.sourceDraws[0].passed, false);
+  });
+});
+
+test('narrow dash prefix keeps exact vertices across a short edge and sharp corner', function narrowDashExactCorners() {
+  const leaf = dashLeaf({ pathData: 'M0 0L0.8 0L0.8 80L0 80L0 0Z',
+    strokeDasharray: '161.6px, 161.6px', strokeDashoffset: '80.4px' });
+  const expected = trimmedDraw({ pathData: 'M0 0L0.8 0L0.8 80L0.4 80',
+    inkPathData: 'M0 0L0.8 0L0.8 80L0.4 80' });
+  withDashSourceDOM([expected], [leaf], function exact(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws[0].passed, true);
+    assert.equal(result.sourceDraws[0].certificate.passed, true);
+    assert.ok(result.sourceDraws[0].certificate.bound < 1e-6);
+  });
+});
+
+test('narrow dash reconstruction proves the computed on gap interval instead of clamping', function narrowDashApproximationProof() {
+  const leaf = dashLeaf({
+    pathData: 'M0 0L800 0L800 800L0 800Z',
+    strokeDasharray: '3200.3125px, 3200.3125px',
+    strokeDashoffset: '2000px'
+  });
+  const actualVisible = trimmedDraw({
+    pathData: 'M0 0L800 0L800 400.3125',
+    inkPathData: 'M0 0L800 0L800 400.3125'
+  });
+  withDashSourceDOM([actualVisible], [leaf], function actualEndpoints(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws[0].passed, true);
+    assert.equal(result.sourceDraws[0].certificate.passed, true);
+    assert.ok(result.sourceDraws[0].certificate.bound < 1e-6);
+  });
+  const clampedVisible = trimmedDraw({
+    pathData: 'M0 0L800 0L800 400',
+    inkPathData: 'M0 0L800 0L800 400'
+  });
+  withDashSourceDOM([clampedVisible], [leaf], function clampedMismatch(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.equal(result.sourceDraws[0].passed, false);
+    assert.equal(result.sourceDraws[0].certificate.passed, false);
+    assert.ok(result.sourceDraws[0].certificate.bound === null ||
+      result.sourceDraws[0].certificate.bound > 0.25);
+    assert.match(result.errors.join(' '), /correspondence failed/);
+  });
+});
+
+test('narrow dash excludes zero ink only by proof and preserves a 0.01 visible prefix', function narrowDashShortVisible() {
+  const leaf = dashLeaf({ strokeDasharray: '320.01px, 320.01px', strokeDashoffset: '320px' });
+  const shortPrefix = trimmedDraw({ pathData: 'M140 60L140 60.01',
+    inkPathData: 'M140 60L140 60.01' });
+  withDashSourceDOM([shortPrefix], [leaf], function visibleShortPrefix(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws[0].passed, true);
+    assert.equal(result.sourceDraws[0].certificate.passed, true);
+    assert.ok(result.sourceDraws[0].certificate.bound < 1e-6);
+  });
+  withDashSourceDOM([], [leaf], function visibleLeafNotExcluded(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.match(result.errors.join(' '), /visible SVG leaf has no actual source draw/);
+  });
+  const emptyLeaf = dashLeaf({ strokeDashoffset: '320px' });
+  withDashSourceDOM([], [emptyLeaf], function exactEmpty(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.errors.length, 0);
+    assert.equal(result.sourceDraws.length, 0);
+  });
+});
+
+test('narrow dash rejects a separated second dash instead of reusing the full d', function narrowDashSeparatedRejected() {
+  const expected = trimmedDraw({ pathData: 'M140 60L140 60.01',
+    inkPathData: 'M140 60L140 60.01' });
+  withDashSourceDOM([expected], [dashLeaf({
+    strokeDasharray: '319.99px, 319.99px', strokeDashoffset: '319.99px' })],
+    function separated(result) {
+      assert.equal(result.sourceComplete, false);
+      assert.equal(result.sourceDraws[0].passed, false);
+      assert.match(result.errors.join(' '), /correspondence failed/);
+    });
+});
+
+test('near closure requires the computed dash state to match the source path closure', function narrowDashClosure() {
+  const openPrefix = trimmedDraw({
+    pathData: 'M140 60L140 140L60 140L60 60L139.99968 60',
+    inkPathData: 'M140 60L140 140L60 140L60 60L139.99968 60'
+  });
+  const closedFull = trimmedDraw({
+    pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
+    inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z'
+  });
+  withDashSourceDOM([openPrefix], [dashLeaf({ strokeDashoffset: '0.00032px',
+    children: nativeRevealSmil() })], function openDash(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws[0].certificate.passed, true);
+    assert.ok(result.sourceDraws[0].certificate.bound < 1e-6);
+  });
+  withDashSourceDOM([closedFull], [dashLeaf({ strokeDashoffset: '0.00016px',
+    children: nativeRevealSmil() })], function closedSourceOpenDash(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.equal(result.sourceDraws[0].passed, false);
+    assert.match(result.errors.join(' '), /correspondence failed/);
+  });
+  withDashSourceDOM([openPrefix], [dashLeaf({ strokeDasharray: 'none', strokeDashoffset: '0px',
+    children: nativeRevealSmil() })], function openSourceClosedDom(result) {
+      assert.equal(result.sourceComplete, false);
+      assert.equal(result.sourceDraws[0].passed, false);
+      assert.match(result.errors.join(' '), /correspondence failed/);
+    });
+  withDashSourceDOM([closedFull], [dashLeaf({ strokeDasharray: 'none', strokeDashoffset: '0px',
+    children: nativeRevealSmil() })], function closedSourceClosedDom(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+    });
+  withDashSourceDOM([closedFull], [dashLeaf({ strokeDashoffset: '0px',
+    children: nativeRevealSmil() })], function completeDashIsNotClosed(result) {
+      assert.equal(result.sourceComplete, false);
+      assert.equal(result.sourceDraws[0].passed, false);
+      assert.match(result.errors.join(' '), /correspondence failed/);
+    });
+});
+
+test('traditional closed four-edge paths keep the original certificate path', function traditionalFourEdgeCertificate() {
+  const openNear = trimmedDraw({
+    pathData: 'M140 60L140 140L60 140L60 60L139.99968 60',
+    inkPathData: 'M140 60L140 140L60 140L60 60L139.99968 60'
+  });
+  const filledFull = { ...draw(), id: 'rect-draw',
+    pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
+    inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z',
+    fillRGBA: [0, 0, 0, 255], strokeRGBA: null, strokeWidth: null };
+  withDashSourceDOM([filledFull], [dashLeaf({ fill: 'rgb(0, 0, 0)', stroke: 'none',
+    strokeDasharray: 'none', strokeDashoffset: '0px', children: [] })], function filledClosed(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+      assert.ok(result.sourceDraws[0].certificate.bound < 0.01);
+    });
+  withDashSourceDOM([openNear], [dashLeaf({ strokeLinecap: 'round',
+    strokeDashoffset: '0.00032px', children: [] })], function roundClosed(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+      assert.ok(result.sourceDraws[0].certificate.bound < 0.01);
+    });
+  withDashSourceDOM([openNear], [dashLeaf({ strokeDasharray: 'none',
+    strokeDashoffset: '0px', children: [] })], function strokeOnlyClosed(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+      assert.ok(result.sourceDraws[0].certificate.bound < 0.01);
+    });
+  const staticClosedFull = trimmedDraw({
+    pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
+    inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z'
+  });
+  withDashSourceDOM([staticClosedFull], [dashLeaf({ strokeDashoffset: '0px', children: [] })],
+    function staticDashedClosed(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+    });
+  const perimeter = 60 + Math.hypot(40, 80) + 100 + 80;
+  const visible = perimeter / 2;
+  const remaining = visible - 60 - Math.hypot(40, 80);
+  const slantedX = 100 - remaining;
+  const slantedPrefix = trimmedDraw({
+    pathData: `M0 0L60 0L100 80L${slantedX} 80`,
+    inkPathData: `M0 0L60 0L100 80L${slantedX} 80`
+  });
+  withDashSourceDOM([slantedPrefix], [dashLeaf({
+    pathData: 'M0 0L60 0L100 80L0 80Z',
+    strokeDasharray: `${perimeter}px, ${perimeter}px`,
+    strokeDashoffset: `${perimeter / 2}px`,
+    children: []
+  })], function slantedNotNarrow(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.equal(result.sourceDraws[0].passed, false);
+  });
+});
+
+test('native runner with an unprovable non-none dash never certifies closed and is not empty', function nativeRunnerBadDashRegression() {
+  const closedFull = trimmedDraw({
+    pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
+    inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z'
+  });
+  const badDashLeaf = dashLeaf({
+    strokeDasharray: '319.99px, 319.99px', strokeDashoffset: '319.99px'
+  });
+  withDashSourceDOM([closedFull], [badDashLeaf], function closedFullRejected(result) {
+    assert.equal(result.sourceDraws.length, 1);
+    assert.equal(result.sourceComplete, false);
+    assert.equal(result.sourceDraws[0].passed, false);
+    assert.match(result.errors.join(' '), /correspondence failed/);
+  });
+  withDashSourceDOM([], [badDashLeaf], function notExcludedAsEmpty(result) {
+    assert.equal(result.sourceComplete, false);
+    assert.match(result.errors.join(' '), /visible SVG leaf has no actual source draw/);
+  });
+});
+
+test('reveal sample seconds hit the intended runtime microseconds and keep manifest cases split', function revealSampleClock() {
+  assert.equal(gate.effectiveMicroseconds(0.9999995, Math.fround(999999 / 1e6)), 999999);
+  assert.equal(gate.effectiveMicroseconds(1.0000011, Math.fround(1000001 / 1e6)), 1000001);
+  assert.equal(gate.effectiveMicroseconds(1.99999857, Math.fround(1999998 / 1e6)), 1999998);
+  assert.equal(gate.effectiveMicroseconds(1.9999995, Math.fround(1999999 / 1e6)), 1999999);
+  assert.equal(gate.effectiveMicroseconds(2, Math.fround(2000000 / 1e6)), 2000000);
+  assert.equal(gate.effectiveMicroseconds(2.5, Math.fround(2500000 / 1e6)), 2500000);
+  const metadata = JSON.parse(fs.readFileSync(path.join(root, 'resources/cli/svg_browser_anim_matrix_cases.json'), 'utf8'));
+  function findCase(id) {
+    return metadata.cases.find(function sameId(value) { return value.id === id; });
+  }
+  const empty = findCase('anim-trim-reveal-empty');
+  assert.deepEqual(empty.times, [0]);
+  assert.equal(empty.expectedEmpty, true);
+  assert.equal(empty.pixelPolicy, 'strict');
+  const shortNonempty = findCase('anim-trim-reveal-nonempty');
+  assert.deepEqual(shortNonempty.times, [0.125, 0.25, 0.5, 0.75, 0.9999995, 1, 1.0000011, 1.5]);
+  assert.equal(shortNonempty.expectedEmpty, false);
+  assert.equal(shortNonempty.pixelPolicy, 'strict');
+  assert.equal(shortNonempty.timesFromAnimation, undefined);
+  const longNonempty = findCase('anim-trim-reveal-long-nonempty');
+  assert.ok(longNonempty);
+  assert.equal(longNonempty.pagx, 'svg_browser_trim_reveal_long_anim.pagx');
+  assert.equal(longNonempty.mode, 'animated');
+  assert.equal(longNonempty.expectedEmpty, false);
+  assert.equal(longNonempty.pixelPolicy, 'strict');
+  assert.equal(longNonempty.timesFromAnimation, undefined);
+  assert.deepEqual(longNonempty.times, [1.99999857, 1.9999995, 2, 2.5]);
+});
+
+test('source metadata never guesses the built-in tgfx tree without explicit evidence', async function tgfxSourceMetadataMock() {
+  let fingerprintCalls = 0, gitCalls = 0;
+  const options = {
+    fingerprint: async function fakeFingerprint(file) {
+      fingerprintCalls++;
+      return { path: file, sha256: 'archive-sha', bytes: 123 };
+    },
+    gitReport: function fakeGitReport(directory) {
+      gitCalls++;
+      return { sha: '1111111111111111111111111111111111111111', dirty: false };
+    }
+  };
+  const absent = await gate.tgfxSourceMetadata({}, options);
+  assert.equal(absent.source, 'unknown');
+  assert.equal(absent.sha, null);
+  assert.equal(absent.dirty, null);
+  assert.equal(absent.archive, null);
+  assert.equal(absent.include, null);
+  assert.equal(absent.runtimeWorkspace, false);
+  assert.equal(fingerprintCalls, 0);
+  assert.equal(gitCalls, 0);
+  const incomplete = await gate.tgfxSourceMetadata({ SVG_GATE_TGFX_SOURCE: 'prebuilt' }, options);
+  assert.equal(incomplete.source, 'unknown');
+  assert.equal(incomplete.sha, null);
+  assert.equal(incomplete.dirty, null);
+  const prebuilt = await gate.tgfxSourceMetadata({
+    SVG_GATE_TGFX_SOURCE: 'prebuilt',
+    SVG_GATE_TGFX_LIB: '/tmp/tgfx dir/libtgfx.a',
+    SVG_GATE_TGFX_INCLUDE: '/tmp/tgfx include dir'
+  }, options);
+  assert.equal(prebuilt.source, 'prebuilt');
+  assert.equal(prebuilt.sha, null);
+  assert.equal(prebuilt.dirty, null);
+  assert.equal(prebuilt.archive.path, '/tmp/tgfx dir/libtgfx.a');
+  assert.equal(prebuilt.include, '/tmp/tgfx include dir');
+  assert.equal(prebuilt.runtimeWorkspace, false);
+  assert.equal(fingerprintCalls, 1);
+  assert.equal(gitCalls, 0);
+  const source = await gate.tgfxSourceMetadata({
+    SVG_GATE_TGFX_SOURCE: 'source',
+    SVG_GATE_TGFX_DIR: '/tmp/tgfx source dir'
+  }, options);
+  assert.equal(source.source, 'source');
+  assert.equal(source.sha, '1111111111111111111111111111111111111111');
+  assert.equal(source.dirty, false);
+  assert.equal(source.archive, null);
+  assert.equal(source.include, null);
+  assert.equal(source.directory, '/tmp/tgfx source dir');
+  assert.equal(source.runtimeWorkspace, true);
+  assert.match(source.provenance, /runtime workspace/);
+  assert.equal(gitCalls, 1);
+  const headless = await gate.tgfxSourceMetadata({ SVG_GATE_TGFX_SOURCE: 'source',
+    SVG_GATE_TGFX_DIR: '/tmp/headless source dir' }, {
+    fingerprint: options.fingerprint,
+    gitReport: function fakeHeadless() { return { sha: null, dirty: null }; }
+  });
+  assert.equal(headless.source, 'source');
+  assert.equal(headless.sha, null);
+  assert.equal(headless.dirty, null);
+});
+
+test('git repo report returns null unless the directory is an independent worktree with HEAD', function gitRepoReportMock() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'svg-gate-repo-'));
+  try {
+    const valid = gate.gitRepoReport(directory, function fakeGit(args) {
+      if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') return directory + '\n';
+      if (args[0] === 'rev-parse' && args[1] === '--verify') {
+        return '2222222222222222222222222222222222222222\n';
+      }
+      if (args[0] === 'status') return ' M test.js\n';
+      throw new Error('unexpected git query');
+    });
+    assert.equal(valid.sha, '2222222222222222222222222222222222222222');
+    assert.equal(valid.dirty, true);
+    const nested = gate.gitRepoReport(directory, function fakeParent(args) {
+      if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') return path.dirname(directory) + '\n';
+      throw new Error('must not query parent HEAD');
+    });
+    assert.equal(nested.sha, null);
+    assert.equal(nested.dirty, null);
+    const headless = gate.gitRepoReport(directory, function fakeHeadless(args) {
+      if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') return directory + '\n';
+      if (args[0] === 'rev-parse' && args[1] === '--verify') throw new Error('no commits');
+      throw new Error('unexpected git query');
+    });
+    assert.equal(headless.sha, null);
+    assert.equal(headless.dirty, null);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

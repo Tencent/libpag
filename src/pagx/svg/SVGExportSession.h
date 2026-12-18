@@ -94,6 +94,32 @@ struct SVGInstanceLayerSnapshot {
   std::unordered_map<const void*, std::string> elementPaths = {};
 };
 
+/** One copy segment formatted as `/from<path>/copy[index]` or `/repeat<path>/copy[index]`. */
+struct SVGProvenanceCopyRef {
+  std::string path = {};
+  size_t copyIndex = 0;
+};
+
+/** One source provenance segment: `/origin<path>` followed by its own copy segments. */
+struct SVGProvenanceOriginRef {
+  std::string path = {};
+  std::vector<SVGProvenanceCopyRef> copies = {};
+};
+
+/** Stable identity segments of one prepared draw after element paths are resolved. */
+struct SVGPreparedDrawIdentityParts {
+  std::string layerPath = {};
+  std::string sourcePath = {};
+  std::string painterPath = {};
+  std::vector<SVGProvenanceOriginRef> origins = {};
+  std::vector<SVGProvenanceCopyRef> repeats = {};
+  size_t glyphOrdinal = 0;
+  bool overlay = false;
+};
+
+/** Formats the stable draw identity from already resolved provenance path segments. */
+std::string FormatSVGPreparedDrawIdentity(const SVGPreparedDrawIdentityParts& parts);
+
 /** Returns one stable source/consumer/copy/glyph identity shared by output and source witnesses. */
 std::string SVGPreparedDrawIdentity(const SVGInstanceLayerSnapshot& layer,
                                     const tgfx::VectorDrawOp& draw, size_t glyphOrdinal,

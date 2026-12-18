@@ -315,29 +315,53 @@ void CollectRootLayerOwners(const std::vector<Layer*>& layers,
 
 }  // namespace
 
+std::string FormatSVGPreparedDrawIdentity(const SVGPreparedDrawIdentityParts& parts) {
+  std::string identity =
+      parts.layerPath + "/source" + parts.sourcePath + "/painter" + parts.painterPath;
+  for (const auto& origin : parts.origins) {
+    identity += "/origin" + origin.path;
+    for (const auto& copy : origin.copies) {
+      identity += "/from" + copy.path + "/copy[" + std::to_string(copy.copyIndex) + "]";
+    }
+  }
+  for (const auto& copy : parts.repeats) {
+    identity += "/repeat" + copy.path + "/copy[" + std::to_string(copy.copyIndex) + "]";
+  }
+  identity += "/glyph[" + std::to_string(parts.glyphOrdinal) + "]";
+  identity += parts.overlay ? "/overlay" : "/base";
+  return identity;
+}
+
 std::string SVGPreparedDrawIdentity(const SVGInstanceLayerSnapshot& layer,
                                     const tgfx::VectorDrawOp& draw, size_t glyphOrdinal,
                                     tgfx::VectorPaintSnapshot::Role role) {
-  auto identity =
-      layer.layerPath + "/source" +
-      RuntimeElementPath(layer, draw.sourceEndpoint, draw.sourceTag, draw.geometryOrdinal) +
-      "/painter" +
+  SVGPreparedDrawIdentityParts parts = {};
+  parts.layerPath = layer.layerPath;
+  parts.sourcePath =
+      RuntimeElementPath(layer, draw.sourceEndpoint, draw.sourceTag, draw.geometryOrdinal);
+  parts.painterPath =
       RuntimeElementPath(layer, draw.painterEndpoint, draw.painterTag, draw.geometryOrdinal);
   for (const auto& origin : draw.sourceProvenance) {
-    identity += "/origin" + RuntimeElementPath(layer, origin.runtimeEndpoint, origin.sourceTag,
-                                               draw.geometryOrdinal);
+    SVGProvenanceOriginRef originRef = {};
+    originRef.path =
+        RuntimeElementPath(layer, origin.runtimeEndpoint, origin.sourceTag, draw.geometryOrdinal);
     for (const auto& copy : origin.copyProvenance) {
-      identity += "/from" + RuntimeElementPath(layer, copy.runtimeEndpoint, copy.sourceTag, 0) +
-                  "/copy[" + std::to_string(copy.copyIndex) + "]";
+      SVGProvenanceCopyRef copyRef = {};
+      copyRef.path = RuntimeElementPath(layer, copy.runtimeEndpoint, copy.sourceTag, 0);
+      copyRef.copyIndex = copy.copyIndex;
+      originRef.copies.push_back(copyRef);
     }
+    parts.origins.push_back(originRef);
   }
   for (const auto& copy : draw.copyProvenance) {
-    identity += "/repeat" + RuntimeElementPath(layer, copy.runtimeEndpoint, copy.sourceTag, 0) +
-                "/copy[" + std::to_string(copy.copyIndex) + "]";
+    SVGProvenanceCopyRef copyRef = {};
+    copyRef.path = RuntimeElementPath(layer, copy.runtimeEndpoint, copy.sourceTag, 0);
+    copyRef.copyIndex = copy.copyIndex;
+    parts.repeats.push_back(copyRef);
   }
-  identity += "/glyph[" + std::to_string(glyphOrdinal) + "]";
-  identity += role == tgfx::VectorPaintSnapshot::Role::Base ? "/base" : "/overlay";
-  return identity;
+  parts.glyphOrdinal = glyphOrdinal;
+  parts.overlay = role != tgfx::VectorPaintSnapshot::Role::Base;
+  return FormatSVGPreparedDrawIdentity(parts);
 }
 
 const SVGInstanceLayerSnapshot* SVGFrameSnapshot::LookupLayer(const std::string& path,
