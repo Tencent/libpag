@@ -47,6 +47,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextPath.h"
 #include "pagx/svg/SMILAnimationParser.h"
+#include "pagx/svg/SVGCssRules.h"
 #include "pagx/xml/XMLDOM.h"
 
 namespace tgfx {
@@ -200,6 +201,14 @@ class SVGParserContext {
                                         const Rect& shapeBounds);
   RadialGradient* convertRadialGradient(const std::shared_ptr<DOMNode>& element,
                                         const Rect& shapeBounds);
+  // Resolves a gradient's local href / xlink:href to another linearGradient or radialGradient.
+  std::shared_ptr<DOMNode> resolveGradientReference(const std::shared_ptr<DOMNode>& element);
+  // Returns the first non-empty value of `name` found along the gradient's href chain.
+  std::string getGradientAttribute(const std::shared_ptr<DOMNode>& element, const std::string& name,
+                                   const std::string& defaultValue);
+  // Appends stops from the first gradient in the href chain that declares direct <stop> children.
+  void collectGradientStops(const std::shared_ptr<DOMNode>& element,
+                            std::vector<ColorStop*>& colorStops);
   ImagePattern* convertPattern(const std::shared_ptr<DOMNode>& element, const Rect& shapeBounds);
 
   Layer* convertMaskElement(const std::shared_ptr<DOMNode>& maskElement,
@@ -261,7 +270,7 @@ class SVGParserContext {
   std::string getAttribute(const std::shared_ptr<DOMNode>& node, const std::string& name,
                            const std::string& defaultValue = "");
 
-  // Parse style properties (from style attribute and CSS class rules) for a node.
+  // Parse style properties (from CSS style rules and the inline style attribute) for a node.
   // Returns a cached reference to avoid redundant parsing for the same node.
   const std::unordered_map<std::string, std::string>& getStyleProperties(
       const std::shared_ptr<DOMNode>& node);
@@ -424,9 +433,8 @@ class SVGParserContext {
   }
 
  private:
-  // CSS class rules: key is class name (without dot), value is style properties.
-  // Example: {"cls-1": "fill: #fcfae9"}
-  std::unordered_map<std::string, std::string> _cssClassRules = {};
+  // CSS style rules collected from every <style> element in the document.
+  std::vector<SvgCssRule> _cssStyleRules = {};
 
   // Cache of parsed style properties per DOMNode to avoid redundant CSS parsing.
   std::unordered_map<const DOMNode*, std::unordered_map<std::string, std::string>>

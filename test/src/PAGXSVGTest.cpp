@@ -19803,4 +19803,184 @@ PAGX_TEST(PAGXSVGTest, SVGExport_DefaultOutputHasNoPagxMetadata) {
   EXPECT_NE(svg.find("id=\"pagx_key_prelude_"), std::string::npos) << svg;
 }
 
+// Gradient href inheritance feeds stops and geometry to the derived gradient; objectBoundingBox
+// linear gradients keep the SVG field direction under non-uniform scale, and radial gradients keep
+// their center/radius in gradient space with the mapping in matrix.
+PAGX_TEST(PAGXSVGTest, SVGImport_GradientHrefAndBoundingBox) {
+  std::string svg =
+      "<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"400\" height=\"220\""
+      " viewBox=\"0 0 400 220\">"
+      "<defs>"
+      "<linearGradient id=\"base\" x1=\"0\" y1=\"0\" x2=\"100%\" y2=\"100%\">"
+      "<stop offset=\"0\" stop-color=\"#0000FF\"/><stop offset=\"1\" stop-color=\"#00FF00\"/>"
+      "</linearGradient>"
+      "<linearGradient id=\"derived\" xlink:href=\"#base\"/>"
+      "<radialGradient id=\"radial\"/>"
+      "</defs>"
+      "<rect x=\"0\" y=\"20\" width=\"200\" height=\"100\" fill=\"url(#derived)\"/>"
+      "<rect x=\"0\" y=\"140\" width=\"200\" height=\"50\" fill=\"url(#radial)\"/>"
+      "</svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  std::vector<pagx::Element*> fills = {};
+  for (auto* layer : doc->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Fill, fills);
+  }
+  pagx::LinearGradient* linear = nullptr;
+  pagx::RadialGradient* radial = nullptr;
+  for (auto* element : fills) {
+    auto* fill = static_cast<pagx::Fill*>(element);
+    if (fill->color == nullptr) {
+      continue;
+    }
+    if (fill->color->nodeType() == pagx::NodeType::LinearGradient) {
+      linear = static_cast<pagx::LinearGradient*>(fill->color);
+    } else if (fill->color->nodeType() == pagx::NodeType::RadialGradient) {
+      radial = static_cast<pagx::RadialGradient*>(fill->color);
+    }
+  }
+  ASSERT_NE(linear, nullptr);
+  ASSERT_EQ(linear->colorStops.size(), 2u);
+  EXPECT_FLOAT_EQ(linear->colorStops[0]->color.blue, 1.0f);
+  EXPECT_FLOAT_EQ(linear->colorStops[0]->color.green, 0.0f);
+  EXPECT_FLOAT_EQ(linear->colorStops[1]->color.green, 1.0f);
+  EXPECT_FLOAT_EQ(linear->colorStops[1]->color.blue, 0.0f);
+  EXPECT_NEAR(linear->startPoint.x, 0.0f, 1e-3f);
+  EXPECT_NEAR(linear->startPoint.y, 20.0f, 1e-3f);
+  EXPECT_NEAR(linear->endPoint.x, 80.0f, 1e-2f);
+  EXPECT_NEAR(linear->endPoint.y, 180.0f, 1e-2f);
+  EXPECT_FALSE(linear->fitsToGeometry);
+
+  ASSERT_NE(radial, nullptr);
+  EXPECT_NEAR(radial->center.x, 0.5f, 1e-5f);
+  EXPECT_NEAR(radial->center.y, 0.5f, 1e-5f);
+  EXPECT_NEAR(radial->radius, 0.5f, 1e-5f);
+  EXPECT_NEAR(radial->matrix.a, 200.0f, 1e-3f);
+  EXPECT_NEAR(radial->matrix.d, 50.0f, 1e-3f);
+  EXPECT_NEAR(radial->matrix.tx, 0.0f, 1e-3f);
+  EXPECT_NEAR(radial->matrix.ty, 140.0f, 1e-3f);
+  EXPECT_FALSE(radial->fitsToGeometry);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_NestedSvgViewportMatrix) {
+  std::string svg =
+      "<svg width=\"480\" height=\"360\" viewBox=\"0 0 480 360\">"
+      "<svg id=\"inner\" x=\"-10\" y=\"5\" width=\"500\" height=\"290\" viewBox=\"0 0 800 500\">"
+      "<rect x=\"0\" y=\"0\" width=\"100\" height=\"100\" fill=\"#3366FF\"/>"
+      "</svg></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  auto* inner = FindSvgLayerById(doc->layers, "inner");
+  ASSERT_NE(inner, nullptr);
+  EXPECT_NEAR(inner->matrix.a, 0.58f, 1e-4f);
+  EXPECT_NEAR(inner->matrix.d, 0.58f, 1e-4f);
+  EXPECT_NEAR(inner->matrix.b, 0.0f, 1e-5f);
+  EXPECT_NEAR(inner->matrix.c, 0.0f, 1e-5f);
+  EXPECT_NEAR(inner->matrix.tx, 8.0f, 1e-3f);
+  EXPECT_NEAR(inner->matrix.ty, 5.0f, 1e-3f);
+  EXPECT_FLOAT_EQ(inner->width, 500.0f);
+  EXPECT_FLOAT_EQ(inner->height, 290.0f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_MarkerViewBoxAndRefTransform) {
+  std::string svg =
+      "<svg width=\"100\" height=\"60\" viewBox=\"0 0 100 60\">"
+      "<defs><marker id=\"box\" viewBox=\"0 0 10 10\" markerWidth=\"2\" markerHeight=\"2\""
+      " refX=\"5\" refY=\"5\" markerUnits=\"strokeWidth\">"
+      "<rect width=\"10\" height=\"10\" fill=\"#FF0000\"/></marker></defs>"
+      "<path id=\"line\" d=\"M10 10 L50 10\" stroke=\"#000000\" stroke-width=\"8\" fill=\"none\""
+      " marker-start=\"url(#box)\"/></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  auto* line = FindSvgLayerById(doc->layers, "line");
+  ASSERT_NE(line, nullptr);
+  ASSERT_EQ(line->children.size(), 2u);
+  auto* markerLayer = line->children[1];
+  ASSERT_NE(markerLayer, nullptr);
+  EXPECT_NEAR(markerLayer->matrix.a, 1.6f, 1e-4f);
+  EXPECT_NEAR(markerLayer->matrix.d, 1.6f, 1e-4f);
+  EXPECT_NEAR(markerLayer->matrix.b, 0.0f, 1e-5f);
+  EXPECT_NEAR(markerLayer->matrix.c, 0.0f, 1e-5f);
+  EXPECT_NEAR(markerLayer->matrix.tx, 2.0f, 1e-4f);
+  EXPECT_NEAR(markerLayer->matrix.ty, 2.0f, 1e-4f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_CssStyleSelectorsAcrossNestedDefs) {
+  std::string svg =
+      "<svg width=\"200\" height=\"100\" viewBox=\"0 0 200 100\">"
+      "<defs><defs><style>.warn { fill: blue } rect { fill: green } #target { stroke: red }"
+      " #line { marker: url(#box) }</style></defs>"
+      "<marker id=\"box\" viewBox=\"0 0 10 10\" markerWidth=\"2\" markerHeight=\"2\""
+      " refX=\"5\" refY=\"5\" markerUnits=\"strokeWidth\">"
+      "<rect width=\"10\" height=\"10\" fill=\"#FF0000\"/></marker></defs>"
+      "<g style=\"fill: yellow\">"
+      "<rect id=\"plain\" x=\"10\" y=\"10\" width=\"40\" height=\"40\"/>"
+      "<rect id=\"target\" class=\"warn\" x=\"80\" y=\"10\" width=\"40\" height=\"40\"/>"
+      "<path id=\"line\" d=\"M10 10 L50 10\" stroke=\"#000000\" stroke-width=\"8\" fill=\"none\"/>"
+      "</g></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  pagx::Layer* plain = nullptr;
+  pagx::Layer* target = nullptr;
+  pagx::Layer* line = nullptr;
+  for (auto* layer : doc->layers) {
+    if (auto* found = FindSvgLayerById(layer->children, "plain")) {
+      plain = found;
+    }
+    if (auto* found = FindSvgLayerById(layer->children, "target")) {
+      target = found;
+    }
+    if (auto* found = FindSvgLayerById(layer->children, "line")) {
+      line = found;
+    }
+  }
+  ASSERT_NE(plain, nullptr);
+  ASSERT_NE(target, nullptr);
+  ASSERT_NE(line, nullptr);
+  // The CSS `marker` shorthand expands into marker-start/mid/end; the start marker anchors here.
+  ASSERT_GE(line->children.size(), 2u);
+  auto* markerLayer = line->children[1];
+  ASSERT_NE(markerLayer, nullptr);
+  EXPECT_NEAR(markerLayer->matrix.a, 1.6f, 1e-4f);
+  EXPECT_NEAR(markerLayer->matrix.d, 1.6f, 1e-4f);
+  EXPECT_NEAR(markerLayer->matrix.tx, 2.0f, 1e-4f);
+  EXPECT_NEAR(markerLayer->matrix.ty, 2.0f, 1e-4f);
+
+  std::vector<pagx::Element*> plainFills = {};
+  CollectElementsByType(plain, pagx::NodeType::Fill, plainFills);
+  ASSERT_EQ(plainFills.size(), 1u);
+  auto* plainFill = static_cast<pagx::Fill*>(plainFills[0]);
+  ASSERT_NE(plainFill->color, nullptr);
+  ASSERT_EQ(plainFill->color->nodeType(), pagx::NodeType::SolidColor);
+  auto* plainSolid = static_cast<pagx::SolidColor*>(plainFill->color);
+  EXPECT_NEAR(plainSolid->color.red, 0.0f, 1e-6f);
+  EXPECT_NEAR(plainSolid->color.green, 128.0f / 255.0f, 1e-6f);
+  EXPECT_NEAR(plainSolid->color.blue, 0.0f, 1e-6f);
+
+  std::vector<pagx::Element*> targetFills = {};
+  std::vector<pagx::Element*> targetStrokes = {};
+  CollectElementsByType(target, pagx::NodeType::Fill, targetFills);
+  CollectElementsByType(target, pagx::NodeType::Stroke, targetStrokes);
+  ASSERT_EQ(targetFills.size(), 1u);
+  ASSERT_EQ(targetStrokes.size(), 1u);
+  auto* targetFill = static_cast<pagx::Fill*>(targetFills[0]);
+  ASSERT_NE(targetFill->color, nullptr);
+  ASSERT_EQ(targetFill->color->nodeType(), pagx::NodeType::SolidColor);
+  auto* targetSolid = static_cast<pagx::SolidColor*>(targetFill->color);
+  EXPECT_NEAR(targetSolid->color.red, 0.0f, 1e-6f);
+  EXPECT_NEAR(targetSolid->color.green, 0.0f, 1e-6f);
+  EXPECT_NEAR(targetSolid->color.blue, 1.0f, 1e-6f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_EmptyFilterHidesElement) {
+  std::string svg =
+      "<svg width=\"100\" height=\"100\" viewBox=\"0 0 100 100\">"
+      "<defs><filter id=\"empty\"/></defs>"
+      "<circle id=\"hidden\" cx=\"50\" cy=\"50\" r=\"20\" fill=\"#FF0000\""
+      " filter=\"url(#empty)\"/></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_EQ(FindSvgLayerById(doc->layers, "hidden"), nullptr);
+}
+
 }  // namespace pag
