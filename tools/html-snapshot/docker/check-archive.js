@@ -60,13 +60,16 @@ async function main() {
   if (!image || !binary || !profile) throw new Error('Usage: node docker/check-archive.js IMAGE PAGX SECCOMP_JSON');
   const executable = fs.realpathSync(binary);
   fs.accessSync(executable, fs.constants.X_OK);
+  const containerBinary = '/usr/local/bin/pagx';
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'html-archive-smoke-'));
   let id;
   try {
     id = docker('run', '--detach', '--shm-size=1g', '--publish', '127.0.0.1::8787',
       '--security-opt', 'seccomp=' + fs.realpathSync(profile),
-      '--volume', executable + ':/usr/local/bin/pagx:ro', image);
+      '--volume', `${executable}:${containerBinary}:ro`, image);
     assert.notEqual(docker('exec', id, 'id', '-u'), '0');
+    // Check the mounted binary with the container's loader before submitting a ZIP.
+    console.log(docker('exec', id, containerBinary, '--version'));
     const address = docker('port', id, '8787/tcp');
     assert.match(address, /^127\.0\.0\.1:\d+$/);
     await verify('http://' + address, dir);

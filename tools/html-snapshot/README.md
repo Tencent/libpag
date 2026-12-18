@@ -692,11 +692,13 @@ docker run --rm -p 127.0.0.1:8787:8787 --shm-size=1g \
   -v "$binary:/usr/local/bin/pagx:ro" html-snapshot-server
 ```
 
-The check starts a temporary container, uploads a ZIP containing a local PNG,
-and verifies the response headers, manifest, PAGX and a rendered pixel. The
-image includes Mesa for surfaceless EGL rendering. If the loader reports a
-missing library, run `ldd /usr/local/bin/pagx` inside the image with the same
-mount and supply the matching runtime libraries in a derived image.
+The check runs `pagx --version` inside the temporary container before uploading
+a ZIP containing a local PNG. It then verifies the response headers, manifest,
+PAGX and a rendered pixel. The image includes Mesa for surfaceless EGL rendering.
+If the loader reports a missing `GLIBC_*` or `GLIBCXX_*` version, rebuild the CLI
+on the same Debian release as the image or a compatible older build environment.
+For missing libraries, run `ldd /usr/local/bin/pagx` inside the image with the
+same mount and supply the matching runtime libraries in a derived image.
 
 The host kernel and its security policy must allow unprivileged user namespaces.
 The [profile generator](docker/chromium-seccomp.js) checks a pinned
