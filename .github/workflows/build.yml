@@ -339,8 +339,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: web/emsdk
-          key: emsdk-webgpu-linux-20261027
-          restore-keys: emsdk-webgpu-linux-
+          key: emsdk-webgpu-linux-${{ hashFiles('web/emsdk-versions.txt') }}
 
       - name: Get npm and Cypress Download Cache
         id: node-cache
@@ -381,6 +380,15 @@ jobs:
           cd web
           node script/setup.emsdk.js
 
+      # Link the native test project too. The browser package has a different source list.
+      - name: Link WebAssembly test executable
+        run: |
+          source web/emsdk/emsdk_env.sh
+          emcmake cmake -S web/test -B build-web-test -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DPAG_USE_WEBGPU=OFF \
+            -DPAG_UPDATE_BASELINE=OFF -DPAG_SKIP_GENERATE_BASELINE_IMAGES=ON
+          cmake --build build-web-test --target pag-test --parallel 4
+
       - name: Build WebGPU
         run: |
           cd web
@@ -409,7 +417,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: web/emsdk
-          key: emsdk-webgpu-linux-20261027
+          key: emsdk-webgpu-linux-${{ hashFiles('web/emsdk-versions.txt') }}
 
       - name: Save npm and Cypress Download Cache
         if: ${{ (github.event_name == 'push') && (steps.node-cache.outputs.cache-hit != 'true') }}
@@ -493,10 +501,33 @@ jobs:
           path: out
 
   linux:
-    runs-on: ubuntu-latest
+    # The host-built pagx runs in the Debian Trixie snapshot image. Keep its glibc baseline
+    # compatible with that image when updating the runner.
+    runs-on: ubuntu-24.04
     steps:
       - name: Check Out Repo
         uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test HTML archive, request and baseline handling
+        working-directory: tools/html-snapshot
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        run: |
+          npm ci
+          npm test -- --runInBand --runTestsByPath \
+            test/archive-http-lifecycle.test.js test/archive-lifecycle.test.js \
+            test/archive-http.test.js test/archive-import.test.js test/zip-source.test.js \
+            test/import-request.test.js test/eval-summary.test.js
+
+      - name: Scope native caches to the Linux distribution and architecture
+        run: |
+          . /etc/os-release
+          echo "LINUX_PLATFORM=$ID-$VERSION_ID-$RUNNER_ARCH" >> "$GITHUB_ENV"
 
       - name: Get Third-Party Cache
         id: third-party-cache
@@ -504,8 +535,8 @@ jobs:
         with:
           path: |
             third_party
-          key: third-party-linux-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}
-          restore-keys: third-party-linux-
+          key: third-party-linux-${{ env.LINUX_PLATFORM }}-${{ hashFiles('DEPS', 'vendor.json') }}
+          restore-keys: third-party-linux-${{ env.LINUX_PLATFORM }}-
 
       - uses: seanmiddleditch/gha-setup-ninja@master
 
@@ -518,7 +549,7 @@ jobs:
       - uses: awalsh128/cache-apt-pkgs-action@v2.0.4
         with:
           packages: libx11-dev libfontconfig1-dev libegl1-mesa-dev libgles2-mesa-dev
-          version: 1.0
+          version: 1.0-${{ env.LINUX_PLATFORM }}
 
       - name: Build Linux
         run: |
@@ -529,13 +560,21 @@ jobs:
           cmake -B ./build -DCMAKE_BUILD_TYPE=Release
           cmake --build ./build -- -j 12
 
+      - name: Run a sandboxed ZIP conversion in Docker
+        working-directory: tools/html-snapshot
+        run: |
+          node docker/chromium-seccomp.js > "$RUNNER_TEMP/chromium.json"
+          docker build -t html-snapshot-server .
+          node docker/check-archive.js html-snapshot-server \
+            ../../out/release/linux/x64/pagx "$RUNNER_TEMP/chromium.json"
+
       - name: Save Third-Party Cache
         if: ${{ (github.event_name == 'push') && (steps.third-party-cache.outputs.cache-hit != 'true') }}
         uses: actions/cache/save@v4
         with:
           path: |
             third_party
-          key: third-party-linux-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}
+          key: ${{ steps.third-party-cache.outputs.cache-primary-key }}
 
       - name: Job Failed
         if: ${{ failure() }}

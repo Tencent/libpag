@@ -21,6 +21,7 @@
 #include <cmath>
 #include <string>
 #include <utility>
+#include "pagx/DocumentAccess.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/html/importer/HTMLDetail.h"
@@ -33,6 +34,7 @@
 #include "pagx/nodes/BlurFilter.h"
 #include "pagx/nodes/ColorMatrixFilter.h"
 #include "pagx/nodes/ColorStop.h"
+#include "pagx/nodes/Composition.h"
 #include "pagx/nodes/ConicGradient.h"
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/DropShadowStyle.h"
@@ -48,6 +50,7 @@
 #include "pagx/nodes/PathData.h"
 #include "pagx/nodes/RadialGradient.h"
 #include "pagx/nodes/Rectangle.h"
+#include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/svg/SVGBlendMode.h"
@@ -108,6 +111,7 @@ void MoveLayoutSlot(Layer* outer, Layer* inner) {
   outer->percentHeight = inner->percentHeight;
   outer->includeInLayout = inner->includeInLayout;
   outer->flex = inner->flex;
+  outer->referencePadding = inner->referencePadding;
 }
 
 // Resets the positional anchors and flex slot on `inner` so the parent layout will route
@@ -123,6 +127,7 @@ void ResetLayoutAnchors(Layer* inner) {
   inner->centerY = NAN;
   inner->includeInLayout = true;
   inner->flex = 0.0f;
+  inner->referencePadding.reset();
 }
 
 // `background-clip: text` paints the glyphs with the element's background, so the rectangle that
@@ -152,12 +157,16 @@ BlendMode HTMLLayerBuilder::resolveBackgroundBlendMode(const std::string& value)
 }
 
 HTMLLayerBuilder::HTMLLayerBuilder(HTMLDiagnosticSink& sink, HTMLValueParser& valueParser,
-                                   HTMLInlineSvgEmitter& svgEmitter)
-    : _diagnostics(sink), _valueParser(valueParser), _filterDecoder(sink, svgEmitter, valueParser) {
+                                   HTMLInlineSvgEmitter& svgEmitter, HTMLIdAllocator& idAllocator)
+    : _diagnostics(sink), _valueParser(valueParser), _idAllocator(idAllocator),
+      _filterDecoder(sink, svgEmitter, valueParser) {
 }
 
 void HTMLLayerBuilder::bindDocument(PAGXDocument* document) {
   _document = document;
+  _outerBoxShadows.clear();
+  _backgroundPaints.clear();
+  _pendingBackgrounds.clear();
   _filterDecoder.bindDocument(document);
 }
 
@@ -172,31 +181,16 @@ bool HTMLLayerBuilder::hasLayoutHostAttributes(const HTMLBoxAttributes& box) {
   return box.paddingSet || box.displayFlex || box.gapSet;
 }
 
-bool HTMLLayerBuilder::requiresInnerHost(const HTMLBoxAttributes& box) {
-  if (!box.padding.isZero()) return true;
-  // Flex-flow children sit inside the CSS border edge. The importer models that edge as extra
-  // padding on the layout host, so a bordered flex box still needs paint/layout isolation even
-  // when its authored padding is zero.
-  return box.displayFlex && box.borderSet && box.borderWidthPx > 0.0f;
-}
-
-Layer* HTMLLayerBuilder::createInnerHost(Layer* outer, const HTMLBoxAttributes& box) {
-  auto inner = _document->makeNode<Layer>();
-  // The inner host is the layer the children actually hang from, so it has to carry the 3D context as
-  // well: with `preserve-3d` left on the outer layer only, a background / padding element would
-  // flatten its subtree and the parent camera would stop at this host.
-  inner->preserve3D = outer->preserve3D;
-  inner->percentWidth = 100.0f;
-  inner->percentHeight = 100.0f;
-  applyLayoutAttributes(inner, box);
-  if (box.borderSet && box.borderWidthPx > 0.0f && inner->layout != LayoutMode::None) {
-    inner->padding.top += box.borderWidthPx;
-    inner->padding.right += box.borderWidthPx;
-    inner->padding.bottom += box.borderWidthPx;
-    inner->padding.left += box.borderWidthPx;
+void HTMLLayerBuilder::appendCSSChild(Layer* host, Layer* child, const HTMLBoxAttributes& box) {
+  if (!child->includeInLayout) {
+    const float border = box.borderSet ? box.borderWidthPx : 0.0f;
+    const auto& padding = host->padding;
+    if (padding.left != border || padding.right != border || padding.top != border ||
+        padding.bottom != border) {
+      child->referencePadding = Padding{border, border, border, border};
+    }
   }
-  outer->children.push_back(inner);
-  return inner;
+  host->children.push_back(child);
 }
 
 Fill* HTMLLayerBuilder::buildSolidFill(const Color& color) {
@@ -228,7 +222,7 @@ ColorSource* HTMLLayerBuilder::parseGradientByValue(const std::string& value, fl
     return _valueParser.parseRadialGradient(trimmed, boxWidth, boxHeight, /*repeating=*/true);
   }
   if (lower.compare(0, 25, "repeating-conic-gradient(") == 0) {
-    return _valueParser.parseConicGradient(trimmed, /*repeating=*/true);
+    return _valueParser.parseConicGradient(trimmed, /*repeating=*/true, boxWidth, boxHeight);
   }
   if (lower.compare(0, 16, "linear-gradient(") == 0) {
     return _valueParser.parseLinearGradient(trimmed, boxWidth, boxHeight);
@@ -237,7 +231,7 @@ ColorSource* HTMLLayerBuilder::parseGradientByValue(const std::string& value, fl
     return _valueParser.parseRadialGradient(trimmed, boxWidth, boxHeight);
   }
   if (lower.compare(0, 15, "conic-gradient(") == 0) {
-    return _valueParser.parseConicGradient(trimmed);
+    return _valueParser.parseConicGradient(trimmed, false, boxWidth, boxHeight);
   }
   return nullptr;
 }
@@ -267,6 +261,20 @@ void HTMLLayerBuilder::applyLayoutAttributes(Layer* layer, const HTMLBoxAttribut
   }
   if (box.gapSet) layer->gap = box.gapPx;
   if (box.paddingSet) layer->padding = box.padding;
+  if (box.borderSet && box.borderWidthPx > 0.0f) {
+    layer->padding.top += box.borderWidthPx;
+    layer->padding.right += box.borderWidthPx;
+    layer->padding.bottom += box.borderWidthPx;
+    layer->padding.left += box.borderWidthPx;
+  }
+  if (!layer->padding.isZero()) {
+    // CSS backgrounds, borders and generated paint children use the border box; flow children
+    // use the content box. Absolute children select the padding box in appendCSSChild().
+    layer->contentsPadding = Padding{};
+    for (auto* child : layer->children) {
+      child->referencePadding = Padding{};
+    }
+  }
   if (!box.alignItems.empty()) {
     static const std::unordered_map<std::string, Alignment> alignTable = {
         {"stretch", Alignment::Stretch},  {"center", Alignment::Center},
@@ -300,6 +308,41 @@ void HTMLLayerBuilder::applyLayoutAttributes(Layer* layer, const HTMLBoxAttribut
   }
 }
 
+static HTMLCornerRadii InsetCorners(const HTMLBoxAttributes& box, const HTMLBackgroundRect& rect) {
+  auto corners = box.corners;
+  float right = box.widthPx - rect.x - rect.width;
+  float bottom = box.heightPx - rect.y - rect.height;
+  float dx[4] = {rect.x, right, right, rect.x};
+  float dy[4] = {rect.y, rect.y, bottom, bottom};
+  for (int i = 0; i < 4; ++i) {
+    corners.x[i] = std::max(0.0f, corners.x[i] - dx[i]);
+    corners.y[i] = std::max(0.0f, corners.y[i] - dy[i]);
+  }
+  corners.fit(rect.width, rect.height);
+  return corners;
+}
+
+static void BuildRoundedOutline(PathData* data, const HTMLCornerRadii& corners, float w, float h) {
+  const auto& rx = corners.x;
+  const auto& ry = corners.y;
+  const float k = 1 - BEZIER_KAPPA;
+  data->moveTo(rx[0], 0);
+  data->lineTo(w - rx[1], 0);
+  data->cubicTo(w - rx[1] * k, 0, w, ry[1] * k, w, ry[1]);
+  data->lineTo(w, h - ry[2]);
+  data->cubicTo(w, h - ry[2] * k, w - rx[2] * k, h, w - rx[2], h);
+  data->lineTo(rx[3], h);
+  data->cubicTo(rx[3] * k, h, 0, h - ry[3] * k, 0, h - ry[3]);
+  data->lineTo(0, ry[0]);
+  data->cubicTo(0, ry[0] * k, rx[0] * k, 0, rx[0], 0);
+  data->close();
+}
+
+static void BuildBackgroundOutline(PathData* data, const HTMLBoxAttributes& box,
+                                   const HTMLBackgroundRect& rect) {
+  BuildRoundedOutline(data, InsetCorners(box, rect), rect.width, rect.height);
+}
+
 Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box) {
   // `border-radius: 50%` (and the equivalent `50% / 50%`) inscribes a true ellipse in the box.
   // PAGX `Rectangle` only carries a single scalar roundness, so on a non-square box it would
@@ -318,11 +361,11 @@ Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box)
   // percentHeight = 100%` shape that adapts to whatever the parent layer ends up being. This
   // keeps the common case (border-radius: 12px, all-zeros, ...) on the same compact
   // representation older optimisations and tests rely on.
-  if (!box.borderRadiusSet || box.borderRadiusUniform) {
+  if (!box.borderRadiusSet || box.corners.uniform()) {
     auto* rect = _document->makeNode<Rectangle>();
     rect->percentWidth = 100.0f;
     rect->percentHeight = 100.0f;
-    rect->roundness = box.borderRadiusSet ? box.borderRadiusTLPx : 0.0f;
+    rect->roundness = box.borderRadiusSet ? box.corners.x[0] : 0.0f;
     return rect;
   }
 
@@ -334,8 +377,7 @@ Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box)
   // honour the per-corner geometry without a layout pass.
   if (std::isnan(box.widthPx) || std::isnan(box.heightPx) || box.widthPx <= 0.0f ||
       box.heightPx <= 0.0f) {
-    float maxR = std::max(
-        {box.borderRadiusTLPx, box.borderRadiusTRPx, box.borderRadiusBRPx, box.borderRadiusBLPx});
+    float maxR = std::max({box.corners.x[0], box.corners.x[1], box.corners.x[2], box.corners.x[3]});
     _diagnostics.warn(
         "html: per-corner border-radius without fixed px width/height; approximated with the "
         "largest radius (PAGX Path requires concrete dimensions)");
@@ -347,9 +389,12 @@ Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box)
   }
 
   auto* data = _document->makeNode<PathData>();
-  BuildPerCornerRoundedRectPathData(*data, box.widthPx, box.heightPx, box.borderRadiusTLPx,
-                                    box.borderRadiusTRPx, box.borderRadiusBRPx,
-                                    box.borderRadiusBLPx);
+  if (box.corners.x != box.corners.y) {
+    BuildBackgroundOutline(data, box, {0, 0, box.widthPx, box.heightPx});
+  } else {
+    BuildPerCornerRoundedRectPathData(*data, box.widthPx, box.heightPx, box.corners.x[0],
+                                      box.corners.x[1], box.corners.x[2], box.corners.x[3]);
+  }
   auto* path = _document->makeNode<Path>();
   path->data = data;
   // Path geometry uses the parent layer's local coordinate space (already laid out at the
@@ -362,33 +407,300 @@ Element* HTMLLayerBuilder::buildBackgroundGeometry(const HTMLBoxAttributes& box)
 
 bool HTMLLayerBuilder::applyBackgroundVisuals(Layer* layer, const HTMLBoxAttributes& box,
                                               Fill* foregroundFill) {
-  // `background-clip: text` redirects the background to descendant text fills (see
-  // `convertTextLeaf` -> `buildTextFill`, and `HTMLStyleCascade::resolveInheritedStyle` for the
-  // gradient / solid channels). Suppress only that box background. Replaced-element foregrounds
-  // and independent box visuals (border, shadow, backdrop filter) must still be emitted.
-  bool clipsBackgroundToText = ClipsBackgroundToText(box);
+  // Styles and the outer shadow wrapper participate in tree construction. The shapes
+  // inside that wrapper can wait for layout without changing the element's layout slot.
   bool emitted = false;
-  // `geometry` is the shape node (Rectangle or Path) that anchors the Fill / Stroke chain
-  // emitted below. We only allocate it when the box actually carries a paintable visual.
-  Element* geometry = nullptr;
-  bool hasBoxBackground =
-      !clipsBackgroundToText && (box.backgroundColorSet || !box.backgroundImage.empty());
-  if (foregroundFill != nullptr || hasBoxBackground || box.borderRadiusSet || box.borderSet) {
-    geometry = buildBackgroundGeometry(box);
-    layer->contents.push_back(geometry);
-    emitted = true;
-  }
-  if (!clipsBackgroundToText) {
-    applyBackgroundFill(layer, box, geometry, emitted);
-  }
-  if (foregroundFill != nullptr) {
-    layer->contents.push_back(foregroundFill);
-    emitted = true;
-  }
-  applyBorderStroke(layer, box, geometry, emitted);
-  applyBoxShadows(layer, box, emitted);
+  auto shadows = prepareBoxShadows(layer, box, emitted);
   applyBackdropFilter(layer, box, emitted);
+  if (needsLayoutSize(layer, box) && (box.borderRadiusSet || !shadows.shapes.empty() ||
+                                      (!ClipsBackgroundToText(box) && usesBackgroundLayout(box)))) {
+    _pendingBackgrounds.push_back({layer, box, foregroundFill, std::move(shadows)});
+    return true;
+  }
+  return applyBackgroundPaint(layer, box, foregroundFill, shadows) || emitted;
+}
+
+void HTMLLayerBuilder::setBackgroundImageResolver(
+    std::function<HTMLBackgroundImage(const std::string&)> resolver) {
+  _backgroundImageResolver = std::move(resolver);
+}
+
+bool HTMLLayerBuilder::applyBackgroundPaint(Layer* layer, const HTMLBoxAttributes& box,
+                                            Fill* foregroundFill, const BoxShadows& shadows) {
+  const bool textClip = ClipsBackgroundToText(box);
+  const bool stack = !textClip && usesBackgroundLayout(box);
+  bool emitted = false;
+  Element* geometry = nullptr;
+  if (stack) {
+    emitted = applyBackgroundLayers(layer, box);
+  } else {
+    bool background = !textClip && (box.backgroundColorSet || !box.backgroundImage.empty());
+    if (background || foregroundFill || box.borderRadiusSet || box.borderSet) {
+      geometry = buildBackgroundGeometry(box);
+      layer->contents.push_back(geometry);
+      emitted = true;
+    }
+    if (!textClip) applyBackgroundFill(layer, box, geometry, emitted);
+  }
+
+  // Inset shadows paint above all backgrounds but below borders and replaced content.
+  const auto before = layer->children.size();
+  paintBoxShadows(layer, box, shadows);
+  if (foregroundFill || box.borderSet) {
+    auto* foreground = layer;
+    if (stack || layer->children.size() != before) {
+      foreground = _document->makeNode<Layer>();
+      foreground->includeInLayout = false;
+      foreground->width = box.widthPx;
+      foreground->height = box.heightPx;
+      geometry = buildBackgroundGeometry(box);
+      foreground->contents.push_back(geometry);
+      layer->children.push_back(foreground);
+    }
+    if (foregroundFill) foreground->contents.push_back(foregroundFill);
+    applyBorderStroke(foreground, box, geometry, emitted);
+    emitted = true;
+  }
   return emitted;
+}
+
+bool HTMLLayerBuilder::needsLayoutSize(const Layer* layer, const HTMLBoxAttributes& box) {
+  // Opposite anchors override even an explicit size in PerformConstraintLayout.
+  return !std::isfinite(box.widthPx) || !std::isfinite(box.heightPx) || layer->flex > 0 ||
+         std::isfinite(layer->percentWidth) || std::isfinite(layer->percentHeight) ||
+         (std::isfinite(layer->left) && std::isfinite(layer->right)) ||
+         (std::isfinite(layer->top) && std::isfinite(layer->bottom)) ||
+         layer->width != box.widthPx || layer->height != box.heightPx;
+}
+
+void HTMLLayerBuilder::finishBackground(const PendingBackground& pending) {
+  auto* layer = pending.layer;
+  auto children = layer->children.size();
+  auto contents = layer->contents.size();
+  applyBackgroundPaint(layer, pending.box, pending.foreground, pending.shadows);
+  // Only newly emitted decorations reference the border box. Keep the original DOM
+  // children, mask references and text contents in their existing relative order.
+  auto firstPaint = layer->children.begin() + children;
+  if (!layer->padding.isZero()) {
+    for (auto it = firstPaint; it != layer->children.end(); ++it) {
+      (*it)->referencePadding = Padding{};
+    }
+  }
+  std::rotate(layer->children.begin(), firstPaint, layer->children.end());
+  std::rotate(layer->contents.begin(), layer->contents.begin() + contents, layer->contents.end());
+}
+
+bool HTMLLayerBuilder::usesBackgroundLayout(const HTMLBoxAttributes& box) {
+  if (!box.backgroundClip.empty()) return true;
+  if (box.backgroundImage.empty()) return false;
+  return ToLower(box.backgroundImage).find("url(") != std::string::npos ||
+         (!box.backgroundSize.empty() && box.backgroundSize != "auto") ||
+         (!box.backgroundPosition.empty() && box.backgroundPosition != "0% 0%") ||
+         (!box.backgroundOrigin.empty() && box.backgroundOrigin != "padding-box") ||
+         box.borderWidthPx > 0 ||
+         (!box.backgroundBlendMode.empty() && box.backgroundBlendMode != "normal");
+}
+
+Layer* HTMLLayerBuilder::makeBackgroundClip(const HTMLBoxAttributes& box,
+                                            const HTMLBackgroundRect& rect) {
+  auto* host = _document->makeNode<Layer>();
+  host->width = box.widthPx;
+  host->height = box.heightPx;
+  host->includeInLayout = false;
+  auto* mask = _document->makeNode<Layer>();
+  mask->id = _idAllocator.generateUnique("backgroundClip");
+  mask->includeInLayout = false;
+  mask->width = rect.width;
+  mask->height = rect.height;
+  mask->left = rect.x;
+  mask->top = rect.y;
+  auto* data = _document->makeNode<PathData>();
+  BuildBackgroundOutline(data, box, rect);
+  auto* path = _document->makeNode<Path>();
+  path->data = data;
+  path->position = {0, 0};
+  mask->contents.push_back(path);
+  mask->contents.push_back(buildSolidFill(Color{1, 1, 1, 1}));
+  host->mask = mask;
+  host->maskType = MaskType::Contour;
+  host->children.push_back(mask);
+  return host;
+}
+
+Layer* HTMLLayerBuilder::makeVectorTile(const HTMLBackgroundImage& image, float width,
+                                        float height) {
+  auto* host = _document->makeNode<Layer>();
+  host->includeInLayout = false;
+  host->width = width;
+  host->height = height;
+  host->clipToBounds = true;
+  auto* svg = _document->makeNode<Layer>();
+  svg->includeInLayout = false;
+  svg->width = image.intrinsicWidth > 0 ? image.intrinsicWidth : width;
+  svg->height = image.intrinsicHeight > 0 ? image.intrinsicHeight : height;
+  svg->matrix = Matrix::Scale(width / svg->width, height / svg->height);
+  svg->importDirective.source = image.svgSource;
+  svg->importDirective.content = image.svgContent;
+  svg->importDirective.format = "svg";
+  svg->importDirective.useSVGViewport = true;
+  host->children.push_back(svg);
+  return host;
+}
+
+static void AppendBackgroundRepeater(PAGXDocument* document, Group* group, int count, float dx,
+                                     float dy) {
+  if (count <= 1) return;
+  auto* repeater = document->makeNode<Repeater>();
+  repeater->copies = static_cast<float>(count);
+  repeater->position = {dx, dy};
+  group->elements.push_back(repeater);
+}
+
+bool HTMLLayerBuilder::applyBackgroundLayers(Layer* layer, const HTMLBoxAttributes& box) {
+  if (box.widthPx <= 0 || box.heightPx <= 0) return false;
+  auto images = SplitTopLevelCommas(box.backgroundImage);
+  std::vector<Layer*> paints;
+  if (box.backgroundColorSet) {
+    auto rect = BackgroundBoxRect(
+        box, BackgroundListEntry(box.backgroundClip, images.empty() ? 0 : images.size() - 1,
+                                 "border-box"));
+    auto* color = makeBackgroundClip(box, rect);
+    auto* geometry = _document->makeNode<Rectangle>();
+    geometry->width = box.widthPx;
+    geometry->height = box.heightPx;
+    geometry->left = geometry->top = 0;
+    color->contents.push_back(geometry);
+    auto* fill = buildSolidFill(box.backgroundColor);
+    if (box.element) _backgroundPaints[box.element.get()] = static_cast<SolidColor*>(fill->color);
+    color->contents.push_back(fill);
+    paints.push_back(color);
+  }
+  for (size_t i = images.size(); i-- > 0;) {
+    auto value = Trim(images[i]);
+    if (value.empty() || ToLower(value) == "none") continue;
+    HTMLBackgroundImage image;
+    if (ToLower(value).rfind("url(", 0) == 0 && _backgroundImageResolver) {
+      image = _backgroundImageResolver(value);
+    }
+    HTMLBackgroundLayout layout;
+    if (!ResolveBackgroundLayout(box, i, image.intrinsicWidth, image.intrinsicHeight, _valueParser,
+                                 layout, image.intrinsicRatio)) {
+      _diagnostics.warn("html: unsupported background layout or repeat budget exceeded at layer " +
+                        std::to_string(i) + "; omitted");
+      continue;
+    }
+    if (layout.x.count == 0 || layout.y.count == 0 || layout.clip.width <= 0 ||
+        layout.clip.height <= 0)
+      continue;
+    if (layout.nativeOrigin && image.color && image.color->nodeType() == NodeType::ImagePattern) {
+      // The file may become available only at render time. Paint one continuous pattern
+      // over the clip so its real period and phase survive without a second repeater.
+      auto* pattern = static_cast<ImagePattern*>(image.color);
+      pattern->scaleMode = ScaleMode::None;
+      pattern->tileModeX = layout.x.contiguous ? TileMode::Repeat : TileMode::Decal;
+      pattern->tileModeY = layout.y.contiguous ? TileMode::Repeat : TileMode::Decal;
+      pattern->matrix = Matrix::Translate(layout.nativeOrigin->x, layout.nativeOrigin->y);
+      layout.x = {box.widthPx, 0, 0, 1, false};
+      layout.y = {box.heightPx, 0, 0, 1, false};
+    }
+    if (!image.color && !image.isVector()) {
+      image.color = parseGradientByValue(value, layout.x.size, layout.y.size);
+    }
+    if (!image.color && !image.isVector()) {
+      _diagnostics.warn("html: unsupported background image at layer " + std::to_string(i));
+      continue;
+    }
+    // Repeater is compact on disk but still costs geometry/render work per visible copy.
+    if (static_cast<int64_t>(layout.x.count) * layout.y.count > 65536 ||
+        (image.isVector() && static_cast<int64_t>(layout.x.count) * layout.y.count > 4096)) {
+      _diagnostics.warn("html: background tile budget exceeded at layer " + std::to_string(i) +
+                        "; omitted");
+      continue;
+    }
+    auto* clip = makeBackgroundClip(box, layout.clip);
+    clip->blendMode =
+        resolveBackgroundBlendMode(BackgroundListEntry(box.backgroundBlendMode, i, "normal"));
+    paints.push_back(clip);
+    if (image.isVector()) {
+      auto* host = makeVectorTile(image, layout.x.size, layout.y.size);
+      Composition* shared = nullptr;
+      if (layout.x.count > 1 || layout.y.count > 1) {
+        shared = _document->makeNode<Composition>();
+        shared->width = layout.x.size;
+        shared->height = layout.y.size;
+        shared->layers.push_back(host);
+        detail::DocumentAccess::RegisterNode(*_document, shared,
+                                             _idAllocator.generateUnique("tile"));
+      }
+      for (int y = 0; y < layout.y.count; ++y) {
+        for (int x = 0; x < layout.x.count; ++x) {
+          auto* tile = host;
+          if (shared) {
+            tile = _document->makeNode<Layer>();
+            tile->composition = shared;
+            tile->includeInLayout = false;
+            tile->width = shared->width;
+            tile->height = shared->height;
+          }
+          tile->left = layout.x.first + x * layout.x.step;
+          tile->top = layout.y.first + y * layout.y.step;
+          clip->children.push_back(tile);
+        }
+      }
+      continue;
+    }
+    // Internal shared tile boundaries must not be individually antialiased: two half-covered
+    // rectangles composited source-over leak the backdrop. Clip each contiguous run once,
+    // retaining AA on real outer edges and on gaps introduced by `space`/`no-repeat`.
+    int columns = layout.x.contiguous ? 1 : layout.x.count;
+    int rows = layout.y.contiguous ? 1 : layout.y.count;
+    for (int y = 0; y < rows; ++y) {
+      for (int x = 0; x < columns; ++x) {
+        float left = layout.x.first + x * layout.x.step;
+        float top = layout.y.first + y * layout.y.step;
+        auto* run = _document->makeNode<Layer>();
+        run->width = layout.x.size * (layout.x.contiguous ? layout.x.count : 1);
+        run->height = layout.y.size * (layout.y.contiguous ? layout.y.count : 1);
+        run->left = left;
+        run->top = top;
+        run->includeInLayout = false;
+        run->clipToBounds = true;
+        clip->children.push_back(run);
+        auto* paint = _document->makeNode<Layer>();
+        paint->width = run->width;
+        paint->height = run->height;
+        paint->includeInLayout = false;
+        paint->antiAlias = false;
+        run->children.push_back(paint);
+        auto* group = _document->makeNode<Group>();
+        group->width = paint->width;
+        group->height = paint->height;
+        auto* tile = _document->makeNode<Rectangle>();
+        tile->width = layout.x.size;
+        tile->height = layout.y.size;
+        tile->left = tile->top = 0;
+        group->elements.push_back(tile);
+        auto* fill = _document->makeNode<Fill>();
+        fill->color = image.color;
+        group->elements.push_back(fill);
+        if (layout.x.contiguous)
+          AppendBackgroundRepeater(_document, group, layout.x.count, layout.x.step, 0);
+        if (layout.y.contiguous)
+          AppendBackgroundRepeater(_document, group, layout.y.count, 0, layout.y.step);
+        paint->contents.push_back(group);
+      }
+    }
+  }
+  if (paints.empty()) return false;
+  auto* stack = _document->makeNode<Layer>();
+  stack->width = box.widthPx;
+  stack->height = box.heightPx;
+  stack->includeInLayout = false;
+  // Background blend modes see only this element's background, not its ancestors or content.
+  stack->passThroughBackground = false;
+  stack->children = std::move(paints);
+  layer->children.push_back(stack);
+  return true;
 }
 
 namespace {
@@ -433,7 +745,9 @@ void HTMLLayerBuilder::applyBackgroundFill(Layer* layer, const HTMLBoxAttributes
                   ToLower(box.backgroundImage).find("url(") != std::string::npos;
   if (box.backgroundImage.empty() || urlImage) {
     if (box.backgroundColorSet) {
-      layer->contents.push_back(buildSolidFill(box.backgroundColor));
+      auto* fill = buildSolidFill(box.backgroundColor);
+      if (box.element) _backgroundPaints[box.element.get()] = static_cast<SolidColor*>(fill->color);
+      layer->contents.push_back(fill);
       emitted = true;
     }
     return;
@@ -455,6 +769,7 @@ void HTMLLayerBuilder::applyBackgroundFill(Layer* layer, const HTMLBoxAttributes
   bool anyUnsupported = false;
   for (size_t i = 0; i < layers.size(); i++) {
     const std::string& part = layers[i];
+    if (ToLower(Trim(part)) == "none") continue;
     if (auto* color = parseGradientByValue(part, box.widthPx, box.heightPx)) {
       colors.push_back(color);
       colorLayerIndices.push_back(i);
@@ -509,7 +824,7 @@ void HTMLLayerBuilder::applyBackgroundFill(Layer* layer, const HTMLBoxAttributes
       useInsetLayers = false;
     }
     if (useInsetLayers && box.borderRadiusSet &&
-        (!box.borderRadiusUniform || box.borderRadiusEllipse)) {
+        (!box.corners.uniform() || box.borderRadiusEllipse)) {
       _diagnostics.warn(
           "html: background-clip padding-box with non-uniform or ellipse border-radius; "
           "clipping to border-box");
@@ -538,7 +853,9 @@ void HTMLLayerBuilder::applyBackgroundFill(Layer* layer, const HTMLBoxAttributes
     // blending against whatever sits behind the whole layer.
     bool hasBackdrop = false;
     if ((blend != BlendMode::Normal || anyShowsThrough) && box.backgroundColorSet) {
-      layer->contents.push_back(buildSolidFill(box.backgroundColor));
+      auto* fill = buildSolidFill(box.backgroundColor);
+      if (box.element) _backgroundPaints[box.element.get()] = static_cast<SolidColor*>(fill->color);
+      layer->contents.push_back(fill);
       hasBackdrop = true;
     }
     // Gradients are pushed in reverse CSS order (the CSS-last layer first), so the first Fill
@@ -577,6 +894,7 @@ void HTMLLayerBuilder::applyBackgroundFill(Layer* layer, const HTMLBoxAttributes
     auto fill = _document->makeNode<Fill>();
     auto solid = _document->makeNode<SolidColor>();
     solid->color = box.backgroundColor;
+    if (box.element) _backgroundPaints[box.element.get()] = solid;
     fill->color = solid;
     layer->contents.push_back(fill);
     emitted = true;
@@ -603,7 +921,7 @@ void HTMLLayerBuilder::emitInsetBackgroundLayer(Layer* layer, const HTMLBoxAttri
   // rounded border). With a uniform authored radius a single scalar is exact; the max inset
   // approximates per-side insets on a uniform-radius box.
   rect->roundness = std::max(
-      0.0f, box.borderRadiusTLPx - std::max({inset.top, inset.right, inset.bottom, inset.left}));
+      0.0f, box.corners.x[0] - std::max({inset.top, inset.right, inset.bottom, inset.left}));
   inner->contents.push_back(rect);
   auto* fill = _document->makeNode<Fill>();
   fill->color = color;
@@ -642,8 +960,10 @@ void HTMLLayerBuilder::applyBorderStroke(Layer* layer, const HTMLBoxAttributes& 
   emitted = true;
 }
 
-void HTMLLayerBuilder::applyBoxShadows(Layer* layer, const HTMLBoxAttributes& box, bool& emitted) {
-  if (box.boxShadow.empty()) return;
+HTMLLayerBuilder::BoxShadows HTMLLayerBuilder::prepareBoxShadows(Layer* layer,
+                                                                 const HTMLBoxAttributes& box,
+                                                                 bool& emitted) {
+  if (box.boxShadow.empty()) return {};
   // CSS spec defines the `box-shadow` blur-radius as the standard deviation of the Gaussian
   // blur, doubled. PAGX layer-style `blurX/blurY` values flow into tgfx's `ImageFilter::Blur`
   // (and SVG `feGaussianBlur stdDeviation`), both of which take Gaussian σ directly. Halving
@@ -651,6 +971,22 @@ void HTMLLayerBuilder::applyBoxShadows(Layer* layer, const HTMLBoxAttributes& bo
   // `box-shadow` — the `filter: drop-shadow()` consumer keeps its blur as-is, since the CSS
   // Filter spec defines that function's blur-radius as σ already.
   auto shadows = _valueParser.parseShadowList(box.boxShadow);
+  bool hasSpread = false;
+  for (const auto& shadow : shadows) hasSpread |= shadow.spread != 0;
+  if (hasSpread && (box.element || (std::isfinite(box.widthPx) && std::isfinite(box.heightPx)))) {
+    Layer* outer = nullptr;
+    if (std::any_of(shadows.begin(), shadows.end(), [](const auto& s) { return !s.inset; })) {
+      outer = _document->makeNode<Layer>();
+      _outerBoxShadows[layer] = outer;
+    }
+    emitted = true;
+    return {std::move(shadows), outer};
+  }
+  if (hasSpread) {
+    _diagnostics.warn(
+        "html: box-shadow spread requires resolved px width/height; "
+        "using an unspread shadow");
+  }
   for (auto& s : shadows) {
     const float sigma = s.blur * 0.5f;
     if (s.inset) {
@@ -679,6 +1015,103 @@ void HTMLLayerBuilder::applyBoxShadows(Layer* layer, const HTMLBoxAttributes& bo
     }
   }
   if (!shadows.empty()) emitted = true;
+  return {};
+}
+
+void HTMLLayerBuilder::paintBoxShadows(Layer* layer, const HTMLBoxAttributes& box,
+                                       const BoxShadows& shadows) {
+  // A spread applies to the box silhouette, independently of its background
+  // alpha and descendants. Blur that silhouette, then clip it to the outside
+  // of the border box (or the inside of the padding box for inset shadows).
+  // Paint back to front: the first CSS shadow is the topmost one.
+  for (auto it = shadows.shapes.rbegin(); it != shadows.shapes.rend(); ++it) {
+    const auto& s = *it;
+    const float border = s.inset && box.borderSet ? box.borderWidthPx : 0;
+    const float w = std::max(0.0f, box.widthPx - 2 * border);
+    const float h = std::max(0.0f, box.heightPx - 2 * border);
+    if (w <= 0 || h <= 0) continue;
+    auto radii = InsetCorners(box, {border, border, w, h});
+    const float spread = s.inset ? -s.spread : s.spread;
+    const float sw = std::max(0.0f, w + 2 * spread);
+    const float sh = std::max(0.0f, h + 2 * spread);
+    if (!s.inset && (sw <= 0 || sh <= 0)) continue;
+    auto expanded = radii;
+    for (size_t i = 0; i < 4; ++i) {
+      // The coverage correction is shared by the two axes of this corner.
+      float coverage = std::min({1.0f, 2 * radii.x[i] / w, 2 * radii.y[i] / h});
+      auto expand = [&](float radius) {
+        float adjustment = spread;
+        if (!s.inset && spread > 0 && radius < spread) {
+          adjustment *= 1 - std::pow(1 - radius / spread, 3) * (1 - std::pow(coverage, 3));
+        }
+        return std::max(0.0f, radius + adjustment);
+      };
+      expanded.x[i] = expand(radii.x[i]);
+      expanded.y[i] = expand(radii.y[i]);
+    }
+    expanded.fit(sw, sh);
+    const float extent =
+        std::abs(s.offsetX) + std::abs(s.offsetY) + std::abs(spread) + 2 * s.blur + 1;
+    auto* sourceData = _document->makeNode<PathData>();
+    if (sw > 0 && sh > 0) {
+      BuildRoundedOutline(sourceData, expanded, sw, sh);
+      sourceData->transform(
+          Matrix::Translate(border - spread + s.offsetX, border - spread + s.offsetY));
+    }
+    auto* clipData = _document->makeNode<PathData>();
+    BuildRoundedOutline(clipData, radii, w, h);
+    clipData->transform(Matrix::Translate(border, border));
+    // An even-odd contour represents the complement without relying on the
+    // opacity of the actual element. Its finite outer edge is beyond the
+    // blur kernel, so it cannot affect the visible shadow.
+    auto* complement = s.inset ? sourceData : clipData;
+    complement->moveTo(-extent, -extent);
+    complement->lineTo(box.widthPx + extent, -extent);
+    complement->lineTo(box.widthPx + extent, box.heightPx + extent);
+    complement->lineTo(-extent, box.heightPx + extent);
+    complement->close();
+
+    auto* source = _document->makeNode<Layer>();
+    auto* mask = _document->makeNode<Layer>();
+    mask->id = _idAllocator.generateUnique("shadowClip");
+    auto* clipped = _document->makeNode<Layer>();
+    auto* group = _document->makeNode<Layer>();
+    for (auto* part : {source, mask, clipped, group}) {
+      part->includeInLayout = false;
+      part->width = box.widthPx;
+      part->height = box.heightPx;
+      part->left = 0;
+      part->top = 0;
+    }
+    auto* sourcePath = _document->makeNode<Path>();
+    sourcePath->data = sourceData;
+    auto* sourceFill = buildSolidFill(s.color);
+    sourceFill->fillRule = FillRule::EvenOdd;
+    source->contents = {sourcePath, sourceFill};
+    if (s.blur > 0) {
+      auto* blur = _document->makeNode<BlurFilter>();
+      blur->blurX = blur->blurY = s.blur * 0.5f;
+      source->filters.push_back(blur);
+    }
+    auto* clipPath = _document->makeNode<Path>();
+    clipPath->data = clipData;
+    auto* clipFill = buildSolidFill({1, 1, 1, 1, ColorSpace::SRGB});
+    clipFill->fillRule = FillRule::EvenOdd;
+    mask->contents = {clipPath, clipFill};
+    clipped->children.push_back(source);
+    clipped->mask = mask;
+    clipped->maskType = MaskType::Alpha;
+    group->children = {mask, clipped};
+    if (s.inset) {
+      layer->children.push_back(group);
+    } else {
+      auto& children = shadows.outer->children;
+      // The delayed path has already attached the content layer.
+      auto end = children.end();
+      if (!children.empty() && children.back() == layer) --end;
+      children.insert(end, group);
+    }
+  }
 }
 
 void HTMLLayerBuilder::applyBackdropFilter(Layer* layer, const HTMLBoxAttributes& box,
@@ -771,6 +1204,7 @@ void HTMLLayerBuilder::applyLayerAttributes(Layer* layer, const std::shared_ptr<
     layer->preserve3D = true;
   }
   if (box.opacitySet) layer->alpha = box.opacity;
+  if (box.isolate) layer->passThroughBackground = false;
   if (!box.mixBlendMode.empty()) {
     // CSS `mix-blend-mode` uses hyphenated keywords (e.g. `color-dodge`, `hard-light`,
     // `plus-lighter`), which SVGBlendModeFromString maps directly. BlendModeFromString expects
@@ -870,7 +1304,11 @@ void HTMLLayerBuilder::forwardDataAttributes(Layer* layer,
     if (attr.name.compare(0, 5, "data-") != 0) continue;
     // Internal html-snapshot/importer handshake; it controls layout semantics and is not user
     // custom data. Keep all other data-* attributes forwarding exactly as before.
-    if (attr.name == "data-pagx-intrinsic-width") continue;
+    if (attr.name == "data-pagx-intrinsic-width" || attr.name == "data-pagx-image-width" ||
+        attr.name == "data-pagx-image-height" || attr.name == "data-pagx-capture-mode" ||
+        attr.name == "data-pagx-paint-order" || attr.name == "data-pagx-paint-source" ||
+        attr.name == "data-pagx-paint-decoration" || attr.name == "data-pagx-paint-surface")
+      continue;
     std::string key = attr.name.substr(5);
     if (IsInternalPagxTextProtocolKey(key)) {
       continue;
@@ -889,7 +1327,10 @@ void HTMLLayerBuilder::forwardDataAttributes(Layer* layer,
 }
 
 Layer* HTMLLayerBuilder::maybeSplitBoxShadowFromClip(Layer* inner) {
-  if (inner == nullptr || !inner->clipToBounds || inner->styles.empty()) {
+  if (inner == nullptr) return inner;
+  auto pending = _outerBoxShadows.find(inner);
+  const bool hasGeometry = pending != _outerBoxShadows.end();
+  if (!hasGeometry && (!inner->clipToBounds || inner->styles.empty())) {
     return inner;
   }
 
@@ -906,13 +1347,13 @@ Layer* HTMLLayerBuilder::maybeSplitBoxShadowFromClip(Layer* inner) {
       kept.push_back(s);
     }
   }
-  if (hoisted.empty()) {
+  if (hoisted.empty() && !hasGeometry) {
     return inner;
   }
 
   inner->styles = std::move(kept);
 
-  auto* outer = _document->makeNode<Layer>();
+  auto* outer = hasGeometry ? pending->second : _document->makeNode<Layer>();
 
   // Move the parent-facing layout slot (the wrapper occupies the same space in its parent
   // that `inner` previously held). `width`/`height` are also moved here because the shadow-
@@ -924,6 +1365,7 @@ Layer* HTMLLayerBuilder::maybeSplitBoxShadowFromClip(Layer* inner) {
   // Move "through-effects" that semantically wrap the element + its shadow in CSS.
   outer->alpha = inner->alpha;
   outer->blendMode = inner->blendMode;
+  outer->passThroughBackground = inner->passThroughBackground;
   outer->matrix = inner->matrix;
   outer->matrix3D = inner->matrix3D;
   // The pivot belongs to the pose: a layer that takes over the matrix must take over the anchor,
@@ -946,12 +1388,16 @@ Layer* HTMLLayerBuilder::maybeSplitBoxShadowFromClip(Layer* inner) {
   inner->percentHeight = 100.0f;
   inner->alpha = 1.0f;
   inner->blendMode = BlendMode::Normal;
+  inner->passThroughBackground = true;
   inner->matrix = Matrix{};
   inner->matrix3D = Matrix3D{};
   inner->anchor = {};
   inner->anchorZ = 0.0f;
   inner->preserve3D = false;
 
+  if (hasGeometry) {
+    _outerBoxShadows.erase(pending);
+  }
   outer->children.push_back(inner);
   return outer;
 }
@@ -1003,7 +1449,8 @@ Layer* HTMLLayerBuilder::wrapForMargin(Layer* inner, const HTMLBoxAttributes& bo
   return outer;
 }
 
-void HTMLLayerBuilder::emitTextDecorationLine(Layer* host, const Color& /*textColor*/,
+void HTMLLayerBuilder::emitTextDecorationLine(std::vector<Element*>& contents,
+                                              const Color& /*textColor*/,
                                               const Color& decorationColor,
                                               bool decorationColorDiffers, float bottom,
                                               float centerY) {
@@ -1016,10 +1463,10 @@ void HTMLLayerBuilder::emitTextDecorationLine(Layer* host, const Color& /*textCo
     auto group = _document->makeNode<Group>();
     group->elements.push_back(rect);
     group->elements.push_back(buildSolidFill(decorationColor));
-    host->contents.push_back(group);
+    contents.push_back(group);
   } else {
-    host->contents.push_back(rect);
-    host->contents.push_back(buildSolidFill(decorationColor));
+    contents.push_back(rect);
+    contents.push_back(buildSolidFill(decorationColor));
   }
 }
 

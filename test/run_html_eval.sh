@@ -23,6 +23,7 @@
 # Usage:
 #   test/run_html_eval.sh                 # all corpora
 #   test/run_html_eval.sh cases cli       # only the named corpora
+#   test/run_html_eval.sh ui              # full UI pages with embedded fonts
 #   PAGX_BIN=/path/to/pagx test/run_html_eval.sh
 #   EVAL_EXTRA_ARGS="--only bilibili" test/run_html_eval.sh websites
 #   CONCURRENCY=8 BROWSER_ENGINE=puppeteer test/run_html_eval.sh
@@ -44,13 +45,34 @@ BROWSER_ENGINE="${BROWSER_ENGINE:-playwright}"
 # baseline; set HTML_EVAL_UPDATE_BASELINE=1 to re-seed it from this run instead
 # of gating against it.
 HTML_BASELINE="${HTML_BASELINE:-$ROOT/resources/html/baseline.json}"
-HTML_EVAL_UPDATE_BASELINE="${HTML_EVAL_UPDATE_BASELINE:-0}"
+case "${HTML_EVAL_UPDATE_BASELINE:-0}" in
+  0|false) UPDATE_BASELINE=0 ;;
+  1|true)  UPDATE_BASELINE=1 ;;
+  *) echo "run_html_eval: HTML_EVAL_UPDATE_BASELINE must be 0, 1, false or true" >&2; exit 2 ;;
+esac
+
+# Keep whitespace splitting, but never expand a filter as a filesystem glob.
+# Check the very same arguments that will reach the evaluator.
+set -f
+# shellcheck disable=SC2206
+EVAL_ARGS=(--browser-engine "$BROWSER_ENGINE" $EVAL_EXTRA_ARGS)
+set +f
+if [ "$UPDATE_BASELINE" = 1 ]; then
+  for arg in "${EVAL_ARGS[@]}"; do
+    case "$arg" in
+      --only|--only=*)
+        echo "run_html_eval: cannot update corpus means with --only" >&2
+        exit 1 ;;
+    esac
+  done
+fi
 
 # corpus name  ->  relative dir under resources/html
 corpus_dir() {
   case "$1" in
     cases)     echo "cases" ;;
     cli)       echo "corpus/cli" ;;
+    ui)        echo "html_to_ui" ;;
     websites)  echo "corpus/websites" ;;
     generated) echo "corpus/generated" ;;
     *)         echo "" ;;
@@ -58,7 +80,7 @@ corpus_dir() {
 }
 
 # Single source of truth for the corpus set; the error hint derives from it.
-DEFAULT_CORPORA=(cases cli websites generated)
+DEFAULT_CORPORA=(cases cli ui websites generated)
 ALL_CORPORA="${DEFAULT_CORPORA[*]}"
 if [ "$#" -gt 0 ]; then
   CORPORA=("$@")
@@ -70,7 +92,7 @@ fi
 
 if [ ! -x "$PAGX_BIN" ]; then
   echo "run_html_eval: pagx binary not found or not executable: $PAGX_BIN" >&2
-  echo "run_html_eval: build it first, e.g. cmake --build cmake-build-debug --target pagx" >&2
+  echo "run_html_eval: build it first, e.g. cmake --build cmake-build-debug --target pagx-cli" >&2
   exit 1
 fi
 # run.js reads $PAGX_BIN, so export it instead of passing --pagx-bin (keeps the
@@ -160,9 +182,15 @@ for name in "${CORPORA[@]}"; do
   rm -f "$out/report.csv" "$out/report.md" "$out/index.html"
   # Aligned with: run.sh --recursive --corpus <dir> --label <name> \
   #                       --concurrency 16 --browser-engine playwright
+  # UI pages exercise inlined @font-face data. Use the captured faces on both sides of
+  # the comparison so local font substitutions do not determine the measured fidelity.
+  corpus_args=""
+  if [ "$name" = ui ]; then
+    corpus_args="--embed-fonts"
+  fi
   # shellcheck disable=SC2086
   if "$EVAL" --recursive --corpus "$dir" --label "$label" \
-             --concurrency "$CONCURRENCY" --browser-engine "$BROWSER_ENGINE" $EVAL_EXTRA_ARGS; then
+             --concurrency "$CONCURRENCY" $corpus_args "${EVAL_ARGS[@]}"; then
     if [ -f "$out/report.csv" ] && [ -f "$out/report.md" ] && [ -f "$out/index.html" ]; then
       REPORTS+=("$out")
       LABELS+=("$label")
@@ -196,13 +224,13 @@ fi
 # per-corpus means against the committed baseline (or re-seed it on request).
 if [ "${#LABELS[@]}" -gt 0 ]; then
   declare -a SUMMARY_ARGS=(--out "$OUT_ROOT" --baseline "$HTML_BASELINE")
-  if [ "$HTML_EVAL_UPDATE_BASELINE" != "0" ]; then
+  if [ "$UPDATE_BASELINE" = 1 ]; then
     SUMMARY_ARGS+=(--update-baseline)
     echo "run_html_eval: re-seeding baseline from this run -> $HTML_BASELINE" >&2
   fi
   # A partial run (some corpora failed) must never rewrite the baseline: the
   # new file would drop the missing corpora's entries.
-  if [ "$HTML_EVAL_UPDATE_BASELINE" != "0" ] && [ "${#FAILED_CORPORA[@]}" -gt 0 ]; then
+  if [ "$UPDATE_BASELINE" = 1 ] && [ "${#FAILED_CORPORA[@]}" -gt 0 ]; then
     echo "run_html_eval: refusing to update baseline; corpora failed this run: ${FAILED_CORPORA[*]}" >&2
     RUN_STATUS=1
   elif node "$SNAPSHOT_DIR/eval/summary.js" "${SUMMARY_ARGS[@]}" "${LABELS[@]}"; then

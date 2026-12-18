@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
+#include "base/PAGXTestCommon.h"
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGSurface.h"
@@ -1174,28 +1175,6 @@ static std::shared_ptr<pagx::PAGXDocument> MakeTargetViewDocument() {
   doc->targetLayerId = "target";
   doc->outputBounds = pagx::Rect::MakeXYWH(20, 20, 20, 20);
   return doc;
-}
-
-// Finds the public layer handle by source node, independent of runtime helper layers.
-static std::shared_ptr<pagx::PAGLayer> LayerHandleFor(pagx::PAGScene* scene,
-                                                      const pagx::Layer* node) {
-  if (scene == nullptr || node == nullptr) {
-    return nullptr;
-  }
-  std::vector<std::shared_ptr<pagx::PAGLayer>> pending = {scene->rootComposition()};
-  while (!pending.empty()) {
-    auto layer = pending.back();
-    pending.pop_back();
-    if (layer == nullptr) {
-      continue;
-    }
-    if (layer->getNode() == node) {
-      return layer;
-    }
-    const auto& children = layer->getChildren();
-    pending.insert(pending.end(), children.begin(), children.end());
-  }
-  return nullptr;
 }
 
 // Adds a layer whose only content is a 10x10 opaque rect centered at root (25,25), so the layer

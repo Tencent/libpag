@@ -106,6 +106,14 @@ describe('liftBoxOntoCameraWrapper', () => {
     expect((wrapped.match(/<\/div>/g) || []).length).toBe(2);
   });
 
+  test('moves the paint source with the camera and keeps the authored name on the content', () => {
+    const marked = html.replace('<div ', '<div data-pagx-paint-source="4" name="card" ');
+    const wrapped = liftBoxOntoCameraWrapper(marked, 600, '0px 40px');
+    expect(wrapped).toMatch(/^<div data-pagx-paint-source="4" style=/);
+    expect(wrapped).toContain('><div name="card" style=');
+    expect(wrapped.match(/data-pagx-paint-source/g)).toHaveLength(1);
+  });
+
   test('declines when the element did not render as a positioned div', () => {
     expect(liftBoxOntoCameraWrapper('<span style="left: 0px">x</span>', 600, '50% 50%')).toBeNull();
     expect(liftBoxOntoCameraWrapper('<div style="position: relative">x</div>', 600, '50% 50%')).toBeNull();

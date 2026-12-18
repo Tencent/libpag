@@ -18,9 +18,12 @@
 
 #pragma once
 
+#include <array>
 #include <cmath>
+#include <memory>
 #include <string>
 #include <vector>
+#include "pagx/html/importer/HTMLCSSPosition.h"
 #include "pagx/html/importer/HTMLTransform3D.h"
 #include "pagx/types/Color.h"
 #include "pagx/types/ColorSpace.h"
@@ -28,8 +31,11 @@
 #include "pagx/types/Matrix3D.h"
 #include "pagx/types/Padding.h"
 #include "pagx/types/Point.h"
+#include "pagx/utils/CSSFontStyle.h"
 
 namespace pagx {
+
+struct DOMNode;
 
 /**
  * Default CSS font-size used for HTML text leaves before any user style is applied.
@@ -64,7 +70,7 @@ static constexpr const char* HTML_DEFAULT_TEXT_COLOR = "#1E293B";
  * Pixel tolerance used when comparing image and wrapper geometry for the rounded-image
  * fold optimisation in `foldRoundedImageWrapper`.
  */
-static constexpr float HTML_IMAGE_WRAPPER_TOLERANCE_PX = 0.5f;
+static constexpr float HTML_IMAGE_WRAPPER_TOLERANCE_PX = 0.0001f;
 
 /**
  * Inherited CSS style properties that cascade down the element tree during HTML
@@ -84,10 +90,15 @@ struct HTMLInheritedStyle {
   float parentWidthPx = NAN;
   float parentHeightPx = NAN;
   std::string color = {};
+  // The element whose animated CSS color is inherited by this run.
+  const DOMNode* colorOwner = nullptr;
   std::string fontFamily = {};
   std::string fontSize = {};
   std::string fontWeight = {};
   std::string fontStyle = {};
+  bool fontReplaced = false;
+  std::string fontStretch = {};
+  CSSFontStyle fontRequest = {};
   std::string fontStyleName = {};  // real-face style label, e.g. "Light" / "Bold" / "Italic" / ""
   // Synthetic slant the renderer must emboss on top of the resolved face. Set by
   // `resolveInheritedStyle` for italic/oblique requests and carried through to `Text::fauxItalic`
@@ -133,12 +144,13 @@ struct HTMLInheritedStyle {
   Color resolvedTextColor = {0, 0, 0, 1, ColorSpace::SRGB};
 
   // Pre-resolved CSS font-family stack. Kept in lock-step with `fontFamily` by
-  // `resolveInheritedStyle`. `primaryFontFamily` is the first concrete name (after surrounding
-  // quotes are stripped and generic keywords are mapped to platform fonts) and gets
-  // written to `Text::fontFamily`. `fontFamilyChain` holds the same first name followed by
-  // every additional concrete name from the stack, in CSS order; the importer unions all
-  // chains across the document and registers the union as user fallback fonts on the
-  // document's FontConfig so per-glyph fallback in LayoutContext can pick them up.
+  // `resolveInheritedStyle`. `primaryFontFamily` is the first family the page authored that the
+  // renderer can resolve — the face a generic keyword maps to is only used when no authored
+  // family is installed, so the name written to `Text::fontFamily` does not depend on the
+  // platform that ran the import. `fontFamilyChain` holds every resolved name of the stack in
+  // CSS order, generics included; the importer unions all chains across the document and
+  // registers the union as user fallback fonts on the document's FontConfig so per-glyph
+  // fallback in LayoutContext can pick them up.
   std::string primaryFontFamily = {};
   std::vector<std::string> fontFamilyChain = {};
 };
@@ -173,12 +185,30 @@ enum class BorderStyle {
   Dotted,
 };
 
+// CSS corner order is top-left, top-right, bottom-right, bottom-left.
+struct HTMLCornerRadii {
+  std::array<float, 4> x = {};
+  std::array<float, 4> y = {};
+
+  bool uniform() const {
+    return x == y && x[0] == x[1] && x[0] == x[2] && x[0] == x[3];
+  }
+
+  bool rounded() const {
+    return x[0] > 0 || x[1] > 0 || x[2] > 0 || x[3] > 0;
+  }
+
+  void fit(float width, float height);
+};
+
 /**
  * Resolved box-model attributes for a single HTML element. Anything left as NaN / empty
  * is "not specified" and falls back to PAGX defaults (which mirror CSS defaults for the
  * accepted subset).
  */
 struct HTMLBoxAttributes {
+  // Keeps the paint owner stable across delayed emission and layout wrappers.
+  std::shared_ptr<DOMNode> element;
   // Sizing
   float widthPx = NAN;    // explicit px width
   float widthPct = NAN;   // explicit % width (0-100)
@@ -237,15 +267,10 @@ struct HTMLBoxAttributes {
   // A `padding-box` layer is how CSS paints gradient borders: the layer inset by the border
   // width lets the border-box layer beneath show through as a frame.
   std::string backgroundClip = {};
+  std::string backgroundOrigin = {};
 
   // CSS `background-size` / `background-repeat` / `background-position`, kept lower-cased and
-  // trimmed. Only meaningful when `backgroundImage` is a `url(...)` reference; the importer maps
-  // them back onto an `ImagePattern` fill — the inverse of `HTMLWriter`'s exporter emission:
-  //   - size `contain` / `cover` / `100% 100%` → ScaleMode LetterBox / Zoom / Stretch (a fitted
-  //     mode that centres the image and ignores repeat/position).
-  //   - any other case (explicit `<w>px <h>px` size, or `repeat`) → ScaleMode None with the
-  //     pattern matrix carrying the per-axis scale (tile px / native px) and the position offset,
-  //     and tile modes taken from `background-repeat`.
+  // trimmed. These per-layer lists apply to both generated gradients and URL images.
   // Empty means "not authored" and the property falls back to its CSS default.
   std::string backgroundSize = {};
   std::string backgroundRepeat = {};
@@ -258,17 +283,8 @@ struct HTMLBoxAttributes {
   // `normal`) means "no blending" and the background paints with its default opaque stacking.
   std::string backgroundBlendMode = {};
 
-  // CSS `border-radius` expanded to four corners (TL, TR, BR, BL) in pixels, after applying the
-  // CSS "edge overlap" scaling clamp (radii are shrunk uniformly so adjacent corner pairs never
-  // exceed the box's edge length). When the input was uniform — or all four resolved values are
-  // equal after clamping — `borderRadiusUniform` is true and the importer emits a single
-  // `Rectangle roundness=...`; otherwise it synthesises a `Path` tracing the per-corner outline.
-  float borderRadiusTLPx = 0.0f;
-  float borderRadiusTRPx = 0.0f;
-  float borderRadiusBRPx = 0.0f;
-  float borderRadiusBLPx = 0.0f;
+  HTMLCornerRadii corners;
   bool borderRadiusSet = false;
-  bool borderRadiusUniform = true;
   // True when every corner's horizontal radius equals half the box width and every corner's
   // vertical radius equals half the box height — the exact condition under which a CSS
   // rounded rectangle degenerates into an ellipse inscribed in the box (`border-radius: 50%`
@@ -295,6 +311,7 @@ struct HTMLBoxAttributes {
   std::string maskMode = {};
   std::string maskSize = {};
   std::string maskPosition = {};
+  std::string maskRepeat = {};
 
   // CSS `clip-path` value, kept raw. Either a `url(#id)` reference to a hidden `<clipPath>` def
   // (including the `url(...)` wrapper and any quotes) or a CSS basic shape (`polygon()` / `path()`
@@ -306,6 +323,7 @@ struct HTMLBoxAttributes {
   bool opacitySet = false;
 
   std::string mixBlendMode = {};
+  bool isolate = false;
 
   bool clipOverflow = false;
 
@@ -313,6 +331,7 @@ struct HTMLBoxAttributes {
   // `<img>`). Empty means "not set" and should fall back to the CSS default
   // `fill`, which corresponds to PAGX `ScaleMode::Stretch`.
   std::string objectFit = {};
+  HTMLCSSPosition objectPosition = {};
 
   // CSS `transform-style: preserve-3d`, forwarded onto `Layer.preserve3D`.
   bool preserve3D = false;

@@ -94,6 +94,16 @@ jobs:
           chmod +x autotest.sh
           ./autotest.sh USE_OPENGL_SWIFTSHADER --skip-images
 
+      - name: Test HTML snapshot and native import
+        working-directory: tools/html-snapshot
+        run: |
+          cmake --build ../../build --target pagx-cli --parallel 8
+          export PAGX_TEST_BIN="$GITHUB_WORKSPACE/build/pagx"
+          npm ci
+          npx --no-install playwright install chromium
+          npm test
+          npm run test:browser
+
       - name: Run Codecov
         run: |
           chmod +x codecov.sh

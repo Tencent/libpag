@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,7 +30,8 @@ namespace pagx {
 /**
  * FontConfig manages registered and fallback fonts for font lookup during text layout and
  * rendering. It decouples font configuration from the layout process, allowing multiple components
- * to share the same font registry.
+ * to share the same font registry. Font files and buffers may hold TrueType, OpenType, font
+ * collection (TTC) or WOFF2 data; WOFF2 is decoded to SFNT when the typeface is loaded.
  */
 class FontConfig {
  public:
@@ -66,8 +68,8 @@ class FontConfig {
    * @param fontFamily The registration family name. Empty to read from the font file.
    * @param fontStyle The registration style name. Empty to read from the font file.
    */
-  void registerFont(const std::string& path, int ttcIndex,
-                    const std::string& fontFamily = "", const std::string& fontStyle = "");
+  void registerFont(const std::string& path, int ttcIndex, const std::string& fontFamily = "",
+                    const std::string& fontStyle = "");
 
   /**
    * Registers a font from an in-memory buffer. When fontFamily is empty, the registration key is
@@ -107,8 +109,8 @@ class FontConfig {
    * @param fontFamily The fallback family name. Empty to read from the font file.
    * @param fontStyle The fallback style name. Empty to read from the font file.
    */
-  void addFallbackFont(const std::string& path, int ttcIndex,
-                       const std::string& fontFamily = "", const std::string& fontStyle = "");
+  void addFallbackFont(const std::string& path, int ttcIndex, const std::string& fontFamily = "",
+                       const std::string& fontStyle = "");
 
   /**
    * Adds a fallback font from an in-memory buffer. When fontFamily is empty, the
@@ -172,6 +174,7 @@ class FontConfig {
   struct Data;
   std::unique_ptr<Data> data;
   friend class LayoutContext;
+  friend struct FontFileLoader;
 };
 
 }  // namespace pagx

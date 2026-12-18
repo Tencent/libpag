@@ -283,41 +283,40 @@ A card with vertical container layout, text header, and action buttons.
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <pagx width="324" height="184">
-  <Layer centerX="0" centerY="0" width="300" height="160">
+  <Layer centerX="0" centerY="0" width="300" height="160"
+         layout="vertical" padding="16" contentsPadding="0">
     <!-- Background -->
     <Rectangle width="100%" height="100%" roundness="12"/>
     <Fill color="#FFF"/>
-    <Layer width="100%" height="100%" layout="vertical" padding="16">
-      <!-- Title + Value: flex="1" absorbs remaining space -->
-      <Layer flex="1" layout="vertical">
-        <Layer>
-          <Text text="Account Balance" fontFamily="Arial" fontSize="14"/>
-          <Fill color="#64748B"/>
-        </Layer>
-        <Layer>
-          <Text text="$12,580" fontFamily="Arial" fontStyle="Bold" fontSize="28"/>
-          <Fill color="#1E293B"/>
-        </Layer>
+    <!-- Title + Value: flex="1" absorbs remaining space -->
+    <Layer flex="1" layout="vertical">
+      <Layer>
+        <Text text="Account Balance" fontFamily="Arial" fontSize="14"/>
+        <Fill color="#64748B"/>
       </Layer>
-      <!-- Action buttons: two equal-width buttons with flex distribution -->
-      <Layer height="40" layout="horizontal" gap="16">
-        <Layer flex="1">
-          <Rectangle width="100%" height="100%" roundness="10"/>
-          <Fill color="#6366F1"/>
-          <Group centerX="0" centerY="0" padding="16">
-            <Text text="Send" fontFamily="Arial" fontStyle="Bold" fontSize="14"/>
-            <Fill color="#FFF"/>
-          </Group>
-        </Layer>
-        <Layer flex="1">
-          <Rectangle width="100%" height="100%" roundness="10"/>
-          <Fill color="#F1F5F9"/>
-          <Stroke color="#CBD5E1" width="1" align="inside"/>
-          <Group centerX="0" centerY="0" padding="16">
-            <Text text="Request" fontFamily="Arial" fontStyle="Bold" fontSize="14"/>
-            <Fill color="#1E293B"/>
-          </Group>
-        </Layer>
+      <Layer>
+        <Text text="$12,580" fontFamily="Arial" fontStyle="Bold" fontSize="28"/>
+        <Fill color="#1E293B"/>
+      </Layer>
+    </Layer>
+    <!-- Action buttons: two equal-width buttons with flex distribution -->
+    <Layer height="40" layout="horizontal" gap="16">
+      <Layer flex="1">
+        <Rectangle width="100%" height="100%" roundness="10"/>
+        <Fill color="#6366F1"/>
+        <Group centerX="0" centerY="0" padding="16">
+          <Text text="Send" fontFamily="Arial" fontStyle="Bold" fontSize="14"/>
+          <Fill color="#FFF"/>
+        </Group>
+      </Layer>
+      <Layer flex="1">
+        <Rectangle width="100%" height="100%" roundness="10"/>
+        <Fill color="#F1F5F9"/>
+        <Stroke color="#CBD5E1" width="1" align="inside"/>
+        <Group centerX="0" centerY="0" padding="16">
+          <Text text="Request" fontFamily="Arial" fontStyle="Bold" fontSize="14"/>
+          <Fill color="#1E293B"/>
+        </Group>
       </Layer>
     </Layer>
     <DropShadowStyle offsetY="2" blurX="6" blurY="6" color="#00000015"/>
@@ -325,11 +324,14 @@ A card with vertical container layout, text header, and action buttons.
 </pagx>
 ```
 
-**Pattern**: Nested container structure separates background from padded content. The outer Layer
-holds the background Rectangle; the inner Layer with `padding` and `layout` manages content.
-`flex="1"` absorbs remaining space; multiple `flex="1"` siblings distribute equally.
-Button cells use Group with `padding` for centered text (no layout needed). This structure
-(outer background + inner padded container) is the standard card/panel/screen template.
+The card's `padding="16"` insets its two rows. The background uses the full 300 × 160
+area because `contentsPadding="0"` overrides the default for vector contents. The title
+row takes the remaining height and the buttons split their row equally. Use a separate
+child Layer for content that needs its own transform, clipping or effects.
+
+To anchor a badge to the outer edge, add a child with `includeInLayout="false"`,
+`referencePadding="0"`, `right="0"` and `top="0"`. Omitting `referencePadding` would place
+the badge 16 units inside both edges.
 
 ### Input Field (InnerShadowStyle)
 

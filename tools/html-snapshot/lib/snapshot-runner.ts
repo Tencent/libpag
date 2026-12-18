@@ -8,10 +8,8 @@
 // Returns: { html, width, height }
 
 import {
-  TAKE_SNAPSHOT_EXPR,
   MEASURE_CANVAS_EXPR,
   SNAPSHOT_INIT_SCRIPT,
-  inlineExternalImages,
   normalizeEmptyImagePlaceholders,
   inlineCanvases,
   materializeDecorativePseudoElements,
@@ -27,8 +25,9 @@ import {
 } from './animation-capture';
 import {
   makeFontCaptureListener,
-  saveDownloadedFonts,
+  preparePageFonts,
   type SavedFont,
+  type FontPreparation,
 } from './font-download';
 import {
   saveDownloadedImages,
@@ -41,16 +40,23 @@ import {
   type CaptureLogger,
   type CaptureResponseListener,
 } from './capture-listener';
-import { errMessage, SNAPSHOT_DEFAULTS } from './common';
+import { errMessage, MAX_CAPTURE_HEIGHT_PX, SNAPSHOT_DEFAULTS } from './common';
 import { applyCanvasViewport } from './canvas-viewport';
 import { responseBytes } from './browser-engine';
+import { capturePseudoContents, installMeasuredLayout } from './text-layout';
 import type {
+  Page,
   BrowserResponse,
   CookieParam,
   EngineName,
   EngineWrapper,
 } from './browser-engine';
 import { ResourceCache, type CachedResource } from './resource-cache';
+import { CaptureStore } from './resource-policy';
+import { ConversionTask, withConversionTask, type ConversionReadiness } from './conversion-task';
+import type { CaptureBudget } from './capture-budget';
+import { checkDocumentSize, evaluateJson } from './browser-transfer';
+import { inlinePageImages } from './raster';
 
 // Build a `page.on('response')` listener that captures every successful
 // image response into `cache` as a `url -> { buffer, contentType }` mapping.
@@ -67,9 +73,13 @@ export function makeImageCaptureListener(
   engine: EngineName,
   cache: Map<string, ImageCaptureValue>,
   log: CaptureLogger | null,
+  budget?: CaptureBudget,
+  failed?: Map<string, number>,
 ): CaptureResponseListener {
   return makeCaptureListener<ImageCaptureValue>({
     resourceType: 'image',
+    budget,
+    failed,
     engine,
     cache,
     log,
@@ -188,6 +198,9 @@ export function makeResourceCacheListener(
 }
 
 export interface RunSnapshotOptions {
+  beforeNavigate?: (page: Page) => Promise<void>;
+  capturedResourcesOnly?: boolean;
+  task?: ConversionTask;
   viewportWidth?: number;
   viewportHeight?: number;
   waitMs?: number;
@@ -201,6 +214,7 @@ export interface RunSnapshotOptions {
   captureAnimations?: boolean;
   scrollReveal?: boolean;
   downloadFonts?: boolean;
+  fontPreparation?: FontPreparation;
   fontDir?: string;
   downloadImages?: boolean;
   imageDir?: string;
@@ -218,8 +232,8 @@ export interface RunSnapshotOptions {
 // along the way. `takeSnapshot` scrolls back to `(0,0)` before measuring, so
 // the final geometry is unchanged — only the visibility/state is advanced.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function scrollThroughPage(page: any, settleMs: number, finalWaitMs: number): Promise<void> {
-  await page.evaluate(async (perStepMs: number) => {
+async function scrollThroughPage(page: any, settleMs: number, finalWaitMs: number, task: ConversionTask): Promise<void> {
+  await page.evaluate(async ({ perStepMs, maxHeight }: { perStepMs: number; maxHeight: number }) => {
     // Native setTimeout stashed by PAGX_VIRTUAL_CLOCK_INIT_SCRIPT before it froze
     // the page's timers. The page's own setTimeout only fires when the virtual
     // clock is advanced, so a sleep on it here would never resolve and this
@@ -237,7 +251,7 @@ async function scrollThroughPage(page: any, settleMs: number, finalWaitMs: numbe
     // cannot loop forever.
     for (let i = 0; i < 200; i++) {
       const prevY = window.scrollY;
-      const target = Math.min(prevY + step, docHeight());
+      const target = Math.min(prevY + step, Math.max(0, Math.min(docHeight(), maxHeight) - viewport));
       window.scrollTo(0, target);
       await sleep(perStepMs);
       // No further progress (reached the bottom or scroll is pinned): stop.
@@ -260,9 +274,9 @@ async function scrollThroughPage(page: any, settleMs: number, finalWaitMs: numbe
         try { root.scrollTop = 0; } catch (_) { /* ignore */ }
       }
     }
-  }, settleMs);
+  }, { perStepMs: settleMs, maxHeight: MAX_CAPTURE_HEIGHT_PX });
   if (finalWaitMs > 0) {
-    await new Promise((r) => setTimeout(r, finalWaitMs));
+    await task.wait(finalWaitMs);
   }
 }
 
@@ -325,9 +339,14 @@ async function resettleAfterViewportRevert(page: any): Promise<void> {
 }
 
 export interface RunSnapshotResult {
+  readiness: ConversionReadiness;
   html: string;
   width: number;
   height: number;
+  /** Painting features that require a model beyond the supported static 2D subset. */
+  warnings?: string[];
+  /** Source identity/ancestry, independent of the serialized paint hierarchy. */
+  sourceTree?: import('./paint-plan').SceneSource[];
   fonts: SavedFont[];
   images: SavedImage[];
 }
@@ -357,7 +376,12 @@ async function bestEffortSave<TItem, TCache>(
 // Run the full snapshot pipeline against `targetUrl` using the already-
 // launched browser in `engineHandle`. The page is always closed before this
 // function returns (success or failure); the browser stays open.
-export async function runSnapshot(
+export function runSnapshot(engineHandle: EngineWrapper, targetUrl: string,
+    opts: RunSnapshotOptions = {}): Promise<RunSnapshotResult> {
+  return withConversionTask(opts.task, task => captureSnapshot(engineHandle, targetUrl, { ...opts, task }));
+}
+
+async function captureSnapshot(
   engineHandle: EngineWrapper,
   targetUrl: string,
   opts?: RunSnapshotOptions,
@@ -391,8 +415,9 @@ export async function runSnapshot(
   } = opts || {};
 
   const { engine } = engineHandle;
-  const imageBytesByUrl = new Map<string, ImageCaptureValue>();
-  const fontBytesByUrl = new Map<string, Buffer>();
+  const task = opts!.task!;
+  const imageBytesByUrl = new CaptureStore<ImageCaptureValue>();
+  const fontBytesByUrl = new CaptureStore<Buffer>();
   // Image capture is always on; font capture only when the caller asked for
   // it. Both read disjoint resource types off the same `response` event, so a
   // single composed listener avoids racing two `page.on('response')`
@@ -404,17 +429,22 @@ export async function runSnapshot(
   // skipped: ..." line, so a real CDN failure was indistinguishable from a
   // healthy run — the snapshot was missing assets but nothing told the
   // operator why.
-  const captureImage = makeImageCaptureListener(engine, imageBytesByUrl, log);
-  const captureFont: CaptureResponseListener | null = downloadFonts
-    ? makeFontCaptureListener(engine, fontBytesByUrl, log)
+  const failedImages = new Map<string, number>();
+  const captureImage = makeImageCaptureListener(engine, imageBytesByUrl, log, task.capture, failedImages);
+  const captureFont: CaptureResponseListener | null = downloadFonts || inlineIconFonts
+    ? makeFontCaptureListener(engine, fontBytesByUrl, log, task.capture)
     : null;
   const onResponse: (resp: BrowserResponse) => void = captureFont
     ? (resp: BrowserResponse) => {
-        void captureImage(resp);
-        void captureFont(resp);
+        imageBytesByUrl.observe(captureImage(resp));
+        const capture = captureFont(resp).catch((err: unknown) => {
+          if (log) log(`font capture skipped: ${errMessage(err)}`);
+        });
+        fontBytesByUrl.observe(capture);
       }
-    : (resp: BrowserResponse) => { void captureImage(resp); };
+    : (resp: BrowserResponse) => { imageBytesByUrl.observe(captureImage(resp)); };
   const page = await openAndSettlePage(engineHandle, targetUrl, {
+    task,
     viewportWidth,
     viewportHeight,
     waitMs,
@@ -430,6 +460,10 @@ export async function runSnapshot(
       : null,
     onPageError: log ? (err: Error) => log(`page exception: ${errMessage(err)}`) : null,
     onResponse,
+    beforeNavigate: async page => {
+      await opts?.beforeNavigate?.(page);
+      await task.capture.monitor(page, engine, () => imageBytesByUrl.sealed && (!captureFont || fontBytesByUrl.sealed));
+    },
     // Ship both helper bundles to the page exactly once at navigation
     // time. Subsequent `page.evaluate(...)` calls only have to send the
     // entry expression (`TAKE_SNAPSHOT_EXPR` and the icon-font helpers'
@@ -454,6 +488,16 @@ export async function runSnapshot(
   });
 
   try {
+    task.checkpoint();
+    await checkDocumentSize(page, task, true);
+    // Keep the original expression intact when serializing browser functions.
+    const evaluate = page.evaluate.bind(page);
+    page.evaluate = async (...args: any[]) => {
+      task.checkpoint();
+      const value = await evaluate(...args);
+      task.checkpoint();
+      return value;
+    };
     // With the virtual clock installed the page's timers are frozen at t=0.
     // Flush zero-delay init timers (advanceTo(0)) before measuring the body so
     // the canvas size reflects the same t=0 layout the eval baseline measures
@@ -470,19 +514,27 @@ export async function runSnapshot(
       }
     }
 
-    // Optionally walk the page top-to-bottom first so scroll-triggered reveal
-    // animations fire and lazy media is fetched (the image `response` listener
-    // is already attached, so anything loaded during the scroll lands in
-    // `imageBytesByUrl` below). Best-effort: a failure leaves the page at its
-    // settled, scroll-(0,0) state and the rest of the pipeline proceeds.
+    // An explicitly requested reveal must finish; a partial walk is not success.
     if (scrollReveal) {
-      try {
-        await scrollThroughPage(page, 250, Math.max(waitMs, 400));
-        if (log) log('scroll-reveal: walked page to trigger reveal animations / lazy media');
-      } catch (err) {
-        if (log) log(`scroll-reveal failed: ${errMessage(err)}`);
-      }
+      await scrollThroughPage(page, 250, Math.max(waitMs, 400), task);
+      if (log) log('scroll-reveal: walked page to trigger reveal animations / lazy media');
     }
+
+    await imageBytesByUrl.drain(task, 'image-responses');
+    const syncResources = async () => {
+      const timedOut = await page.evaluate((config: { ms: number; sealed: boolean }) => {
+        const resources = window.__pagxResources;
+        if (!resources) return false;
+        if (config.sealed) resources.seal();
+        else resources.configure(config.ms);
+        return resources.timedOut;
+      }, { ms: task.settleRemaining(), sealed: task.readiness.status === 'partial' });
+      if (timedOut) task.markPreparationTimeout('resource-fetch');
+      if (task.readiness.status === 'partial') {
+        imageBytesByUrl.sealed = true; fontBytesByUrl.sealed = true;
+      }
+    };
+    await syncResources();
 
     // PAGX's renderer can read `data:` URIs and local files but not
     // `http(s)://` URLs, so every external image must be turned into one of
@@ -501,8 +553,10 @@ export async function runSnapshot(
     // carrying `data-snapshot-src`, so only the newly mounted images are
     // touched.
     const images: SavedImage[] = [];
+    const imageWarnings = new Set<string>();
     const seenImageUrls = new Set<string>();
     const inlineCapturedImages = async (): Promise<void> => {
+      await imageBytesByUrl.drain(task, 'image-responses');
       const srcByUrl: Record<string, string> = {};
       if (downloadImages && imageDir) {
         const saved = await bestEffortSave(
@@ -522,12 +576,24 @@ export async function runSnapshot(
             images.push(item);
           }
         }
+        await inlinePageImages(page, srcByUrl, task, failedImages, message => imageWarnings.add(message));
       } else {
+        const indexes = new Map<string, number>();
+        const values: string[] = [];
+        const entries: [string, number][] = [];
         for (const [url, entry] of imageBytesByUrl) {
-          srcByUrl[url] = entryToDataUri(entry);
+          const ref = task.assets.put(entry.buffer, entry.contentType);
+          let index = indexes.get(ref);
+          if (index === undefined) {
+            index = values.length;
+            indexes.set(ref, index);
+            values.push(entryToDataUri(entry));
+          }
+          entries.push([url, index]);
         }
+        await inlinePageImages(page, [entries, values], task, failedImages, message => imageWarnings.add(message));
       }
-      await page.evaluate(inlineExternalImages, srcByUrl);
+      await syncResources();
     };
     await inlineCapturedImages();
 
@@ -585,7 +651,8 @@ export async function runSnapshot(
     if (inlineIconFonts) {
       try {
         const stats = await inlineIconFontsOnPage(page, {
-          logger: log || (() => {}),
+          logger: log || (() => {}), task, capturedFonts: fontBytesByUrl,
+          capturedResourcesOnly: opts?.capturedResourcesOnly,
         });
         if (log && stats.total > 0) {
           log(`inlined ${stats.inlined}/${stats.total} icon-font glyph(s) as SVG`);
@@ -610,7 +677,13 @@ export async function runSnapshot(
     // the entire pass (e.g. a missing helper triggering `ReferenceError`
     // inside `page.evaluate`) does not get buried among importer warnings.
     try {
-      await page.evaluate(materializeDecorativePseudoElements);
+      let contents;
+      try {
+        contents = await capturePseudoContents(page, engine);
+      } catch (err) {
+        if (log) log(`generated text capture unavailable; using CSS strings: ${errMessage(err)}`);
+      }
+      await evaluateJson(page, materializeDecorativePseudoElements, contents, task);
     } catch (err) {
       if (log) {
         log(`WARNING: pseudo-element materialisation skipped — decorative ::before/::after boxes will be missing from the snapshot: ${errMessage(err)}`);
@@ -687,7 +760,7 @@ export async function runSnapshot(
     // measured against the resized viewport. When the guard reverts the resize,
     // we fall back to the no-arg snapshot, which re-measures the canvas at the
     // settle viewport — exactly what the baseline clips to in that case.
-    let snapshotExpr = TAKE_SNAPSHOT_EXPR;
+    let canvasOptions: { canvasWidth?: number; canvasHeight?: number } = {};
     try {
       const canvas = await page.evaluate(MEASURE_CANVAS_EXPR) as {
         width: number; height: number;
@@ -712,9 +785,7 @@ export async function runSnapshot(
           }
         }
         if (!reverted) {
-          snapshotExpr =
-            `(() => window.__pagxSnapshot.takeSnapshot(` +
-            `{canvasWidth:${canvas.width},canvasHeight:${canvas.height}}))()`;
+          canvasOptions = { canvasWidth: canvas.width, canvasHeight: canvas.height };
         }
       }
     } catch (err) {
@@ -724,22 +795,40 @@ export async function runSnapshot(
       if (log) log(`viewport resize to canvas skipped: ${errMessage(err)}`);
     }
 
+    // Finish fonts before emitting text, so CSS family aliases can be resolved to
+    // the names the native typeface loader reads from the actual font files.
+    let fonts: SavedFont[] = [];
+    if (downloadFonts && fontDir) {
+      if (!fontBytesByUrl.sealed) await fontBytesByUrl.drain(task, 'font-responses');
+      fonts = await preparePageFonts(page, fontBytesByUrl, fontDir, task, opts?.fontPreparation, log ?? undefined);
+    }
+
+    await installMeasuredLayout(page, engine, task, log ?? undefined);
+
     // `takeSnapshot` lives on `window.__pagxSnapshot` thanks to
     // `SNAPSHOT_INIT_SCRIPT` registered above; the evaluate call only
     // ships the ~70-byte entry expression now.
-    const snapshot = await page.evaluate(snapshotExpr) as {
-      html: string; width: number; height: number;
+    type PageSnapshot = {
+      html: string; width: number; height: number; warnings?: string[];
+      sourceTree?: import('./paint-plan').SceneSource[];
     };
+    const snapshot = await task.assets.capture(page, (canvas, table) => {
+      const api = (window as unknown as { __pagxSnapshot: { takeSnapshot(options: object): PageSnapshot } }).__pagxSnapshot;
+      return api.takeSnapshot({ ...canvas, reference: table.reference });
+    }, canvasOptions, task);
+    snapshot.html = await task.assets.exportHtml(snapshot.html);
+    if (imageWarnings.size) snapshot.warnings = [...new Set([...(snapshot.warnings || []), ...imageWarnings])];
+    for (const warning of snapshot.warnings || []) {
+      if (log) log(warning);
+    }
 
     // Write the web fonts the browser fetched to disk. The font bytes were
     // captured off the `response` event during load + settle, so they are
     // already in `fontBytesByUrl` by now (no page interaction needed). This
     // is best-effort: a decode/write failure degrades to "no fonts on disk"
     // and the rest of the snapshot still returns.
-    const fonts: SavedFont[] = (downloadFonts && fontDir)
-      ? await bestEffortSave(saveDownloadedFonts, fontBytesByUrl, fontDir, log, 'font')
-      : [];
-    return { ...snapshot, fonts, images };
+    task.checkpoint();
+    return { ...snapshot, fonts, images, readiness: task.readiness };
   } finally {
     // Always close the page so a long-lived browser (HTTP server) does
     // not leak a tab per request. Swallow close-time errors — the

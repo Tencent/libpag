@@ -22,7 +22,7 @@
   },
   "homepage": "https://github.com/Tencent/libpag#readme",
   "engines": {
-    "node": ">=16.7.0"
+    "node": ">=18"
   },
   "bin": {
     "pagx": "bin/pagx.js"
@@ -31,11 +31,12 @@
     "build:html-snapshot": "node scripts/build-html-snapshot.js",
     "check:binaries": "node scripts/check-binaries.js",
     "check:preview": "node scripts/check-preview.js",
+    "check:import": "node scripts/check-import.js",
     "download:ffmpeg": "node scripts/download-ffmpeg.js",
     "generate:ffmpeg-manifest": "node scripts/generate-ffmpeg-manifest.js",
     "test:ffmpeg": "node scripts/test-download-ffmpeg.js",
     "postinstall": "node scripts/download-ffmpeg.js --postinstall",
-    "prepack": "node scripts/build-html-snapshot.js && node scripts/generate-ffmpeg-manifest.js",
+    "prepack": "node scripts/build-html-snapshot.js && node scripts/check-import.js && node scripts/generate-ffmpeg-manifest.js",
     "prepublishOnly": "node scripts/check-binaries.js && node scripts/check-preview.js"
   },
   "os": [
@@ -63,6 +64,7 @@
     "preview/",
     "scripts/download-ffmpeg.js",
     "ffmpeg-manifest.json",
-    "README.md"
+    "README.md",
+    "process.js"
   ]
 }

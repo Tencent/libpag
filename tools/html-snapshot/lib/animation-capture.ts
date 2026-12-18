@@ -2552,7 +2552,19 @@ export function pagxSampleTimeline(
       }
     }
   }
+  // The global sampler reads computed colors, including every inherited copy. Walk
+  // in DOM order, carrying color ownership across opacity-only WAAPI targets too.
+  const colorTracks = new Set<Element>();
+  for (const descriptor of captured as Array<{ el: Element } & PagxAnimDescriptor>) {
+    if (descriptor.keyframes?.some(stop => stop.props.color != null)) colorTracks.add(descriptor.el);
+  }
   for (const [el, samples] of series) {
+    const parent = el.parentElement;
+    const parentSamples = parent && colorTracks.has(parent) && series.get(parent);
+    const inherited = !colorTracks.has(el) && parentSamples && parentSamples.length === samples.length &&
+      samples.some(s => s.color !== samples[0].color) &&
+      samples.every((sample, i) => sample.color === parentSamples[i].color);
+    if (inherited) colorTracks.add(el);
     if (seen.has(el)) continue;
     // Dynamic-href <use>/<image> are rebuilt as overlay layers; skip the plain
     // channel path so they are not double-captured as a frozen glyph.
@@ -2564,8 +2576,9 @@ export function pagxSampleTimeline(
     // channels vary, so a rectangular reveal wipe returns to fully-visible instead of freezing the
     // mask at its last clipped rectangle through the un-clipped phases.
     pagxResolveClipNoneSamples(el, samples);
-    const varying = pagxWhichVary(samples);
+    const varying = pagxWhichVary(samples).filter(prop => prop !== 'color' || !inherited);
     if (varying.length === 0) continue;
+    if (varying.includes('color')) colorTracks.add(el);
     const elRefined = refinedOffsets.get(el);
     let norm: PagxAnimStop[] = [];
     for (let i = 0; i < sampleCount; i++) {
@@ -2813,8 +2826,8 @@ export function pagxSeekAllToTime(timeMs: number): void {
           local = totalDur;
         }
         let iterIndex = Math.floor(local / dur);
-        if (!isFinite(iterations) || iterIndex >= iterations) {
-          iterIndex = isFinite(iterations) ? Math.max(0, iterations - 1) : 0;
+        if (isFinite(iterations) && iterIndex >= iterations) {
+          iterIndex = Math.max(0, iterations - 1);
         }
         let phase = local - iterIndex * dur;
         if (phase > dur) phase = dur;

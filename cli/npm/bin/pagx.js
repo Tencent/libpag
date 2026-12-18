@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-const { execFileSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const { runProcess } = require("../process");
 
 const SUPPORTED = ["darwin", "linux", "win32"];
 
@@ -48,24 +48,27 @@ if (!binPath) {
   process.exit(1);
 }
 
-// Point the native binary's html-snapshot bridge at the bundled snapshot
-// tool so `pagx import` of HTML works without a libpag checkout (HTML import
-// always renders through snapshot.js). The launcher lazily installs the
-// headless browser on first use. A user-supplied PAGX_HTML_SNAPSHOT_BIN always wins.
-//
-// The published package keeps this wrapper in `bin/` while `html-snapshot/`
-// lives at the package root, so check both layouts (sibling and parent).
-if (!process.env.PAGX_HTML_SNAPSHOT_BIN) {
-  const candidates = [
-    path.join(__dirname, "html-snapshot", "launch.js"),
-    path.join(__dirname, "..", "html-snapshot", "launch.js"),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      process.env.PAGX_HTML_SNAPSHOT_BIN = candidate;
-      break;
+// Explicit overrides are validated by the native launcher.
+function configureLauncher(variable, entry) {
+  if (process.env[variable]) return;
+  for (const parent of [__dirname, path.dirname(__dirname)]) {
+    const candidate = path.join(parent, 'html-snapshot', entry);
+    if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) {
+      process.env[variable] = candidate;
+      return;
     }
   }
+}
+
+process.env.PAGX_NODE_BIN ||= process.execPath;
+configureLauncher('PAGX_HTML_SNAPSHOT_BIN', 'launch.js');
+configureLauncher('PAGX_IMPORT_BIN', 'launch-import.js');
+
+function relay(command, args) {
+  runProcess(command, args).then(code => { process.exitCode = code; }).catch(error => {
+    console.error(`pagx: ${error.message}`);
+    process.exitCode = 1;
+  });
 }
 
 // Intercept the preview sub-command and delegate to pagx-preview (a Node.js-based
@@ -77,16 +80,7 @@ if (process.argv[2] === 'preview') {
     console.error('pagx: preview command not available. Preview module not found.');
     process.exit(1);
   }
-  const { spawn } = require('child_process');
-  // Use process.execPath (the Node binary currently running this wrapper) rather than the string
-  // 'node': under nvm/Volta/asdf, on Windows without node on PATH, or when launched from a packaged
-  // runtime, a bare 'node' may not resolve. process.execPath is always the correct interpreter.
-  const child = spawn(process.execPath, [previewEntry, ...process.argv.slice(3)], { stdio: 'inherit' });
-  child.on('error', (err) => {
-    console.error('pagx: failed to start preview: ' + err.message);
-    process.exit(1);
-  });
-  child.on('exit', (code) => process.exit(code != null ? code : 1));
+  relay(process.execPath, [previewEntry, ...process.argv.slice(3)]);
   return;
 }
 
@@ -111,9 +105,4 @@ if ((process.argv[2] === '--help' || process.argv[2] === '-h') && process.argv.l
   process.exit(result.status || 0);
 }
 
-const args = process.argv.slice(2);
-try {
-  execFileSync(binPath, args, { stdio: "inherit" });
-} catch (e) {
-  process.exit(e.status != null ? e.status : 1);
-}
+relay(binPath, process.argv.slice(2));

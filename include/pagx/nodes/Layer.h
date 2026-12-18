@@ -20,6 +20,7 @@
 
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include "pagx/nodes/Composition.h"
@@ -330,6 +331,20 @@ class Layer : public Node, public LayoutNode {
   Padding padding = {};
 
   /**
+   * Optional padding for this layer's vector contents, independent of child-layer layout.
+   * When absent, contents use padding. An explicit zero lets decorations fill the entire
+   * layer while child layers still participate in a padded container layout.
+   */
+  std::optional<Padding> contentsPadding = {};
+
+  /**
+   * Optional inset of the parent's bounds used to resolve this layer's constraints and
+   * percentage size. When absent, uses the parent's padding. Ignored for children in flex
+   * flow. This is a reference frame, not an additional translation or this layer's own padding.
+   */
+  std::optional<Padding> referencePadding = {};
+
+  /**
    * The alignment of child elements along the cross axis. The default value is Stretch. A flex
    * child with an explicit or percentage cross-axis size retains that size and is not stretched
    * by `Stretch` alignment.
@@ -385,6 +400,12 @@ class Layer : public Node, public LayoutNode {
      * "assets/logo.svg"). Set by `pagx resolve`; used by the exporter to emit an XML comment.
      */
     std::string resolvedFrom = {};
+
+    /**
+     * Use the Layer's explicit width and height as the imported SVG's viewport. When false,
+     * uniformly fit the SVG document into the Layer.
+     */
+    bool useSVGViewport = false;
   };
 
   ImportDirective importDirective = {};
