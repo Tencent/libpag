@@ -49,4 +49,17 @@ Size Rectangle::renderSize() const {
   return {bounds.width, bounds.height};
 }
 
+std::array<float, 4> Rectangle::resolvedRoundness() const {
+  const float overrides[4] = {topLeftRadius, topRightRadius, bottomRightRadius, bottomLeftRadius};
+  std::array<float, 4> radii = {};
+  for (int index = 0; index < 4; index++) {
+    float value = std::isnan(overrides[index]) ? roundness : overrides[index];
+    if (!std::isfinite(value) || value < 0.0f) {
+      value = 0.0f;
+    }
+    radii[static_cast<size_t>(index)] = value;
+  }
+  return radii;
+}
+
 }  // namespace pagx

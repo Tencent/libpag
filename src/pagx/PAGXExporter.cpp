@@ -23,6 +23,7 @@
 #include <set>
 #include <vector>
 #include "base/utils/Log.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Animation.h"
@@ -754,6 +755,10 @@ void PAGXSerializer::writeVectorElement(const Element* node) {
         xml.addAttribute("size", SizeToString(rect->size));
       }
       xml.addAttribute("roundness", rect->roundness, Default<Rectangle>().roundness);
+      xml.addOptionalAttribute("topLeftRadius", rect->topLeftRadius);
+      xml.addOptionalAttribute("topRightRadius", rect->topRightRadius);
+      xml.addOptionalAttribute("bottomRightRadius", rect->bottomRightRadius);
+      xml.addOptionalAttribute("bottomLeftRadius", rect->bottomLeftRadius);
       xml.addAttribute("reversed", rect->reversed, Default<Rectangle>().reversed);
       xml.addOptionalAttribute("left", rect->left);
       xml.addOptionalAttribute("right", rect->right);
@@ -1950,9 +1955,22 @@ void PAGXSerializer::writeLayer(const Layer* node) {
 // Main Export function
 //==============================================================================
 
+static std::string FirstExporterChannelError(const PAGXDocument& doc) {
+  std::vector<std::string> errors = {};
+  if (!ValidateNodeChannels(doc, &errors, nullptr) && !errors.empty()) {
+    return errors.front();
+  }
+  return {};
+}
+
 std::string PAGXExporter::ToXML(const PAGXDocument& doc, const Options& options) {
   if (DocumentHasConflictingImportSources(&doc)) {
     LOGE("Layer cannot declare both 'composition' and 'import' sources.");
+    return {};
+  }
+  const auto channelError = FirstExporterChannelError(doc);
+  if (!channelError.empty()) {
+    LOGE("%s", channelError.c_str());
     return {};
   }
   PAGXSerializer serializer(options, nullptr);
@@ -1973,6 +1991,13 @@ std::shared_ptr<Data> PAGXExporter::ToData(const PAGXDocument& doc, const Option
   if (DocumentHasConflictingImportSources(&doc)) {
     if (errorMsg != nullptr) {
       *errorMsg = "Layer cannot declare both 'composition' and 'import' sources.";
+    }
+    return nullptr;
+  }
+  const auto channelError = FirstExporterChannelError(doc);
+  if (!channelError.empty()) {
+    if (errorMsg != nullptr) {
+      *errorMsg = channelError;
     }
     return nullptr;
   }

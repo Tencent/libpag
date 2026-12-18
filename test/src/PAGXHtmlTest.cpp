@@ -5853,6 +5853,133 @@ static std::string KeyframeStopOf(const std::string& html, const std::string& id
   return end == std::string::npos ? "" : rule.substr(start + 1, end - start - 1);
 }
 
+CLI_TEST(PAGXHtmlTest, RectangleCornerMaskAnimation) {
+  for (const std::string type : {"alpha", "luminance", "contour"}) {
+    SCOPED_TRACE(type);
+    auto html = LoadXMLAndConvert(R"(<pagx width="100" height="100">
+      <Layer id="m" width="100" height="100" visible="false">
+        <Rectangle id="box" width="100" height="100"/>
+        <Fill color="#FFFFFF" alpha="0.5"/>
+      </Layer>
+      <Layer width="100" height="100" mask="@m" maskType=")" +
+                                  type + R"(">
+        <Rectangle width="100" height="100"/><Fill color="#FF0000"/>
+      </Layer>
+      <Animations><Animation id="a" duration="60"><Object target="box">
+        <Channel name="topLeftRadius" type="float">
+          <Key time="0" value="0"/><Key time="60" value="30"/>
+        </Channel>
+      </Object></Animation></Animations>
+    </pagx>)");
+    const bool contour = type == "contour";
+    auto begin = html.find(contour ? "<clipPath " : "<mask ");
+    ASSERT_NE(begin, std::string::npos) << html;
+    auto end = html.find(contour ? "</clipPath>" : "</mask>", begin);
+    ASSERT_NE(end, std::string::npos);
+    auto path = FindTagContaining(html.substr(begin, end - begin), "id=\"box\"");
+    EXPECT_NE(path.find("<path"), std::string::npos) << html;
+    EXPECT_FALSE(AnimationNameOfTag(path).empty());
+    if (!contour) {
+      EXPECT_NE(path.find("fill-opacity=\"0.5\""), std::string::npos) << path;
+    }
+    EXPECT_NE(KeyframeStopOf(html, "id=\"box\"", "0%").find("L0 0C0 0"), std::string::npos);
+    EXPECT_NE(KeyframeStopOf(html, "id=\"box\"", "100%").find("L0 30C"), std::string::npos);
+    EXPECT_EQ(html.find("Mnan"), std::string::npos);
+  }
+}
+
+CLI_TEST(PAGXHtmlTest, RectangleCornerContourUsesLayoutBounds) {
+  auto html = LoadXMLAndConvert(R"(<pagx width="100" height="100">
+    <Layer id="m" width="100" height="100" visible="false">
+      <Rectangle width="100" height="100" topLeftRadius="20"/><Fill color="#FFFFFF"/>
+    </Layer>
+    <Layer width="100" height="100" mask="@m" maskType="contour">
+      <Rectangle width="100" height="100"/><Fill color="#FF0000"/>
+    </Layer>
+  </pagx>)",
+                                {}, false);
+  EXPECT_NE(html.find("M100 0L100 100L0 100L0 20C"), std::string::npos) << html;
+  EXPECT_EQ(html.find("Mnan"), std::string::npos);
+}
+
+CLI_TEST(PAGXHtmlTest, ContourMaskUniformRoundnessUsesNativeScale) {
+  auto html = LoadXMLAndConvert(R"(<pagx width="160" height="80">
+    <Layer id="m" width="160" height="80" visible="false">
+      <Rectangle width="160" height="80" roundness="100"/><Fill color="#FFFFFF"/>
+    </Layer>
+    <Layer width="160" height="80" mask="@m" maskType="contour">
+      <Rectangle width="160" height="80"/><Fill color="#FF0000"/>
+    </Layer>
+  </pagx>)",
+                                {}, false);
+  EXPECT_NE(html.find("rx=\"40\""), std::string::npos) << html;
+  EXPECT_EQ(html.find("rx=\"100\""), std::string::npos) << html;
+}
+
+CLI_TEST(PAGXHtmlTest, RectangleCornerStrokeClampsAfterInterpolation) {
+  auto html = LoadXMLAndConvert(R"(<pagx width="100" height="100">
+    <Layer width="100" height="100">
+      <Rectangle id="box" position="50,50" size="100,100"/><Stroke color="#000000" width="4"/>
+    </Layer>
+    <Animations><Animation id="a" duration="120"><Object target="box">
+      <Channel name="topLeftRadius" type="float">
+        <Key time="0" value="0" interpolation="linear"/>
+        <Key time="60" value="200" interpolation="linear"/><Key time="120" value="0"/>
+      </Channel>
+    </Object></Animation></Animations>
+  </pagx>)");
+  for (auto percent : {"25%", "50%", "75%"}) {
+    auto stop = KeyframeStopOf(html, "id=\"box\"", percent);
+    EXPECT_NE(stop.find("L0 100C0 44.7715"), std::string::npos) << html;
+  }
+  EXPECT_EQ(KeyframeStopOf(html, "id=\"box\"", "12.5%"), "");
+}
+
+CLI_TEST(PAGXHtmlTest, RectangleCornerMaskEasingAndHold) {
+  auto html = LoadXMLAndConvert(R"(<pagx width="120" height="120">
+    <Layer id="m" visible="false">
+      <Group position="10,10">
+        <Rectangle id="box" position="50,50" size="100,100"/>
+      </Group>
+      <Fill color="#FFFFFF"/>
+    </Layer>
+    <Layer width="120" height="120" mask="@m" maskType="contour">
+      <Rectangle width="120" height="120"/><Fill color="#FF0000"/>
+    </Layer>
+    <Animations><Animation id="a" duration="120"><Object target="box">
+      <Channel name="topLeftRadius" type="float">
+        <Key time="0" value="0" interpolation="bezier" bezierOut="0.42,0"/>
+        <Key time="60" value="240" bezierIn="0.58,1" interpolation="hold"/>
+        <Key time="120" value="0"/>
+      </Channel>
+    </Object></Animation></Animations>
+  </pagx>)");
+  auto box = FindTagContaining(html, "id=\"box\"");
+  EXPECT_NE(box.find("transform="), std::string::npos) << html;
+  EXPECT_EQ(KeyframeStopOf(html, "id=\"box\"", "0%").find("cubic-bezier"), std::string::npos);
+  EXPECT_NE(KeyframeStopOf(html, "id=\"box\"", "25%").find("L0 100C0 44.7715"), std::string::npos);
+  EXPECT_NE(KeyframeStopOf(html, "id=\"box\"", "50%").find("steps(1, end)"), std::string::npos);
+  EXPECT_TRUE(KeyframeStopOf(html, "id=\"box\"", "75%").empty());
+  EXPECT_NE(KeyframeStopOf(html, "id=\"box\"", "100%").find("L0 0C0 0"), std::string::npos);
+}
+
+CLI_TEST(PAGXHtmlTest, RectangleCornerGrowsWithAnimatedHeight) {
+  auto html = LoadXMLAndConvert(R"(<pagx width="100" height="200">
+    <Layer width="100" height="200">
+      <Rectangle id="box" position="50,100" size="100,20" topLeftRadius="80"/>
+      <Fill color="#000000"/>
+    </Layer>
+    <Animations><Animation id="a" duration="60"><Object target="box">
+      <Channel name="size.height" type="float">
+        <Key time="0" value="20"/><Key time="60" value="200"/>
+      </Channel>
+    </Object></Animation></Animations>
+  </pagx>)");
+  auto box = FindTagContaining(html, "id=\"box\"");
+  EXPECT_NE(box.find("border-radius:80px 0 0 0"), std::string::npos) << html;
+  EXPECT_NE(KeyframeStopOf(html, "id=\"box\"", "100%").find("height: 200px"), std::string::npos);
+}
+
 // miterLimit only affects the outline of a sharp join, and CSS exposes it as an animatable
 // presentation property, so the frame can carry it directly.
 CLI_TEST(PAGXHtmlTest, AnimationStrokeMiterLimitIsEmitted) {
@@ -5944,6 +6071,31 @@ CLI_TEST(PAGXHtmlTest, AnimationShadowStyleKeyframes) {
   auto floodRule = KeyframesRuleNamed(html, AnimationNameOfTag(floodTag));
   ASSERT_FALSE(floodRule.empty()) << html;
   EXPECT_NE(floodRule.find("flood-color:"), std::string::npos) << floodRule;
+}
+
+CLI_TEST(PAGXHtmlTest, AnimationShadowStyleKeepsPerCornerRadii) {
+  const char* xml = R"(<pagx width="200" height="200">
+    <Layer id="L" width="200" height="200">
+      <Rectangle position="100,100" size="110,90" topLeftRadius="4" topRightRadius="20"
+                 bottomRightRadius="10" bottomLeftRadius="0"/>
+      <Fill color="#FFFFFF"/>
+      <DropShadowStyle id="shadowA" offsetX="0" offsetY="16" blurX="12" blurY="12"
+                       color="#1E1B4B80" spread="0"/>
+    </Layer>
+    <Animations>
+      <Animation id="a" duration="60" frameRate="60" loop="once">
+        <Object target="shadowA">
+          <Channel name="spread" type="float">
+            <Key time="0" value="0" interpolation="linear"/><Key time="60" value="18"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+  auto html = LoadXMLAndConvert(xml);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("border-radius: 4px 20px 10px 0px;"), std::string::npos) << html;
+  EXPECT_NE(html.find("border-radius: 22px 38px 28px 18px;"), std::string::npos) << html;
 }
 
 // A TextModifier channel moves every glyph it reaches, so each glyph gets its own rule - the same
@@ -11293,6 +11445,30 @@ CLI_TEST(PAGXHtmlTest, ConicGradientStartAngleAnimationIsNotExported) {
   std::string error;
   EXPECT_NE(pagx::HTMLExporter::ToData(*doc, options, true, &error), nullptr);
   EXPECT_TRUE(error.empty()) << error;
+}
+
+CLI_TEST(PAGXHtmlTest, ConicStrokeLinecapMatchesUniformAndPerCornerRectangles) {
+  for (const bool uniform : {true, false}) {
+    SCOPED_TRACE(uniform ? "uniform" : "per-corner");
+    const std::string xml =
+        "<pagx width=\"120\" height=\"120\"><Layer width=\"120\" height=\"120\">"
+        "<Rectangle position=\"60,60\" size=\"100,80\" " +
+        std::string(uniform ? "roundness=\"10\""
+                            : "topLeftRadius=\"0\" topRightRadius=\"20\" bottomRightRadius=\"0\" "
+                              "bottomLeftRadius=\"0\"") +
+        "/><Stroke width=\"6\" cap=\"round\"><ConicGradient center=\"0.5,0.5\" "
+        "startAngle=\"0\" endAngle=\"360\"><ColorStop offset=\"0\" color=\"#EF4444\"/>"
+        "<ColorStop offset=\"1\" color=\"#3B82F6\"/></ConicGradient></Stroke>"
+        "</Layer></pagx>";
+    auto html = LoadXMLAndConvert(xml, {}, false);
+    ASSERT_FALSE(html.empty());
+    EXPECT_NE(html.find("stroke-linecap=\"round\""), std::string::npos) << html;
+    if (uniform) {
+      EXPECT_NE(html.find("<rect x=\"10\""), std::string::npos) << html;
+    } else {
+      EXPECT_NE(html.find("<path d=\"M"), std::string::npos) << html;
+    }
+  }
 }
 
 // The same support boundary covers DiamondGradient: its geometry has no CSS form either, so its

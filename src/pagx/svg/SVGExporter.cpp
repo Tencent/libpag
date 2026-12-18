@@ -32,6 +32,7 @@
 #include <vector>
 #include "base/utils/MathUtil.h"
 #include "pagx/LayoutContext.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/TextLayout.h"
 #include "pagx/TextLayoutParams.h"
@@ -2223,15 +2224,30 @@ void SVGWriter::writeRectangle(SVGBuilder& out, const Rectangle* rect, const Fil
   float y = renderPos.y - renderSize.height / 2.0f;
   float w = renderSize.width;
   float h = renderSize.height;
-  float roundness = rect->roundness;
+  auto radii = rect->resolvedRoundness();
   // SVG strokes, like OOXML, are always centred on the path geometry. Emulate
   // StrokeAlign::Inside / Outside by shifting this stroke painter's geometry
   // inward or outward by half the stroke width before emitting it. Fill-only
   // painters (fs.stroke == nullptr) skip this branch so the fill geometry
   // remains untouched.
-  ApplyStrokeBoxInset(fs.stroke, x, y, w, h, &roundness);
+  ApplyStrokeBoxInsetRadii(fs.stroke, x, y, w, h, &radii);
 
   std::string transform = MatrixToSVGTransform(m);
+  const bool uniformRoundness = IsUniformRoundness(radii);
+  if (!uniformRoundness) {
+    PathData pathData = PathDataFromSVGString("");
+    AppendRoundedRectPath(&pathData, Rect::MakeXYWH(x, y, w, h), radii, rect->reversed);
+    out.openElement("path");
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    out.addRequiredAttribute("d", PathDataToSVGString(pathData));
+    Rect bounds = Rect::MakeXYWH(x, y, w, h);
+    applyPainters(out, fs, bounds, alpha);
+    out.closeElementSelfClosing();
+    return;
+  }
+  float roundness = ScaledRectangleRadii(radii, w, h)[0];
   out.openElement("rect");
   if (!transform.empty()) {
     out.addAttribute("transform", transform);
@@ -3791,6 +3807,13 @@ SVGExportOptions NormalizeSVGExportOptions(const SVGExportOptions& options) {
 std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
                                std::vector<std::string>* warnings) {
   const auto normalized = NormalizeSVGExportOptions(options);
+  std::vector<std::string> channelErrors = {};
+  if (!ValidateNodeChannels(doc, &channelErrors, nullptr)) {
+    if (warnings != nullptr && !channelErrors.empty()) {
+      warnings->push_back(channelErrors.front());
+    }
+    return {};
+  }
   std::string outputViewError;
   if (!CheckOutputViewExportSupport(doc, "SVG", &outputViewError)) {
     if (warnings != nullptr) {

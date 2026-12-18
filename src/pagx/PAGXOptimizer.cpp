@@ -42,6 +42,7 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/types/PathVerb.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/LayerTransformUtils.h"
 #include "pagx/utils/OutputView.h"
@@ -65,6 +66,11 @@ namespace {
 
 struct PainterSignature;
 
+bool IsAnimatedNode(const Node* node, const std::unordered_set<std::string>& animatedTargets) {
+  return node != nullptr && !node->id.empty() &&
+         animatedTargets.find(node->id) != animatedTargets.end();
+}
+
 bool LayerNeedsKeeping(const Layer* layer, const std::unordered_set<const Layer*>& maskRefs);
 bool LayoutNodeHasConstraints(const LayoutNode* node);
 bool ElementHasConstraints(Element* element);
@@ -82,9 +88,11 @@ Element* TryCanonicalizePath(PAGXDocument* doc, Path* path,
                              const std::unordered_set<std::string>& animatedTargets);
 
 bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
-                                    const std::vector<Layer*>& siblings);
+                                    const std::vector<Layer*>& siblings,
+                                    const std::unordered_set<std::string>& animatedTargets);
 bool RectMaskToScrollRectInLayer(Layer* layer, const Layer* parent,
-                                 const std::vector<Layer*>& siblings);
+                                 const std::vector<Layer*>& siblings,
+                                 const std::unordered_set<std::string>& animatedTargets);
 
 bool ColorSourcesEqual(const ColorSource* a, const ColorSource* b);
 bool FillsEqual(const Fill* a, const Fill* b);
@@ -435,13 +443,11 @@ bool TryReadEllipse(const PathData* data, float& cx, float& cy, float& w, float&
     return false;
   }
 
-  // Standard cubic Bezier approximation constant for quarter-circle arcs: 4*(sqrt(2)-1)/3.
-  static constexpr float KAPPA = 0.5522847f;
   // Maximum absolute pixel deviation allowed between an actual cubic control point and the ideal
-  // KAPPA-derived control point when recognizing an ellipse from a 4-cubic path.
+  // BEZIER_KAPPA-derived control point when recognizing an ellipse from a 4-cubic path.
   static constexpr float CP_TOLERANCE = 2.0f;
-  float expectedCpOffsetX = rx * KAPPA;
-  float expectedCpOffsetY = ry * KAPPA;
+  float expectedCpOffsetX = rx * BEZIER_KAPPA;
+  float expectedCpOffsetY = ry * BEZIER_KAPPA;
   for (int seg = 0; seg < 4; seg++) {
     Point cp1 = pts[1 + seg * 3];
     Point cp2 = pts[2 + seg * 3];
@@ -521,7 +527,8 @@ Element* TryCanonicalizePath(PAGXDocument* doc, Path* path,
 // ----------------------------------------------------------------------------
 
 bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
-                                    const std::vector<Layer*>& siblings) {
+                                    const std::vector<Layer*>& siblings,
+                                    const std::unordered_set<std::string>& animatedTargets) {
   if (layer->mask == nullptr) {
     return false;
   }
@@ -533,6 +540,9 @@ bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
   }
   auto* m = layer->mask;
   if (!m->children.empty() || m->composition != nullptr) {
+    return false;
+  }
+  if (IsAnimatedNode(m, animatedTargets) || !m->customData.empty()) {
     return false;
   }
   // Layout has not run yet. Keep masks whose relative placement can be changed by container
@@ -568,13 +578,6 @@ bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
   if (!m->styles.empty() || !m->filters.empty()) {
     return false;
   }
-  // `id` / `name` on the mask layer come from SVG <clipPath>'s identifier and don't carry
-  // user-meaningful state — the mask layer itself stays in doc->layers after we detach the mask
-  // reference, so any other consumer can still resolve it. Only customData truly blocks the
-  // rewrite.
-  if (!m->customData.empty()) {
-    return false;
-  }
   if (m->contents.size() != 2) {
     return false;
   }
@@ -585,7 +588,11 @@ bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
     return false;
   }
   auto* rect = static_cast<Rectangle*>(m->contents[0]);
-  if (rect->roundness != 0) {
+  auto radii = rect->resolvedRoundness();
+  if (HasVisibleRoundness(radii)) {
+    return false;
+  }
+  if (IsAnimatedNode(rect, animatedTargets)) {
     return false;
   }
   if (rect->reversed) {
@@ -598,6 +605,9 @@ bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
     return false;
   }
   auto* fill = static_cast<Fill*>(m->contents[1]);
+  if (IsAnimatedNode(fill, animatedTargets) || IsAnimatedNode(fill->color, animatedTargets)) {
+    return false;
+  }
   if (fill->alpha < 0.999f) {
     return false;
   }
@@ -673,10 +683,11 @@ bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
 }
 
 bool RectMaskToScrollRectInLayer(Layer* layer, const Layer* parent,
-                                 const std::vector<Layer*>& siblings) {
-  bool changed = TryConvertRectMaskToScrollRect(layer, parent, siblings);
+                                 const std::vector<Layer*>& siblings,
+                                 const std::unordered_set<std::string>& animatedTargets) {
+  bool changed = TryConvertRectMaskToScrollRect(layer, parent, siblings, animatedTargets);
   for (auto* child : layer->children) {
-    changed |= RectMaskToScrollRectInLayer(child, layer, layer->children);
+    changed |= RectMaskToScrollRectInLayer(child, layer, layer->children, animatedTargets);
   }
   return changed;
 }
@@ -1847,7 +1858,7 @@ int OptimizeLayerList(PAGXDocument* doc, std::vector<Layer*>& layers,
     if (options.rectMaskToScrollRect) {
       bool rmChanged = false;
       for (auto* layer : layers) {
-        rmChanged |= RectMaskToScrollRectInLayer(layer, nullptr, layers);
+        rmChanged |= RectMaskToScrollRectInLayer(layer, nullptr, layers, animatedTargets);
       }
       if (rmChanged) {
         RecomputeMaskRefs(doc, maskRefs);
@@ -1885,11 +1896,13 @@ int OptimizeLayerList(PAGXDocument* doc, std::vector<Layer*>& layers,
   return iter;
 }
 
+}  // namespace
+
 // Collects every id referenced as an animation target (top-level animations plus any declared on
 // compositions). Path canonicalization consults this so an animated contour-mask Path keeps its id
 // and Path node type instead of being rewritten to a Rectangle/Ellipse (which would orphan the
 // per-point runtime channels that drive the mask).
-void CollectAnimatedTargets(PAGXDocument* doc, std::unordered_set<std::string>& targets) {
+void CollectAnimatedTargets(const PAGXDocument* doc, std::unordered_set<std::string>& targets) {
   auto collectFrom = [&targets](const std::vector<Node*>& animations) {
     for (const auto* node : animations) {
       if (node == nullptr || node->nodeType() != NodeType::Animation) continue;
@@ -1908,8 +1921,6 @@ void CollectAnimatedTargets(PAGXDocument* doc, std::unordered_set<std::string>& 
     }
   }
 }
-
-}  // namespace
 
 PAGXOptimizer::Result OptimizeWithOptions(PAGXDocument* doc, const PAGXOptimizerOptions& options) {
   PAGXOptimizer::Result result;

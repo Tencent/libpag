@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- G01 native per-corner radius fixture: four corner channels, height and center Y. -->
+<pagx width="800" height="450">
+  <Layer id="g01_layer" width="200" height="140" matrix="1,0,0,1,300,155">
+    <Rectangle id="g01_rect" position="100,70" size="200,140"
+               topLeftRadius="8" topRightRadius="16"
+               bottomRightRadius="22" bottomLeftRadius="12"/>
+    <Fill id="g01_fill" color="#2758EB"/>
+    <Timelines>
+      <Animation ref="@g01_motion"/>
+    </Timelines>
+  </Layer>
+  <Animations>
+    <Animation id="g01_motion" duration="240" frameRate="60" loop="once">
+      <Object target="g01_rect">
+        <Channel name="topLeftRadius" type="float">
+          <Key time="0" value="8" interpolation="bezier" bezierOut="0.42,0"/>
+          <Key time="60" value="80" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="120" value="0" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="180" value="11" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="240" value="8" bezierIn="0.24,1"/>
+        </Channel>
+        <Channel name="topRightRadius" type="float">
+          <Key time="0" value="16" interpolation="bezier" bezierOut="0.42,0"/>
+          <Key time="60" value="0" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="120" value="64" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="180" value="0" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="240" value="16" bezierIn="0.24,1"/>
+        </Channel>
+        <Channel name="bottomRightRadius" type="float">
+          <Key time="0" value="22" interpolation="bezier" bezierOut="0.42,0"/>
+          <Key time="60" value="7" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="120" value="1" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="180" value="84" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="240" value="22" bezierIn="0.24,1"/>
+        </Channel>
+        <Channel name="bottomLeftRadius" type="float">
+          <Key time="0" value="12" interpolation="bezier" bezierOut="0.42,0"/>
+          <Key time="60" value="40" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="120" value="32" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="180" value="0" interpolation="bezier" bezierIn="0.24,1" bezierOut="0.42,0"/>
+          <Key time="240" value="12" bezierIn="0.24,1"/>
+        </Channel>
+        <Channel name="size.height" type="float">
+          <Key time="0" value="140" interpolation="bezier" bezierOut="0.16,1"/>
+          <Key time="39" value="96" interpolation="bezier" bezierIn="0.30,1" bezierOut="0.16,1"/>
+          <Key time="99" value="172" interpolation="bezier" bezierIn="0.30,1" bezierOut="0.16,1"/>
+          <Key time="147" value="70" interpolation="bezier" bezierIn="0.30,1" bezierOut="0.16,1"/>
+          <Key time="204" value="156" interpolation="bezier" bezierIn="0.30,1" bezierOut="0.16,1"/>
+          <Key time="240" value="140" bezierIn="0.30,1"/>
+        </Channel>
+        <Channel name="position.y" type="float">
+          <Key time="0" value="70" interpolation="bezier" bezierOut="0.16,1"/>
+          <Key time="39" value="48" interpolation="bezier" bezierIn="0.30,1" bezierOut="0.16,1"/>
+          <Key time="99" value="86" interpolation="bezier" bezierIn="0.30,1" bezierOut="0.16,1"/>
+          <Key time="147" value="35" interpolation="bezier" bezierIn="0.30,1" bezierOut="0.16,1"/>
+          <Key time="204" value="78" interpolation="bezier" bezierIn="0.30,1" bezierOut="0.16,1"/>
+          <Key time="240" value="70" bezierIn="0.30,1"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

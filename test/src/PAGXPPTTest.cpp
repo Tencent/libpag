@@ -7287,6 +7287,26 @@ PAGX_TEST(PAGXPPTTest, ZeroSizedDocumentUsesMinimumSlideSize) {
   EXPECT_NE(presentation.find("<p:sldSz cx=\"914400\" cy=\"914400\"/>"), std::string::npos);
 }
 
+PAGX_TEST(PAGXPPTTest, RectangleCornerRadiiUseCustomGeometry) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="150">
+    <Layer id="L" width="200" height="150">
+      <Rectangle id="R" position="100,75" size="160,100" roundness="10"
+                 topLeftRadius="0" topRightRadius="30" bottomRightRadius="10" bottomLeftRadius="20"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_TRUE(doc->errors.empty());
+  auto data = pagx::PPTExporter::ToData({doc.get()});
+  ASSERT_NE(data, nullptr);
+  std::unordered_map<std::string, std::string> entries;
+  std::string error;
+  ASSERT_TRUE(ExtractZipEntries(data.get(), &entries, &error)) << error;
+  const auto& slide = entries.at("ppt/slides/slide1.xml");
+  EXPECT_NE(slide.find("<a:custGeom>"), std::string::npos) << slide;
+  EXPECT_EQ(slide.find("prst=\"roundRect\""), std::string::npos) << slide;
+}
+
 }  // namespace pag
 
 #endif

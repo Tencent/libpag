@@ -28,6 +28,7 @@
 #include "pagx/PAGStateMachineRegion.h"
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGViewModel.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PropertyData.h"
 #include "pagx/nodes/Animation.h"
@@ -193,6 +194,12 @@ std::shared_ptr<PAGScene> PAGScene::Make(std::shared_ptr<PAGXDocument> document)
     LOGE("Layer cannot declare both 'composition' and 'import' sources.");
     return nullptr;
   }
+  std::vector<std::string> channelErrors = {};
+  if (!ValidateNodeChannels(*document, &channelErrors, nullptr)) {
+    LOGE("PAGScene::Make() aborted: %s",
+         channelErrors.empty() ? "conflicting node channels" : channelErrors.front().c_str());
+    return nullptr;
+  }
   if (!document->isLayoutApplied()) {
     document->applyLayout();
   }
@@ -228,11 +235,11 @@ std::shared_ptr<PAGScene> PAGScene::Make(std::shared_ptr<PAGXDocument> document)
   scene->outputViewError = std::move(outputViewError);
   scene->displayList = std::make_unique<tgfx::DisplayList>();
   scene->displayOptions = std::unique_ptr<PAGDisplayOptions>(new PAGDisplayOptions(scene.get()));
-  scene->buildRuntimeTree(true);
+  scene->buildRuntimeTree(true, false);
   return scene;
 }
 
-void PAGScene::buildRuntimeTree(bool preResolvedOutputView) {
+void PAGScene::buildRuntimeTree(bool preResolvedOutputView, bool validateChannels) {
   // A rebuild destroys the runtime tree the wrapper was inserted into. Restore the original tree
   // and drop the prepared state before removing the old root or replacing the binding.
   outputTargetState.reset();
@@ -245,7 +252,7 @@ void PAGScene::buildRuntimeTree(bool preResolvedOutputView) {
     LOGE("PAGScene runtime rebuild aborted: document layout failed.");
     return;
   }
-  auto buildResult = LayerBuilder::BuildForRuntime(document.get());
+  auto buildResult = LayerBuilder::BuildForRuntime(document.get(), validateChannels);
   if (buildResult.root == nullptr) {
     return;
   }

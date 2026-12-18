@@ -1450,20 +1450,27 @@ VectorElement 按**文档顺序**依次处理，文档中靠前的元素先处�
 
 #### 6.2.1 矩形（Rectangle）
 
-矩形从中心点定义，支持统一圆角。
+矩形从中心点定义，支持统一圆角和可选的独立四角半径。
 
 ```xml
 <Rectangle width="200" height="150" roundness="10" reversed="false"/>
+<Rectangle width="200" height="140"
+           topLeftRadius="8" topRightRadius="16"
+           bottomRightRadius="22" bottomLeftRadius="12"/>
 ```
 
 | 属性 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `position` | Point | (bounding box 中心) | 中心点坐标，可动画。设置约束属性时由约束系统自动计算。未设置时默认为 `(size.width/2, size.height/2)`，使左上角对齐原点。静态布局推荐使用约束属性 |
 | `size` | Size | 0,0 | 尺寸 "width,height"，可动画。静态布局建议使用 `width`/`height` 属性 |
-| `roundness` | float | 0 | 圆角半径 |
+| `roundness` | float | 0 | 统一圆角半径；未单独设置某角时作为该角半径 |
+| `topLeftRadius` | float | 未设置（继承 `roundness`） | 左上角独立圆角半径，单位与 `roundness` 相同 |
+| `topRightRadius` | float | 未设置（继承 `roundness`） | 右上角独立圆角半径，单位与 `roundness` 相同 |
+| `bottomRightRadius` | float | 未设置（继承 `roundness`） | 右下角独立圆角半径，单位与 `roundness` 相同 |
+| `bottomLeftRadius` | float | 未设置（继承 `roundness`） | 左下角独立圆角半径，单位与 `roundness` 相同 |
 | `reversed` | bool | false | 反转路径方向 |
 
-矩形支持所有约束属性（见 §4.3）。
+矩形支持所有约束属性（见 §4.3）。`topLeftRadius`、`topRightRadius`、`bottomRightRadius`、`bottomLeftRadius` 的顺序固定为左上、右上、右下、左下；显式设为 0 表示直角，未设置时继承 `roundness`，负值渲染时按 0 处理。XML 半径属性要求有限小数；首尾空白会被忽略，非有限值和 `px` 等单位后缀会被拒绝。
 
 **计算规则**：
 ```
@@ -1474,8 +1481,19 @@ rect.bottom = position.y + size.height / 2
 ```
 
 **圆角处理**：
-- `roundness` 值自动限制为 `min(roundness, size.width/2, size.height/2)`
-- 当 `roundness >= min(size.width, size.height) / 2` 时，短边方向呈半圆形
+- 令四个有效半径为 `TL, TR, BR, BL`（未设置独立半径的角取 `roundness`，负半径按 0 处理），`W = size.width`、`H = size.height`。
+- 旧 `roundness` 行为等价于四角均取 `roundness`：统一缩放后每角不超过 `min(W/2, H/2)`。
+- 非负半径按统一缩放因子约束，忽略分母为零的项：
+  `scale = min(1, W/(TL+TR), H/(TR+BR), W/(BR+BL), H/(BL+TL))`
+  四个半径同时乘以 `scale`；不将每角单独截到短边一半，也不将计算结果回写原始半径。
+- 当四角都被约束到 `min(W/2, H/2)` 时，短边方向呈半圆形。例：`200×140`、`[100,0,0,0]` 保留 `100`；尺寸先缩小再恢复时，半径也应恢复。
+
+**圆角动画约束**：
+- 同一 `Rectangle` 目标只能选择一种圆角动画模式：统一 `roundness` 通道，或 `topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius` 分角通道。DataBind 目标使用同一组通道和冲突规则。
+- 拒绝统一 `roundness` 通道与任一分角通道共存（包括跨时间线/多个 Animation 以及 DataBind 的情形），也拒绝设置独立静态角属性后仍动画或绑定统一 `roundness` 通道；校验会明确报告目标与冲突通道。
+- 允许静态 `roundness` 与分角通道配合，未绑定通道的角保持其静态解析值；只有分角通道且没有独立静态属性时同样生效。
+- 运行时会先分别插值原始半径与尺寸，再按当帧尺寸计算轮廓。四个分角通道均为可动画 `float`，遵循各自关键帧时间、插值与缓动；`reversed` 只影响路径方向。
+- 旧消费端不认识新增属性或通道，向下兼容时生产者应继续选择 `Path` 回退。
 
 **示例**:
 
@@ -3212,7 +3230,11 @@ Layer / Group
 | `position.y` ^Layout^ | float | Rectangle, Ellipse, Polystar | 几何位置 Y |
 | `size.width` ^Layout^ | float | Rectangle, Ellipse, Polystar | 可见宽度 |
 | `size.height` ^Layout^ | float | Rectangle, Ellipse, Polystar | 可见高度 |
-| `roundness` | float | Rectangle | 圆角半径 |
+| `roundness` | float | Rectangle | 统一圆角半径 |
+| `topLeftRadius` | float | Rectangle | 左上圆角半径（未设置继承 `roundness`） |
+| `topRightRadius` | float | Rectangle | 右上圆角半径（未设置继承 `roundness`） |
+| `bottomRightRadius` | float | Rectangle | 右下圆角半径（未设置继承 `roundness`） |
+| `bottomLeftRadius` | float | Rectangle | 左下圆角半径（未设置继承 `roundness`） |
 | `pointCount` ^Layout^ | float | Polystar | 角/边数 |
 | `type` ^Layout^ | enum | Polystar | 多边形/星形类型（star / polygon） |
 | `outerRadius` ^Layout^ | float | Polystar | 外半径 |
@@ -3222,6 +3244,8 @@ Layer / Group
 | `innerRoundness` | float | Polystar | 内圆角 |
 
 > Path 的 `position.x/y` 仅可通过文档编辑修改，不支持动画驱动。
+>
+> 矩形四角半径通道（`topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius`）与统一 `roundness` 通道不可在同一目标上混用（含跨时间线）；具有独立静态角半径属性的矩形也不可动画统一 `roundness` 通道。静态 `roundness` 可与分角通道配合。
 
 ### D.3 Text / TextBox
 
@@ -3350,4 +3374,3 @@ Group 和 TextBox 共享以下变换通道，可对内部元素整体施加动�
 | `shadowOnly` | boolean | 仅显示阴影（DropShadowFilter, InnerShadowFilter） |
 | `sizeX`, `sizeY` | float | 纹理单元尺寸（TextureFilter） |
 | `radius` | float | 纹理位移半径（TextureFilter） |
-
