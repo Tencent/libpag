@@ -54,8 +54,7 @@ tgfx::Bitmap RenderTargetView(const std::shared_ptr<pagx::PAGXDocument>& documen
   return MakeSnapshot(surface);
 }
 
-std::vector<uint8_t> ReadReferenceSurfacePixels(
-    const std::shared_ptr<tgfx::Surface>& surface) {
+std::vector<uint8_t> ReadReferenceSurfacePixels(const std::shared_ptr<tgfx::Surface>& surface) {
   std::vector<uint8_t> pixels = {};
   if (surface == nullptr) {
     return pixels;
@@ -72,8 +71,7 @@ std::vector<uint8_t> ReadReferenceSurfacePixels(
   return pixels;
 }
 
-std::vector<uint8_t> ReadPAGXSurfacePixels(
-    const std::shared_ptr<pagx::PAGSurface>& surface) {
+std::vector<uint8_t> ReadPAGXSurfacePixels(const std::shared_ptr<pagx::PAGSurface>& surface) {
   std::vector<uint8_t> pixels = {};
   if (surface == nullptr) {
     return pixels;
@@ -86,8 +84,7 @@ std::vector<uint8_t> ReadPAGXSurfacePixels(
   return pixels;
 }
 
-int CountPixelDifferences(const std::vector<uint8_t>& first,
-                          const std::vector<uint8_t>& second) {
+int CountPixelDifferences(const std::vector<uint8_t>& first, const std::vector<uint8_t>& second) {
   if (first.empty() || first.size() != second.size()) {
     return -1;
   }

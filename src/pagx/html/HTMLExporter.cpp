@@ -34,9 +34,9 @@
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/utils/MemZipWriter.h"
 #endif
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Font.h"
-#include "pagx/PAGXChannelValidation.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/OutputView.h"
 #include "pagx/utils/StringParser.h"

@@ -279,8 +279,7 @@ std::array<float, 4> ScaledRectangleRadii(const std::array<float, 4>& radii, flo
 std::array<float, 4> NormalizedRectangleRadii(const std::array<float, 4>& radii) {
   std::array<float, 4> normalized = {};
   for (size_t index = 0; index < normalized.size(); index++) {
-    normalized[index] =
-        (std::isfinite(radii[index]) && radii[index] > 0.0f) ? radii[index] : 0.0f;
+    normalized[index] = (std::isfinite(radii[index]) && radii[index] > 0.0f) ? radii[index] : 0.0f;
   }
   return normalized;
 }
@@ -342,8 +341,8 @@ void AppendRoundedRectPath(PathData* path, const Rect& rect, const std::array<fl
   }};
   path->moveTo(right, top + tr);
   for (size_t index = 0; index < clockwiseCorners.size(); index++) {
-    const auto& source = reversed ? clockwiseCorners[clockwiseCorners.size() - 1 - index]
-                                  : clockwiseCorners[index];
+    const auto& source =
+        reversed ? clockwiseCorners[clockwiseCorners.size() - 1 - index] : clockwiseCorners[index];
     const Point start = reversed ? source.end : source.start;
     const Point end = reversed ? source.start : source.end;
     if (!reversed || index > 0) {

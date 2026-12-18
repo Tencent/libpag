@@ -265,8 +265,7 @@ static void DetectFullCanvasClipMask(const Layer* layer, float canvasWidth, floa
   auto* rect = static_cast<Rectangle*>(maskLayer->contents[0]);
   auto* fill = static_cast<Fill*>(maskLayer->contents[1]);
   auto radii = rect->resolvedRoundness();
-  if (HasVisibleRoundness(radii) || rect->reversed || fill->alpha != 1 ||
-      fill->color == nullptr ||
+  if (HasVisibleRoundness(radii) || rect->reversed || fill->alpha != 1 || fill->color == nullptr ||
       fill->color->nodeType() != NodeType::SolidColor ||
       static_cast<const SolidColor*>(fill->color)->color.alpha != 1) {
     return;

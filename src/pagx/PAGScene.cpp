@@ -196,8 +196,8 @@ std::shared_ptr<PAGScene> PAGScene::Make(std::shared_ptr<PAGXDocument> document)
   }
   std::vector<std::string> channelErrors = {};
   if (!ValidateNodeChannels(*document, &channelErrors, nullptr)) {
-    LOGE("PAGScene::Make() aborted: %s", channelErrors.empty() ? "conflicting node channels"
-                                                               : channelErrors.front().c_str());
+    LOGE("PAGScene::Make() aborted: %s",
+         channelErrors.empty() ? "conflicting node channels" : channelErrors.front().c_str());
     return nullptr;
   }
   if (!document->isLayoutApplied()) {
