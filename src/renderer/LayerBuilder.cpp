@@ -1559,8 +1559,8 @@ class LayerBuilderContext {
     return true;
   }
 
-  // Rectangle's uniform roundness channel drives all four tgfx corners through setRoundness; the
-  // separate per-corner channels use WriteRectangleCorner below.
+  // Rectangle roundness: the PAGX node carries a single float but tgfx exposes a 4-corner array, so
+  // this cannot use WriteMixedFloat. Mix against the first corner and apply uniformly.
   static void WriteRectangleRoundness(void* object, const KeyValue& value, float mix) {
     const auto* v = std::get_if<float>(&value);
     if (v == nullptr) {

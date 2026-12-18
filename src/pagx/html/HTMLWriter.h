@@ -484,8 +484,8 @@ class HTMLWriterContext {
     std::unordered_map<const Path*, size_t> maskPathUseCount = {};
     // (mask path, scope) -> the DOM id of the copy rendered in that scope.
     std::map<std::pair<const Path*, size_t>, std::string> maskPathIds = {};
-    // Masked layers with animated geometry. The static writer keeps a live <mask> or <clipPath>
-    // for these layers and asks this set instead of re-walking the mask subtree, so the mask
+    // Masked layers that own at least one animated mask path. The static writer routes such a layer
+    // to the inline <mask> and asks this set instead of re-walking the mask subtree, so the mask
     // traversal lives in one place (the animation index) rather than once per consumer.
     std::unordered_set<const Layer*> animatedMaskHosts = {};
     // Layers placed by a parent's flex layout. Their slot is already applied by flexbox, so an
