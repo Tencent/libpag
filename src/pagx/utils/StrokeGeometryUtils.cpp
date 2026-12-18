@@ -60,12 +60,12 @@ void ApplyStrokeBoxInset(const Stroke* stroke, float& x, float& y, float& w, flo
   w -= inset * 2.0f;
   h -= inset * 2.0f;
   if (roundness) {
-    *roundness = std::max(0.0f, *roundness - inset);
+    *roundness = *roundness > 0.0f ? std::max(0.0f, *roundness - inset) : 0.0f;
   }
 }
 
-void ApplyStrokeBoxInset(const Stroke* stroke, float& x, float& y, float& w, float& h,
-                         std::array<float, 4>* roundness) {
+void ApplyStrokeBoxInsetRadii(const Stroke* stroke, float& x, float& y, float& w, float& h,
+                              std::array<float, 4>* roundness) {
   float inset = ClampedBoxInset(stroke, w, h);
   if (inset == 0.0f) {
     return;
@@ -76,7 +76,7 @@ void ApplyStrokeBoxInset(const Stroke* stroke, float& x, float& y, float& w, flo
   h -= inset * 2.0f;
   if (roundness) {
     for (auto& radius : *roundness) {
-      radius = std::max(0.0f, radius - inset);
+      radius = radius > 0.0f ? std::max(0.0f, radius - inset) : 0.0f;
     }
   }
 }

@@ -32,6 +32,7 @@
 #include <vector>
 #include "base/utils/MathUtil.h"
 #include "pagx/LayoutContext.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/TextLayout.h"
 #include "pagx/TextLayoutParams.h"
@@ -2229,7 +2230,7 @@ void SVGWriter::writeRectangle(SVGBuilder& out, const Rectangle* rect, const Fil
   // inward or outward by half the stroke width before emitting it. Fill-only
   // painters (fs.stroke == nullptr) skip this branch so the fill geometry
   // remains untouched.
-  ApplyStrokeBoxInset(fs.stroke, x, y, w, h, &radii);
+  ApplyStrokeBoxInsetRadii(fs.stroke, x, y, w, h, &radii);
 
   std::string transform = MatrixToSVGTransform(m);
   const bool uniformRoundness = IsUniformRoundness(radii);
@@ -2246,7 +2247,7 @@ void SVGWriter::writeRectangle(SVGBuilder& out, const Rectangle* rect, const Fil
     out.closeElementSelfClosing();
     return;
   }
-  float roundness = radii[0];
+  float roundness = ScaledRectangleRadii(radii, w, h)[0];
   out.openElement("rect");
   if (!transform.empty()) {
     out.addAttribute("transform", transform);
@@ -3806,6 +3807,13 @@ SVGExportOptions NormalizeSVGExportOptions(const SVGExportOptions& options) {
 std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
                                std::vector<std::string>* warnings) {
   const auto normalized = NormalizeSVGExportOptions(options);
+  std::vector<std::string> channelErrors = {};
+  if (!ValidateNodeChannels(doc, &channelErrors, nullptr)) {
+    if (warnings != nullptr && !channelErrors.empty()) {
+      warnings->push_back(channelErrors.front());
+    }
+    return {};
+  }
   std::string outputViewError;
   if (!CheckOutputViewExportSupport(doc, "SVG", &outputViewError)) {
     if (warnings != nullptr) {

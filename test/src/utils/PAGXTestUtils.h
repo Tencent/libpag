@@ -30,10 +30,12 @@
 
 namespace pagx {
 class PAGXDocument;
+class PAGSurface;
 }  // namespace pagx
 
 namespace tgfx {
 class Bitmap;
+class Surface;
 }  // namespace tgfx
 
 namespace pag {
@@ -85,5 +87,13 @@ inline static void VerifyFile(const std::string& filePath, const std::string& ke
  * surface cannot be created, the declaration has no bounds, the draw fails, or the readback fails.
  */
 tgfx::Bitmap RenderTargetView(const std::shared_ptr<pagx::PAGXDocument>& document);
+
+std::vector<uint8_t> ReadReferenceSurfacePixels(const std::shared_ptr<tgfx::Surface>& surface);
+
+std::vector<uint8_t> ReadPAGXSurfacePixels(const std::shared_ptr<pagx::PAGSurface>& surface);
+
+int CountPixelDifferences(const std::vector<uint8_t>& first, const std::vector<uint8_t>& second);
+
+int CountOccurrences(const std::string& text, const std::string& token);
 
 }  // namespace pag

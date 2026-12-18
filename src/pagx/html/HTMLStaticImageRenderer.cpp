@@ -177,7 +177,6 @@ std::shared_ptr<tgfx::Data> HTMLStaticImageRenderer::RenderDiamondToPng(
   auto rect = doc->makeNode<Rectangle>();
   rect->position = {static_cast<float>(w) / 2.0f, static_cast<float>(h) / 2.0f};
   rect->size = {static_cast<float>(w), static_cast<float>(h)};
-  rect->roundness = radii[0];
   rect->topLeftRadius = radii[0];
   rect->topRightRadius = radii[1];
   rect->bottomRightRadius = radii[2];
@@ -226,7 +225,6 @@ std::shared_ptr<tgfx::Data> HTMLStaticImageRenderer::RenderImagePatternToPng(
   auto rect = doc->makeNode<Rectangle>();
   rect->position = {static_cast<float>(w) / 2.0f, static_cast<float>(h) / 2.0f};
   rect->size = {static_cast<float>(w), static_cast<float>(h)};
-  rect->roundness = radii[0];
   rect->topLeftRadius = radii[0];
   rect->topRightRadius = radii[1];
   rect->bottomRightRadius = radii[2];

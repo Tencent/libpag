@@ -424,16 +424,19 @@ class LayerBuilder {
    * populates each slot with an independent PAGComposition build via BuildCompositionSubtree(),
    * keeping per-slot layerMaps isolated.
    * @param document The document to build from. Must have had applyLayout() called.
+   * @param validateChannels True to run the node-channel conflict validation before building.
    */
-  static LayerBuildResult BuildForRuntime(PAGXDocument* document);
+  static LayerBuildResult BuildForRuntime(PAGXDocument* document, bool validateChannels = true);
 
   /**
    * Builds a Composition's child layer subtree into a fresh LayerBuildResult. Used by the runtime
    * PAGComposition slot to obtain its own per-slot binding, masks, and tgfx layer instances.
    * @param composition The Composition to build. Must reference layers from a document that has
    *                    had applyLayout() called.
+   * @param document The owning document used to validate node channels, or null when unavailable.
    */
-  static LayerBuildResult BuildCompositionSubtree(const Composition* composition);
+  static LayerBuildResult BuildCompositionSubtree(const Composition* composition,
+                                                  const PAGXDocument* document = nullptr);
 
   /**
    * Re-applies the current state of a single Layer node onto its existing tgfx::Layer in place,

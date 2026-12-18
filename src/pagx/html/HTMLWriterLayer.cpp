@@ -1632,7 +1632,7 @@ static std::string ClipPathFromContents(const Layer* layer) {
                          CssFloatToString(right) + "px " + CssFloatToString(bottom) + "px " +
                          CssFloatToString(left) + "px";
       auto radii = r->resolvedRoundness();
-      if (radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f) {
+      if (HasVisibleRoundness(radii)) {
         clip += " round " + RectangleRadiiToCss(radii);
       }
       clip += ")";
@@ -1686,7 +1686,7 @@ static std::string LayerBoxShadowBorderRadius(const Layer* layer) {
         return {};
       }
       auto radii = r->resolvedRoundness();
-      if (radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f) {
+      if (HasVisibleRoundness(radii)) {
         return RectangleRadiiToCss(radii);
       }
       return "0";
@@ -1797,7 +1797,7 @@ static ContourMaskBox ContourMaskBorderRadius(const Layer* layer) {
     }
     box.radius = "0";
     auto radii = r->resolvedRoundness();
-    if (radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f) {
+    if (HasVisibleRoundness(radii)) {
       box.radius = RectangleRadiiToCss(radii);
     }
     box.width = bounds.width;
@@ -1862,6 +1862,8 @@ struct ShadowShape {
   // CSS border-radius value without the property name (e.g. "12px" or "50%"). Empty when the
   // shape is a square-cornered Rectangle.
   std::string radius;
+  std::array<float, 4> radii = {};
+  bool radiusPercent = false;
   bool valid = false;
 };
 
@@ -1892,7 +1894,8 @@ static ShadowShape FindLayerShadowShape(const Layer* layer) {
       s.width = bounds.width;
       s.height = bounds.height;
       auto radii = r->resolvedRoundness();
-      if (radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f) {
+      s.radii = radii;
+      if (HasVisibleRoundness(radii)) {
         s.radius = RectangleRadiiToCss(radii);
       }
       s.valid = true;
@@ -1909,6 +1912,7 @@ static ShadowShape FindLayerShadowShape(const Layer* layer) {
       s.width = bounds.width;
       s.height = bounds.height;
       s.radius = "50%";
+      s.radiusPercent = true;
       s.valid = true;
       return s;
     }
@@ -2381,11 +2385,8 @@ void HTMLWriter::applyLayerStylesAndFilters(const Layer* layer,
               box.height = shape.height;
               if (!shape.radius.empty()) {
                 box.hasRadius = true;
-                if (shape.radius.back() == '%') {
-                  box.radiusPercent = true;
-                } else {
-                  box.radius = std::strtof(shape.radius.c_str(), nullptr);
-                }
+                box.radiusPercent = shape.radiusPercent;
+                box.radii = shape.radii;
               }
               _ctx->animation.shadowBoxes[shadow] = box;
             }
@@ -3130,7 +3131,8 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
       // are overridden with the mask box so overflow clips exactly where the mask did (later
       // inline properties win over the width/height emitted further up).
       ContourMaskBox maskBox;
-      if (SubtreeHasBackgroundBlur(layer, 0)) {
+      if (_ctx->animation.animatedMaskHosts.count(layer) == 0 &&
+          SubtreeHasBackgroundBlur(layer, 0)) {
         maskBox = ContourMaskBorderRadius(layer);
       }
       if (maskBox.radius.empty()) {

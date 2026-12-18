@@ -23,7 +23,7 @@
 #include <set>
 #include <vector>
 #include "base/utils/Log.h"
-#include "pagx/PAGXChannelTable.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/Animation.h"
@@ -1955,16 +1955,22 @@ void PAGXSerializer::writeLayer(const Layer* node) {
 // Main Export function
 //==============================================================================
 
+static std::string FirstExporterChannelError(const PAGXDocument& doc) {
+  std::vector<std::string> errors = {};
+  if (!ValidateNodeChannels(doc, &errors, nullptr) && !errors.empty()) {
+    return errors.front();
+  }
+  return {};
+}
+
 std::string PAGXExporter::ToXML(const PAGXDocument& doc, const Options& options) {
   if (DocumentHasConflictingImportSources(&doc)) {
     LOGE("Layer cannot declare both 'composition' and 'import' sources.");
     return {};
   }
-  std::vector<std::string> errors = {};
-  if (!ValidateNodeChannels(doc, &errors, nullptr)) {
-    if (!errors.empty()) {
-      LOGE("%s", errors.front().c_str());
-    }
+  const auto channelError = FirstExporterChannelError(doc);
+  if (!channelError.empty()) {
+    LOGE("%s", channelError.c_str());
     return {};
   }
   PAGXSerializer serializer(options, nullptr);
@@ -1988,10 +1994,10 @@ std::shared_ptr<Data> PAGXExporter::ToData(const PAGXDocument& doc, const Option
     }
     return nullptr;
   }
-  std::vector<std::string> channelErrors = {};
-  if (!ValidateNodeChannels(doc, &channelErrors, nullptr)) {
-    if (errorMsg != nullptr && !channelErrors.empty()) {
-      *errorMsg = channelErrors.front();
+  const auto channelError = FirstExporterChannelError(doc);
+  if (!channelError.empty()) {
+    if (errorMsg != nullptr) {
+      *errorMsg = channelError;
     }
     return nullptr;
   }

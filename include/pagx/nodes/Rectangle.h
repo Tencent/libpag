@@ -88,7 +88,7 @@ class Rectangle : public Element, public LayoutNode {
   /**
    * Returns the four effective corner radii in [top-left, top-right, bottom-right, bottom-left]
    * order before any size-based constraint. Unset corners inherit `roundness`; non-finite values
-   * resolve to 0. Negative values are preserved here and render as sharp corners.
+   * and negative values resolve to 0.
    */
   std::array<float, 4> resolvedRoundness() const;
 

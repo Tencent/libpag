@@ -23,7 +23,7 @@
 #include <unordered_set>
 #include "ToTGFX.h"
 #include "base/utils/Log.h"
-#include "pagx/PAGXChannelTable.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/TextLayout.h"
 #include "pagx/nodes/BackgroundBlurStyle.h"
@@ -1559,8 +1559,8 @@ class LayerBuilderContext {
     return true;
   }
 
-  // Rectangle roundness: the PAGX node carries a single float but tgfx exposes a 4-corner array, so
-  // this cannot use WriteMixedFloat. Mix against the first corner and apply uniformly.
+  // Rectangle's uniform roundness channel drives all four tgfx corners through setRoundness; the
+  // separate per-corner channels use WriteRectangleCorner below.
   static void WriteRectangleRoundness(void* object, const KeyValue& value, float mix) {
     const auto* v = std::get_if<float>(&value);
     if (v == nullptr) {
@@ -3728,6 +3728,24 @@ class RuntimeLayerBuilderContext : public LayerBuilderContext {
   const TextBoxConvertContext* _textBoxContext = nullptr;
 };
 
+namespace {
+
+bool ValidateDocumentChannels(const PAGXDocument* document) {
+  if (document == nullptr) {
+    return true;
+  }
+  std::vector<std::string> errors = {};
+  if (!ValidateNodeChannels(*document, &errors, nullptr)) {
+    if (!errors.empty()) {
+      LOGE("%s", errors.front().c_str());
+    }
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 // Public API implementation
 
 std::shared_ptr<tgfx::Layer> LayerBuilder::Build(PAGXDocument* document) {
@@ -3739,11 +3757,7 @@ std::shared_ptr<tgfx::Layer> LayerBuilder::Build(PAGXDocument* document) {
     DEBUG_ASSERT(false);
     return nullptr;
   }
-  std::vector<std::string> errors = {};
-  if (!ValidateNodeChannels(*document, &errors, nullptr)) {
-    if (!errors.empty()) {
-      LOGE("%s", errors.front().c_str());
-    }
+  if (!ValidateDocumentChannels(document)) {
     return nullptr;
   }
 
@@ -3762,11 +3776,7 @@ LayerBuildResult LayerBuilder::BuildWithMap(PAGXDocument* document) {
     DEBUG_ASSERT(false);
     return {};
   }
-  std::vector<std::string> errors = {};
-  if (!ValidateNodeChannels(*document, &errors, nullptr)) {
-    if (!errors.empty()) {
-      LOGE("%s", errors.front().c_str());
-    }
+  if (!ValidateDocumentChannels(document)) {
     return {};
   }
 
@@ -3774,7 +3784,7 @@ LayerBuildResult LayerBuilder::BuildWithMap(PAGXDocument* document) {
   return context.buildWithMap(*document);
 }
 
-LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document) {
+LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document, bool validateChannels) {
   if (document == nullptr) {
     return {};
   }
@@ -3785,19 +3795,16 @@ LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document) {
     DEBUG_ASSERT(false);
     return {};
   }
-  std::vector<std::string> errors = {};
-  if (!ValidateNodeChannels(*document, &errors, nullptr)) {
-    if (!errors.empty()) {
-      LOGE("%s", errors.front().c_str());
-    }
+  if (validateChannels && !ValidateDocumentChannels(document)) {
     return {};
   }
   RuntimeLayerBuilderContext context;
   return context.buildWithMap(*document);
 }
 
-LayerBuildResult LayerBuilder::BuildCompositionSubtree(const Composition* composition) {
-  if (composition == nullptr) {
+LayerBuildResult LayerBuilder::BuildCompositionSubtree(const Composition* composition,
+                                                       const PAGXDocument* document) {
+  if (composition == nullptr || !ValidateDocumentChannels(document)) {
     return {};
   }
   RuntimeLayerBuilderContext context;
@@ -3807,7 +3814,7 @@ LayerBuildResult LayerBuilder::BuildCompositionSubtree(const Composition* compos
 
 bool LayerBuilder::RefreshLayerInPlace(const Layer* node, RuntimeBinding* binding,
                                        const PAGXDocument* document) {
-  if (node == nullptr || binding == nullptr) {
+  if (node == nullptr || binding == nullptr || !ValidateDocumentChannels(document)) {
     return false;
   }
   RuntimeLayerBuilderContext context;
@@ -3818,7 +3825,7 @@ bool LayerBuilder::RefreshLayerInPlace(const Layer* node, RuntimeBinding* bindin
 std::shared_ptr<tgfx::Layer> LayerBuilder::BuildLayerInto(const Layer* node,
                                                           RuntimeBinding* binding,
                                                           const PAGXDocument* document) {
-  if (node == nullptr || binding == nullptr) {
+  if (node == nullptr || binding == nullptr || !ValidateDocumentChannels(document)) {
     return nullptr;
   }
   RuntimeLayerBuilderContext context;

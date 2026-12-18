@@ -52,6 +52,7 @@
 #include "pagx/types/Padding.h"
 #include "pagx/types/Rect.h"
 #include "pagx/types/SelectorTypes.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "tgfx/core/Rect.h"
 
@@ -76,9 +77,6 @@ class TextPath;
 class TrimPath;
 class DropShadowStyle;
 class InnerShadowStyle;
-
-// Kappa value for 90-degree bezier arc approximation: 4 * (sqrt(2) - 1) / 3
-inline constexpr float BEZIER_KAPPA = 0.5522847498307936f;
 
 //==============================================================================
 // Shared static utility functions
@@ -128,7 +126,7 @@ std::string GetPathSVGString(const Path* path);
 std::string ReversePathDataToSVGString(const PathData& pathData);
 std::string RectToPathData(const Rectangle* r);
 std::string EllipseToPathData(const Ellipse* e);
-// Formats scaled corner radii in [top-left, top-right, bottom-right, bottom-left] order as a CSS
+// Formats corner radii in [top-left, top-right, bottom-right, bottom-left] order as a CSS
 // border-radius value: a single "<r>px" when uniform, otherwise "<tl>px <tr>px <br>px <bl>px".
 std::string RectangleRadiiToCss(const std::array<float, 4>& radii);
 // Per-frame geometry values, so a path can be rebuilt from animated channels instead of the
@@ -486,8 +484,8 @@ class HTMLWriterContext {
     std::unordered_map<const Path*, size_t> maskPathUseCount = {};
     // (mask path, scope) -> the DOM id of the copy rendered in that scope.
     std::map<std::pair<const Path*, size_t>, std::string> maskPathIds = {};
-    // Masked layers that own at least one animated mask path. The static writer routes such a layer
-    // to the inline <mask> and asks this set instead of re-walking the mask subtree, so the mask
+    // Masked layers with animated geometry. The static writer keeps a live <mask> or <clipPath>
+    // for these layers and asks this set instead of re-walking the mask subtree, so the mask
     // traversal lives in one place (the animation index) rather than once per consumer.
     std::unordered_set<const Layer*> animatedMaskHosts = {};
     // Layers placed by a parent's flex layout. Their slot is already applied by flexbox, so an
@@ -620,7 +618,7 @@ class HTMLWriterContext {
       float width = 0.0f;
       float height = 0.0f;
       bool hasRadius = false;
-      float radius = 0.0f;
+      std::array<float, 4> radii = {};
       bool radiusPercent = false;
     };
     std::unordered_map<const Node*, ShadowBox> shadowBoxes = {};

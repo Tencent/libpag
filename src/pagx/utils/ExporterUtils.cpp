@@ -263,10 +263,7 @@ std::array<float, 4> ScaledRectangleRadii(const std::array<float, 4>& radii, flo
   if (width <= 0.0f || height <= 0.0f) {
     return {0.0f, 0.0f, 0.0f, 0.0f};
   }
-  std::array<float, 4> clamped = radii;
-  for (auto& radius : clamped) {
-    radius = (std::isfinite(radius) && radius > 0.0f) ? radius : 0.0f;
-  }
+  auto clamped = NormalizedRectangleRadii(radii);
   const std::array<tgfx::Point, 4> points = {{
       {clamped[0], clamped[0]},
       {clamped[1], clamped[1]},
@@ -279,11 +276,24 @@ std::array<float, 4> ScaledRectangleRadii(const std::array<float, 4>& radii, flo
   return {scaled[0].x, scaled[1].x, scaled[2].x, scaled[3].x};
 }
 
+std::array<float, 4> NormalizedRectangleRadii(const std::array<float, 4>& radii) {
+  std::array<float, 4> normalized = {};
+  for (size_t index = 0; index < normalized.size(); index++) {
+    normalized[index] =
+        (std::isfinite(radii[index]) && radii[index] > 0.0f) ? radii[index] : 0.0f;
+  }
+  return normalized;
+}
+
 std::array<float, 4> ScaledRectangleRadii(const Rectangle* rect, float width, float height) {
   if (rect == nullptr) {
     return {0.0f, 0.0f, 0.0f, 0.0f};
   }
   return ScaledRectangleRadii(rect->resolvedRoundness(), width, height);
+}
+
+bool HasVisibleRoundness(const std::array<float, 4>& radii) {
+  return radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f;
 }
 
 bool IsUniformRoundness(const std::array<float, 4>& radii) {
@@ -295,8 +305,6 @@ void AppendRoundedRectPath(PathData* path, const Rect& rect, const std::array<fl
   if (path == nullptr) {
     return;
   }
-  constexpr float kRoundedCornerKappa = 0.5522847498307936f;
-  const float k = 1.0f - kRoundedCornerKappa;
   const float left = rect.x;
   const float top = rect.y;
   const float right = left + rect.width;
@@ -320,39 +328,33 @@ void AppendRoundedRectPath(PathData* path, const Rect& rect, const std::array<fl
     path->close();
     return;
   }
+  struct RoundedCorner {
+    Point start;
+    Point end;
+    Point corner;
+    float radius;
+  };
+  const std::array<RoundedCorner, 4> clockwiseCorners = {{
+      {{right, bottom - br}, {right - br, bottom}, {right, bottom}, br},
+      {{left + bl, bottom}, {left, bottom - bl}, {left, bottom}, bl},
+      {{left, top + tl}, {left + tl, top}, {left, top}, tl},
+      {{right - tr, top}, {right, top + tr}, {right, top}, tr},
+  }};
   path->moveTo(right, top + tr);
-  if (reversed) {
-    if (tr > 0.0f || forceCurves) {
-      path->cubicTo(right, top + tr * k, right - tr * k, top, right - tr, top);
+  for (size_t index = 0; index < clockwiseCorners.size(); index++) {
+    const auto& source = reversed ? clockwiseCorners[clockwiseCorners.size() - 1 - index]
+                                  : clockwiseCorners[index];
+    const Point start = reversed ? source.end : source.start;
+    const Point end = reversed ? source.start : source.end;
+    if (!reversed || index > 0) {
+      path->lineTo(start.x, start.y);
     }
-    path->lineTo(left + tl, top);
-    if (tl > 0.0f || forceCurves) {
-      path->cubicTo(left + tl * k, top, left, top + tl * k, left, top + tl);
-    }
-    path->lineTo(left, bottom - bl);
-    if (bl > 0.0f || forceCurves) {
-      path->cubicTo(left, bottom - bl * k, left + bl * k, bottom, left + bl, bottom);
-    }
-    path->lineTo(right - br, bottom);
-    if (br > 0.0f || forceCurves) {
-      path->cubicTo(right - br * k, bottom, right, bottom - br * k, right, bottom - br);
-    }
-  } else {
-    path->lineTo(right, bottom - br);
-    if (br > 0.0f || forceCurves) {
-      path->cubicTo(right, bottom - br * k, right - br * k, bottom, right - br, bottom);
-    }
-    path->lineTo(left + bl, bottom);
-    if (bl > 0.0f || forceCurves) {
-      path->cubicTo(left + bl * k, bottom, left, bottom - bl * k, left, bottom - bl);
-    }
-    path->lineTo(left, top + tl);
-    if (tl > 0.0f || forceCurves) {
-      path->cubicTo(left, top + tl * k, left + tl * k, top, left + tl, top);
-    }
-    path->lineTo(right - tr, top);
-    if (tr > 0.0f || forceCurves) {
-      path->cubicTo(right - tr * k, top, right, top + tr * k, right, top + tr);
+    if (source.radius > 0.0f || forceCurves) {
+      const Point control1 = {start.x + (source.corner.x - start.x) * BEZIER_KAPPA,
+                              start.y + (source.corner.y - start.y) * BEZIER_KAPPA};
+      const Point control2 = {end.x + (source.corner.x - end.x) * BEZIER_KAPPA,
+                              end.y + (source.corner.y - end.y) * BEZIER_KAPPA};
+      path->cubicTo(control1.x, control1.y, control2.x, control2.y, end.x, end.y);
     }
   }
   path->close();

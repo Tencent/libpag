@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 #include "pagx/LayoutContext.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/TextLayout.h"
 #include "pagx/nodes/Composition.h"
@@ -275,7 +276,7 @@ void PPTWriter::writeRectangle(XMLBuilder& out, const Rectangle* rect, const Fil
   // out by half the stroke width.  Fill-only painters skip this branch (they
   // see fs.stroke == nullptr from processVectorScope), so the fill geometry
   // remains untouched.
-  ApplyStrokeBoxInset(fs.stroke, x, y, w, h, &radii);
+  ApplyStrokeBoxInsetRadii(fs.stroke, x, y, w, h, &radii);
 
   Rect shapeBounds = Rect::MakeXYWH(x, y, w, h);
 
@@ -1032,6 +1033,13 @@ std::vector<SlideBuild> BuildSlides(const std::vector<PAGXDocument*>& documents,
   // entry points disagree about which documents are exportable.
   for (auto* doc : documents) {
     if (doc != nullptr) {
+      std::vector<std::string> channelErrors = {};
+      if (!ValidateNodeChannels(*doc, &channelErrors, nullptr)) {
+        if (errorMsg != nullptr && !channelErrors.empty()) {
+          *errorMsg = channelErrors.front();
+        }
+        return {};
+      }
       std::string outputViewError;
       if (!CheckOutputViewExportSupport(*doc, "PPT", &outputViewError)) {
         if (errorMsg != nullptr) {

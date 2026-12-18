@@ -50,19 +50,12 @@ static const char* TileModeToRepeatCss(TileMode m) {
 }
 
 std::string RectangleRadiiToCss(const std::array<float, 4>& radii) {
-  std::array<float, 4> clamped = {};
-  for (size_t index = 0; index < radii.size(); index++) {
-    clamped[index] = (std::isfinite(radii[index]) && radii[index] > 0.0f) ? radii[index] : 0.0f;
-  }
+  auto clamped = NormalizedRectangleRadii(radii);
   if (IsUniformRoundness(clamped)) {
     return CssFloatToString(clamped[0]) + "px";
   }
   return CssFloatToString(clamped[0]) + "px " + CssFloatToString(clamped[1]) + "px " +
          CssFloatToString(clamped[2]) + "px " + CssFloatToString(clamped[3]) + "px";
-}
-
-static bool HasVisibleRoundness(const std::array<float, 4>& radii) {
-  return radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f;
 }
 
 float HTMLWriter::StrokeExtentPad(const Stroke* stroke) {
@@ -1115,6 +1108,12 @@ void GeoToPathData(const Element* element, NodeType type, PathData& pathData,
   }
 }
 
+static std::string RoundedRectanglePathData(const Rectangle* rect, bool forceCurves = false) {
+  PathData pathData = PathDataFromSVGString("");
+  GeoToPathData(rect, NodeType::Rectangle, pathData, nullptr, forceCurves);
+  return PathDataToSVGString(pathData);
+}
+
 // Emits exact `A` arcs, unlike the cubics in GeoToPathData(), while following the native traversal
 // order: top-right start, `reversed` walking the other way, corners rounded in that same order.
 std::string RectToPathData(const Rectangle* r) {
@@ -1571,7 +1570,8 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
     top = pos.y - size.height / 2;
     w = size.width;
     h = size.height;
-    radii = ScaledRectangleRadii(rect, w, h);
+    // CSS constrains the radii against the current box, including after a size animation.
+    radii = rect->resolvedRoundness();
   } else {
     auto el = static_cast<const Ellipse*>(geo.element);
     auto pos = el->renderPosition();
@@ -1854,10 +1854,8 @@ void HTMLWriter::renderSVGConicStroke(HTMLBuilder& out, const std::vector<GeoInf
         float ry = pos.y - size.height / 2;
         auto radii = ScaledRectangleRadii(r, size.width, size.height);
         if (!IsUniformRoundness(radii)) {
-          PathData pathData = PathDataFromSVGString("");
-          GeoToPathData(g.element, g.type, pathData);
           out.openTag("path");
-          out.addAttr("d", PathDataToSVGString(pathData));
+          out.addAttr("d", RoundedRectanglePathData(r));
           out.addAttr("fill", "none");
           out.addAttr("stroke", "white");
           out.addAttr("stroke-width", CssFloatToString(stroke->width));
@@ -1878,6 +1876,9 @@ void HTMLWriter::renderSVGConicStroke(HTMLBuilder& out, const std::vector<GeoInf
         out.addAttr("fill", "none");
         out.addAttr("stroke", "white");
         out.addAttr("stroke-width", CssFloatToString(stroke->width));
+        if (stroke->cap == LineCap::Round) {
+          out.addAttr("stroke-linecap", "round");
+        }
         out.closeTagSelfClosing();
         break;
       }
@@ -1978,10 +1979,8 @@ void HTMLWriter::emitStrokeClipDefs(HTMLBuilder& out, const std::vector<GeoInfo>
           float cy = pos.y - size.height / 2;
           auto radii = ScaledRectangleRadii(r, size.width, size.height);
           if (!IsUniformRoundness(radii)) {
-            PathData pathData = PathDataFromSVGString("");
-            GeoToPathData(g.element, g.type, pathData);
             out.openTag("path");
-            out.addAttr("d", PathDataToSVGString(pathData));
+            out.addAttr("d", RoundedRectanglePathData(r));
             out.closeTagSelfClosing();
             break;
           }
@@ -2278,9 +2277,7 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
           if (needsPathForDash && !trim && !animatedCorner && !cornerAnimated) {
             d = RectToPathData(r);
           } else {
-            PathData pathData = PathDataFromSVGString("");
-            GeoToPathData(g.element, g.type, pathData, nullptr, cornerAnimated);
-            d = PathDataToSVGString(pathData);
+            d = RoundedRectanglePathData(r, cornerAnimated);
           }
           out.openTag("path");
           if (!geoAnimId.empty()) {

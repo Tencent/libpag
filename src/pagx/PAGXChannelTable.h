@@ -26,8 +26,15 @@
 
 namespace pagx {
 
-class PAGXDocument;
-struct PAGXDiagnostic;
+// Rectangle corner channel names shared by the channel table and the conflict validator.
+inline constexpr const char* RECTANGLE_ROUNDNESS_CHANNEL = "roundness";
+inline constexpr const char* RECTANGLE_TOP_LEFT_RADIUS_CHANNEL = "topLeftRadius";
+inline constexpr const char* RECTANGLE_TOP_RIGHT_RADIUS_CHANNEL = "topRightRadius";
+inline constexpr const char* RECTANGLE_BOTTOM_RIGHT_RADIUS_CHANNEL = "bottomRightRadius";
+inline constexpr const char* RECTANGLE_BOTTOM_LEFT_RADIUS_CHANNEL = "bottomLeftRadius";
+inline constexpr const char* const RECTANGLE_CORNER_CHANNELS[4] = {
+    RECTANGLE_TOP_LEFT_RADIUS_CHANNEL, RECTANGLE_TOP_RIGHT_RADIUS_CHANNEL,
+    RECTANGLE_BOTTOM_RIGHT_RADIUS_CHANNEL, RECTANGLE_BOTTOM_LEFT_RADIUS_CHANNEL};
 
 // Independent properties of a node channel, combined as a bitmask. The two axes are orthogonal: a
 // channel may be neither, either, or both (e.g. a shape's size.width is animated in place AND, when
@@ -75,15 +82,5 @@ struct ChannelDef {
 // reflectable scalar channels. The table is the single source of truth for channel names and their
 // flags, backing the public read/write/query API in PAGXNodeChannel.h.
 const std::vector<ChannelDef>& ChannelsFor(NodeType type);
-
-/**
- * Validates animation channel combinations that the runtime cannot apply consistently.
- * Currently rejects a Rectangle that mixes the uniform `roundness` channel with any per-corner
- * radius channel across timelines, and a Rectangle with static per-corner radius attributes that
- * also animates the uniform `roundness` channel. Appends one diagnostic per conflict (deduplicated)
- * to the supplied error and diagnostic lists. Returns false when any conflict exists.
- */
-bool ValidateNodeChannels(const PAGXDocument& document, std::vector<std::string>* errors,
-                          std::vector<PAGXDiagnostic>* diagnostics);
 
 }  // namespace pagx

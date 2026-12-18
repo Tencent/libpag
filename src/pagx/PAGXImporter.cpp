@@ -29,7 +29,7 @@
 #include <optional>
 #include <vector>
 #include "base/utils/Log.h"
-#include "pagx/PAGXChannelTable.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
@@ -2835,7 +2835,7 @@ static float GetRadiusAttribute(const DOMNode* node, const std::string& name, fl
     return defaultValue;
   }
   float value = 0;
-  if (!ParseStrictFloat(*str, &value)) {
+  if (!ParseStrictFloat(TrimAsciiWhitespace(*str), &value)) {
     if (doc) {
       ReportError(doc, node, "Invalid value '" + *str + "' for '" + name + "' attribute.");
     }

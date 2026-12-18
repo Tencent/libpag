@@ -958,6 +958,47 @@ void HTMLWriter::collectMaskBounds(const Layer* layer, const Matrix& parent, flo
   }
 }
 
+static void OpenMaskRectangle(HTMLBuilder& out, HTMLWriterContext& ctx, const Rectangle* rect,
+                              const std::string& transform, MaskType type) {
+  auto id = ctx.claimAnimatedDomId({rect});
+  // Static contours preserve an explicitly authored box. Layout-only rectangles have no
+  // intrinsic size or center, and animated paths must use the same box as their keyframes.
+  bool authored = type == MaskType::Contour && id.empty() && std::isfinite(rect->position.x) &&
+                  std::isfinite(rect->position.y) && rect->size.width > 0 && rect->size.height > 0;
+  auto pos = authored ? rect->position : rect->renderPosition();
+  auto sz = authored ? rect->size : rect->renderSize();
+  float x = pos.x - sz.width / 2;
+  float y = pos.y - sz.height / 2;
+  auto radii = rect->resolvedRoundness();
+  if (!id.empty() || !IsUniformRoundness(radii)) {
+    PathData pathData = PathDataFromSVGString("");
+    AppendRoundedRectPath(&pathData, Rect::MakeXYWH(x, y, sz.width, sz.height), radii,
+                          rect->reversed, !id.empty());
+    out.openTag("path");
+    if (!id.empty()) {
+      out.addAttr("id", id);
+    }
+    out.addAttr("d", PathDataToSVGString(pathData));
+  } else {
+    out.openTag("rect");
+    if (!FloatNearlyZero(x)) {
+      out.addAttr("x", CssFloatToString(x));
+    }
+    if (!FloatNearlyZero(y)) {
+      out.addAttr("y", CssFloatToString(y));
+    }
+    out.addAttr("width", CssFloatToString(sz.width));
+    out.addAttr("height", CssFloatToString(sz.height));
+    auto scaledRadii = ScaledRectangleRadii(radii, sz.width, sz.height);
+    if (scaledRadii[0] > 0) {
+      out.addAttr("rx", CssFloatToString(scaledRadii[0]));
+    }
+  }
+  if (!transform.empty()) {
+    out.addAttr("transform", transform);
+  }
+}
+
 void HTMLWriter::writeMaskElements(HTMLBuilder& out, const std::vector<Element*>& elements,
                                    const Matrix& combined, MaskType type, float inheritedAlpha,
                                    float inheritedFillOpacity, const std::string& inheritedFillAttr,
@@ -1046,56 +1087,7 @@ void HTMLWriter::writeMaskElements(HTMLBuilder& out, const std::vector<Element*>
   // stay white. Luminance masks consume both the resolved source color and alpha.
   for (auto* e : elements) {
     if (e->nodeType() == NodeType::Rectangle) {
-      auto rect = static_cast<const Rectangle*>(e);
-      // Use renderPosition/renderSize so that Rectangle instances authored as
-      // <Rectangle width="W" height="H"/> (which leave the intrinsic `size`
-      // member at its default {0,0}) are emitted with their layout-resolved
-      // geometry; otherwise the mask rect degenerates to width=0/height=0 and
-      // the masked layer becomes fully transparent. Matches HTMLWriterShape's
-      // handling of the same element.
-      auto pos = rect->renderPosition();
-      auto sz = rect->renderSize();
-      auto radii = rect->resolvedRoundness();
-      if (!IsUniformRoundness(radii)) {
-        PathData pathData = PathDataFromSVGString("");
-        GeometryOverrides overrides = {};
-        overrides.hasPosition = true;
-        overrides.position = pos;
-        overrides.hasSize = true;
-        overrides.width = sz.width;
-        overrides.height = sz.height;
-        overrides.hasRoundness = true;
-        overrides.roundness = radii;
-        GeoToPathData(e, NodeType::Rectangle, pathData, &overrides);
-        out.openTag("path");
-        if (!tr.empty()) {
-          out.addAttr("transform", tr);
-        }
-        out.addAttr("d", PathDataToSVGString(pathData));
-        out.addAttr("fill", fillAttr);
-        if (fillOpacity < 1.0f) {
-          out.addAttr("fill-opacity", CssFloatToString(fillOpacity));
-        }
-        out.closeTagSelfClosing();
-        continue;
-      }
-      out.openTag("rect");
-      if (!tr.empty()) {
-        out.addAttr("transform", tr);
-      }
-      float x = pos.x - sz.width / 2;
-      float y = pos.y - sz.height / 2;
-      if (!FloatNearlyZero(x)) {
-        out.addAttr("x", CssFloatToString(x));
-      }
-      if (!FloatNearlyZero(y)) {
-        out.addAttr("y", CssFloatToString(y));
-      }
-      out.addAttr("width", CssFloatToString(sz.width));
-      out.addAttr("height", CssFloatToString(sz.height));
-      if (radii[0] > 0) {
-        out.addAttr("rx", CssFloatToString(radii[0]));
-      }
+      OpenMaskRectangle(out, *_ctx, static_cast<const Rectangle*>(e), tr, type);
       out.addAttr("fill", fillAttr);
       if (fillOpacity < 1.0f) {
         out.addAttr("fill-opacity", CssFloatToString(fillOpacity));
@@ -1210,18 +1202,14 @@ std::string HTMLWriter::writeClipDef(const Layer* mask) {
   return id;
 }
 
-void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Matrix& parent) {
-  // Depth-limit the clip-content descent. The sibling recursive paths writeLayer,
-  // writeGroup, writeComposition and writeElements each acquire a RecursionGuard; this
-  // one used to be the only recursive entry point without one, so a crafted mask graph
-  // deeper than MAX_RECURSION_DEPTH would overflow the stack here.
-  RecursionGuard guard(_ctx);
-  if (guard.overflowed()) {
+static void WriteClipElements(HTMLBuilder& out, HTMLWriterContext& ctx,
+                              const std::vector<Element*>& elements, const Matrix& combined,
+                              int depth) {
+  if (depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
     return;
   }
-  Matrix combined = parent * BuildLayerMatrix(layer);
   std::string tr = combined.isIdentity() ? "" : MatrixToCSS(combined);
-  for (auto* e : layer->contents) {
+  for (auto* e : elements) {
     if (e->nodeType() == NodeType::Path) {
       auto p = static_cast<const Path*>(e);
       std::string d = GetPathSVGString(p);
@@ -1233,45 +1221,11 @@ void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Ma
         out.addAttr("d", d);
         out.closeTagSelfClosing();
       }
+    } else if (e->nodeType() == NodeType::Group) {
+      auto* group = static_cast<const Group*>(e);
+      WriteClipElements(out, ctx, group->elements, combined * BuildGroupMatrix(group), depth + 1);
     } else if (e->nodeType() == NodeType::Rectangle) {
-      auto r = static_cast<const Rectangle*>(e);
-      auto radii = r->resolvedRoundness();
-      if (!IsUniformRoundness(radii)) {
-        PathData pathData = PathDataFromSVGString("");
-        GeometryOverrides overrides = {};
-        overrides.hasPosition = true;
-        overrides.position = r->position;
-        overrides.hasSize = true;
-        overrides.width = r->size.width;
-        overrides.height = r->size.height;
-        overrides.hasRoundness = true;
-        overrides.roundness = radii;
-        GeoToPathData(e, NodeType::Rectangle, pathData, &overrides);
-        out.openTag("path");
-        if (!tr.empty()) {
-          out.addAttr("transform", tr);
-        }
-        out.addAttr("d", PathDataToSVGString(pathData));
-        out.closeTagSelfClosing();
-        continue;
-      }
-      out.openTag("rect");
-      if (!tr.empty()) {
-        out.addAttr("transform", tr);
-      }
-      float x = r->position.x - r->size.width / 2;
-      float y = r->position.y - r->size.height / 2;
-      if (!FloatNearlyZero(x)) {
-        out.addAttr("x", CssFloatToString(x));
-      }
-      if (!FloatNearlyZero(y)) {
-        out.addAttr("y", CssFloatToString(y));
-      }
-      out.addAttr("width", CssFloatToString(r->size.width));
-      out.addAttr("height", CssFloatToString(r->size.height));
-      if (radii[0] > 0) {
-        out.addAttr("rx", CssFloatToString(radii[0]));
-      }
+      OpenMaskRectangle(out, ctx, static_cast<const Rectangle*>(e), tr, MaskType::Contour);
       out.closeTagSelfClosing();
     } else if (e->nodeType() == NodeType::Ellipse) {
       auto el = static_cast<const Ellipse*>(e);
@@ -1298,6 +1252,19 @@ void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Ma
       }
     }
   }
+}
+
+void HTMLWriter::writeClipContent(HTMLBuilder& out, const Layer* layer, const Matrix& parent) {
+  // Depth-limit the clip-content descent. The sibling recursive paths writeLayer,
+  // writeGroup, writeComposition and writeElements each acquire a RecursionGuard; this
+  // one used to be the only recursive entry point without one, so a crafted mask graph
+  // deeper than MAX_RECURSION_DEPTH would overflow the stack here.
+  RecursionGuard guard(_ctx);
+  if (guard.overflowed()) {
+    return;
+  }
+  Matrix combined = parent * BuildLayerMatrix(layer);
+  WriteClipElements(out, *_ctx, layer->contents, combined, 0);
   for (auto* child : layer->children) {
     writeClipContent(out, child, combined);
   }

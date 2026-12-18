@@ -36,6 +36,7 @@
 #endif
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Font.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/OutputView.h"
 #include "pagx/utils/StringParser.h"
@@ -334,6 +335,13 @@ void CollectSharedMaskBakeScopes(const PAGXDocument& document, HTMLWriterContext
 std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter::Options& options,
                       bool bakeUnsupported, HTMLWriterContext& ctx, bool exportAnimations,
                       std::string* errorMsg = nullptr) {
+  std::vector<std::string> channelErrors = {};
+  if (!ValidateNodeChannels(doc, &channelErrors, nullptr)) {
+    if (errorMsg != nullptr && !channelErrors.empty()) {
+      *errorMsg = channelErrors.front();
+    }
+    return {};
+  }
   if (!doc.isLayoutApplied()) {
     doc.applyLayout();
   }

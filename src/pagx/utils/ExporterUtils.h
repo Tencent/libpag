@@ -33,9 +33,13 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/types/Matrix.h"
+#include "pagx/types/Rect.h"
 #include "pagx/utils/LayerTransformUtils.h"
 
 namespace pagx {
+
+// Kappa value for 90-degree bezier arc approximation: 4 * (sqrt(2) - 1) / 3
+inline constexpr float BEZIER_KAPPA = 0.5522847498307936f;
 
 /**
  * Reads one field from an extensible export-options struct. `structSize` describes the readable
@@ -145,6 +149,16 @@ void DecomposeScale(const Matrix& m, float* sx, float* sy);
  */
 std::array<float, 4> ScaledRectangleRadii(const std::array<float, 4>& radii, float width,
                                           float height);
+
+/**
+ * Returns the four rectangle corner radii with non-finite and negative values replaced by zero.
+ */
+std::array<float, 4> NormalizedRectangleRadii(const std::array<float, 4>& radii);
+
+/**
+ * Returns true when at least one corner radius is positive.
+ */
+bool HasVisibleRoundness(const std::array<float, 4>& radii);
 
 /**
  * Returns the scaled corner radii of a Rectangle from its resolved roundness for the given

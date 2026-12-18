@@ -1479,7 +1479,7 @@ Rectangles are defined from center point with uniform corner rounding and option
 | `bottomLeftRadius` | float | unset (inherits `roundness`) | Optional bottom-left corner radius, same unit as `roundness` |
 | `reversed` | bool | false | Reverse path direction |
 
-Rectangle supports all constraint attributes (see §4.3). The per-corner order is fixed as top-left, top-right, bottom-right, bottom-left; an explicit 0 produces a sharp corner, an unset corner inherits `roundness`, and negative values render as 0. Non-finite XML radius values are rejected.
+Rectangle supports all constraint attributes (see §4.3). The per-corner order is fixed as top-left, top-right, bottom-right, bottom-left; an explicit 0 produces a sharp corner, an unset corner inherits `roundness`, and negative values render as 0. XML radius values must be finite decimals; surrounding whitespace is ignored, while non-finite values and unit suffixes such as `px` are rejected.
 
 **Calculation Rules**:
 ```
@@ -1495,20 +1495,20 @@ rect.bottom = position.y + size.height / 2
 - Non-negative radii share one uniform scale factor, ignoring terms with a zero denominator:
   `scale = min(1, W/(TL+TR), H/(TR+BR), W/(BR+BL), H/(BL+TL))`
   All four radii are multiplied by `scale`. An individual corner is not clamped to half the shorter side, and the scaled result is not written back to the authored radii.
-- When the corners reach `min(W/2, H/2)` the shorter dimension becomes semicircular. Example: `200×140` with `[100,0,0,0]` keeps `100`; shrinking and restoring the height restores the radius as well.
+- When all four corners are scaled to `min(W/2, H/2)`, the shorter dimension becomes semicircular. Example: `200×140` with `[100,0,0,0]` keeps `100`; shrinking and restoring the height restores the radius as well.
 
 **Corner Animation Constraints**:
-- A Rectangle target selects one corner animation mode: the uniform `roundness` channel or the per-corner channels `topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius`.
-- Mixing the uniform `roundness` channel with any per-corner channel is rejected (including across timelines/animations). Animating the uniform `roundness` channel on a Rectangle with static per-corner radius attributes is also rejected; validation reports the target and conflicting channels.
+- A Rectangle target selects one corner animation mode: the uniform `roundness` channel or the per-corner channels `topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius`. DataBind targets use the same channel set and conflict rules.
+- Mixing the uniform `roundness` channel with any per-corner channel is rejected (including across timelines/animations and DataBind targets). Animating or data-binding the uniform `roundness` channel on a Rectangle with static per-corner radius attributes is also rejected; validation reports the target and conflicting channels.
 - Static `roundness` with per-corner channels is allowed; corners without a bound channel keep their static resolved radius. Per-corner channels alone, with no independent static attributes, also take effect.
 - The runtime interpolates raw radii and size separately, then computes the outline at the current frame size. All four corner channels are animatable `float` channels obeying their own keyframe timing, interpolation and easing; `reversed` affects only path direction.
 - Older consumers do not recognize the new attributes or channels; producers should keep choosing the `Path` fallback for backward compatibility.
 
+**Path Start Point**: Rectangle path starts from the **top-right corner**, drawn clockwise (`reversed="false"`).
+
 **Example**:
 
 > [Sample](samples/rectangle.pagx)
-
-**Path Start Point**: Rectangle path starts from the **top-right corner**, drawn clockwise (`reversed="false"`).
 
 #### 6.2.2 Ellipse
 
@@ -3391,4 +3391,3 @@ The `spread` channel exists only on `DropShadowStyle` and `InnerShadowStyle`. It
 | `shadowOnly` | boolean | Show shadow only (DropShadowFilter, InnerShadowFilter) |
 | `sizeX`, `sizeY` | float | Texture cell size (TextureFilter) |
 | `radius` | float | Texture displacement radius (TextureFilter) |
-

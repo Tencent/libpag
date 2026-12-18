@@ -1470,7 +1470,7 @@ VectorElement 按**文档顺序**依次处理，文档中靠前的元素先处�
 | `bottomLeftRadius` | float | 未设置（继承 `roundness`） | 左下角独立圆角半径，单位与 `roundness` 相同 |
 | `reversed` | bool | false | 反转路径方向 |
 
-矩形支持所有约束属性（见 §4.3）。`topLeftRadius`、`topRightRadius`、`bottomRightRadius`、`bottomLeftRadius` 的顺序固定为左上、右上、右下、左下；显式设为 0 表示直角，未设置时继承 `roundness`，负值渲染时按 0 处理。XML 属性禁止非有限值。
+矩形支持所有约束属性（见 §4.3）。`topLeftRadius`、`topRightRadius`、`bottomRightRadius`、`bottomLeftRadius` 的顺序固定为左上、右上、右下、左下；显式设为 0 表示直角，未设置时继承 `roundness`，负值渲染时按 0 处理。XML 半径属性要求有限小数；首尾空白会被忽略，非有限值和 `px` 等单位后缀会被拒绝。
 
 **计算规则**：
 ```
@@ -1489,8 +1489,8 @@ rect.bottom = position.y + size.height / 2
 - 当四角都被约束到 `min(W/2, H/2)` 时，短边方向呈半圆形。例：`200×140`、`[100,0,0,0]` 保留 `100`；尺寸先缩小再恢复时，半径也应恢复。
 
 **圆角动画约束**：
-- 同一 `Rectangle` 目标只能选择一种圆角动画模式：统一 `roundness` 通道，或 `topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius` 分角通道。
-- 拒绝统一 `roundness` 通道与任一分角通道共存（包括跨时间线/多个 Animation 的情形），也拒绝设置独立静态角属性后仍动画统一 `roundness` 通道；校验会明确报告目标与冲突通道。
+- 同一 `Rectangle` 目标只能选择一种圆角动画模式：统一 `roundness` 通道，或 `topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius` 分角通道。DataBind 目标使用同一组通道和冲突规则。
+- 拒绝统一 `roundness` 通道与任一分角通道共存（包括跨时间线/多个 Animation 以及 DataBind 的情形），也拒绝设置独立静态角属性后仍动画或绑定统一 `roundness` 通道；校验会明确报告目标与冲突通道。
 - 允许静态 `roundness` 与分角通道配合，未绑定通道的角保持其静态解析值；只有分角通道且没有独立静态属性时同样生效。
 - 运行时会先分别插值原始半径与尺寸，再按当帧尺寸计算轮廓。四个分角通道均为可动画 `float`，遵循各自关键帧时间、插值与缓动；`reversed` 只影响路径方向。
 - 旧消费端不认识新增属性或通道，向下兼容时生产者应继续选择 `Path` 回退。
@@ -3374,4 +3374,3 @@ Group 和 TextBox 共享以下变换通道，可对内部元素整体施加动�
 | `shadowOnly` | boolean | 仅显示阴影（DropShadowFilter, InnerShadowFilter） |
 | `sizeX`, `sizeY` | float | 纹理单元尺寸（TextureFilter） |
 | `radius` | float | 纹理位移半径（TextureFilter） |
-

@@ -275,7 +275,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // Builds or rebuilds the runtime layer tree and binding from the document, detaching any previous
   // tree first. Used at creation and when an embedded external document changes (an external
   // composition is built into the tree once and cannot be patched in place).
-  void buildRuntimeTree(bool preResolvedOutputView);
+  void buildRuntimeTree(bool preResolvedOutputView, bool validateChannels = true);
   // Resolves and caches the document's default output view state and target layer after a tree
   // build or edit. Cached so renderTo() does not walk the authored layer tree on every frame.
   void resolveOutputTarget();

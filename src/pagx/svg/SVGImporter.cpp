@@ -3307,11 +3307,13 @@ Image* SVGParserContext::registerImageResource(const std::string& imageSource) {
 
   return imageNode;
 }
+
 std::string SVGParserContext::registerPathDataResource(PathData* pathData) {
   std::string pathId = generateUniqueId("path");
   pathData->id = pathId;
   return pathId;
 }
+
 static bool SameOptionalRadius(float a, float b) {
   return (std::isnan(a) && std::isnan(b)) || a == b;
 }
