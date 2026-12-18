@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include "LayoutContext.h"
 #include "TextLayoutParams.h"
 #include "base/utils/MathUtil.h"
@@ -94,6 +95,102 @@ static size_t DecodeUTF8Char(const char* data, size_t remaining, int32_t* unicha
   return static_cast<size_t>(ptr - data);
 }
 
+static uint32_t ClampByteOffset(size_t offset, size_t contentSize) {
+  if (offset > contentSize) {
+    offset = contentSize;
+  }
+  const auto maxOffset = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+  if (offset > maxOffset) {
+    return std::numeric_limits<uint32_t>::max();
+  }
+  return static_cast<uint32_t>(offset);
+}
+
+static bool CompareSourceSpans(const TextLayoutSourceSpan& a, const TextLayoutSourceSpan& b) {
+  if (a.start != b.start) {
+    return a.start < b.start;
+  }
+  return a.end < b.end;
+}
+
+static bool IsLayoutGapWhitespace(int32_t unichar) {
+  return unichar == '\n' || unichar == '\r' || LineBreaker::IsWhitespace(unichar);
+}
+
+static void AppendGapWhitespace(const std::string& sourceText, uint32_t start, uint32_t end,
+                                std::string* actualText) {
+  if (actualText == nullptr || start >= end) {
+    return;
+  }
+  const char* ptr = sourceText.data() + start;
+  const char* limit = sourceText.data() + end;
+  while (ptr < limit) {
+    const char* charStart = ptr;
+    int32_t unichar = tgfx::UTF::NextUTF8(&ptr, limit);
+    if (unichar < 0) {
+      break;
+    }
+    if (IsLayoutGapWhitespace(unichar)) {
+      actualText->append(charStart, static_cast<size_t>(ptr - charStart));
+    }
+  }
+}
+
+void BuildLayoutGlyphRunText(const std::string& sourceText,
+                             const std::vector<TextLayoutSourceSpan>& spans,
+                             std::string* actualText, std::string* mappingText) {
+  if (actualText != nullptr) {
+    actualText->clear();
+  }
+  if (mappingText != nullptr) {
+    mappingText->clear();
+  }
+  if (actualText == nullptr && mappingText == nullptr) {
+    return;
+  }
+  const uint32_t sourceSize = ClampByteOffset(sourceText.size(), sourceText.size());
+  std::vector<TextLayoutSourceSpan> validSpans = {};
+  validSpans.reserve(spans.size());
+  for (const auto& span : spans) {
+    if (span.end <= span.start) {
+      continue;
+    }
+    uint32_t start = std::min(span.start, sourceSize);
+    uint32_t end = std::min(span.end, sourceSize);
+    if (end <= start) {
+      continue;
+    }
+    validSpans.push_back({start, end});
+  }
+  if (validSpans.empty()) {
+    return;
+  }
+  std::sort(validSpans.begin(), validSpans.end(), CompareSourceSpans);
+  std::vector<TextLayoutSourceSpan> uniqueSpans = {};
+  uniqueSpans.reserve(validSpans.size());
+  for (const auto& span : validSpans) {
+    if (!uniqueSpans.empty() && uniqueSpans.back().start == span.start) {
+      uniqueSpans.back().end = std::max(uniqueSpans.back().end, span.end);
+      continue;
+    }
+    uniqueSpans.push_back(span);
+  }
+  for (size_t i = 0; i < uniqueSpans.size(); i++) {
+    const auto& span = uniqueSpans[i];
+    if (i > 0 && uniqueSpans[i - 1].end < span.start) {
+      AppendGapWhitespace(sourceText, uniqueSpans[i - 1].end, span.start, actualText);
+    }
+    const char* clusterData = sourceText.data() + span.start;
+    size_t clusterLength = span.end - span.start;
+    if (mappingText != nullptr) {
+      mappingText->append(clusterData, clusterLength);
+    }
+    if (actualText != nullptr) {
+      actualText->append(clusterData, clusterLength);
+    }
+  }
+}
+
 // Build context that maintains state during text layout
 class TextLayoutContext {
  public:
@@ -122,6 +219,7 @@ class TextLayoutContext {
     float letterSpacing = 0;
     Text* sourceText = nullptr;
     uint32_t cluster = 0;
+    uint32_t clusterEnd = 0;
     float xOffset = 0;
     float yOffset = 0;
     uint8_t bidiLevel = 0;
@@ -437,7 +535,10 @@ class TextLayoutContext {
 
     for (auto& seg : segments) {
       if (seg.isNewline) {
-        info.allGlyphs.push_back(CreateNewlineGlyph(text, metricsFont));
+        auto newlineGlyph = CreateNewlineGlyph(text, metricsFont);
+        newlineGlyph.cluster = ClampByteOffset(seg.start, content.size());
+        newlineGlyph.clusterEnd = ClampByteOffset(seg.start + seg.length, content.size());
+        info.allGlyphs.push_back(newlineGlyph);
         currentX = 0;
         currentTypeface = nullptr;
         continue;
@@ -445,6 +546,8 @@ class TextLayoutContext {
 
       if (seg.isTab) {
         auto tabGlyph = CreateTabGlyph(text, metricsFont, tabWidth, currentX);
+        tabGlyph.cluster = ClampByteOffset(seg.start, content.size());
+        tabGlyph.clusterEnd = ClampByteOffset(seg.start + seg.length, content.size());
         currentX += tabGlyph.advance;
         info.allGlyphs.push_back(std::move(tabGlyph));
         currentTypeface = nullptr;
@@ -465,7 +568,32 @@ class TextLayoutContext {
         std::sort(shapedGlyphs.begin(), shapedGlyphs.end(), CompareByCluster);
       }
 
-      for (auto& sg : shapedGlyphs) {
+      const uint32_t segmentStart = ClampByteOffset(seg.start, content.size());
+      const uint32_t segmentEnd = ClampByteOffset(seg.start + seg.length, content.size());
+      // Missing glyphs still contribute cluster boundaries so their source bytes never fold into
+      // an adjacent glyph's cluster.
+      std::vector<uint32_t> glyphClusterStarts(shapedGlyphs.size(), segmentStart);
+      std::vector<uint32_t> glyphClusterEnds(shapedGlyphs.size(), segmentEnd);
+      uint32_t nextClusterStart = segmentEnd;
+      for (size_t glyphIndex = shapedGlyphs.size(); glyphIndex > 0; glyphIndex--) {
+        size_t index = glyphIndex - 1;
+        size_t clusterOffset =
+            std::min<size_t>(static_cast<size_t>(shapedGlyphs[index].cluster), seg.length);
+        uint32_t clusterStart = ClampByteOffset(seg.start + clusterOffset, content.size());
+        if (index + 1 < shapedGlyphs.size()) {
+          size_t nextOffset =
+              std::min<size_t>(static_cast<size_t>(shapedGlyphs[index + 1].cluster), seg.length);
+          uint32_t nextStart = ClampByteOffset(seg.start + nextOffset, content.size());
+          if (nextStart > clusterStart) {
+            nextClusterStart = nextStart;
+          }
+        }
+        glyphClusterStarts[index] = clusterStart;
+        glyphClusterEnds[index] = nextClusterStart;
+      }
+
+      for (size_t glyphIndex = 0; glyphIndex < shapedGlyphs.size(); glyphIndex++) {
+        auto& sg = shapedGlyphs[glyphIndex];
         if (sg.glyphID == 0) {
           continue;
         }
@@ -496,7 +624,8 @@ class TextLayoutContext {
         gi.fontLineHeight =
             std::max(0.0f, fabsf(metrics.ascent) + metrics.descent + metrics.leading);
         gi.sourceText = text;
-        gi.cluster = static_cast<uint32_t>(seg.start) + sg.cluster;
+        gi.cluster = glyphClusterStarts[glyphIndex];
+        gi.clusterEnd = glyphClusterEnds[glyphIndex];
         gi.xOffset = sg.xOffset;
         gi.yOffset = sg.yOffset;
         gi.letterSpacing = effectiveLetterSpacing;
@@ -770,16 +899,26 @@ class TextLayoutContext {
     }
   }
 
+  template <typename GlyphType>
+  static void AppendRunGlyphSource(TextLayoutGlyphRun* run,
+                                   std::vector<TextLayoutSourceSpan>* spans,
+                                   const GlyphType& glyph) {
+    run->clusterStarts.push_back(glyph.clusterStart);
+    run->clusterEnds.push_back(glyph.clusterEnd);
+    spans->push_back({glyph.clusterStart, glyph.clusterEnd});
+  }
+
   // Build TextLayoutGlyphRun lists from positioned glyph data, grouping consecutive same-font
   // glyphs into runs. This produces the canonical layout output format used by FontEmbedder and
   // GlyphRunRenderer.
-  static void BuildLayoutGlyphRuns(TextLayoutResult& result) {
+  void BuildLayoutGlyphRuns(TextLayoutResult& result) {
     // Horizontal glyphs: group by (sourceText, font) runs.
     for (auto& [text, glyphs] : result.horizontalGlyphs) {
       if (glyphs.empty()) {
         continue;
       }
       auto& runs = result.layoutGlyphRuns[text];
+      const std::string& content = glyphContent(text);
       size_t runStart = 0;
       while (runStart < glyphs.size()) {
         auto& runFont = glyphs[runStart].font;
@@ -792,11 +931,16 @@ class TextLayoutContext {
         size_t count = runEnd - runStart;
         run.glyphs.reserve(count);
         run.positions.reserve(count);
+        run.clusterStarts.reserve(count);
+        run.clusterEnds.reserve(count);
+        std::vector<TextLayoutSourceSpan> spans = {};
+        spans.reserve(count);
         for (size_t i = runStart; i < runEnd; i++) {
           run.glyphs.push_back(glyphs[i].glyphID);
           run.positions.push_back(tgfx::Point::Make(glyphs[i].x, glyphs[i].y));
-          run.actualText += tgfx::UTF::ToUTF8(glyphs[i].unichar);
+          AppendRunGlyphSource(&run, &spans, glyphs[i]);
         }
+        BuildLayoutGlyphRunText(content, spans, &run.actualText, &run.mappingText);
         runs.push_back(std::move(run));
         runStart = runEnd;
       }
@@ -807,6 +951,7 @@ class TextLayoutContext {
         continue;
       }
       auto& runs = result.layoutGlyphRuns[text];
+      const std::string& content = glyphContent(text);
       size_t runStart = 0;
       while (runStart < glyphs.size()) {
         auto& runFont = glyphs[runStart].font;
@@ -821,12 +966,16 @@ class TextLayoutContext {
         size_t count = runEnd - runStart;
         run.glyphs.reserve(count);
         run.positions.reserve(count);
+        run.clusterStarts.reserve(count);
+        run.clusterEnds.reserve(count);
         if (runUseRSXform) {
           run.xforms.reserve(count);
         }
+        std::vector<TextLayoutSourceSpan> spans = {};
+        spans.reserve(count);
         for (size_t i = runStart; i < runEnd; i++) {
           run.glyphs.push_back(glyphs[i].glyphID);
-          run.actualText += tgfx::UTF::ToUTF8(glyphs[i].unichar);
+          AppendRunGlyphSource(&run, &spans, glyphs[i]);
           if (runUseRSXform) {
             run.positions.push_back(tgfx::Point::Make(glyphs[i].xform.tx, glyphs[i].xform.ty));
             run.xforms.push_back(glyphs[i].xform);
@@ -834,6 +983,7 @@ class TextLayoutContext {
             run.positions.push_back(glyphs[i].position);
           }
         }
+        BuildLayoutGlyphRunText(content, spans, &run.actualText, &run.mappingText);
         runs.push_back(std::move(run));
         runStart = runEnd;
       }
@@ -1145,6 +1295,8 @@ class TextLayoutContext {
         pg.font = g.font;
         pg.x = g.xPosition + xOffset + justifyOffset + g.xOffset;
         pg.y = baselineY - g.yOffset;
+        pg.clusterStart = g.cluster;
+        pg.clusterEnd = g.clusterEnd;
         result.horizontalGlyphs[g.sourceText].push_back(pg);
         // Update per-Text linebox bounds in layout coordinate system. Uses the squashed advance
         // so the bounds agree with the line width the TextBox was measured with.
@@ -1539,13 +1691,15 @@ class TextLayoutContext {
           continue;
         }
 
+        auto& g = vg.glyphs.front();
+        VerticalPositionedGlyph vpg = {};
+        vpg.glyphID = g.glyphID;
+        vpg.unichar = g.unichar;
+        vpg.font = g.font;
+        vpg.clusterStart = g.cluster;
+        vpg.clusterEnd = g.clusterEnd;
         if (vg.orientation == VerticalOrientation::Rotated) {
           // Single rotated glyph: rotate 90 degrees CW using RSXform (scos=0, ssin=1).
-          auto& g = vg.glyphs.front();
-          VerticalPositionedGlyph vpg = {};
-          vpg.glyphID = g.glyphID;
-          vpg.unichar = g.unichar;
-          vpg.font = g.font;
           vpg.useRSXform = true;
           float absAscent = fabsf(g.ascent);
           float tx = columnCenterX - (absAscent - g.descent) / 2;
@@ -1555,11 +1709,6 @@ class TextLayoutContext {
         } else {
           // With HarfBuzz vert shaping, use getVerticalOffset() for all upright glyphs.
           // If the font has vert/vrt2 features, HarfBuzz already substituted the glyph.
-          auto& g = vg.glyphs.front();
-          VerticalPositionedGlyph vpg = {};
-          vpg.glyphID = g.glyphID;
-          vpg.unichar = g.unichar;
-          vpg.font = g.font;
           vpg.useRSXform = false;
           auto offset = g.font.getVerticalOffset(g.glyphID);
           float glyphX = columnCenterX + offset.x;
