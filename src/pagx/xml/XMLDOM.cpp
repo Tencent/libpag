@@ -18,10 +18,45 @@
 
 #include "pagx/xml/XMLDOM.h"
 #include <stack>
+#include <unordered_map>
 #include <utility>
 #include "pagx/xml/XMLParser.h"
 
 namespace pagx {
+
+namespace {
+
+struct NamespaceScope {
+  std::string defaultNamespace = {};
+  std::unordered_map<std::string, std::string> prefixes = {};
+};
+
+std::string LocalNameOf(const std::string& qualifiedName) {
+  auto colon = qualifiedName.find(':');
+  return colon == std::string::npos ? qualifiedName : qualifiedName.substr(colon + 1);
+}
+
+void ApplyNamespaceDeclarations(const std::vector<DOMAttribute>& attributes,
+                                NamespaceScope* scope) {
+  for (const auto& attribute : attributes) {
+    if (attribute.name == "xmlns") {
+      scope->defaultNamespace = attribute.value;
+    } else if (attribute.name.size() > 6 && attribute.name.compare(0, 6, "xmlns:") == 0) {
+      scope->prefixes[attribute.name.substr(6)] = attribute.value;
+    }
+  }
+}
+
+std::string ResolveElementNamespace(const std::string& qualifiedName, const NamespaceScope& scope) {
+  auto colon = qualifiedName.find(':');
+  if (colon == std::string::npos) {
+    return scope.defaultNamespace;
+  }
+  auto it = scope.prefixes.find(qualifiedName.substr(0, colon));
+  return it == scope.prefixes.end() ? std::string() : it->second;
+}
+
+}  // namespace
 
 /**
  * XML parser that builds a DOM tree from parsing events.
@@ -86,19 +121,31 @@ class DOMParser : public XMLParser {
   void flushAttributes() {
     const bool preserveSpace = currentPreserveSpace();
     auto node = std::make_shared<DOMNode>();
-    node->name = _elementName;
     node->firstChild = nullptr;
-    node->attributes.swap(_attributes);
     node->type = _elementType;
     node->line = _pendingLine;
+    node->attributes.swap(_attributes);
+    NamespaceScope namespaces = {};
+    if (_elementType == DOMNodeType::Element) {
+      if (!_parentStack.empty()) {
+        namespaces = _parentStack.top().namespaces;
+      }
+      ApplyNamespaceDeclarations(node->attributes, &namespaces);
+      node->namespaceUri = ResolveElementNamespace(_elementName, namespaces);
+      node->name = node->namespaceUri.empty() ? _elementName : LocalNameOf(_elementName);
+    } else {
+      node->name = _elementName;
+    }
 
     if (_root == nullptr) {
       node->nextSibling = nullptr;
+      node->parent = nullptr;
       _root = node;
     } else {
       // Append to the end of the parent's child list (tail insertion).
       auto& parent = _parentStack.top();
       node->nextSibling = nullptr;
+      node->parent = parent.node.get();
       if (parent.lastChild != nullptr) {
         parent.lastChild->nextSibling = node;
       } else {
@@ -106,7 +153,7 @@ class DOMParser : public XMLParser {
       }
       parent.lastChild = node;
     }
-    _parentStack.push({node, nullptr, preserveSpace});
+    _parentStack.push({node, nullptr, preserveSpace, namespaces});
     _attributes.clear();
   }
 
@@ -125,6 +172,7 @@ class DOMParser : public XMLParser {
     std::shared_ptr<DOMNode> node = nullptr;
     std::shared_ptr<DOMNode> lastChild = nullptr;
     bool preserveSpace = false;
+    NamespaceScope namespaces = {};
   };
 
   std::stack<ParentEntry> _parentStack;

@@ -19815,7 +19815,9 @@ PAGX_TEST(PAGXSVGTest, SVGImport_GradientHrefAndBoundingBox) {
       "<stop offset=\"0\" stop-color=\"#0000FF\"/><stop offset=\"1\" stop-color=\"#00FF00\"/>"
       "</linearGradient>"
       "<linearGradient id=\"derived\" xlink:href=\"#base\"/>"
-      "<radialGradient id=\"radial\"/>"
+      "<radialGradient id=\"radial\">"
+      "<stop offset=\"0\" stop-color=\"#FF0000\"/><stop offset=\"1\" stop-color=\"#0000FF\"/>"
+      "</radialGradient>"
       "</defs>"
       "<rect x=\"0\" y=\"20\" width=\"200\" height=\"100\" fill=\"url(#derived)\"/>"
       "<rect x=\"0\" y=\"140\" width=\"200\" height=\"50\" fill=\"url(#radial)\"/>"
@@ -19981,6 +19983,654 @@ PAGX_TEST(PAGXSVGTest, SVGImport_EmptyFilterHidesElement) {
   auto doc = pagx::SVGImporter::ParseString(svg);
   ASSERT_NE(doc, nullptr);
   EXPECT_EQ(FindSvgLayerById(doc->layers, "hidden"), nullptr);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_NamespaceFiltersForeignElements) {
+  std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\">"
+      "<s:g xmlns=\"http://www.example.org/notsvg\" xmlns:s=\"http://www.w3.org/2000/svg\">"
+      "<s:circle cx=\"20\" cy=\"20\" r=\"10\" fill=\"#FF6\"/>"
+      "<circle cx=\"50\" cy=\"50\" r=\"20\" fill=\"#369\"/>"
+      "</s:g></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  std::vector<pagx::Element*> ellipses = {};
+  for (auto layer : doc->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Ellipse, ellipses);
+  }
+  ASSERT_EQ(ellipses.size(), 1u);
+  auto* circle = static_cast<pagx::Ellipse*>(ellipses[0]);
+  EXPECT_FLOAT_EQ(circle->position.x, 20.0f);
+  EXPECT_FLOAT_EQ(circle->position.y, 20.0f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_DtdInternalEntityExpandsMarkup) {
+  std::string svg =
+      "<!DOCTYPE svg [ <!ENTITY shade \"<rect x='1' y='2' width='10' height='20' "
+      "fill='#00FF00'/>\"> ]>"
+      "<svg width=\"40\" height=\"40\" viewBox=\"0 0 40 40\"><g>&shade;</g></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  std::vector<pagx::Element*> rectangles = {};
+  for (auto layer : doc->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Rectangle, rectangles);
+  }
+  ASSERT_EQ(rectangles.size(), 1u);
+  auto* rect = static_cast<pagx::Rectangle*>(rectangles[0]);
+  EXPECT_FLOAT_EQ(rect->size.width, 10.0f);
+  EXPECT_FLOAT_EQ(rect->size.height, 20.0f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_DtdEntitySafetyLimitsRejected) {
+  std::string billionLaughs =
+      "<!DOCTYPE svg ["
+      "<!ENTITY a0 \"xxxxxxxxxx\">"
+      "<!ENTITY a1 \"&a0;&a0;&a0;&a0;&a0;&a0;&a0;&a0;&a0;&a0;\">"
+      "<!ENTITY a2 \"&a1;&a1;&a1;&a1;&a1;&a1;&a1;&a1;&a1;&a1;\">"
+      "<!ENTITY a3 \"&a2;&a2;&a2;&a2;&a2;&a2;&a2;&a2;&a2;&a2;\">"
+      "<!ENTITY a4 \"&a3;&a3;&a3;&a3;&a3;&a3;&a3;&a3;&a3;&a3;\">"
+      "<!ENTITY a5 \"&a4;&a4;&a4;&a4;&a4;&a4;&a4;&a4;&a4;&a4;\">"
+      "<!ENTITY a6 \"&a5;&a5;&a5;&a5;&a5;&a5;&a5;&a5;&a5;&a5;\">"
+      "]>"
+      "<svg width=\"10\" height=\"10\"><text>&a6;</text></svg>";
+  EXPECT_EQ(pagx::SVGImporter::ParseString(billionLaughs), nullptr);
+
+  std::string deepChain = "<!DOCTYPE svg [<!ENTITY e0 \"x\">";
+  for (int index = 1; index <= 8; ++index) {
+    deepChain +=
+        "<!ENTITY e" + std::to_string(index) + " \"&e" + std::to_string(index - 1) + ";\">";
+  }
+  deepChain += "]><svg width=\"10\" height=\"10\"><text>&e8;</text></svg>";
+  EXPECT_EQ(pagx::SVGImporter::ParseString(deepChain), nullptr);
+
+  std::string manyEntities = "<!DOCTYPE svg [";
+  for (int index = 0; index <= 256; ++index) {
+    manyEntities += "<!ENTITY e" + std::to_string(index) + " \"x\">";
+  }
+  manyEntities += "]><svg width=\"10\" height=\"10\"><text>&e0;</text></svg>";
+  EXPECT_EQ(pagx::SVGImporter::ParseString(manyEntities), nullptr);
+
+  std::string cycle =
+      "<!DOCTYPE svg [<!ENTITY a \"&b;\"><!ENTITY b \"&a;\">]>"
+      "<svg width=\"10\" height=\"10\"><text>&a;</text></svg>";
+  EXPECT_EQ(pagx::SVGImporter::ParseString(cycle), nullptr);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_RootPreserveAspectRatio) {
+  std::string stretchSvg =
+      "<svg width=\"200\" height=\"100\" viewBox=\"0 0 100 100\" preserveAspectRatio=\"none\">"
+      "<rect width=\"50\" height=\"50\" fill=\"#FF0000\"/></svg>";
+  auto stretchDoc = pagx::SVGImporter::ParseString(stretchSvg);
+  ASSERT_NE(stretchDoc, nullptr);
+  ASSERT_EQ(stretchDoc->layers.size(), 1u);
+  auto* stretchLayer = stretchDoc->layers[0];
+  EXPECT_FLOAT_EQ(stretchLayer->matrix.a, 2.0f);
+  EXPECT_FLOAT_EQ(stretchLayer->matrix.b, 0.0f);
+  EXPECT_FLOAT_EQ(stretchLayer->matrix.c, 0.0f);
+  EXPECT_FLOAT_EQ(stretchLayer->matrix.d, 1.0f);
+
+  std::string meetSvg =
+      "<svg width=\"200\" height=\"100\" viewBox=\"0 0 100 100\">"
+      "<rect width=\"50\" height=\"50\" fill=\"#FF0000\"/></svg>";
+  auto meetDoc = pagx::SVGImporter::ParseString(meetSvg);
+  ASSERT_NE(meetDoc, nullptr);
+  ASSERT_EQ(meetDoc->layers.size(), 1u);
+  auto* meetLayer = meetDoc->layers[0];
+  EXPECT_FLOAT_EQ(meetLayer->matrix.a, 1.0f);
+  EXPECT_FLOAT_EQ(meetLayer->matrix.d, 1.0f);
+  EXPECT_FLOAT_EQ(meetLayer->matrix.tx, 50.0f);
+  EXPECT_FLOAT_EQ(meetLayer->matrix.ty, 0.0f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_ImageXmlBase) {
+  std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\""
+      " width=\"100\" height=\"100\">"
+      "<image xml:base=\"../images/\" xlink:href=\"smiley.png\" x=\"0\" y=\"0\" width=\"20\""
+      " height=\"20\"/></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  std::vector<std::string> filePaths = {};
+  for (const auto& node : doc->nodes) {
+    if (node != nullptr && node->nodeType() == pagx::NodeType::Image) {
+      filePaths.push_back(static_cast<pagx::Image*>(node.get())->filePath);
+    }
+  }
+  ASSERT_EQ(filePaths.size(), 1u);
+  EXPECT_EQ(filePaths[0], "../images/smiley.png");
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_TextInlineAnchorWrapper) {
+  std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\""
+      " width=\"100\" height=\"50\">"
+      "<text x=\"10\" y=\"20\"><a xlink:href=\"#x\">Valid</a></text></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  std::vector<pagx::Element*> texts = {};
+  for (auto layer : doc->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Text, texts);
+  }
+  ASSERT_EQ(texts.size(), 1u);
+  auto* text = static_cast<pagx::Text*>(texts[0]);
+  EXPECT_EQ(text->text, "Valid");
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_CurrentColorAndSystemColors) {
+  std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80\""
+      " viewBox=\"0 0 120 80\">"
+      "<g color=\"blue\" stroke-linecap=\"round\">"
+      "<rect id=\"current\" x=\"0\" y=\"0\" width=\"20\" height=\"20\" fill=\"currentColor\"/>"
+      "<rect id=\"window\" x=\"30\" y=\"0\" width=\"20\" height=\"20\" fill=\"Window\"/>"
+      "<path id=\"inheritLine\" d=\"M0 40 L60 40\" fill=\"none\" stroke=\"#000000\""
+      " stroke-width=\"4\" stroke-linecap=\"inherit\"/>"
+      "</g></svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  pagx::Layer* currentLayer = nullptr;
+  pagx::Layer* windowLayer = nullptr;
+  pagx::Layer* inheritLineLayer = nullptr;
+  for (auto* layer : doc->layers) {
+    if (auto* found = FindSvgLayerById(layer->children, "current")) {
+      currentLayer = found;
+    }
+    if (auto* found = FindSvgLayerById(layer->children, "window")) {
+      windowLayer = found;
+    }
+    if (auto* found = FindSvgLayerById(layer->children, "inheritLine")) {
+      inheritLineLayer = found;
+    }
+  }
+  ASSERT_NE(currentLayer, nullptr);
+  ASSERT_NE(windowLayer, nullptr);
+  ASSERT_NE(inheritLineLayer, nullptr);
+
+  std::vector<pagx::Element*> currentFills = {};
+  CollectElementsByType(currentLayer, pagx::NodeType::Fill, currentFills);
+  ASSERT_EQ(currentFills.size(), 1u);
+  auto* currentFill = static_cast<pagx::Fill*>(currentFills[0]);
+  ASSERT_NE(currentFill->color, nullptr);
+  ASSERT_EQ(currentFill->color->nodeType(), pagx::NodeType::SolidColor);
+  auto* currentSolid = static_cast<pagx::SolidColor*>(currentFill->color);
+  EXPECT_NEAR(currentSolid->color.red, 0.0f, 1e-5f);
+  EXPECT_NEAR(currentSolid->color.green, 0.0f, 1e-5f);
+  EXPECT_NEAR(currentSolid->color.blue, 1.0f, 1e-5f);
+
+  std::vector<pagx::Element*> windowFills = {};
+  CollectElementsByType(windowLayer, pagx::NodeType::Fill, windowFills);
+  ASSERT_EQ(windowFills.size(), 1u);
+  auto* windowFill = static_cast<pagx::Fill*>(windowFills[0]);
+  ASSERT_NE(windowFill->color, nullptr);
+  ASSERT_EQ(windowFill->color->nodeType(), pagx::NodeType::SolidColor);
+  auto* windowSolid = static_cast<pagx::SolidColor*>(windowFill->color);
+  EXPECT_GT(windowSolid->color.red + windowSolid->color.green + windowSolid->color.blue, 0.5f);
+
+  std::vector<pagx::Element*> strokes = {};
+  CollectElementsByType(inheritLineLayer, pagx::NodeType::Stroke, strokes);
+  ASSERT_EQ(strokes.size(), 1u);
+  EXPECT_EQ(static_cast<pagx::Stroke*>(strokes[0])->cap, pagx::LineCap::Round);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_GradientStopInheritanceAndEmptyStops) {
+  std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"120\""
+      " viewBox=\"0 0 120 120\">"
+      "<defs>"
+      "<g stop-color=\"#f48\" stop-opacity=\"0.5\" color=\"yellow\">"
+      "<linearGradient id=\"inherited\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\""
+      " stop-color=\"inherit\" stop-opacity=\"inherit\">"
+      "<stop offset=\"0\" stop-color=\"inherit\" stop-opacity=\"inherit\"/>"
+      "<stop offset=\"1\" stop-color=\"currentColor\" stop-opacity=\"inherit\"/>"
+      "</linearGradient></g>"
+      "<linearGradient id=\"empty\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\"/>"
+      "<linearGradient id=\"single\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\">"
+      "<stop offset=\"0\" stop-color=\"#00FF00\"/>"
+      "</linearGradient>"
+      "</defs>"
+      "<rect id=\"inheritedRect\" x=\"0\" y=\"0\" width=\"100\" height=\"20\""
+      " fill=\"url(#inherited)\"/>"
+      "<rect id=\"emptyRect\" x=\"0\" y=\"30\" width=\"100\" height=\"20\" fill=\"url(#empty)\"/>"
+      "<rect id=\"singleRect\" x=\"0\" y=\"60\" width=\"100\" height=\"20\" fill=\"url(#single)\"/>"
+      "</svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+
+  auto* inheritedRect = FindSvgLayerById(doc->layers, "inheritedRect");
+  ASSERT_NE(inheritedRect, nullptr);
+  std::vector<pagx::Element*> inheritedFills = {};
+  CollectElementsByType(inheritedRect, pagx::NodeType::Fill, inheritedFills);
+  ASSERT_EQ(inheritedFills.size(), 1u);
+  auto* inheritedFill = static_cast<pagx::Fill*>(inheritedFills[0]);
+  ASSERT_NE(inheritedFill->color, nullptr);
+  ASSERT_EQ(inheritedFill->color->nodeType(), pagx::NodeType::LinearGradient);
+  auto* gradient = static_cast<pagx::LinearGradient*>(inheritedFill->color);
+  ASSERT_EQ(gradient->colorStops.size(), 2u);
+  ASSERT_NE(gradient->colorStops[0], nullptr);
+  ASSERT_NE(gradient->colorStops[1], nullptr);
+  EXPECT_NEAR(gradient->colorStops[0]->color.red, 0xF4 / 255.0f, 1e-4f);
+  EXPECT_NEAR(gradient->colorStops[0]->color.green, 0x44 / 255.0f, 1e-4f);
+  EXPECT_NEAR(gradient->colorStops[0]->color.blue, 0x88 / 255.0f, 1e-4f);
+  EXPECT_NEAR(gradient->colorStops[0]->color.alpha, 0.5f, 1e-4f);
+  EXPECT_NEAR(gradient->colorStops[1]->color.red, 1.0f, 1e-4f);
+  EXPECT_NEAR(gradient->colorStops[1]->color.green, 1.0f, 1e-4f);
+  EXPECT_NEAR(gradient->colorStops[1]->color.blue, 0.0f, 1e-4f);
+  EXPECT_NEAR(gradient->colorStops[1]->color.alpha, 0.5f, 1e-4f);
+
+  auto* emptyRect = FindSvgLayerById(doc->layers, "emptyRect");
+  ASSERT_NE(emptyRect, nullptr);
+  std::vector<pagx::Element*> emptyFills = {};
+  CollectElementsByType(emptyRect, pagx::NodeType::Fill, emptyFills);
+  EXPECT_TRUE(emptyFills.empty());
+
+  auto* singleRect = FindSvgLayerById(doc->layers, "singleRect");
+  ASSERT_NE(singleRect, nullptr);
+  std::vector<pagx::Element*> singleFills = {};
+  CollectElementsByType(singleRect, pagx::NodeType::Fill, singleFills);
+  ASSERT_EQ(singleFills.size(), 1u);
+  auto* singleFill = static_cast<pagx::Fill*>(singleFills[0]);
+  ASSERT_NE(singleFill->color, nullptr);
+  ASSERT_EQ(singleFill->color->nodeType(), pagx::NodeType::LinearGradient);
+  EXPECT_EQ(static_cast<pagx::LinearGradient*>(singleFill->color)->colorStops.size(), 1u);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_SwitchConditionalProcessing) {
+  std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"120\""
+      " viewBox=\"0 0 200 120\">"
+      "<switch>"
+      "<rect x=\"10\" y=\"10\" width=\"20\" height=\"20\" fill=\"#FF0000\""
+      " requiredFeatures=\"http://www.w3.org/TR/SVG11/feature#BasicText"
+      " http://www.w3.org/TR/SVG11/feature#Shape\"/>"
+      "<rect x=\"110\" y=\"10\" width=\"20\" height=\"20\" fill=\"#00FF00\"/>"
+      "</switch>"
+      "<switch>"
+      "<rect x=\"10\" y=\"50\" width=\"20\" height=\"20\" fill=\"#FF0000\""
+      " requiredFeatures=\"http://www.w3.org/TR/SVG11/feature#NoSuchFeature\"/>"
+      "<rect x=\"10\" y=\"50\" width=\"20\" height=\"20\" fill=\"#FFFF00\""
+      " requiredExtensions=\"http://www.example.org/extension\"/>"
+      "<rect x=\"10\" y=\"50\" width=\"20\" height=\"20\" fill=\"#0000FF\""
+      " systemLanguage=\"fr\"/>"
+      "<rect x=\"50\" y=\"50\" width=\"20\" height=\"20\" fill=\"#123456\""
+      " systemLanguage=\"fr, EN-gb\"/>"
+      "<rect x=\"110\" y=\"50\" width=\"20\" height=\"20\" fill=\"#00FFFF\"/>"
+      "</switch>"
+      "<switch>"
+      "<rect x=\"10\" y=\"90\" width=\"20\" height=\"20\" fill=\"#FF0000\""
+      " requiredFeatures=\"http://www.w3.org/TR/SVGMobile12/feature#Shape\"/>"
+      "<rect x=\"90\" y=\"90\" width=\"20\" height=\"20\" fill=\"#00FFFF\""
+      " requiredFeatures=\"   \"/>"
+      "<rect x=\"110\" y=\"90\" width=\"20\" height=\"20\" fill=\"#FF00FF\"/>"
+      "</switch>"
+      "<switch><rect x=\"150\" y=\"90\" width=\"20\" height=\"20\" fill=\"#FF0000\""
+      " systemLanguage=\"de\"/></switch>"
+      "</svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  std::vector<pagx::Element*> rectangles = {};
+  for (auto* layer : doc->layers) {
+    CollectElementsByType(layer, pagx::NodeType::Rectangle, rectangles);
+  }
+  ASSERT_EQ(rectangles.size(), 3u);
+  bool sawFeature = false;
+  bool sawLanguage = false;
+  bool sawEmptyFeatures = false;
+  for (auto* element : rectangles) {
+    auto* rect = static_cast<pagx::Rectangle*>(element);
+    if (std::fabs(rect->position.x - 20.0f) < 1e-4f &&
+        std::fabs(rect->position.y - 20.0f) < 1e-4f) {
+      sawFeature = true;
+    }
+    if (std::fabs(rect->position.x - 60.0f) < 1e-4f &&
+        std::fabs(rect->position.y - 60.0f) < 1e-4f) {
+      sawLanguage = true;
+    }
+    if (std::fabs(rect->position.x - 100.0f) < 1e-4f &&
+        std::fabs(rect->position.y - 100.0f) < 1e-4f) {
+      sawEmptyFeatures = true;
+    }
+  }
+  EXPECT_TRUE(sawFeature);
+  EXPECT_TRUE(sawLanguage);
+  EXPECT_TRUE(sawEmptyFeatures);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_DisplayNoneMaskClipUse) {
+  std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\""
+      " width=\"200\" height=\"120\" viewBox=\"0 0 200 120\">"
+      "<defs>"
+      "<rect id=\"displaynone_rect\" x=\"0\" y=\"0\" width=\"40\" height=\"40\" fill=\"#FF0000\""
+      " display=\"none\"/>"
+      "<g display=\"none\"><rect id=\"groupHiddenRect\" width=\"10\" height=\"10\"/></g>"
+      "<rect id=\"visibleRect\" x=\"0\" y=\"0\" width=\"40\" height=\"40\" fill=\"#00FF00\"/>"
+      "<mask id=\"maskHiddenUse\"><use xlink:href=\"#displaynone_rect\"/></mask>"
+      "<mask id=\"maskHiddenRect\">"
+      "<rect width=\"100\" height=\"100\" fill=\"#FFFFFF\" display=\"none\"/></mask>"
+      "<mask id=\"maskHiddenGroup\">"
+      "<g display=\"none\"><rect width=\"100\" height=\"100\" fill=\"#FFFFFF\"/></g></mask>"
+      "<mask id=\"maskValid\"><use xlink:href=\"#visibleRect\"/></mask>"
+      "<clipPath id=\"clipHiddenUse\"><use xlink:href=\"#displaynone_rect\"/></clipPath>"
+      "<clipPath id=\"clipHiddenUseAttr\">"
+      "<use display=\"none\" xlink:href=\"#visibleRect\"/></clipPath>"
+      "<clipPath id=\"clipHiddenRect\">"
+      "<rect width=\"100\" height=\"100\" display=\"none\"/></clipPath>"
+      "</defs>"
+      "<rect id=\"targetMaskHiddenUse\" x=\"0\" y=\"0\" width=\"20\" height=\"20\" fill=\"#FF0000\""
+      " mask=\"url(#maskHiddenUse)\"/>"
+      "<rect id=\"targetMaskHiddenRect\" x=\"20\" y=\"0\" width=\"20\" height=\"20\""
+      " fill=\"#FF0000\" mask=\"url(#maskHiddenRect)\"/>"
+      "<rect id=\"targetMaskHiddenGroup\" x=\"40\" y=\"0\" width=\"20\" height=\"20\""
+      " fill=\"#FF0000\" mask=\"url(#maskHiddenGroup)\"/>"
+      "<rect id=\"targetMaskValid\" x=\"60\" y=\"0\" width=\"20\" height=\"20\" fill=\"#FF0000\""
+      " mask=\"url(#maskValid)\"/>"
+      "<rect id=\"targetClipHiddenUse\" x=\"0\" y=\"30\" width=\"20\" height=\"20\" "
+      "fill=\"#FF0000\""
+      " clip-path=\"url(#clipHiddenUse)\"/>"
+      "<rect id=\"targetClipHiddenUseAttr\" x=\"20\" y=\"30\" width=\"20\" height=\"20\""
+      " fill=\"#FF0000\" clip-path=\"url(#clipHiddenUseAttr)\"/>"
+      "<rect id=\"targetClipHiddenRect\" x=\"40\" y=\"30\" width=\"20\" height=\"20\""
+      " fill=\"#FF0000\" clip-path=\"url(#clipHiddenRect)\"/>"
+      "<use id=\"displaynone_use_rect\" xlink:href=\"#displaynone_rect\"/>"
+      "<use id=\"hiddenGroupUse\" xlink:href=\"#groupHiddenRect\"/>"
+      "<rect id=\"visibleGreen\" x=\"0\" y=\"60\" width=\"20\" height=\"20\" fill=\"#00FF00\"/>"
+      "</svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  const char* emptyMaskTargets[] = {"targetMaskHiddenUse",     "targetMaskHiddenRect",
+                                    "targetMaskHiddenGroup",   "targetClipHiddenUse",
+                                    "targetClipHiddenUseAttr", "targetClipHiddenRect"};
+  for (const char* targetId : emptyMaskTargets) {
+    auto* layer = FindSvgLayerById(doc->layers, targetId);
+    ASSERT_NE(layer, nullptr) << targetId;
+    ASSERT_NE(layer->mask, nullptr) << targetId;
+    std::vector<pagx::Element*> rects = {};
+    std::vector<pagx::Element*> paths = {};
+    std::vector<pagx::Element*> fills = {};
+    CollectElementsByType(layer->mask, pagx::NodeType::Rectangle, rects);
+    CollectElementsByType(layer->mask, pagx::NodeType::Path, paths);
+    CollectElementsByType(layer->mask, pagx::NodeType::Fill, fills);
+    EXPECT_TRUE(rects.empty()) << targetId;
+    EXPECT_TRUE(paths.empty()) << targetId;
+    EXPECT_TRUE(fills.empty()) << targetId;
+    EXPECT_TRUE(layer->mask->children.empty()) << targetId;
+  }
+
+  auto* validMaskLayer = FindSvgLayerById(doc->layers, "targetMaskValid");
+  ASSERT_NE(validMaskLayer, nullptr);
+  ASSERT_NE(validMaskLayer->mask, nullptr);
+  std::vector<pagx::Element*> validMaskRects = {};
+  CollectElementsByType(validMaskLayer->mask, pagx::NodeType::Rectangle, validMaskRects);
+  EXPECT_EQ(validMaskRects.size(), 1u);
+  EXPECT_EQ(FindSvgLayerById(doc->layers, "displaynone_use_rect"), nullptr);
+  EXPECT_EQ(FindSvgLayerById(doc->layers, "hiddenGroupUse"), nullptr);
+  auto* visibleGreen = FindSvgLayerById(doc->layers, "visibleGreen");
+  ASSERT_NE(visibleGreen, nullptr);
+  std::vector<pagx::Element*> visibleFills = {};
+  CollectElementsByType(visibleGreen, pagx::NodeType::Fill, visibleFills);
+  ASSERT_EQ(visibleFills.size(), 1u);
+  auto* visibleFill = static_cast<pagx::Fill*>(visibleFills[0]);
+  ASSERT_NE(visibleFill->color, nullptr);
+  ASSERT_EQ(visibleFill->color->nodeType(), pagx::NodeType::SolidColor);
+  EXPECT_NEAR(static_cast<pagx::SolidColor*>(visibleFill->color)->color.green, 1.0f, 1e-5f);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_ZeroLengthMarker) {
+  std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\""
+      " viewBox=\"0 0 200 200\">"
+      "<defs><marker id=\"testMarker\" markerWidth=\"96\" markerHeight=\"96\" refX=\"0\""
+      " refY=\"0\" orient=\"auto\" markerUnits=\"userSpaceOnUse\">"
+      "<rect x=\"0\" y=\"0\" width=\"96\" height=\"96\" fill=\"#0000FF\"/></marker></defs>"
+      "<path id=\"zeroPath\" d=\"m 0 0 L 0 0\" stroke-width=\"25\" "
+      "marker-end=\"url(#testMarker)\"/>"
+      "<line id=\"zeroLine\" x1=\"0\" x2=\"0\" y1=\"100\" y2=\"100\" stroke-width=\"25\""
+      " marker-end=\"url(#testMarker)\"/>"
+      "</svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  auto* zeroPath = FindSvgLayerById(doc->layers, "zeroPath");
+  ASSERT_NE(zeroPath, nullptr);
+  ASSERT_EQ(zeroPath->children.size(), 2u);
+  auto* pathMarker = zeroPath->children[1];
+  ASSERT_NE(pathMarker, nullptr);
+  EXPECT_NEAR(pathMarker->matrix.tx, 0.0f, 1e-4f);
+  EXPECT_NEAR(pathMarker->matrix.ty, 0.0f, 1e-4f);
+  std::vector<pagx::Element*> pathMarkerRects = {};
+  CollectElementsByType(pathMarker, pagx::NodeType::Rectangle, pathMarkerRects);
+  ASSERT_EQ(pathMarkerRects.size(), 1u);
+  auto* pathMarkerRect = static_cast<pagx::Rectangle*>(pathMarkerRects[0]);
+  EXPECT_NEAR(pathMarkerRect->size.width, 96.0f, 1e-4f);
+  EXPECT_NEAR(pathMarkerRect->size.height, 96.0f, 1e-4f);
+
+  auto* zeroLine = FindSvgLayerById(doc->layers, "zeroLine");
+  ASSERT_NE(zeroLine, nullptr);
+  ASSERT_EQ(zeroLine->children.size(), 2u);
+  auto* lineMarker = zeroLine->children[1];
+  ASSERT_NE(lineMarker, nullptr);
+  EXPECT_NEAR(lineMarker->matrix.tx, 0.0f, 1e-4f);
+  EXPECT_NEAR(lineMarker->matrix.ty, 100.0f, 1e-4f);
+  std::vector<pagx::Element*> markerFills = {};
+  CollectElementsByType(lineMarker, pagx::NodeType::Fill, markerFills);
+  ASSERT_EQ(markerFills.size(), 1u);
+  auto* markerFill = static_cast<pagx::Fill*>(markerFills[0]);
+  ASSERT_NE(markerFill->color, nullptr);
+  ASSERT_EQ(markerFill->color->nodeType(), pagx::NodeType::SolidColor);
+  auto* markerSolid = static_cast<pagx::SolidColor*>(markerFill->color);
+  EXPECT_NEAR(markerSolid->color.red, 0.0f, 1e-5f);
+  EXPECT_NEAR(markerSolid->color.green, 0.0f, 1e-5f);
+  EXPECT_NEAR(markerSolid->color.blue, 1.0f, 1e-5f);
+}
+
+static pagx::Layer* FindSvgLayerRecursive(pagx::Layer* layer, const std::string& id) {
+  if (layer == nullptr) {
+    return nullptr;
+  }
+  if (layer->id == id) {
+    return layer;
+  }
+  for (auto* child : layer->children) {
+    if (auto* found = FindSvgLayerRecursive(child, id)) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
+static pagx::Layer* FindSvgLayerRecursive(const std::vector<pagx::Layer*>& layers,
+                                          const std::string& id) {
+  for (auto* layer : layers) {
+    if (auto* found = FindSvgLayerRecursive(layer, id)) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
+static void ExpectSvgLayerFillColor(const std::vector<pagx::Layer*>& layers, const std::string& id,
+                                    uint32_t rgb) {
+  auto* layer = FindSvgLayerRecursive(layers, id);
+  ASSERT_NE(layer, nullptr) << id;
+  std::vector<pagx::Element*> fills = {};
+  CollectElementsByType(layer, pagx::NodeType::Fill, fills);
+  ASSERT_EQ(fills.size(), 1u) << id;
+  auto* fill = static_cast<pagx::Fill*>(fills[0]);
+  ASSERT_NE(fill->color, nullptr) << id;
+  ASSERT_EQ(fill->color->nodeType(), pagx::NodeType::SolidColor) << id;
+  auto* solid = static_cast<pagx::SolidColor*>(fill->color);
+  EXPECT_NEAR(solid->color.red, static_cast<float>((rgb >> 16) & 0xFF) / 255.0f, 1e-5f) << id;
+  EXPECT_NEAR(solid->color.green, static_cast<float>((rgb >> 8) & 0xFF) / 255.0f, 1e-5f) << id;
+  EXPECT_NEAR(solid->color.blue, static_cast<float>(rgb & 0xFF) / 255.0f, 1e-5f) << id;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_CssComplexSelectors) {
+  std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"120\""
+      " viewBox=\"0 0 400 120\">"
+      "<style>"
+      "#alpha * rect { fill: #00FF00; }"
+      "#alpha-2 > rect { fill: #FF8000; }"
+      "#delta + g > rect + rect { fill: #800080; }"
+      "#general-first ~ g > rect { fill: #00FFFF; }"
+      "[cursor] { fill: #0000FF; }"
+      "[cursor=\"help\"] { fill: #008000; }"
+      "[rx~=\"3E\"] { fill: #FFD700; }"
+      "[stroke-dasharray|=\"3.1415926\"] { fill: #FFA500; }"
+      "[data-prefix^=\"pre\"] { fill: #112233; }"
+      "[data-suffix$=\"fix\"] { fill: #445566; }"
+      "[data-contain*=\"mid\"] { fill: #778899; }"
+      ".first:first-child { fill: #FF69B4; }"
+      "rect.typed:first-child { fill: #4B0082; }"
+      "rect#compoundTarget.hello { fill: #A52A2A; }"
+      ".commaA, .commaB { fill: #FF00FF; }"
+      "#hoverTarget:hover { fill: #123456; }"
+      "</style>"
+      "<g id=\"alpha\">"
+      "<rect id=\"alphaDirect\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/>"
+      "<g><rect id=\"alphaNested\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/></g>"
+      "</g>"
+      "<g id=\"alpha-2\">"
+      "<rect id=\"childDirect\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/>"
+      "<g><rect id=\"childNested\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/></g>"
+      "</g>"
+      "<g id=\"delta\"><rect id=\"deltaChild\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/></g>"
+      "<g id=\"adjacent\">"
+      "<rect id=\"adjacentFirst\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"adjacentSecond\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/>"
+      "</g>"
+      "<g id=\"general-first\">"
+      "<rect id=\"generalBefore\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/>"
+      "</g>"
+      "<rect id=\"generalBetween\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/>"
+      "<g id=\"general-later\">"
+      "<rect id=\"generalTarget\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/>"
+      "</g>"
+      "<rect id=\"attrExists\" width=\"10\" height=\"10\" cursor=\"default\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrAbsent\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrExact\" width=\"10\" height=\"10\" cursor=\"help\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrList\" width=\"10\" height=\"10\" rx=\"2 3E\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrListNoMatch\" width=\"10\" height=\"10\" rx=\"13E 3E-6\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrDashExact\" width=\"10\" height=\"10\""
+      " stroke-dasharray=\"3.1415926\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrDashPrefix\" width=\"10\" height=\"10\""
+      " stroke-dasharray=\"3.1415926-8\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrDashNoMatch\" width=\"10\" height=\"10\""
+      " stroke-dasharray=\"3.1415926,8\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrPrefix\" width=\"10\" height=\"10\" data-prefix=\"prefix\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrPrefixNoMatch\" width=\"10\" height=\"10\" data-prefix=\"xpre\""
+      " fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrSuffix\" width=\"10\" height=\"10\" data-suffix=\"suffix\""
+      " fill=\"#FFFFFF\"/>"
+      "<rect id=\"attrContains\" width=\"10\" height=\"10\" data-contain=\"amidb\""
+      " fill=\"#FFFFFF\"/>"
+      "<g id=\"firstHiddenGroup\">"
+      "<circle id=\"firstHidden\" cx=\"5\" cy=\"5\" r=\"4\" display=\"none\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"firstAfterHidden\" width=\"10\" height=\"10\" class=\"first\""
+      " fill=\"#FFFFFF\"/>"
+      "<rect id=\"firstSibling\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/>"
+      "</g>"
+      "<g id=\"firstMatchGroup\">leading text"
+      "<rect id=\"firstMatched\" width=\"10\" height=\"10\" class=\"first\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"firstSecond\" width=\"10\" height=\"10\" class=\"first\" fill=\"#FFFFFF\"/>"
+      "</g>"
+      "<g id=\"firstTypeGroup\">"
+      "<rect id=\"firstTyped\" width=\"10\" height=\"10\" class=\"typed\" fill=\"#FFFFFF\"/>"
+      "</g>"
+      "<rect id=\"compoundTarget\" width=\"10\" height=\"10\" class=\"hello extra\""
+      " fill=\"#FFFFFF\"/>"
+      "<rect id=\"compoundOther\" width=\"10\" height=\"10\" class=\"hello\" fill=\"#FFFFFF\"/>"
+      "<circle id=\"compoundCircle\" cx=\"5\" cy=\"5\" r=\"4\" class=\"hello\""
+      " fill=\"#FFFFFF\"/>"
+      "<rect id=\"commaOne\" width=\"10\" height=\"10\" class=\"commaA\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"commaTwo\" width=\"10\" height=\"10\" class=\"commaB\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"commaThree\" width=\"10\" height=\"10\" class=\"commaC\" fill=\"#FFFFFF\"/>"
+      "<rect id=\"hoverTarget\" width=\"10\" height=\"10\" fill=\"#FFFFFF\"/>"
+      "</svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_EQ(FindSvgLayerRecursive(doc->layers, "firstHidden"), nullptr);
+  ExpectSvgLayerFillColor(doc->layers, "alphaDirect", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "alphaNested", 0x00FF00u);
+  ExpectSvgLayerFillColor(doc->layers, "childDirect", 0xFF8000u);
+  ExpectSvgLayerFillColor(doc->layers, "childNested", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "deltaChild", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "adjacentFirst", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "adjacentSecond", 0x800080u);
+  ExpectSvgLayerFillColor(doc->layers, "generalBefore", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "generalBetween", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "generalTarget", 0x00FFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "attrExists", 0x0000FFu);
+  ExpectSvgLayerFillColor(doc->layers, "attrAbsent", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "attrExact", 0x008000u);
+  ExpectSvgLayerFillColor(doc->layers, "attrList", 0xFFD700u);
+  ExpectSvgLayerFillColor(doc->layers, "attrListNoMatch", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "attrDashExact", 0xFFA500u);
+  ExpectSvgLayerFillColor(doc->layers, "attrDashPrefix", 0xFFA500u);
+  ExpectSvgLayerFillColor(doc->layers, "attrDashNoMatch", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "attrPrefix", 0x112233u);
+  ExpectSvgLayerFillColor(doc->layers, "attrPrefixNoMatch", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "attrSuffix", 0x445566u);
+  ExpectSvgLayerFillColor(doc->layers, "attrContains", 0x778899u);
+  ExpectSvgLayerFillColor(doc->layers, "firstAfterHidden", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "firstSibling", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "firstMatched", 0xFF69B4u);
+  ExpectSvgLayerFillColor(doc->layers, "firstSecond", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "firstTyped", 0x4B0082u);
+  ExpectSvgLayerFillColor(doc->layers, "compoundTarget", 0xA52A2Au);
+  ExpectSvgLayerFillColor(doc->layers, "compoundOther", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "compoundCircle", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "commaOne", 0xFF00FFu);
+  ExpectSvgLayerFillColor(doc->layers, "commaTwo", 0xFF00FFu);
+  ExpectSvgLayerFillColor(doc->layers, "commaThree", 0xFFFFFFu);
+  ExpectSvgLayerFillColor(doc->layers, "hoverTarget", 0xFFFFFFu);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGImport_CssSpecificityOrderAndUse) {
+  std::string svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\""
+      " viewBox=\"0 0 200 100\">"
+      "<style>"
+      "#specAll { fill: #FF0000; }"
+      ".specClass { fill: #00FF00; }"
+      "rect { fill: #0000FF; }"
+      ".sameA { fill: #FF00FF; }"
+      ".sameB { fill: #00AAAA; }"
+      "#importantId { fill: #0000FF; }"
+      ".importantClass { fill: #00FF00 !important; }"
+      ".importantMixed { fill: #FF0000; fill: #00FF00 !important; }"
+      ".multiA, .multiB { fill: #FF00FF; }"
+      ".sourceParent > circle.useFill { fill: #008080; }"
+      "</style>"
+      "<rect id=\"specAll\" class=\"specClass\" width=\"10\" height=\"10\" fill=\"#000000\"/>"
+      "<rect id=\"specClassType\" class=\"specClass\" width=\"10\" height=\"10\""
+      " fill=\"#000000\"/>"
+      "<rect id=\"specTypeOnly\" width=\"10\" height=\"10\" fill=\"#000000\"/>"
+      "<rect id=\"specOrder\" class=\"sameA sameB\" width=\"10\" height=\"10\""
+      " fill=\"#000000\"/>"
+      "<rect id=\"importantId\" class=\"importantClass\" width=\"10\" height=\"10\""
+      " fill=\"#000000\"/>"
+      "<rect id=\"importantMixed\" class=\"importantMixed\" width=\"10\" height=\"10\""
+      " fill=\"#000000\"/>"
+      "<rect id=\"multiA\" class=\"multiA\" width=\"10\" height=\"10\" fill=\"#000000\"/>"
+      "<rect id=\"multiB\" class=\"multiB\" width=\"10\" height=\"10\" fill=\"#000000\"/>"
+      "<defs>"
+      "<g id=\"sourceParent\" class=\"sourceParent\">"
+      "<circle id=\"useSource\" class=\"useFill\" cx=\"20\" cy=\"60\" r=\"8\" fill=\"#FFFFFF\"/>"
+      "</g>"
+      "</defs>"
+      "<use id=\"useInstance\" href=\"#useSource\" x=\"80\" y=\"0\"/>"
+      "</svg>";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ExpectSvgLayerFillColor(doc->layers, "specAll", 0xFF0000u);
+  ExpectSvgLayerFillColor(doc->layers, "specClassType", 0x00FF00u);
+  ExpectSvgLayerFillColor(doc->layers, "specTypeOnly", 0x0000FFu);
+  ExpectSvgLayerFillColor(doc->layers, "specOrder", 0x00AAAAu);
+  ExpectSvgLayerFillColor(doc->layers, "importantId", 0x00FF00u);
+  ExpectSvgLayerFillColor(doc->layers, "importantMixed", 0x00FF00u);
+  ExpectSvgLayerFillColor(doc->layers, "multiA", 0xFF00FFu);
+  ExpectSvgLayerFillColor(doc->layers, "multiB", 0xFF00FFu);
+  ExpectSvgLayerFillColor(doc->layers, "useInstance", 0x008080u);
 }
 
 }  // namespace pag
