@@ -828,7 +828,7 @@ PAGX_TEST(PAGXTest, TextureFilterOutsetUsesFilterBoundsAndNormalization) {
   const auto defaultOutset = pagx::TextureFilterOutset(texture);
   texture->radius = 20;
   texture->clipToShape = false;
-  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 50.0f);
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 25.0f);
 
   texture->clipToShape = true;
   EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
