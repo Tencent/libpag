@@ -16,13 +16,16 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
+#include "PAGXSpringTestUtils.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
+#include "pagx/runtime/FrameRate.h"
 #include "pagx/utils/OutputView.h"
 #include "utils/TestUtils.h"
 
@@ -35,6 +38,27 @@ static bool HasError(const std::shared_ptr<pagx::PAGXDocument>& doc, const std::
     }
   }
   return false;
+}
+
+static std::string MakeAnimationFrameRateDocument(const std::string& frameRateAttribute) {
+  return "<pagx width=\"100\" height=\"100\">\n"
+         "  <Layer id=\"box\">\n"
+         "    <Rectangle position=\"50,50\" size=\"80,60\"/>\n"
+         "    <Fill color=\"#00FF00\"/>\n"
+         "  </Layer>\n"
+         "  <Animations>\n"
+         "    <Animation id=\"a\" duration=\"60\" " +
+         frameRateAttribute +
+         ">\n"
+         "      <Object target=\"box\">\n"
+         "        <Channel name=\"alpha\" type=\"float\">\n"
+         "          <Key time=\"0\" value=\"0\"/>\n"
+         "          <Key time=\"60\" value=\"1\"/>\n"
+         "        </Channel>\n"
+         "      </Object>\n"
+         "    </Animation>\n"
+         "  </Animations>\n"
+         "</pagx>\n";
 }
 
 /**
@@ -593,6 +617,212 @@ PAGX_TEST(PAGXImporterValidationTest, AbsentOutputViewStaysAbsentAfterExport) {
   EXPECT_EQ(pagx::ResolveOutputView(reloaded.get(), nullptr, nullptr),
             pagx::OutputViewStatus::None);
   EXPECT_NE(pagx::PAGScene::Make(reloaded), nullptr);
+}
+
+/**
+ * Test case: a spring keyframe omitting springModel uses the documented normalized-v1 default.
+ */
+PAGX_TEST(PAGXImporterValidationTest, SpringModelDefaultsToNormalizedV1) {
+  auto doc = MakeSpringKey("interpolation=\"spring\" springBounce=\"0.2\"");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  const auto* spring = FirstKeySpring(doc);
+  ASSERT_NE(spring, nullptr);
+  EXPECT_EQ(spring->model, pagx::SpringEasingModel::NormalizedV1);
+  EXPECT_FLOAT_EQ(spring->bounce, 0.2f);
+  EXPECT_TRUE(spring->isValid());
+}
+
+/**
+ * Test case: Spring interpolation without a springBounce attribute reports an error instead of
+ * silently playing another curve.
+ */
+PAGX_TEST(PAGXImporterValidationTest, SpringMissingBounceRejected) {
+  auto doc = MakeSpringKey("interpolation=\"spring\"");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_TRUE(HasError(doc, "requires a 'springBounce'"));
+}
+
+/**
+ * Test case: a springBounce outside the supported range reports an error.
+ */
+PAGX_TEST(PAGXImporterValidationTest, SpringOutOfRangeBounceRejected) {
+  auto doc = MakeSpringKey("interpolation=\"spring\" springBounce=\"1.5\"");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_TRUE(HasError(doc, "springBounce must be within [-0.5, 1]"));
+}
+
+/**
+ * Test case: an unknown springModel reports an error instead of being treated as the default
+ * mapping.
+ */
+PAGX_TEST(PAGXImporterValidationTest, SpringUnknownModelRejected) {
+  auto doc =
+      MakeSpringKey("interpolation=\"spring\" springBounce=\"0.2\" springModel=\"normalized-v2\"");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_TRUE(HasError(doc, "Unsupported springModel"));
+  const auto* spring = FirstKeySpring(doc);
+  ASSERT_NE(spring, nullptr);
+  EXPECT_EQ(spring->model, pagx::SpringEasingModel::NormalizedV1);
+  EXPECT_TRUE(std::isnan(spring->bounce));
+  EXPECT_FALSE(spring->isValid());
+  auto* channel = FirstFloatChannel(doc);
+  ASSERT_NE(channel, nullptr);
+  ASSERT_FALSE(channel->keyframes.empty());
+  ASSERT_NE(channel->keyframes[0].rawSpring, nullptr);
+}
+
+/**
+ * Test case: spring attributes on a non-spring keyframe report an error rather than being dropped,
+ * and do not retain a raw spring sidecar.
+ */
+PAGX_TEST(PAGXImporterValidationTest, SpringAttributesWithoutSpringRejected) {
+  auto doc = MakeSpringKey("interpolation=\"linear\" springBounce=\"0.2\"");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_TRUE(HasError(doc, "require interpolation=\"spring\""));
+  auto* channel = FirstFloatChannel(doc);
+  ASSERT_NE(channel, nullptr);
+  ASSERT_FALSE(channel->keyframes.empty());
+  EXPECT_EQ(channel->keyframes[0].rawSpring, nullptr);
+  EXPECT_TRUE(channel->keyframes[0].spring.isValid());
+}
+
+/**
+ * Test case: a physical spring missing one of its three parameters reports an error instead of
+ * evaluating with a zero value.
+ */
+PAGX_TEST(PAGXImporterValidationTest, PhysicalSpringMissingParameterRejected) {
+  auto doc = MakeSpringKey(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"100\" "
+      "springDamping=\"10\"");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_TRUE(HasError(doc, "requires a 'springMass'"));
+}
+
+/**
+ * Test case: non-positive stiffness or mass and negative damping report errors.
+ */
+PAGX_TEST(PAGXImporterValidationTest, PhysicalSpringInvalidValuesRejected) {
+  auto stiffness = MakeSpringKey(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"0\" "
+      "springDamping=\"10\" springMass=\"1\"");
+  ASSERT_TRUE(stiffness != nullptr);
+  EXPECT_TRUE(HasError(stiffness, "springStiffness must be greater than 0"));
+
+  auto damping = MakeSpringKey(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"100\" "
+      "springDamping=\"-1\" springMass=\"1\"");
+  ASSERT_TRUE(damping != nullptr);
+  EXPECT_TRUE(HasError(damping, "springDamping must be greater than or equal to 0"));
+
+  auto mass = MakeSpringKey(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springStiffness=\"100\" "
+      "springDamping=\"10\" springMass=\"0\"");
+  ASSERT_TRUE(mass != nullptr);
+  EXPECT_TRUE(HasError(mass, "springMass must be greater than 0"));
+}
+
+/**
+ * Test case: mixing normalized and physical spring attributes in one keyframe reports an error.
+ */
+PAGX_TEST(PAGXImporterValidationTest, PhysicalSpringRejectsBounce) {
+  auto doc = MakeSpringKey(
+      "interpolation=\"spring\" springModel=\"physical-v1\" springBounce=\"0.2\" "
+      "springStiffness=\"100\" springDamping=\"10\" springMass=\"1\"");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_TRUE(HasError(doc, "springBounce requires springModel=\"normalized-v1\""));
+  const auto* spring = FirstKeySpring(doc);
+  ASSERT_NE(spring, nullptr);
+  EXPECT_EQ(spring->model, pagx::SpringEasingModel::PhysicalV1);
+  EXPECT_FLOAT_EQ(spring->stiffness, 100.0f);
+  EXPECT_FLOAT_EQ(spring->damping, 10.0f);
+  EXPECT_TRUE(std::isnan(spring->mass));
+  EXPECT_FALSE(spring->isValid());
+}
+
+/**
+ * Test case: physical spring attributes without a physical springModel report an error while the
+ * recognized normalized model is kept and marked invalid.
+ */
+PAGX_TEST(PAGXImporterValidationTest, NormalizedSpringRejectsPhysicalAttributes) {
+  auto doc = MakeSpringKey("interpolation=\"spring\" springBounce=\"0.2\" springStiffness=\"100\"");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_TRUE(HasError(doc, "require springModel=\"physical-v1\""));
+  const auto* spring = FirstKeySpring(doc);
+  ASSERT_NE(spring, nullptr);
+  EXPECT_EQ(spring->model, pagx::SpringEasingModel::NormalizedV1);
+  EXPECT_TRUE(std::isnan(spring->bounce));
+  EXPECT_FALSE(spring->isValid());
+}
+
+/**
+ * Test case: a transition frame rate must be positive; zero and negative values are rejected.
+ */
+PAGX_TEST(PAGXImporterValidationTest, TransitionFrameRateMustBePositive) {
+  const char* rates[] = {"0", "-30"};
+  for (const auto* rate : rates) {
+    auto doc = pagx::PAGXImporter::FromXML(
+        MakeSpringTransitionDocument(std::string("frameRate=\"") + rate + "\""));
+    ASSERT_NE(doc, nullptr) << rate;
+    EXPECT_TRUE(HasSpringError(doc, "Transition frameRate must be greater than 0.")) << rate;
+  }
+  const char* malformedRates[] = {"nan", "inf", "60abc"};
+  for (const auto* rate : malformedRates) {
+    auto doc = pagx::PAGXImporter::FromXML(
+        MakeSpringTransitionDocument(std::string("frameRate=\"") + rate + "\""));
+    ASSERT_NE(doc, nullptr) << rate;
+    EXPECT_TRUE(
+        HasSpringError(doc, "Invalid value '" + std::string(rate) + "' for 'frameRate' attribute."))
+        << rate;
+    EXPECT_FALSE(HasSpringError(doc, "Transition frameRate must be greater than 0.")) << rate;
+    const auto* transition = FirstStateTransition(doc);
+    ASSERT_NE(transition, nullptr) << rate;
+    EXPECT_EQ(transition->frameRate, pagx::DEFAULT_PAGX_FRAME_RATE) << rate;
+  }
+  auto valid = pagx::PAGXImporter::FromXML(MakeSpringTransitionDocument("frameRate=\"60\""));
+  ASSERT_NE(valid, nullptr);
+  EXPECT_TRUE(valid->errors.empty());
+  const auto* transition = FirstStateTransition(valid);
+  ASSERT_NE(transition, nullptr);
+  EXPECT_FLOAT_EQ(transition->frameRate, 60.0f);
+}
+
+/**
+ * Test case: an Animation frame rate must be positive, while malformed, non-finite and
+ * trailing-garbage values report an Invalid value diagnostic and fall back to the default rate.
+ */
+PAGX_TEST(PAGXImporterValidationTest, AnimationFrameRateValidated) {
+  const char* nonPositive[] = {"0", "-30"};
+  for (const auto* rate : nonPositive) {
+    auto doc = pagx::PAGXImporter::FromXML(
+        MakeAnimationFrameRateDocument(std::string("frameRate=\"") + rate + "\""));
+    ASSERT_NE(doc, nullptr) << rate;
+    EXPECT_TRUE(HasError(doc, "Animation frameRate must be greater than 0.")) << rate;
+    ASSERT_FALSE(doc->animations.empty());
+    auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+    EXPECT_FALSE(pagx::IsValidFrameRate(animation->frameRate)) << rate;
+  }
+
+  const char* malformed[] = {"nan", "inf", "60abc"};
+  for (const auto* rate : malformed) {
+    auto doc = pagx::PAGXImporter::FromXML(
+        MakeAnimationFrameRateDocument(std::string("frameRate=\"") + rate + "\""));
+    ASSERT_NE(doc, nullptr) << rate;
+    EXPECT_TRUE(
+        HasError(doc, "Invalid value '" + std::string(rate) + "' for 'frameRate' attribute."))
+        << rate;
+    EXPECT_FALSE(HasError(doc, "Animation frameRate must be greater than 0.")) << rate;
+    ASSERT_FALSE(doc->animations.empty());
+    auto* animation = static_cast<pagx::Animation*>(doc->animations[0]);
+    EXPECT_EQ(animation->frameRate, pagx::DEFAULT_PAGX_FRAME_RATE) << rate;
+  }
+
+  auto valid = pagx::PAGXImporter::FromXML(MakeAnimationFrameRateDocument("frameRate=\"30.5\""));
+  ASSERT_NE(valid, nullptr);
+  EXPECT_TRUE(valid->errors.empty());
+  ASSERT_FALSE(valid->animations.empty());
+  auto* validAnimation = static_cast<pagx::Animation*>(valid->animations[0]);
+  EXPECT_FLOAT_EQ(validAnimation->frameRate, 30.5f);
 }
 
 }  // namespace pag

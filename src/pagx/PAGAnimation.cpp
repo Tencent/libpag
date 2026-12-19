@@ -25,31 +25,38 @@
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
+#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 
 namespace pagx {
 
-// Returns the animation duration in microseconds. Returns 0 for invalid animations.
+// Returns the animation duration in microseconds using the normalized frame rate. Returns 0 when
+// the animation is missing or has a non-positive duration; a non-positive or non-finite frame rate
+// falls back to DEFAULT_PAGX_FRAME_RATE so duration and channel evaluation share one time base.
 static int64_t DurationMicros(const Animation* animation) {
-  if (animation == nullptr || animation->frameRate <= 0.0f || animation->duration <= 0) {
+  if (animation == nullptr || animation->duration <= 0) {
     return 0;
   }
-  return FramesToUs(animation->duration, animation->frameRate);
+  return FramesToUs(animation->duration, NormalizeFrameRate(animation->frameRate));
 }
 
 // Evaluates the given animation at the given microsecond time and writes the results into the
 // supplied runtime binding, using the pre-resolved (target node, channels) pairs to avoid a
-// per-frame node lookup. Stateless: depends only on its arguments.
+// per-frame node lookup. includeTrailingSpringTail controls the last-segment physical spring
+// behavior passed to each channel. Stateless: depends only on its arguments.
 static void ApplyResolved(
     const std::vector<std::pair<Node*, std::vector<Channel*>>>& resolvedTargets,
-    Animation* animation, RuntimeBinding* binding, int64_t microseconds, float mix) {
+    Animation* animation, RuntimeBinding* binding, int64_t microseconds, float mix,
+    bool includeTrailingSpringTail) {
   if (animation == nullptr || binding == nullptr) {
     return;
   }
+  const float effectiveFrameRate = NormalizeFrameRate(animation->frameRate);
   for (const auto& entry : resolvedTargets) {
     auto* targetNode = entry.first;
     for (auto* channel : entry.second) {
-      auto value = channel->evaluateAt(microseconds, animation->frameRate);
+      auto value =
+          channel->evaluateAtTime(microseconds, effectiveFrameRate, includeTrailingSpringTail);
       binding->apply(targetNode, channel->name, value, mix);
     }
   }
@@ -272,22 +279,36 @@ void PAGAnimation::apply(float mix) {
   }
   // Apply content offset on raw time. Fold first, then subtract, to avoid signed overflow when
   // elapsedUs is at an int64 extreme (setCurrentTime(INT64_MAX) or sustained rewind). Under Once
-  // the fold is a clamp; under Loop/PingPong it is a mod over the period. The clamped/moded value
-  // is bounded, so the subsequent subtraction cannot overflow. A positive offset delays the first
+  // the fold clamps to [offset, offset + duration] without forming the sum, so a large positive
+  // offset cannot overflow; the clamped result fits [0, duration]. Reaching duration ends Once
+  // playback and suppresses the trailing physical spring tail so the last keyframe value wins.
+  // Under Loop/PingPong the fold is a mod over the period. A positive offset delays the first
   // frame; a negative offset skips ahead.
   auto duration = DurationMicros(animation);
   int64_t evaluationTimeUs;
+  bool includeTrailingSpringTail = true;
   if (duration <= 0) {
     evaluationTimeUs = elapsedUs - evaluationOffsetUs;
   } else if (animation->loop == LoopMode::Once) {
-    evaluationTimeUs = std::clamp(elapsedUs, evaluationOffsetUs, evaluationOffsetUs + duration) -
-                       evaluationOffsetUs;
+    if (elapsedUs <= evaluationOffsetUs) {
+      evaluationTimeUs = 0;
+    } else {
+      uint64_t elapsedFromOffset =
+          static_cast<uint64_t>(elapsedUs) - static_cast<uint64_t>(evaluationOffsetUs);
+      if (elapsedFromOffset >= static_cast<uint64_t>(duration)) {
+        evaluationTimeUs = duration;
+        includeTrailingSpringTail = false;
+      } else {
+        evaluationTimeUs = static_cast<int64_t>(elapsedFromOffset);
+      }
+    }
   } else {
     int64_t period = (animation->loop == LoopMode::PingPong) ? duration * 2 : duration;
     evaluationTimeUs =
         WrapTime((elapsedUs % period) - evaluationOffsetUs, duration, animation->loop);
   }
-  ApplyResolved(resolvedTargets, animation, effectiveBinding, evaluationTimeUs, clamped);
+  ApplyResolved(resolvedTargets, animation, effectiveBinding, evaluationTimeUs, clamped,
+                includeTrailingSpringTail);
 }
 
 }  // namespace pagx

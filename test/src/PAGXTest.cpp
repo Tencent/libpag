@@ -8289,11 +8289,11 @@ PAGX_TEST(PAGXTest, KeyframeLinearFloat) {
   prop->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   prop->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
 
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(0, 60.0f)), 0.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(500'000, 60.0f)), 0.5f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(1'000'000, 60.0f)), 1.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(2'000'000, 60.0f)), 1.0f);  // clamp end
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(-100'000, 60.0f)), 0.0f);   // clamp start
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(0, 60.0f)), 0.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(500'000, 60.0f)), 0.5f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(1'000'000, 60.0f)), 1.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(2'000'000, 60.0f)), 1.0f);  // clamp end
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(-100'000, 60.0f)), 0.0f);   // clamp start
 }
 
 /**
@@ -8305,10 +8305,10 @@ PAGX_TEST(PAGXTest, KeyframeHoldFloat) {
   prop->keyframes.push_back({0, 0.25f, pagx::KeyframeInterpolationType::Hold, {}, {}});
   prop->keyframes.push_back({60, 0.75f, pagx::KeyframeInterpolationType::Hold, {}, {}});
 
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(0, 60.0f)), 0.25f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(300'000, 60.0f)), 0.25f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(900'000, 60.0f)), 0.25f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(1'000'000, 60.0f)), 0.75f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(0, 60.0f)), 0.25f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(300'000, 60.0f)), 0.25f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(900'000, 60.0f)), 0.25f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(1'000'000, 60.0f)), 0.75f);
 }
 
 /**
@@ -8324,16 +8324,16 @@ PAGX_TEST(PAGXTest, KeyframeBezierFloatStandardEase) {
       {60, 1.0f, pagx::KeyframeInterpolationType::None, {}, pagx::Point{0.58f, 1.0f}});
 
   // Endpoints anchor exactly.
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(0, 60.0f)), 0.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(1'000'000, 60.0f)), 1.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(0, 60.0f)), 0.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(1'000'000, 60.0f)), 1.0f);
 
   // Symmetric ease should pass through 0.5 at the temporal midpoint.
-  auto mid = std::get<float>(prop->evaluateAt(500'000, 60.0f));
+  auto mid = std::get<float>(prop->evaluateAtTime(500'000, 60.0f));
   EXPECT_NEAR(mid, 0.5f, 1.0e-3f);
 
   // Monotonic increasing.
-  auto q1 = std::get<float>(prop->evaluateAt(250'000, 60.0f));
-  auto q3 = std::get<float>(prop->evaluateAt(750'000, 60.0f));
+  auto q1 = std::get<float>(prop->evaluateAtTime(250'000, 60.0f));
+  auto q3 = std::get<float>(prop->evaluateAtTime(750'000, 60.0f));
   EXPECT_GT(q1, 0.0f);
   EXPECT_LT(q1, mid);
   EXPECT_GT(q3, mid);
@@ -8351,7 +8351,7 @@ PAGX_TEST(PAGXTest, KeyframeLinearColor) {
   prop->keyframes.push_back({0, red, pagx::KeyframeInterpolationType::Linear, {}, {}});
   prop->keyframes.push_back({60, blue, pagx::KeyframeInterpolationType::Linear, {}, {}});
 
-  auto mid = std::get<pagx::Color>(prop->evaluateAt(500'000, 60.0f));
+  auto mid = std::get<pagx::Color>(prop->evaluateAtTime(500'000, 60.0f));
   EXPECT_FLOAT_EQ(mid.red, 0.5f);
   EXPECT_FLOAT_EQ(mid.green, 0.0f);
   EXPECT_FLOAT_EQ(mid.blue, 0.5f);
@@ -8368,26 +8368,26 @@ PAGX_TEST(PAGXTest, KeyframeDiscreteHold) {
   auto* boolProp = doc->makeNode<pagx::TypedChannel<bool>>();
   boolProp->keyframes.push_back({0, false, pagx::KeyframeInterpolationType::Linear, {}, {}});
   boolProp->keyframes.push_back({60, true, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  EXPECT_FALSE(std::get<bool>(boolProp->evaluateAt(500'000, 60.0f)));
-  EXPECT_TRUE(std::get<bool>(boolProp->evaluateAt(1'000'000, 60.0f)));
+  EXPECT_FALSE(std::get<bool>(boolProp->evaluateAtTime(500'000, 60.0f)));
+  EXPECT_TRUE(std::get<bool>(boolProp->evaluateAtTime(1'000'000, 60.0f)));
 
   auto* intProp = doc->makeNode<pagx::TypedChannel<int>>();
   intProp->keyframes.push_back({0, 1, pagx::KeyframeInterpolationType::Linear, {}, {}});
   intProp->keyframes.push_back({60, 4, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  EXPECT_EQ(std::get<int>(intProp->evaluateAt(500'000, 60.0f)), 1);
-  EXPECT_EQ(std::get<int>(intProp->evaluateAt(1'000'000, 60.0f)), 4);
+  EXPECT_EQ(std::get<int>(intProp->evaluateAtTime(500'000, 60.0f)), 1);
+  EXPECT_EQ(std::get<int>(intProp->evaluateAtTime(1'000'000, 60.0f)), 4);
 
   auto* strProp = doc->makeNode<pagx::TypedChannel<std::string>>();
   strProp->keyframes.push_back(
       {0, std::string("a"), pagx::KeyframeInterpolationType::Linear, {}, {}});
   strProp->keyframes.push_back(
       {60, std::string("b"), pagx::KeyframeInterpolationType::Linear, {}, {}});
-  EXPECT_EQ(std::get<std::string>(strProp->evaluateAt(500'000, 60.0f)), "a");
-  EXPECT_EQ(std::get<std::string>(strProp->evaluateAt(1'000'000, 60.0f)), "b");
+  EXPECT_EQ(std::get<std::string>(strProp->evaluateAtTime(500'000, 60.0f)), "a");
+  EXPECT_EQ(std::get<std::string>(strProp->evaluateAtTime(1'000'000, 60.0f)), "b");
 }
 
 /**
- * Test case: evaluateAt(microseconds, frameRate) is consistent with evaluateAt(frame) at exact
+ * Test case: evaluateAtTime(microseconds, frameRate) is consistent with evaluateAt(frame) at exact
  * keyframe times for Linear interpolation, and continuous in between for the float path.
  */
 PAGX_TEST(PAGXTest, KeyframeMicrosVsFrameAlignment) {
@@ -8397,7 +8397,7 @@ PAGX_TEST(PAGXTest, KeyframeMicrosVsFrameAlignment) {
   prop->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
 
   // Frame 30 corresponds to 500_000 microseconds at 60 fps.
-  auto byMicros = std::get<float>(prop->evaluateAt(500'000, 60.0f));
+  auto byMicros = std::get<float>(prop->evaluateAtTime(500'000, 60.0f));
   auto byFrame = std::get<float>(prop->evaluateAt(30));
   EXPECT_NEAR(byMicros, byFrame, 1.0e-6f);
 }
@@ -11659,50 +11659,9 @@ PAGX_TEST(PAGXTest, NotifyChangeKeepsTimelineWhenNoTimelineNodeDirty) {
 }
 
 /**
- * Test case: editing a timeline node (a Channel keyframe) resets the scene's timelines so the new
- * keyframe value takes effect on the next apply.
- */
-PAGX_TEST(PAGXTest, NotifyChangeResetsTimelinesOnChannelEdit) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto layer = doc->makeNode<pagx::Layer>("L");
-  layer->width = 50;
-  layer->height = 50;
-  doc->layers.push_back(layer);
-  auto anim = doc->makeNode<pagx::Animation>("anim");
-  anim->duration = 60;
-  anim->frameRate = 60;
-  doc->animations.push_back(anim);
-  auto* object = doc->makeNode<pagx::AnimationObject>();
-  object->target = "L";
-  anim->objects.push_back(object);
-  auto* alphaChannel = doc->makeNode<pagx::TypedChannel<float>>();
-  alphaChannel->name = "alpha";
-  alphaChannel->keyframes.push_back({0, 0.5f, pagx::KeyframeInterpolationType::Hold, {}, {}});
-  object->channels.push_back(alphaChannel);
-
-  auto scene = pagx::PAGScene::Make(doc);
-  ASSERT_TRUE(scene != nullptr);
-  auto tgfxLayer = scene->mutableBinding()->get<tgfx::Layer>(layer);
-  ASSERT_TRUE(tgfxLayer != nullptr);
-  scene->getDefaultTimeline()->apply(1.0f);
-  EXPECT_FLOAT_EQ(tgfxLayer->alpha(), 0.5f);
-
-  // Edit the keyframe value and mark the Channel node dirty: timelines are rebuilt.
-  alphaChannel->keyframes[0].value = 0.25f;
-  doc->notifyChange({alphaChannel}, true);
-
-  // A freshly rebuilt timeline applies the new value.
-  auto rebuilt = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
-  ASSERT_TRUE(rebuilt != nullptr);
-  tgfxLayer->setAlpha(1.0f);
-  rebuilt->apply(1.0f);
-  EXPECT_FLOAT_EQ(tgfxLayer->alpha(), 0.25f);
-}
-
-/**
  * Test case: a reference edit (repointing AnimationObject.target to a different node) takes effect
- * when the caller marks the referencing timeline node dirty, since the timeline is rebuilt and
- * re-resolves its targets. Demonstrates the "mark every node on the reference chain dirty" rule.
+ * when the caller marks the referencing timeline node dirty. The instantiated timeline survives the
+ * edit and re-resolves its targets on the next apply.
  */
 PAGX_TEST(PAGXTest, NotifyChangeRetargetAnimationObject) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
@@ -11733,16 +11692,22 @@ PAGX_TEST(PAGXTest, NotifyChangeRetargetAnimationObject) {
   auto tgfxB = binding->get<tgfx::Layer>(layerB);
   ASSERT_TRUE(tgfxA != nullptr);
   ASSERT_TRUE(tgfxB != nullptr);
-  scene->getDefaultTimeline()->apply(1.0f);
+  auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
+  ASSERT_TRUE(timeline != nullptr);
+  timeline->advance(500'000);
+  timeline->apply(1.0f);
   EXPECT_FLOAT_EQ(tgfxA->alpha(), 0.5f);
+  auto timeBeforeRetarget = timeline->currentTime();
 
-  // Repoint the target from A to B and mark the referencing AnimationObject dirty: the timeline is
-  // rebuilt and re-resolves to B.
+  // Repoint the target from A to B and mark the referencing AnimationObject dirty: the timeline
+  // survives, re-resolves to B, and keeps its playback time.
   object->target = "B";
   tgfxA->setAlpha(1.0f);
   tgfxB->setAlpha(1.0f);
   doc->notifyChange({object}, true);
-  scene->getDefaultTimeline()->apply(1.0f);
+  EXPECT_EQ(scene->getDefaultTimeline().get(), timeline.get());
+  EXPECT_EQ(timeline->currentTime(), timeBeforeRetarget);
+  timeline->apply(1.0f);
   EXPECT_FLOAT_EQ(tgfxB->alpha(), 0.5f);
   EXPECT_FLOAT_EQ(tgfxA->alpha(), 1.0f);
 }

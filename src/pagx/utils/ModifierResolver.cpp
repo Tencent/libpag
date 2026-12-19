@@ -669,7 +669,6 @@ std::vector<Element*> ModifierResolver::resolve(const std::vector<Element*>& ele
         // values near INT_MAX would invoke UB in the cast, and values around
         // 1e6 would still allocate gigabytes via `generated.reserve(maxCount)`
         // below. 10000 is comfortably above any visually meaningful copy count.
-        constexpr float MAX_REPEATER_COPIES = 10000.0f;
         copiesF = std::min(copiesF, MAX_REPEATER_COPIES);
 
         // Snapshot the entire current scope (shapes + painters + nested groups

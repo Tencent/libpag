@@ -34,13 +34,14 @@ bool StopsDeclareSomething(const std::string& stops);
 /**
  * Emits the `@keyframes` body of one bundle: the boundary stops, the pinned hold frames, the samples a
  * mixed-easing rule needs and each stop's declarations in time order. `outNeedsZeroOrigin` and
- * `outMovesExtent` collect the element-level consequences of the stops, and `outSampled` reports that
- * they come from a sampling grid rather than from source events.
+ * `outMovesExtent` collect the element-level consequences of the stops, `outSampled` reports that
+ * they come from a sampling grid rather than from source events, and `outSpringSampled` reports
+ * that a spring segment was sampled into linear stops.
  */
 std::string EmitBundleKeyframeStops(const DomTargetBundle& bundle, const BundleChannelSet& chSet,
                                     const BundleTimingInfo& timing, const std::string& tagName,
                                     bool& outNeedsZeroOrigin, bool& outMovesExtent,
-                                    bool* outSampled = nullptr);
+                                    bool* outSampled = nullptr, bool* outSpringSampled = nullptr);
 
 }  // namespace html_animation
 }  // namespace pagx

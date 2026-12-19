@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 #include "pagx/nodes/Keyframe.h"
@@ -65,7 +66,7 @@ class StateTransition : public Node {
 
   /**
    * The interpolation curve applied to the crossfade weight over duration. Reuses the keyframe
-   * interpolation model (None / Linear / Bezier / Hold).
+   * interpolation model (None / Linear / Bezier / Hold / Spring).
    */
   KeyframeInterpolationType interpolation = KeyframeInterpolationType::Linear;
 
@@ -78,6 +79,11 @@ class StateTransition : public Node {
    * The incoming bezier handle for the crossfade weight curve, used when interpolation is Bezier.
    */
   Point bezierIn = {};
+
+  /**
+   * The spring parameters for the crossfade weight curve, used when interpolation is Spring.
+   */
+  SpringEasing spring = {};
 
   /**
    * Whether this transition may interrupt an in-progress crossfade. When false (default), the
@@ -99,6 +105,13 @@ class StateTransition : public Node {
    * transition is always allowed.
    */
   std::vector<TransitionCondition*> conditions = {};
+
+  /**
+   * The authored spring attributes retained for lossless export when interpolation is Spring and
+   * the spring declaration failed validation; null when the declaration parsed successfully or
+   * the interpolation is not Spring.
+   */
+  std::shared_ptr<const SpringEasingRawDeclaration> rawSpring = nullptr;
 
   NodeType nodeType() const override {
     return NodeType::StateTransition;
