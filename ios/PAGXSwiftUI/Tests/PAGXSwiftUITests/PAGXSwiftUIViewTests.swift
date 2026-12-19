@@ -104,6 +104,38 @@ final class PAGXSwiftUIViewTests: XCTestCase {
         XCTAssertEqual(1, firstFrames, "Changing a value reloaded the asset.")
     }
 
+    /// The island renders at the screen density even though SwiftUI hosts representable views in a
+    /// hierarchy that can keep contentScaleFactor at 1.
+    func testRendersAtScreenDensity() {
+        let screenScale = UIScreen.main.scale
+        var firstFrames = 0
+        var errors: [String] = []
+        hostController = UIHostingController(
+            rootView: BrandHost(model: BrandModel(),
+                                spec: Self.themeSpec(),
+                                onFirstFrame: { firstFrames += 1 },
+                                onError: { code, message in
+                                    errors.append(String(code) + ":" + message)
+                                }))
+        hostController.view.frame = CGRect(x: 0, y: 0, width: ThemeWidth, height: ThemeHeight)
+        guard let parent = window.rootViewController else {
+            return XCTFail("The window has no root view controller.")
+        }
+        parent.addChild(hostController)
+        parent.view.addSubview(hostController.view)
+        hostController.didMove(toParent: parent)
+        hostController.view.layoutIfNeeded()
+
+        awaitFirstFrame(firstFrames: { firstFrames }, errorText: { errors.joined(separator: ",") })
+        guard let island = findIsland() else {
+            return XCTFail("The hosted view has no island.")
+        }
+        let snapshot = island.snapshotFull(false)
+        XCTAssertEqual(snapshot.scale, screenScale, accuracy: 0.001)
+        XCTAssertEqual(snapshot.cgImage?.width, Int(ThemeWidth * screenScale))
+        XCTAssertEqual(snapshot.cgImage?.height, Int(ThemeHeight * screenScale))
+    }
+
     // MARK: - Samples
 
     /// The repository root, derived from the path of this file.

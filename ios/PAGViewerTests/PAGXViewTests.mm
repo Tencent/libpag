@@ -665,6 +665,33 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
       pressed);
 }
 
+/**
+ * Covers hotspot lookup at the screen density of a real device: the touch point is in points and
+ * has to be turned into the surface pixels the scene hit test expects.
+ */
+- (void)testHotspotTapAtScreenDensity {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
+  view.contentScaleFactor = 3;
+  view.spec = [self hotspotsSpec];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(ClaimCenterX, ClaimCenterY) timestamp:0.03]);
+  XCTAssertTrue([view testTouchBeganAtPoint:CGPointMake(DetailCenterX, DetailCenterY) timestamp:0]);
+  XCTAssertTrue([view testTouchEndedAtPoint:CGPointMake(DetailCenterX, DetailCenterY) timestamp:0.03]);
+  XCTAssertFalse([view testTouchBeganAtPoint:CGPointMake(EmptyX, EmptyY) timestamp:0]);
+  XCTAssertEqualObjects((@[ @"hs_claimCoupon", @"hs_openDetail" ]), tapped);
+}
+
 - (void)testHotspotHidden {
   PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, RolesWidth, RolesHeight)];
   view.contentScaleFactor = 1;
@@ -1672,7 +1699,10 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   XCTAssertEqualWithAccuracy(slotView.frame.origin.y, ScrollSlotY, 1.0);
   XCTAssertEqualWithAccuracy(slotView.frame.size.width, ScrollSlotWidth, 1.0);
   XCTAssertEqualWithAccuracy(slotView.frame.size.height, ScrollSlotHeight, 1.0);
-  [self assertMarkerSlotDistance:[self awaitStrip:1 inView:view] index:1 slotView:slotView];
+  [self assertMarkerSlotDistance:[self awaitStrip:1 inView:view]
+                             index:1
+                          slotView:slotView
+                             scale:static_cast<int>(view.contentScaleFactor + 0.5)];
 }
 
 // Covers a slot view that is placed before the spec is set. The scroll container does not exist yet
@@ -1700,7 +1730,10 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   view.scrollView.contentOffset = CGPointMake(0, 700);
   onScreen = [slotView convertRect:slotView.bounds toView:view];
   XCTAssertEqualWithAccuracy(onScreen.origin.y, ScrollSlotY - 700, 1.0);
-  [self assertMarkerSlotDistance:[self awaitStrip:1 inView:view] index:1 slotView:slotView];
+  [self assertMarkerSlotDistance:[self awaitStrip:1 inView:view]
+                             index:1
+                          slotView:slotView
+                             scale:static_cast<int>(view.contentScaleFactor + 0.5)];
 }
 
 - (void)testStripSeam {
@@ -1731,6 +1764,41 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   }
 }
 
+/**
+ * Covers the coordinates of the scroll strips at the screen density of a real device: the strip
+ * windows, their content offsets and the hotspot lookups all have to scale with the density.
+ */
+- (void)testScrollStripsAtScreenDensity {
+  const int scale = 2;
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = scale;
+  view.spec = [self scrollSpec];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  UIImage* full = [view snapshotFull:YES];
+  XCTAssertNotNil(full);
+  NSData* reference =
+      [self rgbaFromImage:full size:CGSizeMake(ScrollWidth * scale, ScrollHeight * scale)];
+  XCTAssertNotNil(reference);
+  view.scrollView.contentOffset = CGPointMake(0, ScrollViewHeight);
+  [self awaitStripsSettledInView:view];
+  [self awaitStripMatchingReference:reference index:1 inView:view];
+  // The middle hotspot is at design y = 700, which is 100 points into the visible window.
+  [self awaitTap:view
+           point:CGPointMake(187, 100 + ScrollHotspotHeight / 2)
+          tapped:tapped
+        expected:@"hs_mid"];
+}
+
 - (void)testScrollSync {
   PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
   view.contentScaleFactor = 1;
@@ -1756,7 +1824,10 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
     int last = (offset + ScrollViewHeight - 1) / ScrollViewHeight;
     for (int index = first; index <= last; index++) {
       NSData* strip = [self awaitStripMatchingReference:reference index:index inView:view];
-      [self assertMarkerSlotDistance:strip index:index slotView:slotView];
+      [self assertMarkerSlotDistance:strip
+                               index:index
+                            slotView:slotView
+                               scale:static_cast<int>(view.contentScaleFactor + 0.5)];
     }
   }
 
@@ -1788,7 +1859,10 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   XCTAssertEqualWithAccuracy(slotView.frame.origin.y, ScrollSlotY, 1.0);
   for (NSNumber* index in [self liveStripIndexesInView:view]) {
     NSData* strip = [self awaitStripMatchingReference:reference index:index.integerValue inView:view];
-    [self assertMarkerSlotDistance:strip index:index.integerValue slotView:slotView];
+    [self assertMarkerSlotDistance:strip
+                             index:index.integerValue
+                          slotView:slotView
+                             scale:static_cast<int>(view.contentScaleFactor + 0.5)];
   }
 }
 
@@ -3104,10 +3178,15 @@ destinationBytesPerImage:width * height * 4];
  * sample is sampled on a grid that depends on the window, so a pixel may differ by one step of a
  * channel, including the rows next to a strip boundary.
  */
-- (void)assertStrip:(NSData*)strip matchesReference:(NSData*)reference index:(NSInteger)index {
+- (void)assertStrip:(NSData*)strip
+   matchesReference:(NSData*)reference
+              index:(NSInteger)index
+              scale:(int)scale {
   XCTAssertNotNil(strip);
-  int top = static_cast<int>(index) * ScrollViewHeight;
-  int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(ScrollWidth));
+  int width = ScrollWidth * scale;
+  int windowHeight = ScrollViewHeight * scale;
+  int top = static_cast<int>(index) * windowHeight;
+  int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(width));
   const uint8_t* first = static_cast<const uint8_t*>(reference.bytes);
   const uint8_t* second = static_cast<const uint8_t*>(strip.bytes);
   NSUInteger differing = 0;
@@ -3116,13 +3195,13 @@ destinationBytesPerImage:width * height * 4];
   int firstY = -1;
   for (int y = 0; y < height; y++) {
     int contentY = top + y;
-    for (int x = 0; x < ScrollWidth; x++) {
-      if (contentY >= ScrollSlotY && contentY < ScrollSlotY + ScrollSlotHeight && x >= ScrollSlotX &&
-          x < ScrollSlotX + ScrollSlotWidth) {
+    for (int x = 0; x < width; x++) {
+      if (contentY >= ScrollSlotY * scale && contentY < (ScrollSlotY + ScrollSlotHeight) * scale &&
+          x >= ScrollSlotX * scale && x < (ScrollSlotX + ScrollSlotWidth) * scale) {
         continue;
       }
-      auto stripIndex = (static_cast<size_t>(y) * ScrollWidth + x) * 4;
-      auto referenceIndex = (static_cast<size_t>(contentY) * ScrollWidth + x) * 4;
+      auto stripIndex = (static_cast<size_t>(y) * width + x) * 4;
+      auto referenceIndex = (static_cast<size_t>(contentY) * width + x) * 4;
       int diff = MaxChannelDiff(first + referenceIndex, second + stripIndex);
       if (diff > 1) {
         if (differing == 0) {
@@ -3145,36 +3224,42 @@ destinationBytesPerImage:width * height * 4];
  * drawable right after the draw can still return the previous frame.
  */
 - (NSData*)awaitStripMatchingReference:(NSData*)reference index:(NSInteger)index inView:(PAGXView*)view {
+  int scale = static_cast<int>(view.contentScaleFactor + 0.5);
   NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
   NSData* last = nil;
   while ([deadline timeIntervalSinceNow] > 0) {
     last = [self awaitStrip:index inView:view];
-    if (last != nil && [self strip: last matchesReference:reference index:index]) {
+    if (last != nil && [self strip:last matchesReference:reference index:index scale:scale]) {
       return last;
     }
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
   }
-  [self assertStrip:last matchesReference:reference index:index];
+  [self assertStrip:last matchesReference:reference index:index scale:scale];
   return last;
 }
 
-- (BOOL)strip:(NSData*)strip matchesReference:(NSData*)reference index:(NSInteger)index {
+- (BOOL)strip:(NSData*)strip
+    matchesReference:(NSData*)reference
+               index:(NSInteger)index
+               scale:(int)scale {
   if (strip == nil || reference == nil) {
     return NO;
   }
-  int top = static_cast<int>(index) * ScrollViewHeight;
-  int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(ScrollWidth));
+  int width = ScrollWidth * scale;
+  int windowHeight = ScrollViewHeight * scale;
+  int top = static_cast<int>(index) * windowHeight;
+  int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(width));
   const uint8_t* first = static_cast<const uint8_t*>(reference.bytes);
   const uint8_t* second = static_cast<const uint8_t*>(strip.bytes);
   for (int y = 0; y < height; y++) {
     int contentY = top + y;
-    for (int x = 0; x < ScrollWidth; x++) {
-      if (contentY >= ScrollSlotY && contentY < ScrollSlotY + ScrollSlotHeight && x >= ScrollSlotX &&
-          x < ScrollSlotX + ScrollSlotWidth) {
+    for (int x = 0; x < width; x++) {
+      if (contentY >= ScrollSlotY * scale && contentY < (ScrollSlotY + ScrollSlotHeight) * scale &&
+          x >= ScrollSlotX * scale && x < (ScrollSlotX + ScrollSlotWidth) * scale) {
         continue;
       }
-      auto stripIndex = (static_cast<size_t>(y) * ScrollWidth + x) * 4;
-      auto referenceIndex = (static_cast<size_t>(contentY) * ScrollWidth + x) * 4;
+      auto stripIndex = (static_cast<size_t>(y) * width + x) * 4;
+      auto referenceIndex = (static_cast<size_t>(contentY) * width + x) * 4;
       if (MaxChannelDiff(first + referenceIndex, second + stripIndex) > 1) {
         return NO;
       }
@@ -3187,15 +3272,19 @@ destinationBytesPerImage:width * height * 4];
  * Measures the distance between the marker drawn by the scene and the slot view placed above it,
  * which is the offset between the rendered content and the native view.
  */
-- (void)assertMarkerSlotDistance:(NSData*)strip index:(NSInteger)index slotView:(UIView*)slotView {
+- (void)assertMarkerSlotDistance:(NSData*)strip
+                           index:(NSInteger)index
+                        slotView:(UIView*)slotView
+                           scale:(int)scale {
   if (strip == nil) {
     return;
   }
+  int width = ScrollWidth * scale;
   const uint8_t* pixels = static_cast<const uint8_t*>(strip.bytes);
-  int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(ScrollWidth));
+  int height = static_cast<int>(strip.length / 4 / static_cast<NSUInteger>(width));
   int markerRow = -1;
   for (int y = 0; y < height; y++) {
-    auto pixel = pixels + (static_cast<size_t>(y) * ScrollWidth + 10) * 4;
+    auto pixel = pixels + (static_cast<size_t>(y) * width + 10 * scale) * 4;
     if (pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0) {
       markerRow = y;
       break;
@@ -3204,7 +3293,8 @@ destinationBytesPerImage:width * height * 4];
   if (markerRow < 0) {
     return;
   }
-  int markerTop = static_cast<int>(index) * ScrollViewHeight + markerRow;
+  CGFloat markerTop =
+      static_cast<CGFloat>(index) * ScrollViewHeight + static_cast<CGFloat>(markerRow) / scale;
   XCTAssertEqualWithAccuracy(slotView.frame.origin.y - markerTop, ScrollMarkerHeight, 1.0,
                              @"The slot view and the rendered content moved apart.");
 }

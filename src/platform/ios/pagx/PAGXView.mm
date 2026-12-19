@@ -964,8 +964,11 @@ static NSNumber* _testFreezeProgress = nil;
   strip.column = 0;
   strip.ready = NO;
   strip.released = NO;
+  CGFloat screenScale = self.contentScaleFactor;
   strip.offsetX = 0;
-  strip.offsetY = static_cast<float>(-top);
+  // The content offset of the display options is in surface pixels, while the strip frame is in
+  // points.
+  strip.offsetY = static_cast<float>(-top * screenScale);
   CGRect frame = CGRectMake(0, top, self.bounds.size.width, stripSize);
   strip.renderView.frame = frame;
   strip.coverView.frame = frame;
@@ -974,7 +977,6 @@ static NSNumber* _testFreezeProgress = nil;
   strip.coverView.pointScale = self.bounds.size.width / spec.size.width;
   strip.coverView.hidden = NO;
   [strip.coverView setNeedsDisplay];
-  CGFloat screenScale = self.contentScaleFactor;
   strip.renderView.layer.contentsScale = screenScale;
   PAGXViewMetalLayer* layer = (PAGXViewMetalLayer*)strip.renderView.layer;
   CGSize drawableSize = CGSizeMake(frame.size.width * screenScale, frame.size.height * screenScale);
@@ -1294,8 +1296,11 @@ static NSNumber* _testFreezeProgress = nil;
   strip.column = column;
   strip.ready = NO;
   strip.released = NO;
-  strip.offsetX = static_cast<float>(-left);
-  strip.offsetY = static_cast<float>(-top);
+  CGFloat screenScale = self.contentScaleFactor;
+  // The content offset of the display options is in surface pixels, while the strip frame is in
+  // points.
+  strip.offsetX = static_cast<float>(-left * screenScale);
+  strip.offsetY = static_cast<float>(-top * screenScale);
   CGRect frame = CGRectMake(left, top, stripWidth, stripHeight);
   strip.renderView.frame = frame;
   strip.coverView.frame = frame;
@@ -1304,7 +1309,6 @@ static NSNumber* _testFreezeProgress = nil;
   strip.coverView.pointScale = spec.size.width > 0 ? self.bounds.size.width / spec.size.width : 1;
   strip.coverView.hidden = NO;
   [strip.coverView setNeedsDisplay];
-  CGFloat screenScale = self.contentScaleFactor;
   strip.renderView.layer.contentsScale = screenScale;
   PAGXViewMetalLayer* layer = (PAGXViewMetalLayer*)strip.renderView.layer;
   CGSize drawableSize = CGSizeMake(stripWidth * screenScale, stripHeight * screenScale);
@@ -1956,6 +1960,15 @@ static NSNumber* _testFreezeProgress = nil;
   return NO;
 }
 
+/**
+ * Turns a point in the coordinates of a surface's frame, in points, into the surface pixels that
+ * the display options and the scene hit test use.
+ */
+- (CGPoint)surfacePointForPoint:(CGPoint)point {
+  CGFloat screenScale = self.contentScaleFactor;
+  return CGPointMake(point.x * screenScale, point.y * screenScale);
+}
+
 - (NSString*)hotspotIdAtPoint:(CGPoint)point {
   if ([self pointInsideSlot:point]) {
     return nil;
@@ -1972,7 +1985,7 @@ static NSNumber* _testFreezeProgress = nil;
   if (self.target == nil) {
     return nil;
   }
-  return [self.target hitTestHotspotAtPoint:point].layerId;
+  return [self.target hitTestHotspotAtPoint:[self surfacePointForPoint:point]].layerId;
 }
 
 /**
@@ -1997,7 +2010,7 @@ static NSNumber* _testFreezeProgress = nil;
   }
   CGPoint inStrip =
       CGPointMake(point.x - column * _tallColumnWidth, point.y - row * _tallStripHeight);
-  return [strip.target hitTestHotspotAtPoint:inStrip].layerId;
+  return [strip.target hitTestHotspotAtPoint:[self surfacePointForPoint:inStrip]].layerId;
 }
 
 /**
@@ -2022,7 +2035,7 @@ static NSNumber* _testFreezeProgress = nil;
     return nil;
   }
   CGPoint inStrip = CGPointMake(point.x, contentY - index * stripHeight);
-  return [strip.target hitTestHotspotAtPoint:inStrip].layerId;
+  return [strip.target hitTestHotspotAtPoint:[self surfacePointForPoint:inStrip]].layerId;
 }
 
 - (NSString*)declaredHotspotIdAtPoint:(CGPoint)point {

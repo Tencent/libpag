@@ -125,26 +125,45 @@ struct PAGXViewRepresentable: UIViewRepresentable {
         return Coordinator()
     }
 
+    /// The scale the island renders at. SwiftUI hosts representable views in a hierarchy that can keep
+    /// contentScaleFactor at 1, so the density of the SwiftUI environment is used instead.
+    private static func renderScale(_ displayScale: CGFloat) -> CGFloat {
+        return displayScale > 0 ? displayScale : UIScreen.main.scale
+    }
+
     func makeUIView(context: Context) -> PAGXUIView {
         let view = PAGXUIView()
+        view.contentScaleFactor = Self.renderScale(context.environment.displayScale)
+        let coordinator = context.coordinator
+        // The callbacks go through the coordinator, so that a later update changes what they call
+        // without assigning the properties of the view again, which would redeliver a first frame
+        // or an error that has already been reported.
+        view.onHotspot = { [weak coordinator] id in coordinator?.onHotspot?(id) }
+        view.onFirstFrame = { [weak coordinator] in coordinator?.onFirstFrame?() }
+        view.onError = { [weak coordinator] code, message in coordinator?.onError?(code, message) }
         // The callbacks are set before the spec, so that a first frame drawn while the view is
         // being created is still reported.
-        view.onHotspot = onHotspot
-        view.onFirstFrame = onFirstFrame
-        view.onError = onError
+        coordinator.onHotspot = onHotspot
+        coordinator.onFirstFrame = onFirstFrame
+        coordinator.onError = onError
         view.spec = spec
-        context.coordinator.attach(view)
+        coordinator.attach(view)
         return view
     }
 
     func updateUIView(_ uiView: PAGXUIView, context: Context) {
         let coordinator = context.coordinator
+        let renderScale = Self.renderScale(context.environment.displayScale)
+        if uiView.contentScaleFactor != renderScale {
+            uiView.contentScaleFactor = renderScale
+            uiView.setNeedsLayout()
+        }
         // Assigning the spec again is free while it stays equal: the view keeps the loaded scene
         // and only reloads when the spec really changes.
         uiView.spec = spec
-        uiView.onHotspot = onHotspot
-        uiView.onFirstFrame = onFirstFrame
-        uiView.onError = onError
+        coordinator.onHotspot = onHotspot
+        coordinator.onFirstFrame = onFirstFrame
+        coordinator.onError = onError
         coordinator.write(values, to: uiView)
         coordinator.write(hotspotLabels, to: uiView)
         coordinator.updateSlots(slots, in: uiView)
@@ -171,6 +190,9 @@ struct PAGXViewRepresentable: UIViewRepresentable {
         private var scrollObserver: NSKeyValueObservation?
         private weak var observedScrollView: UIScrollView?
         private weak var playback: PAGXPlaybackState?
+        var onHotspot: ((String) -> Void)?
+        var onFirstFrame: (() -> Void)?
+        var onError: ((Int, String) -> Void)?
 
         func attach(_ view: PAGXUIView) {
             self.view = view
@@ -187,6 +209,9 @@ struct PAGXViewRepresentable: UIViewRepresentable {
             slotHosts.removeAll()
             playback?.bind(nil)
             playback = nil
+            onHotspot = nil
+            onFirstFrame = nil
+            onError = nil
             view = nil
         }
 
