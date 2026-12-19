@@ -33,8 +33,30 @@
 #include "tgfx/core/Path.h"
 #include "tgfx/core/RSXform.h"
 #include "tgfx/core/TextBlobBuilder.h"
+#include "tgfx/core/UTF.h"
 
 namespace pagx {
+
+struct UTF8Codepoint {
+  const char* data = nullptr;
+  size_t length = 0;
+};
+
+static void ParseUTF8Codepoints(const std::string& text, std::vector<UTF8Codepoint>* codepoints) {
+  const char* ptr = text.data();
+  const char* end = ptr + text.size();
+  while (ptr < end) {
+    const char* start = ptr;
+    auto unicode = tgfx::UTF::NextUTF8(&ptr, end);
+    if (unicode < 0) {
+      break;
+    }
+    UTF8Codepoint codepoint = {};
+    codepoint.data = start;
+    codepoint.length = static_cast<size_t>(ptr - start);
+    codepoints->push_back(codepoint);
+  }
+}
 
 // Returns true if the matrix can be represented as an RSXform (uniform scale + rotation +
 // translation), i.e. the matrix has the form [scos, -ssin, tx; ssin, scos, ty; 0, 0, 1].
@@ -65,7 +87,8 @@ static GlyphPositionMode PromoteMode(GlyphPositionMode a, GlyphPositionMode b) {
 static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font& font,
                                 const tgfx::GlyphID* glyphs, size_t count,
                                 const std::vector<tgfx::Matrix>& glyphMatrices,
-                                GlyphPositionMode mode) {
+                                GlyphPositionMode mode, const std::string& actualText,
+                                const std::string& mappingText) {
   if (mode == GlyphPositionMode::Matrix) {
     auto& buffer = builder.allocRunMatrix(font, count);
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -79,6 +102,8 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       buffer.positions[offset + 4] = m.getScaleY();
       buffer.positions[offset + 5] = m.getTranslateY();
     }
+    buffer.text->assign(actualText);
+    buffer.mappingText->assign(mappingText);
   } else if (mode == GlyphPositionMode::RSXform) {
     auto& buffer = builder.allocRunRSXform(font, count);
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -88,6 +113,8 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       xforms[i] =
           tgfx::RSXform::Make(m.getScaleX(), m.getSkewY(), m.getTranslateX(), m.getTranslateY());
     }
+    buffer.text->assign(actualText);
+    buffer.mappingText->assign(mappingText);
   } else {
     auto& buffer = builder.allocRunPos(font, count);
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -96,6 +123,8 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       positions[i] =
           tgfx::Point::Make(glyphMatrices[i].getTranslateX(), glyphMatrices[i].getTranslateY());
     }
+    buffer.text->assign(actualText);
+    buffer.mappingText->assign(mappingText);
   }
 }
 
@@ -135,7 +164,7 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
 
   std::shared_ptr<tgfx::Typeface> typeface = nullptr;
   if (hasPath) {
-    tgfx::PathTypefaceBuilder builder;
+    tgfx::PathTypefaceBuilder builder(fontNode->unitsPerEm);
     for (const auto& glyph : fontNode->glyphs) {
       if (glyph->path != nullptr) {
         auto path = ToTGFX(*glyph->path);
@@ -149,7 +178,7 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
     }
     typeface = builder.detach();
   } else {
-    tgfx::ImageTypefaceBuilder builder;
+    tgfx::ImageTypefaceBuilder builder(fontNode->unitsPerEm);
     for (const auto& glyph : fontNode->glyphs) {
       if (glyph->image == nullptr) {
         continue;
@@ -177,26 +206,131 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
   return typeface;
 }
 
-void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
-  tgfx::TextBlobBuilder builder = {};
-  std::vector<tgfx::Point> anchors;
+struct ResolvedGlyphRun {
+  std::shared_ptr<tgfx::Typeface> typeface = nullptr;
+  std::string actualText = {};
+  std::string mappingText = {};
+};
 
-  for (const auto& run : text->glyphRuns) {
-    if (run->glyphs.empty()) {
+static bool IsGlyphRunSeparator(const UTF8Codepoint& codepoint) {
+  return codepoint.length == 1 && (codepoint.data[0] == '\n' || codepoint.data[0] == '\t');
+}
+
+static bool ConsumeEmbeddedCodepoint(const std::vector<UTF8Codepoint>& codepoints,
+                                     size_t* codepointIndex, std::string* pendingSeparators,
+                                     UTF8Codepoint* codepoint) {
+  while (*codepointIndex < codepoints.size() && IsGlyphRunSeparator(codepoints[*codepointIndex])) {
+    const auto& separator = codepoints[*codepointIndex];
+    pendingSeparators->append(separator.data, separator.length);
+    (*codepointIndex)++;
+  }
+  if (*codepointIndex >= codepoints.size()) {
+    return false;
+  }
+  *codepoint = codepoints[*codepointIndex];
+  (*codepointIndex)++;
+  return true;
+}
+
+static void FlushPendingSeparators(std::string* pendingSeparators, std::string* actualText) {
+  if (pendingSeparators->empty()) {
+    return;
+  }
+  actualText->append(*pendingSeparators);
+  pendingSeparators->clear();
+}
+
+static void CollectEmbeddedRunTexts(const GlyphRun& run,
+                                    const std::vector<UTF8Codepoint>& codepoints,
+                                    size_t* codepointIndex, std::string* pendingSeparators,
+                                    ResolvedGlyphRun* resolved) {
+  for (size_t i = 0; i < run.glyphs.size(); i++) {
+    UTF8Codepoint codepoint = {};
+    if (!ConsumeEmbeddedCodepoint(codepoints, codepointIndex, pendingSeparators, &codepoint)) {
+      break;
+    }
+    FlushPendingSeparators(pendingSeparators, &resolved->actualText);
+    if (run.glyphs[i] != 0) {
+      resolved->actualText.append(codepoint.data, codepoint.length);
+      resolved->mappingText.append(codepoint.data, codepoint.length);
+    }
+  }
+}
+
+static void SkipEmbeddedRunSource(size_t glyphCount, const std::vector<UTF8Codepoint>& codepoints,
+                                  size_t* codepointIndex, std::string* pendingSeparators) {
+  for (size_t i = 0; i < glyphCount; i++) {
+    UTF8Codepoint codepoint = {};
+    if (!ConsumeEmbeddedCodepoint(codepoints, codepointIndex, pendingSeparators, &codepoint)) {
+      break;
+    }
+  }
+}
+
+static void AppendTrailingEmbeddedSource(const std::vector<UTF8Codepoint>& codepoints,
+                                         size_t* codepointIndex, std::string* pendingSeparators,
+                                         ResolvedGlyphRun* resolved) {
+  FlushPendingSeparators(pendingSeparators, &resolved->actualText);
+  while (*codepointIndex < codepoints.size()) {
+    const auto& codepoint = codepoints[*codepointIndex];
+    (*codepointIndex)++;
+    resolved->actualText.append(codepoint.data, codepoint.length);
+    if (!IsGlyphRunSeparator(codepoint)) {
+      resolved->mappingText.append(codepoint.data, codepoint.length);
+    }
+  }
+}
+
+void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
+  if (text == nullptr || text->glyphData == nullptr) {
+    return;
+  }
+
+  std::vector<UTF8Codepoint> codepoints = {};
+  ParseUTF8Codepoints(text->text, &codepoints);
+  std::vector<ResolvedGlyphRun> resolvedRuns(text->glyphRuns.size());
+  std::string pendingSeparators = {};
+  size_t codepointIndex = 0;
+  size_t lastOutputRun = 0;
+  bool hasOutputRun = false;
+
+  // Resolves every run's text before writing the blob so leftover source can be appended to the
+  // last written run.
+  for (size_t runIndex = 0; runIndex < text->glyphRuns.size(); runIndex++) {
+    const auto* run = text->glyphRuns[runIndex];
+    if (run == nullptr || run->glyphs.empty()) {
       continue;
     }
-
     auto typeface = BuildTypefaceFromFont(run->font);
     if (typeface == nullptr) {
+      SkipEmbeddedRunSource(run->glyphs.size(), codepoints, &codepointIndex, &pendingSeparators);
+      continue;
+    }
+    auto& resolved = resolvedRuns[runIndex];
+    resolved.typeface = std::move(typeface);
+    CollectEmbeddedRunTexts(*run, codepoints, &codepointIndex, &pendingSeparators, &resolved);
+    lastOutputRun = runIndex;
+    hasOutputRun = true;
+  }
+
+  if (hasOutputRun) {
+    AppendTrailingEmbeddedSource(codepoints, &codepointIndex, &pendingSeparators,
+                                 &resolvedRuns[lastOutputRun]);
+  }
+
+  tgfx::TextBlobBuilder builder = {};
+  std::vector<tgfx::Point> anchors = {};
+  for (size_t runIndex = 0; runIndex < text->glyphRuns.size(); runIndex++) {
+    const auto* run = text->glyphRuns[runIndex];
+    if (run == nullptr || run->glyphs.empty()) {
+      continue;
+    }
+    const auto& resolved = resolvedRuns[runIndex];
+    if (resolved.typeface == nullptr) {
       continue;
     }
 
-    int unitsPerEm = run->font->unitsPerEm;
-    if (unitsPerEm <= 0) {
-      unitsPerEm = 1;
-    }
-    float fontSizeForTypeface = run->fontSize / static_cast<float>(unitsPerEm);
-    tgfx::Font font(typeface, fontSizeForTypeface);
+    tgfx::Font font(resolved.typeface, run->fontSize);
     font.setFauxBold(text->fauxBold);
     font.setFauxItalic(text->fauxItalic);
     size_t count = run->glyphs.size();
@@ -282,7 +416,8 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
     }
 
     // Step 3: Write glyphs into the TextBlob with the determined mode.
-    WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode);
+    WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode,
+                        resolved.actualText, resolved.mappingText);
   }
 
   text->glyphData->textBlob = builder.build();
@@ -290,8 +425,23 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
 }
 
 std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
-    const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix) {
+    const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix,
+    const std::string& actualText) {
   tgfx::TextBlobBuilder builder = {};
+  bool hasRunActualText = false;
+  for (const auto& run : runs) {
+    if (run.glyphs.empty() || run.font.getTypeface() == nullptr) {
+      continue;
+    }
+    if (run.positions.size() < run.glyphs.size()) {
+      continue;
+    }
+    if (!run.actualText.empty()) {
+      hasRunActualText = true;
+      break;
+    }
+  }
+  bool useFallbackText = !hasRunActualText;
 
   for (auto& run : runs) {
     if (run.glyphs.empty() || run.font.getTypeface() == nullptr) {
@@ -328,7 +478,13 @@ std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
     }
 
     // Step 3: Write glyphs into the TextBlob with the determined mode.
-    WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode);
+    std::string runText = run.actualText;
+    if (useFallbackText) {
+      runText = actualText;
+      useFallbackText = false;
+    }
+    WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode, runText,
+                        run.mappingText);
   }
 
   return builder.build();

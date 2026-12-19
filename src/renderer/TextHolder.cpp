@@ -171,14 +171,13 @@ void TextHolder::flush(FontConfig* fontConfig) {
     // Bake the container padding offset into the run positions the same way TextBox::updateLayout
     // does, so a reshaped TextBox child stays aligned with its box inset.
     ApplyPaddingToRuns(runs, entry.paddingLeft, entry.paddingTop);
-    auto textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, entry.inverseMatrix);
-    if (textBlob == nullptr) {
-      continue;
-    }
+    auto textBlob =
+        GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, entry.inverseMatrix, entry.glyph.text);
     // Reshape in place: replace the existing tgfx::Text's blob rather than building a new object.
     // The render tree (parent VectorGroup / VectorLayer) and the binding both hold the same Text
     // object, so an in-place blob swap takes effect on the next draw without any reference sync.
     // The runtime position set by x / y writers is preserved because the object is not replaced.
+    // A null blob clears the previous content when the new layout has no rendered glyphs.
     auto text = entry.target->getObject<tgfx::Text>();
     if (text == nullptr) {
       continue;
