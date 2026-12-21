@@ -21,7 +21,7 @@
 
 namespace pag {
 void ReadImageTables(DecodeStream* stream, std::vector<ImageBytes*>* images) {
-  auto count = stream->readEncodedUint32();
+  auto count = stream->readEncodedArrayLength();
   for (uint32_t i = 0; i < count; i++) {
     if (stream->context->hasException()) {
       break;

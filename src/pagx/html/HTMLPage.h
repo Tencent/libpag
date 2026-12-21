@@ -35,10 +35,13 @@ struct HTMLPageContent {
   std::string scopeAttribute;
 };
 
+HTMLExportOptions NormalizeHTMLExportOptions(const HTMLExportOptions& options);
+
 std::string FontLinks(const HTMLD2COptions& options,
                       const std::map<std::string, std::set<int>>& weights);
 
 std::string BuildHTML(PAGXDocument& doc, const d2c::Frame& frame, HTMLOutputMode mode,
                       const HTMLExportRequest& options, HTMLWriterContext& context,
-                      d2c::Converter* converter, HTMLD2CFrameReport& report);
+                      d2c::Converter* converter, HTMLD2CFrameReport& report, bool exportAnimations,
+                      std::string* errorMsg);
 }  // namespace pagx

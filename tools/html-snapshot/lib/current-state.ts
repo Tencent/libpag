@@ -573,7 +573,7 @@ async function renderPage(
       return api.takeSnapshot({ mode: 'current-state', extent, reference: table.reference });
     }, options.extent || 'viewport', task);
     snapshot.html = await task.assets.exportHtml(snapshot.html.replace(/ data-pagx-capture-id="\d+"/g, ''), options.imageDir,
-      warning => warnings.push(warning));
+      warning => warnings.push(warning), /^https?:/i.test(captured.url));
     for (const warning of snapshot.warnings) warnings.push(warning);
     for (const url of missing) warnings.push(`Uncaptured resource omitted: ${url}`);
     if (captured.webFonts?.length) warnings.push(

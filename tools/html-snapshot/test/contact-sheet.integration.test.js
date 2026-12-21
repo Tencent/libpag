@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { PNG } = require('pngjs');
 const { generateContactSheet, layoutContactSheet } = require('../dist/lib/contact-sheet');
-const pagxBin = path.resolve(__dirname, '../../../cmake-build-debug/pagx');
+const pagxBin = require('./native-binary')();
 const nativeTest = fs.existsSync(pagxBin) ? test : test.skip;
 
 nativeTest('native sheets preserve full images, transparency, order, and pixels across pages', async () => {

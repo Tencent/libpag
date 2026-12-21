@@ -54,3 +54,14 @@ test('separate binary assets can fill the byte budget without paying for the com
     await expect(task.assets.exportHtml(value.html)).rejects.toMatchObject({ status: 413 });
   } finally { await task.finish(); await browser.browser.close(); }
 }, 30000);
+
+test('asset ingestion validates the encoding before accepting base64 bytes', async () => {
+  const task = new ConversionTask();
+  try {
+    for (const uri of ['data:image/png;base64', 'data:,test', 'data:;base64,%', 'data:;base64,!!!',
+      'data:;base64,QQ=', 'data:;base64,A', 'data:;base64,=A==']) {
+      expect(() => task.assets.putData(uri)).toThrow(/data URI/);
+    }
+    expect(task.assets.get(task.assets.putData('data:image/png;base64,QQ%3d%3d')).buffer.toString()).toBe('A');
+  } finally { await task.finish(); }
+});

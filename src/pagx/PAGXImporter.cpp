@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <vector>
 #include "base/utils/Log.h"
 #include "pagx/PAGXDefaults.h"
@@ -79,6 +80,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TransitionCondition.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/nodes/ViewModel.h"
@@ -90,7 +92,9 @@
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/ImportResources.h"
 #include "pagx/utils/LayerTransformUtils.h"
+#include "pagx/utils/OutputView.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/xml/XMLDOM.h"
 
 namespace pagx {
@@ -107,6 +111,16 @@ static const std::string& EmptyString() {
 static void ReportError(PAGXDocument* doc, const DOMNode* node, const std::string& message) {
   auto fullMessage = "line " + std::to_string(node->line) + ": " + message;
   doc->errors.push_back(fullMessage);
+  doc->diagnostics.push_back({node->line, message});
+#if DEBUG
+  LOGE("%s", fullMessage.c_str());
+#endif
+}
+
+static void ReportWarning(PAGXDocument* doc, const DOMNode* node, const std::string& message) {
+  auto fullMessage = "warning: line " + std::to_string(node->line) + ": " + message;
+  doc->errors.push_back(fullMessage);
+  doc->diagnostics.push_back({node->line, message});
 #if DEBUG
   LOGE("%s", fullMessage.c_str());
 #endif
@@ -210,6 +224,7 @@ static BlendFilter* ParseBlendFilter(const DOMNode* node, PAGXDocument* doc);
 static ColorMatrixFilter* ParseColorMatrixFilter(const DOMNode* node, PAGXDocument* doc);
 static NoiseStyle* ParseNoiseStyle(const DOMNode* node, PAGXDocument* doc);
 static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc);
+static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc);
 
 // A `mask="@id"` reference whose target Layer was not yet registered when the owning Layer was
 // parsed. A mask layer is commonly authored as a (later-parsed) descendant of the masked layer —
@@ -293,19 +308,28 @@ static void ParseCustomData(const DOMNode* xmlNode, Node* node) {
 }
 
 template <typename T>
-static T* makeNodeFromXML(const DOMNode* xmlNode, PAGXDocument* doc) {
+static T* makeNodeFromXML(const DOMNode* xmlNode, PAGXDocument* doc,
+                          std::optional<NodeType> expectedType = std::nullopt) {
   auto id = GetAttribute(xmlNode, "id");
   // If a node with this ID was pre-registered, reuse it instead of creating a duplicate.
   auto* existing = id.empty() ? nullptr : doc->findNode(id);
+  if (existing != nullptr && expectedType.has_value() && existing->nodeType() != *expectedType) {
+    // Duplicate ids across different node types cannot be reused as T. Fall through to makeNode,
+    // which records the duplicate-id diagnostic and replaces the id index without casting the
+    // wrong object.
+    existing = nullptr;
+  }
   if (existing) {
     ParseCustomData(xmlNode, existing);
     existing->sourceLine = xmlNode->line;
+    existing->endLine = xmlNode->endLine;
     return static_cast<T*>(existing);
   }
   auto* node = doc->makeNode<T>(id);
   if (node) {
     ParseCustomData(xmlNode, node);
     node->sourceLine = xmlNode->line;
+    node->endLine = xmlNode->endLine;
   }
   return node;
 }
@@ -588,11 +612,9 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
 
   auto compositionAttr = GetAttribute(node, "composition");
   if (!compositionAttr.empty() && compositionAttr[0] == '@') {
+    // Reference resolution is reported once by ValidateLayerSources after the whole tree is
+    // parsed, when all composition ids are known. Reporting here would duplicate that diagnostic.
     layer->composition = doc->findNode<Composition>(compositionAttr.substr(1));
-    if (!layer->composition) {
-      ReportError(doc, node,
-                  "Resource '" + compositionAttr + "' not found for 'composition' attribute.");
-    }
   } else if (!compositionAttr.empty()) {
     layer->compositionFilePath = compositionAttr;
   }
@@ -683,7 +705,7 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
                     " DropShadowStyle, InnerShadowStyle, BackgroundBlurStyle, NoiseStyle,"
                     " GlassStyle,"
                     " BlurFilter, DropShadowFilter, InnerShadowFilter,"
-                    " BlendFilter, ColorMatrixFilter, NoiseFilter.");
+                    " BlendFilter, ColorMatrixFilter, NoiseFilter, TextureFilter.");
   }
 
   return layer;
@@ -753,7 +775,8 @@ static void ParseFilters(const DOMNode* node, Layer* layer, PAGXDocument* doc) {
                   "Element '" + current->name +
                       "' is not allowed in 'filters'."
                       " Expected: BlurFilter, DropShadowFilter,"
-                      " InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter.");
+                      " InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter,"
+                      " TextureFilter.");
     }
   }
 }
@@ -906,6 +929,9 @@ static LayerFilter* ParseLayerFilter(const DOMNode* node, PAGXDocument* doc) {
   if (node->name == "NoiseFilter") {
     return ParseNoiseFilter(node, doc);
   }
+  if (node->name == "TextureFilter") {
+    return ParseTextureFilter(node, doc);
+  }
   return nullptr;
 }
 
@@ -995,10 +1021,12 @@ static Path* ParsePath(const DOMNode* node, PAGXDocument* doc) {
         ReportError(doc, node, "Resource '" + dataAttr + "' not found for 'data' attribute.");
       }
     } else {
-      // Inline path data
+      // Inline path data. PathDataFromSVGString returns a default-constructed node, so restore the
+      // source span after the whole-object assignment instead of setting it beforehand.
       path->data = doc->makeNode<PathData>();
-      path->data->sourceLine = node->line;
       *path->data = PathDataFromSVGString(dataAttr);
+      path->data->sourceLine = node->line;
+      path->data->endLine = node->endLine;
     }
   }
   path->reversed = GetBoolAttribute(node, "reversed", Default<Path>().reversed, doc);
@@ -1263,8 +1291,9 @@ static TextPath* ParseTextPath(const DOMNode* node, PAGXDocument* doc) {
     } else {
       // Inline path data
       textPath->path = doc->makeNode<PathData>();
-      textPath->path->sourceLine = node->line;
       *textPath->path = PathDataFromSVGString(pathAttr);
+      textPath->path->sourceLine = node->line;
+      textPath->path->endLine = node->endLine;
     }
   }
   textPath->baselineOrigin =
@@ -1627,7 +1656,11 @@ static PathData* ParsePathData(const DOMNode* node, PAGXDocument* doc) {
   }
   const auto& data = GetAttribute(node, "data");
   if (!data.empty()) {
+    int sourceLine = pathData->sourceLine;
+    int endLine = pathData->endLine;
     *pathData = PathDataFromSVGString(data);
+    pathData->sourceLine = sourceLine;
+    pathData->endLine = endLine;
   }
   return pathData;
 }
@@ -1772,9 +1805,8 @@ static T ParseTypedValue(const std::string&, PAGXDocument*, const DOMNode*) {
 
 template <>
 float ParseTypedValue<float>(const std::string& value, PAGXDocument* doc, const DOMNode* node) {
-  char* endPtr = nullptr;
-  float result = strtof(value.c_str(), &endPtr);
-  if (endPtr == value.c_str() || *endPtr != '\0' || !std::isfinite(result)) {
+  float result = 0;
+  if (!ParseStrictFloat(value, &result)) {
     ReportError(doc, node, "Invalid float keyframe value '" + value + "'.");
     return 0.0f;
   }
@@ -1783,29 +1815,27 @@ float ParseTypedValue<float>(const std::string& value, PAGXDocument* doc, const 
 
 template <>
 bool ParseTypedValue<bool>(const std::string& value, PAGXDocument* doc, const DOMNode* node) {
-  if (value == "true" || value == "1") {
-    return true;
-  }
-  if (value == "false" || value == "0") {
+  bool result = false;
+  if (!ParseStrictBool(value, &result)) {
+    ReportError(doc, node, "Invalid bool keyframe value '" + value + "'.");
     return false;
   }
-  ReportError(doc, node, "Invalid bool keyframe value '" + value + "'.");
-  return false;
+  return result;
 }
 
 template <>
 int ParseTypedValue<int>(const std::string& value, PAGXDocument* doc, const DOMNode* node) {
-  char* endPtr = nullptr;
-  long result = std::strtol(value.c_str(), &endPtr, 10);
-  if (endPtr == value.c_str() || *endPtr != '\0') {
-    ReportError(doc, node, "Invalid int keyframe value '" + value + "'.");
+  int result = 0;
+  bool outOfRange = false;
+  if (!ParseStrictInt(value, &result, &outOfRange)) {
+    if (outOfRange) {
+      ReportError(doc, node, "Int keyframe value '" + value + "' out of range.");
+    } else {
+      ReportError(doc, node, "Invalid int keyframe value '" + value + "'.");
+    }
     return 0;
   }
-  if (result < INT_MIN || result > INT_MAX) {
-    ReportError(doc, node, "Int keyframe value '" + value + "' out of range.");
-    return 0;
-  }
-  return static_cast<int>(result);
+  return result;
 }
 
 template <>
@@ -2356,8 +2386,9 @@ static Glyph* ParseGlyph(const DOMNode* node, PAGXDocument* doc) {
       }
     } else {
       glyph->path = doc->makeNode<PathData>();
-      glyph->path->sourceLine = node->line;
       *glyph->path = PathDataFromSVGString(pathAttr);
+      glyph->path->sourceLine = node->line;
+      glyph->path->endLine = node->endLine;
     }
   }
   const auto& imageAttr = GetAttribute(node, "image");
@@ -2629,7 +2660,7 @@ static GlassStyle* ParseGlassStyle(const DOMNode* node, PAGXDocument* doc) {
 //==============================================================================
 
 static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<NoiseFilter>(node, doc);
+  auto filter = makeNodeFromXML<NoiseFilter>(node, doc, NodeType::NoiseFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2654,8 +2685,56 @@ static NoiseFilter* ParseNoiseFilter(const DOMNode* node, PAGXDocument* doc) {
   return filter;
 }
 
+static float GetTextureFloatAttribute(const DOMNode* node, const std::string& name,
+                                      float defaultValue, PAGXDocument* doc) {
+  auto* value = node->findAttribute(name);
+  if (value == nullptr || value->empty()) {
+    return defaultValue;
+  }
+  float parsed = 0;
+  if (!ParseFiniteFloat(*value, &parsed)) {
+    ReportWarning(doc, node, "Invalid finite value '" + *value + "' for '" + name + "' attribute.");
+    return defaultValue;
+  }
+  return parsed;
+}
+
+static TextureFilter* ParseTextureFilter(const DOMNode* node, PAGXDocument* doc) {
+  auto filter = makeNodeFromXML<TextureFilter>(node, doc, NodeType::TextureFilter);
+  if (!filter) {
+    return nullptr;
+  }
+  filter->sizeX = GetTextureFloatAttribute(node, "sizeX", Default<TextureFilter>().sizeX, doc);
+  filter->sizeY = GetTextureFloatAttribute(node, "sizeY", Default<TextureFilter>().sizeY, doc);
+  filter->radius = GetTextureFloatAttribute(node, "radius", Default<TextureFilter>().radius, doc);
+  auto validation = ValidateTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+  if (validation.sizeXClamped) {
+    ReportWarning(doc, node, "TextureFilter sizeX was clamped to the supported [0,100] range.");
+  }
+  if (validation.sizeYClamped) {
+    ReportWarning(doc, node, "TextureFilter sizeY was clamped to the supported [0,100] range.");
+  }
+  if (validation.radiusClamped) {
+    ReportWarning(doc, node, "TextureFilter radius was clamped to the supported [0,100] range.");
+  }
+  filter->sizeX = validation.params.sizeX;
+  filter->sizeY = validation.params.sizeY;
+  filter->radius = validation.params.radius;
+  auto seed = Default<TextureFilter>().seed;
+  auto* seedAttribute = node->findAttribute("seed");
+  if (seedAttribute != nullptr && !seedAttribute->empty() &&
+      !ParseTextureSeed(*seedAttribute, &seed)) {
+    ReportWarning(doc, node, "TextureFilter seed must be an unsigned 32-bit integer; using 0.");
+    seed = Default<TextureFilter>().seed;
+  }
+  filter->seed = seed;
+  filter->clipToShape =
+      GetBoolAttribute(node, "clipToShape", Default<TextureFilter>().clipToShape, doc);
+  return filter;
+}
+
 static BlurFilter* ParseBlurFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<BlurFilter>(node, doc);
+  auto filter = makeNodeFromXML<BlurFilter>(node, doc, NodeType::BlurFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2666,7 +2745,7 @@ static BlurFilter* ParseBlurFilter(const DOMNode* node, PAGXDocument* doc) {
 }
 
 static DropShadowFilter* ParseDropShadowFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<DropShadowFilter>(node, doc);
+  auto filter = makeNodeFromXML<DropShadowFilter>(node, doc, NodeType::DropShadowFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2678,7 +2757,7 @@ static DropShadowFilter* ParseDropShadowFilter(const DOMNode* node, PAGXDocument
 }
 
 static InnerShadowFilter* ParseInnerShadowFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<InnerShadowFilter>(node, doc);
+  auto filter = makeNodeFromXML<InnerShadowFilter>(node, doc, NodeType::InnerShadowFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2690,7 +2769,7 @@ static InnerShadowFilter* ParseInnerShadowFilter(const DOMNode* node, PAGXDocume
 }
 
 static BlendFilter* ParseBlendFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<BlendFilter>(node, doc);
+  auto filter = makeNodeFromXML<BlendFilter>(node, doc, NodeType::BlendFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2703,7 +2782,7 @@ static BlendFilter* ParseBlendFilter(const DOMNode* node, PAGXDocument* doc) {
 }
 
 static ColorMatrixFilter* ParseColorMatrixFilter(const DOMNode* node, PAGXDocument* doc) {
-  auto filter = makeNodeFromXML<ColorMatrixFilter>(node, doc);
+  auto filter = makeNodeFromXML<ColorMatrixFilter>(node, doc, NodeType::ColorMatrixFilter);
   if (!filter) {
     return nullptr;
   }
@@ -2754,14 +2833,15 @@ static int GetIntAttribute(const DOMNode* node, const std::string& name, int def
     return defaultValue;
   }
   char* endPtr = nullptr;
-  long value = strtol(str->c_str(), &endPtr, 10);
+  errno = 0;
+  long long value = strtoll(str->c_str(), &endPtr, 10);
   if (endPtr == str->c_str()) {
     if (doc) {
       ReportError(doc, node, "Invalid value '" + *str + "' for '" + name + "' attribute.");
     }
     return defaultValue;
   }
-  if (value < INT_MIN || value > INT_MAX) {
+  if (errno == ERANGE || value < INT_MIN || value > INT_MAX) {
     if (doc) {
       ReportError(doc, node, "Value out of range for '" + name + "' attribute.");
     }
@@ -2970,32 +3050,33 @@ std::shared_ptr<PAGXDocument> PAGXImporter::FromXML(const std::string& xmlConten
   return FromXML(reinterpret_cast<const uint8_t*>(xmlContent.data()), xmlContent.size());
 }
 
-static bool ValidateLayerSources(const DOMNode* node,
+static bool ValidateLayerSources(PAGXDocument* doc, const DOMNode* node,
                                  const std::unordered_set<std::string>& compositionIds) {
   if (node->name == "svg" || node->name == "html") {
     return true;
   }
   if (node->name == "Layer" && ImportSourcesConflict(!GetAttribute(node, "composition").empty(),
                                                      !GetAttribute(node, "import").empty())) {
-    LOGE("line %d: Layer cannot declare both 'composition' and 'import' sources.", node->line);
+    ReportError(doc, node, "Layer cannot declare both 'composition' and 'import' sources.");
     return false;
   }
   auto composition = GetAttribute(node, "composition");
   if (node->name == "Layer" && !composition.empty() && composition[0] == '@' &&
       compositionIds.find(composition.substr(1)) == compositionIds.end()) {
-    LOGE("line %d: Resource '%s' not found for 'composition' attribute.", node->line,
-         composition.c_str());
+    ReportError(doc, node, "Resource '" + composition + "' not found for 'composition' attribute.");
     return false;
   }
   for (auto child = node->firstChild; child != nullptr; child = child->nextSibling) {
-    if (child->type == DOMNodeType::Element && !ValidateLayerSources(child.get(), compositionIds)) {
+    if (child->type == DOMNodeType::Element &&
+        !ValidateLayerSources(doc, child.get(), compositionIds)) {
       return false;
     }
   }
   return true;
 }
 
-std::shared_ptr<PAGXDocument> PAGXImporter::FromXML(const uint8_t* data, size_t length) {
+std::shared_ptr<PAGXDocument> PAGXImporter::ParseXML(const uint8_t* data, size_t length,
+                                                     bool structuralErrorsAreFatal) {
   auto dom = XMLDOM::Make(data, length);
   if (!dom) {
     return nullptr;
@@ -3012,15 +3093,141 @@ std::shared_ptr<PAGXDocument> PAGXImporter::FromXML(const uint8_t* data, size_t 
       compositionIds.insert(node->id);
     }
   }
-  if (!ValidateLayerSources(root.get(), compositionIds)) {
+  bool valid = ValidateLayerSources(doc.get(), root.get(), compositionIds);
+  if (!valid && structuralErrorsAreFatal) {
     return nullptr;
   }
   return doc;
 }
 
+std::shared_ptr<PAGXDocument> PAGXImporter::FromXML(const uint8_t* data, size_t length) {
+  return ParseXML(data, length, true);
+}
+
+std::shared_ptr<PAGXDocument> PAGXImporter::FromXMLWithDiagnostics(const std::string& xmlContent) {
+  return FromXMLWithDiagnostics(reinterpret_cast<const uint8_t*>(xmlContent.data()),
+                                xmlContent.size());
+}
+
+std::shared_ptr<PAGXDocument> PAGXImporter::FromXMLWithDiagnostics(const uint8_t* data,
+                                                                   size_t length) {
+  return ParseXML(data, length, false);
+}
+
+// Matches one number token of the XSD RectType pattern `-?[0-9]*\.?[0-9]+`: an optional minus,
+// digits with an optional fractional part, and no exponent, hex prefix, plus sign or whitespace.
+// Returns the end of the token, or nullptr when the text at ptr is not such a number.
+static const char* ScanRectTypeNumber(const char* ptr, const char* end) {
+  if (ptr < end && *ptr == '-') {
+    ++ptr;
+  }
+  const char* integerStart = ptr;
+  while (ptr < end && *ptr >= '0' && *ptr <= '9') {
+    ++ptr;
+  }
+  bool hasIntegerDigits = ptr > integerStart;
+  if (ptr < end && *ptr == '.') {
+    ++ptr;
+    const char* fractionStart = ptr;
+    while (ptr < end && *ptr >= '0' && *ptr <= '9') {
+      ++ptr;
+    }
+    if (ptr == fractionStart) {
+      return nullptr;
+    }
+  } else if (!hasIntegerDigits) {
+    return nullptr;
+  }
+  return ptr;
+}
+
+// Strictly parses four comma-separated numbers, accepting exactly the lexical space of the XSD
+// RectType. strtof alone is wider than the schema (it also takes exponents, hex floats and leading
+// whitespace), which would render a document that `pagx verify` rejects. Only the text format is
+// checked here; the numeric rule lives in IsValidOutputBounds().
+static bool ParseOutputBounds(const std::string& str, Rect* rect) {
+  const char* ptr = str.c_str();
+  const char* end = ptr + str.size();
+  float* fields[] = {&rect->x, &rect->y, &rect->width, &rect->height};
+  for (auto* field : fields) {
+    if (field != fields[0]) {
+      if (ptr == end || *ptr != ',') {
+        return false;
+      }
+      ++ptr;
+    }
+    const char* tokenStart = ptr;
+    ptr = ScanRectTypeNumber(ptr, end);
+    if (ptr == nullptr) {
+      return false;
+    }
+    char* endPtr = nullptr;
+    *field = strtof(tokenStart, &endPtr);
+    if (endPtr != ptr) {
+      return false;
+    }
+  }
+  return ptr == end;
+}
+
+// Parses the paired root attributes that declare the document's default static output view. An
+// authored text that fails to parse stays on the document so export can replay it, and the
+// diagnostic is recorded in document->errors so consumers reject the document instead of silently
+// rendering the whole canvas.
+static void ParseOutputView(const DOMNode* root, PAGXDocument* doc) {
+  std::optional<std::string> declaredTargetLayer = std::nullopt;
+  std::optional<std::string> declaredOutputBounds = std::nullopt;
+  for (const auto& attribute : root->attributes) {
+    if (attribute.name == "targetLayer") {
+      declaredTargetLayer = attribute.value;
+    } else if (attribute.name == "outputBounds") {
+      declaredOutputBounds = attribute.value;
+    }
+  }
+  // Keep the authored text until the pair parses cleanly: the exporter replays it verbatim so an
+  // invalid declaration survives a round trip instead of degrading into a whole-canvas document.
+  OutputViewDeclarationAccess::SetDeclared(doc, declaredTargetLayer, declaredOutputBounds);
+  if (!declaredTargetLayer.has_value() && !declaredOutputBounds.has_value()) {
+    return;
+  }
+  if (declaredTargetLayer.has_value() != declaredOutputBounds.has_value()) {
+    ReportError(doc, root,
+                "The 'targetLayer' and 'outputBounds' attributes must be specified together.");
+    return;
+  }
+  const auto& targetAttr = *declaredTargetLayer;
+  const auto& boundsAttr = *declaredOutputBounds;
+  bool targetValid = targetAttr.size() >= 2 && targetAttr[0] == '@';
+  Rect bounds = {};
+  bool boundsValid = ParseOutputBounds(boundsAttr, &bounds) && IsValidOutputBounds(bounds);
+  if (!targetValid) {
+    ReportError(doc, root,
+                "Invalid value '" + targetAttr +
+                    "' for 'targetLayer' attribute. Expected a Layer reference '@id'.");
+  }
+  if (!boundsValid) {
+    ReportError(doc, root,
+                "Invalid value '" + boundsAttr + "' for 'outputBounds' attribute. Expected " +
+                    OutputBoundsRequirement() + ".");
+  }
+  // Keep whichever attribute parsed so ResolveOutputView() blames the attribute that actually
+  // failed instead of blaming the one that was never reached.
+  if (targetValid) {
+    doc->targetLayerId = targetAttr.substr(1);
+  }
+  if (boundsValid) {
+    doc->outputBounds = bounds;
+  }
+  if (!targetValid || !boundsValid) {
+    return;
+  }
+  OutputViewDeclarationAccess::SetDeclared(doc, std::nullopt, std::nullopt);
+}
+
 static void ParseDocument(const DOMNode* root, PAGXDocument* doc) {
   doc->width = GetFloatAttribute(root, "width", 0, doc);
   doc->height = GetFloatAttribute(root, "height", 0, doc);
+  ParseOutputView(root, doc);
   ParseCustomData(root, doc);
   gPendingMaskRefs.clear();
 
@@ -3073,6 +3280,15 @@ static void ParseDocument(const DOMNode* root, PAGXDocument* doc) {
     }
   }
   gPendingMaskRefs.clear();
+
+  // Resolve the target view only after every Layer id is registered, so forward references work.
+  if (!doc->targetLayerId.empty() && doc->outputBounds.has_value()) {
+    const Layer* targetLayer = nullptr;
+    std::string viewError;
+    if (ResolveOutputView(doc, &targetLayer, &viewError) == OutputViewStatus::Invalid) {
+      ReportError(doc, root, viewError);
+    }
+  }
 }
 
 // Splits a comma-joined enum "options" attribute, honoring backslash escapes produced on export:

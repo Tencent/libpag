@@ -9,7 +9,7 @@ const { promisify } = require('util');
 const { PNG } = require('pngjs');
 const { writeZip } = require('./archive-helpers');
 const exec = promisify(execFile), root = path.resolve(__dirname, '../../..');
-const binary = process.env.PAGX_TEST_BIN || path.join(root, 'cmake-build-debug/pagx');
+const binary = require('./native-binary')();
 const nativeTest = fs.existsSync(binary) ? test : test.skip;
 jest.setTimeout(180000);
 let dir, archive;

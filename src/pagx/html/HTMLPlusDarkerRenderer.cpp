@@ -70,7 +70,7 @@ bool CanHandle(const Layer* layer) {
   return true;
 }
 
-// LayerBuilderSession builds the whole document, including layers outside the chosen frame.
+// LayerBuilder builds the whole document, including layers outside the chosen frame.
 bool CyclicReferences(const PAGXDocument& document) {
   std::unordered_set<const Layer*> visited, active;
   std::function<bool(const Layer*)> visit = [&](const Layer* layer) {
@@ -179,12 +179,11 @@ void HTMLPlusDarkerRenderer::RenderAll(PAGXDocument& doc, HTMLWriterContext* ctx
     for (auto& c : candidates) warn(c.layer, "render device unavailable");
     return;
   }
-  LayerBuilderSession scene;
-  auto built = scene.build(&doc);
-  auto page = built.root;
+  LayerBuilder::LayerInstanceMap instances;
+  auto page = LayerBuilder::Build(&doc, &instances);
   if (!page) return;
   if (ctx->pageRoot) {
-    auto roots = scene.getTgfxLayers(ctx->pageRoot);
+    const auto& roots = instances[ctx->pageRoot];
     if (roots.empty()) return;
     page = roots.front();
     page->removeFromParent();
@@ -198,12 +197,12 @@ void HTMLPlusDarkerRenderer::RenderAll(PAGXDocument& doc, HTMLWriterContext* ctx
     }
     // Match the complete chain of composition instances inside this page.
     std::shared_ptr<tgfx::Layer> target;
-    for (auto& copy : scene.getTgfxLayers(c.layer)) {
+    for (const auto& copy : instances[c.layer]) {
       size_t remaining = c.path.size();
       auto* ancestor = copy.get();
       while (ancestor) {
         if (remaining) {
-          auto owners = scene.getTgfxLayers(c.path[remaining - 1]);
+          const auto& owners = instances[c.path[remaining - 1]];
           if (std::any_of(owners.begin(), owners.end(),
                           [&](auto& p) { return p.get() == ancestor; }))
             --remaining;

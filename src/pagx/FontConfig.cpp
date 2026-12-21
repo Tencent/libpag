@@ -143,29 +143,15 @@ void FontConfig::registerFont(const void* bytes, size_t length, int ttcIndex,
   }
 }
 
-void FontConfig::registerFont(std::shared_ptr<const std::vector<uint8_t>> bytes, int ttcIndex,
-                              const std::string& fontFamily, const std::string& fontStyle) {
-  if (bytes == nullptr || bytes->empty()) {
-    return;
-  }
-  if (fontFamily.empty()) {
-    auto typeface = MakeTypefaceFromSharedBytes(bytes, ttcIndex);
-    if (typeface == nullptr) {
-      return;
-    }
-    Data::FontKey key = {};
-    key.family = typeface->fontFamily();
-    key.style = typeface->fontStyle();
-    data->registeredTypefaces.insert_or_assign(
-        key, TypefaceHolder(std::move(typeface), key.family, key.style));
-  } else {
-    auto normalizedStyle = NormalizeStyle(fontStyle);
-    Data::FontKey key = {};
-    key.family = fontFamily;
-    key.style = normalizedStyle;
-    data->registeredTypefaces.insert_or_assign(
-        key, TypefaceHolder(std::move(bytes), ttcIndex, fontFamily, normalizedStyle));
-  }
+void FontFileLoader::RegisterFace(FontConfig& config, const std::shared_ptr<tgfx::Typeface>& face,
+                                  const std::string& family, const std::string& style) {
+  if (!face) return;
+  FontConfig::Data::FontKey key = {};
+  key.family = family.empty() ? face->fontFamily() : family;
+  key.style = NormalizeStyle(style);
+  TypefaceHolder holder(face, key.family, key.style);
+  config.data->registeredTypefaces.insert_or_assign(key, holder);
+  config.data->fallbackTypefaces.push_back(std::move(holder));
 }
 
 void FontConfig::addFallbackFont(const PAGFont& font, const std::string& path, int ttcIndex) {
@@ -209,25 +195,6 @@ void FontConfig::addFallbackFont(const void* bytes, size_t length, int ttcIndex,
         std::make_shared<const std::vector<uint8_t>>(static_cast<const uint8_t*>(bytes),
                                                      static_cast<const uint8_t*>(bytes) + length),
         ttcIndex, fontFamily, normalizedStyle);
-  }
-}
-
-void FontConfig::addFallbackFont(std::shared_ptr<const std::vector<uint8_t>> bytes, int ttcIndex,
-                                 const std::string& fontFamily, const std::string& fontStyle) {
-  if (bytes == nullptr || bytes->empty()) {
-    return;
-  }
-  if (fontFamily.empty()) {
-    auto typeface = MakeTypefaceFromSharedBytes(bytes, ttcIndex);
-    if (typeface == nullptr) {
-      return;
-    }
-    auto family = typeface->fontFamily();
-    auto style = typeface->fontStyle();
-    data->fallbackTypefaces.emplace_back(std::move(typeface), std::move(family), std::move(style));
-  } else {
-    auto normalizedStyle = NormalizeStyle(fontStyle);
-    data->fallbackTypefaces.emplace_back(std::move(bytes), ttcIndex, fontFamily, normalizedStyle);
   }
 }
 

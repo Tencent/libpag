@@ -126,6 +126,7 @@
 - 多条规则可以声明同一族名（例如中文字体按 unicode-range 拆成的分片）。每条规则的源都会注册：
   最后一条规则的文件作为该族的主字体，其余文件加入回退链，主字体缺少的字符仍会用包含它的分片
   整形。
+- 资源策略拦截本地字体时报告 `subset:font-face-blocked`。非严格模式会继续尝试同一规则的后续来源。
 - 远程（`http(s)://`）源不会被使用（`subset:font-face-no-local-source`）；无法作为字体加载的源
   会被跳过（`subset:font-face-unloadable`）。没有 `url()` 源的规则与其他不支持的 at-rule 一样被
   丢弃。
@@ -203,13 +204,14 @@
 | `background-blend-mode: <mode>` | 在渐变 / 图像填充上设置 `Fill.blendMode`，使其与 `background-color` 混合；此时会保留底部的纯色 `<Fill>` 作为混合所需的背景。`normal`（默认）为空操作，不透明的渐变 / 图像仍会覆盖底色 |
 | `mask-image: url(data:image/svg+xml,...)`（+ `mask-mode` / `mask-size` / `mask-position` / `mask-repeat`） | 引用的 SVG 变成一层 PAGX mask；`mask-mode` 选择 Alpha 还是 Luminance，`mask-size` / `mask-position` 决定其缩放/偏移 |
 | `clip-path: url(#id)` | 解析引用的隐藏 `<clipPath>` 为一层轮廓 mask。静态几何形式（`inset()`/`circle()`/`ellipse()`/`polygon()`/`path()`）在 PAGX 无对应原语，告警丢弃——但*动画*的几何 `clip-path` 作为轮廓 mask 变形受支持（见 §13.2） |
-| `border-radius: N`（px）、`N%`（按 `min(width, height)` 解析；固定 px 宽高且 `border-radius: 50%` 的元素会变成 `Ellipse`），或 1–4 值缩写（`T`、`T R`、`T R B`、`T R B L`） | `Rectangle.roundness = N`（`50%` 输出 `Ellipse`）。椭圆 `W / H` 双半径形式告警并忽略 |
+| `border-radius` 每轴 1–4 个 px 或百分比值，可用 `/` 分隔两轴 | 水平与垂直百分比分别按布局后的宽和高计算。相邻圆角重叠时统一等比缩小。相同的圆形圆角使用 `Rectangle.roundness`，内接椭圆使用 `Ellipse`，其他情况使用 `Path`。 |
 | `border: W <style> C` | `<Stroke color="C" width="W" align="inside"/>`（`solid`/`dashed`/`dotted` 一等公民；其它样式告警并降级为 `solid`） |
 | `box-shadow: X Y [B [S]] [C]`（多重、可加 `inset`） | 每个阴影一份 `<DropShadowStyle>` 或 `<InnerShadowStyle>`；当盒子尺寸已确定时，非零扩散值 `S` 通过扩张或收缩盒子几何来绘制 |
 | `opacity: A` | `Layer.alpha = A` |
 | `mix-blend-mode: <mode>` | `Layer.blendMode = <mode>` |
 | `isolation: isolate \| auto` | `isolate` 设置 `Layer.passThroughBackground = false`；`auto` 保留默认的背景穿透 |
 | `filter: blur(X) drop-shadow(X Y [B] [C])`（不支持 spread 或 `inset`） | `<BlurFilter>` / `<DropShadowFilter>` 链；静态颜色调整使用 `<ColorMatrixFilter>` |
+| `filter: url(#id)` 且引用 `feTurbulence(type="fractalNoise", numOctaves="3")` + `feDisplacementMap` | `<TextureFilter>`；噪声必须使用 `type="fractalNoise"` 和 `numOctaves="3"`，位移必须使用 `xChannelSelector="R"` / `yChannelSelector="G"`，且 `in2` 指向该噪声（省略输入时按前一图元输出解析）；size 和 radius 会钳制到 `[0, 100]`。频率映射为 Size X/Y，位移 scale 的一半映射为 radius。`baseFrequency` 必须包含一个或两个 finite 非负值，否则该图元不会导入为 Texture。size 为 0 时输出 0 frequency，使其在没有 metadata 时仍能与默认 size 区分。可选的 `data-pagx-seed`、`data-pagx-size-x`、`data-pagx-size-y` 和 `data-pagx-radius` 属性用于保留近似格式无法精确推导的可编辑值。`clipToShape` 只由 `feComposite operator="atop"` 阶段表达，filter graph 是视觉语义的唯一事实源。有效的 size 和 radius metadata 优先于标准属性；两者存在实质差异时输出 warning。size 为 0 会强制 displacement scale 为 0，此时 radius metadata 仍是权威值且不报告差异。size 或 radius metadata 非法时输出 warning 并忽略该 metadata，标准 SVG 属性仍是推导依据 |
 | `backdrop-filter: blur(X)` | `<BackgroundBlurStyle>` |
 | `transform: <fn-list>` | 按 CSS 顺序合成为一个 4x4 姿态。所有函数都支持：`translate[X\|Y\|Z\|3d]`、`scale[X\|Y\|Z\|3d]`、`rotate[X\|Y\|Z\|3d]`、`skewX`/`skewY`/`skew`、`matrix`、`matrix3d`、`perspective`。函数之间不需要分隔（`rotate(45deg)scale(2)` 合法），长度参数可以是 `px`、相对元素盒的百分比（X 取宽度、Y 取高度）。`calc()` 暂不支持：它需要 CSS 量纲校验，而快照链路给的是已计算值。角度参数接受 `deg` / `grad` / `rad` / `turn`（大小写不敏感）；无单位角度只有 `0` 合法，其它单位会让整条声明失效。仍停留在 z = 0 平面的姿态写入 `Layer.matrix`；带深度或透视的姿态写入 `Layer.matrix3D`（3D 姿态必须可逆）。`transform-style: preserve-3d` 映射到 `Layer.preserve3D` |
 | `perspective` / `perspective-origin` | 声明元素作为相机作用于**直接子级**：距离必须是非负长度；小于 1px 在渲染时按 1px 处理，只有 `none` 表示无相机。固定相机由wrapper承载，元素自身姿态保留；非flex布局宿主下无位置约束的流式子层保留父投影，不改变百分比或内容测量，其preserve-3d后代继续获得投影。位置或相机无法表示的子层（包括flex定位、未解析的远边定位）仍不投影并诊断。详见 §13.7 |

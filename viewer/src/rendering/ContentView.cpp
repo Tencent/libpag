@@ -176,9 +176,8 @@ QRectF ContentView::textureRect(QSGTexture* texture) const {
   if (viewModel == nullptr || textureSize.isEmpty() || rect.isEmpty()) {
     return rect;
   }
-  auto contentWidth = static_cast<double>(viewModel->getWidth());
-  auto contentHeight = static_cast<double>(viewModel->getHeight());
-  if (contentWidth <= 0 || contentHeight <= 0) {
+  auto contentSize = viewModel->getLogicalContentSize();
+  if (contentSize.isEmpty()) {
     return rect;
   }
   auto textureWidth = static_cast<double>(textureSize.width());
@@ -191,7 +190,8 @@ QRectF ContentView::textureRect(QSGTexture* texture) const {
   }
   auto textureFit = ComputeContentFit(renderedContentSize.width(), renderedContentSize.height(),
                                       textureWidth, textureHeight);
-  auto canvasFit = ComputeContentFit(contentWidth, contentHeight, targetWidth, targetHeight);
+  auto canvasFit =
+      ComputeContentFit(contentSize.width(), contentSize.height(), targetWidth, targetHeight);
   auto ratio = canvasFit.scale / textureFit.scale;
   auto width = textureWidth * ratio;
   auto height = textureHeight * ratio;

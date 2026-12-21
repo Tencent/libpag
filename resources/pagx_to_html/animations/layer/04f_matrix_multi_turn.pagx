@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a fixed-point matrix channel that turns more than a full circle across four keys
+     (0 / 170 / 340 / 510 degrees about the same point). Each decomposed angle lands back inside
+     (-180, 180], so the emitted stops have to accumulate: without that the browser unwinds between
+     stops instead of continuing the turn the runtime plays.
+     Target: Layer  Channel: matrix  Type: matrix
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="turningArm" x="0" y="0" width="320" height="200">
+    <Rectangle position="190,100" size="100,20" roundness="10"/>
+    <Fill color="#0F766E"/>
+  </Layer>
+  <Animations>
+    <Animation id="multiTurn" duration="90" frameRate="60" loop="once">
+      <Object target="turningArm">
+        <Channel name="matrix" type="matrix" pivotInterpolation="true">
+          <Key time="0" value="1,0,0,1,0,0" interpolation="linear"/>
+          <Key time="30" value="-0.984808,0.173648,-0.173648,-0.984808,334.934058,170.697067"/>
+          <Key time="60" value="0.939693,-0.34202,0.34202,0.939693,-24.552834,60.753961"/>
+          <Key time="90" value="-0.866025,0.5,-0.5,-0.866025,348.564065,106.60254"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

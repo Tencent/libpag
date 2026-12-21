@@ -256,6 +256,13 @@ jobs:
         working-directory: web
         run: npm run typecheck:cypress
 
+      - name: Typecheck PAGX Player
+        working-directory: playground/pagx-player
+        run: |
+          npm install --no-package-lock
+          npm run typecheck && npm run typecheck:conformance
+          npm test
+
       - name: Cypress run:st
         uses: cypress-io/github-action@v7.4.9
         with:
@@ -508,7 +515,7 @@ jobs:
           depsync
         shell: bash
 
-      - uses: awalsh128/cache-apt-pkgs-action@latest
+      - uses: awalsh128/cache-apt-pkgs-action@v2.0.4
         with:
           packages: libx11-dev libfontconfig1-dev libegl1-mesa-dev libgles2-mesa-dev
           version: 1.0

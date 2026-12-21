@@ -29,18 +29,23 @@ class PAGImage;
 
 /**
  * Image represents an image resource that can be referenced by other nodes. The image source can
- * be a file path, a URL, or a base64-encoded data URI. A host-supplied decoded image (provided at
- * runtime via PAGXDocument::loadFileData) is cached on the node but never serialized.
+ * be a file path, a URL, or a base64-encoded data URI. A host-supplied ready-to-render image
+ * (provided at runtime via PAGXDocument::loadFileData or loadImages) is cached on the node but
+ * never serialized.
  */
 class Image : public Node {
  public:
   /**
-   * Image binary data (decoded from base64 or loaded via loadFileData).
+   * Image binary data, decoded from base64 or loaded via loadFileData. In serialized output data
+   * and filePath are mutually exclusive: an embedded image has data, an external one has filePath.
+   * Both may be set at runtime, where data holds the bytes loaded for filePath and filePath remains
+   * the serialization anchor; a runtime image supplied by the host takes priority over both.
    */
   std::shared_ptr<Data> data = nullptr;
 
   /**
-   * External file path (mutually exclusive with data, data has priority).
+   * External file path. Mutually exclusive with data in serialized output; see data for the
+   * runtime case.
    */
   std::string filePath = {};
 
@@ -51,7 +56,7 @@ class Image : public Node {
  private:
   Image() = default;
 
-  // Host-supplied ready-to-render image for this resource (set via loadFileData(path, PAGImage)).
+  // Host-supplied ready-to-render image for this resource (set via loadFileData or loadImages).
   // Runtime-only state; never serialized. Takes priority over decoding from data / filePath.
   std::shared_ptr<PAGImage> runtimeImage = nullptr;
 

@@ -110,7 +110,7 @@ void MemoryCalculator::FillBitmapGraphicsMemories(
     std::vector<int64_t>& memoriesPreFrame, int64_t& graphicsMemory) {
   // Just use the last one for best rendering quality, ignore all others.
   auto sequence = static_cast<BitmapComposition*>(composition)->sequences.back();
-  graphicsMemory += sequence->width * sequence->height * 4;
+  graphicsMemory += static_cast<int64_t>(sequence->width) * sequence->height * 4;
   FillGraphicsMemories(composition, resourcesTimeRangesMap, memoriesPreFrame, graphicsMemory);
 }
 
@@ -121,7 +121,7 @@ void MemoryCalculator::FillVideoGraphicsMemories(
   // Just use the last one for best rendering quality, ignore all others.
   auto sequence = static_cast<VideoComposition*>(composition)->sequences.back();
   auto factor = sequence->alphaStartX > 0 || sequence->alphaStartY > 0 ? 3 : 2;
-  graphicsMemory += sequence->width * sequence->height * 4 * factor;
+  graphicsMemory += static_cast<int64_t>(sequence->width) * sequence->height * 4 * factor;
   FillGraphicsMemories(composition, resourcesTimeRangesMap, memoriesPreFrame, graphicsMemory);
 }
 

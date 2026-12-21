@@ -35,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -101,6 +102,12 @@ static std::string TempSubdir(const std::string& subdir) {
     std::filesystem::create_directories(dir);
   }
   return dir;
+}
+
+static void ExpectWriteFailure(int (*run)(int, char*[]), std::vector<std::string> args) {
+  StreamCapture errors(std::cerr);
+  EXPECT_EQ(CallRun(run, std::move(args)), 1);
+  EXPECT_NE(errors.str().find("failed to write"), std::string::npos) << errors.str();
 }
 
 static std::string CopyToTemp(const std::string& resourceName, const std::string& tempName,
@@ -372,6 +379,209 @@ CLI_TEST(PAGXCliTest, Bounds_IdAndXPathMutuallyExclusive) {
   auto ret = CallRun(pagx::cli::RunBounds,
                      {"bounds", "--id", "header", "--xpath", "//Layer[1]", inputPath});
   EXPECT_NE(ret, 0);
+}
+
+static std::string WriteTempRenderFile(const std::string& name, const std::string& xml) {
+  auto path = TempDir() + "/" + name;
+  std::ofstream out(path);
+  out << xml;
+  return path;
+}
+
+static tgfx::Bitmap RenderCliFile(std::vector<std::string> args, const std::string& path) {
+  args.push_back(path);
+  std::vector<char*> argv = {};
+  for (auto& arg : args) {
+    argv.push_back(arg.data());
+  }
+  return pagx::cli::RenderToBitmap(static_cast<int>(argv.size()), argv.data());
+}
+
+CLI_TEST(PAGXCliTest, Render_DecimalScalePreservesDimensions) {
+  auto path = WriteTempRenderFile(
+      "render_decimal_scale.pagx",
+      "<pagx width=\"100\" height=\"100\"><Layer>"
+      "<Rectangle position=\"50,50\" size=\"100,100\"/><Fill color=\"#3366FF\"/>"
+      "</Layer></pagx>");
+  auto tenth = RenderCliFile({"render", "--scale", "0.1"}, path);
+  ASSERT_FALSE(tenth.isEmpty());
+  EXPECT_EQ(tenth.width(), 10);
+  EXPECT_EQ(tenth.height(), 10);
+  auto fifth = RenderCliFile({"render", "--scale", "0.2"}, path);
+  ASSERT_FALSE(fifth.isEmpty());
+  EXPECT_EQ(fifth.width(), 20);
+  EXPECT_EQ(fifth.height(), 20);
+}
+
+CLI_TEST(PAGXCliTest, Render_TargetViewUsesDocumentWindow) {
+  auto path = WriteTempRenderFile(
+      "render_target_view.pagx",
+      "<pagx width=\"300\" height=\"500\" targetLayer=\"@target\" outputBounds=\"0,0,300,500\">\n"
+      "  <Layer id=\"container\">\n"
+      "    <Layer id=\"preceding\">\n"
+      "      <Rectangle position=\"150,250\" size=\"300,500\"/>\n"
+      "      <Fill color=\"#FF0000\"/>\n"
+      "    </Layer>\n"
+      "    <Layer id=\"target\">\n"
+      "      <Rectangle position=\"40,300\" size=\"80,40\"/>\n"
+      "      <Fill color=\"#0000FF\"/>\n"
+      "    </Layer>\n"
+      "    <Layer id=\"later\"/>\n"
+      "  </Layer>\n"
+      "</pagx>\n");
+  auto bitmap = RenderCliFile({"render"}, path);
+  ASSERT_FALSE(bitmap.isEmpty());
+  EXPECT_EQ(bitmap.width(), 300);
+  EXPECT_EQ(bitmap.height(), 500);
+  // The preceding full-page rectangle is sampling context only; it must not be delivered.
+  EXPECT_NEAR(bitmap.getColor(200, 100).alpha, 0.0f, 0.01f);
+  auto target = bitmap.getColor(40, 300);
+  EXPECT_GT(target.blue, 0.9f);
+  EXPECT_GT(target.alpha, 0.99f);
+}
+
+CLI_TEST(PAGXCliTest, Render_TargetViewBackgroundFillsPaddingAndBlendsAlpha) {
+  auto path = WriteTempRenderFile(
+      "render_target_view_background.pagx",
+      "<pagx width=\"100\" height=\"100\" targetLayer=\"@target\" outputBounds=\"0,0,100,100\">"
+      "<Layer id=\"target\" alpha=\"0.5\">"
+      "<Rectangle position=\"50,50\" size=\"40,40\"/><Fill color=\"#0000FF\"/>"
+      "</Layer></pagx>");
+  auto bitmap = RenderCliFile({"render", "--background", "#00FF00"}, path);
+  ASSERT_FALSE(bitmap.isEmpty());
+  auto padding = bitmap.getColor(10, 10);
+  EXPECT_NEAR(padding.red, 0.0f, 0.01f);
+  EXPECT_NEAR(padding.green, 1.0f, 0.01f);
+  EXPECT_NEAR(padding.blue, 0.0f, 0.01f);
+  EXPECT_NEAR(padding.alpha, 1.0f, 0.01f);
+  auto target = bitmap.getColor(50, 50);
+  EXPECT_NEAR(target.red, 0.0f, 0.01f);
+  EXPECT_NEAR(target.green, 0.5f, 0.01f);
+  EXPECT_NEAR(target.blue, 0.5f, 0.01f);
+  EXPECT_NEAR(target.alpha, 1.0f, 0.01f);
+}
+
+CLI_TEST(PAGXCliTest, Render_TargetViewCropIsRelativeToTarget) {
+  auto path = WriteTempRenderFile(
+      "render_target_view_crop.pagx",
+      "<pagx width=\"300\" height=\"500\" targetLayer=\"@target\" outputBounds=\"0,0,300,500\">\n"
+      "  <Layer id=\"target\">\n"
+      "    <Rectangle position=\"40,300\" size=\"80,40\"/>\n"
+      "    <Fill color=\"#0000FF\"/>\n"
+      "  </Layer>\n"
+      "</pagx>\n");
+  auto bitmap = RenderCliFile({"render", "--crop", "0,0,40,20"}, path);
+  ASSERT_FALSE(bitmap.isEmpty());
+  EXPECT_EQ(bitmap.width(), 40);
+  EXPECT_EQ(bitmap.height(), 20);
+  EXPECT_GT(bitmap.getColor(20, 10).blue, 0.9f);
+}
+
+CLI_TEST(PAGXCliTest, Render_TargetViewExplicitSelectionWins) {
+  auto path = WriteTempRenderFile(
+      "render_target_view_explicit.pagx",
+      "<pagx width=\"300\" height=\"500\" targetLayer=\"@target\" outputBounds=\"0,0,300,500\">\n"
+      "  <Layer id=\"target\">\n"
+      "    <Rectangle position=\"40,300\" size=\"80,40\"/>\n"
+      "    <Fill color=\"#0000FF\"/>\n"
+      "  </Layer>\n"
+      "  <Layer id=\"other\">\n"
+      "    <Rectangle position=\"50,50\" size=\"100,60\"/>\n"
+      "    <Fill color=\"#00FF00\"/>\n"
+      "  </Layer>\n"
+      "</pagx>\n");
+  auto bitmap = RenderCliFile({"render", "--id", "other"}, path);
+  ASSERT_FALSE(bitmap.isEmpty());
+  EXPECT_EQ(bitmap.width(), 100);
+  EXPECT_EQ(bitmap.height(), 60);
+  EXPECT_GT(bitmap.getColor(50, 30).green, 0.9f);
+}
+
+CLI_TEST(PAGXCliTest, Export_TargetViewRejectedByWriters) {
+  struct ViewCase {
+    const char* name;
+    const char* attributes;
+  };
+  const ViewCase cases[] = {
+      {"paired", "targetLayer=\"@target\" outputBounds=\"0,0,50,50\""},
+      {"single_field", "targetLayer=\"@target\""},
+      {"invalid_bounds", "targetLayer=\"@target\" outputBounds=\"0,0,0,50\""},
+      {"missing_target", "targetLayer=\"@missing\" outputBounds=\"0,0,50,50\""},
+      {"unparsed_bounds", "targetLayer=\"@target\" outputBounds=\"0,0,bad,50\""},
+  };
+  struct FormatCase {
+    const char* cliName;
+    const char* exportLabel;
+  };
+  const FormatCase formats[] = {{"svg", "SVG"}, {"html", "HTML"}, {"pptx", "PPT"}};
+  for (const auto& viewCase : cases) {
+    auto fileName = "export_target_view_" + std::string(viewCase.name) + ".pagx";
+    auto path = WriteTempRenderFile(
+        fileName, "<pagx width=\"100\" height=\"100\" " + std::string(viewCase.attributes) +
+                      ">\n"
+                      "  <Layer id=\"target\">\n"
+                      "    <Rectangle position=\"50,50\" size=\"100,100\"/>\n"
+                      "    <Fill color=\"#3366FF\"/>\n"
+                      "  </Layer>\n"
+                      "</pagx>\n");
+    for (const auto& format : formats) {
+      auto output = TempDir() + "/export_target_view_" + viewCase.name + "." + format.cliName;
+      std::filesystem::remove(output);
+      StreamCapture errCapture(std::cerr);
+      auto ret = CallRun(pagx::cli::RunExport, {"export", "--format", format.cliName, "--input",
+                                                path, "--output", output});
+      auto stderrText = errCapture.str();
+      EXPECT_NE(ret, 0) << viewCase.name << " " << format.cliName;
+      auto expected = std::string(format.exportLabel) +
+                      " export does not support documents with targetLayer/outputBounds.";
+      EXPECT_NE(stderrText.find(expected), std::string::npos)
+          << viewCase.name << " " << format.cliName << ": " << stderrText;
+      EXPECT_EQ(stderrText.find("failed to write"), std::string::npos)
+          << viewCase.name << " " << format.cliName << ": " << stderrText;
+      EXPECT_FALSE(std::filesystem::exists(output)) << viewCase.name << " " << format.cliName;
+    }
+  }
+}
+
+CLI_TEST(PAGXCliTest, Export_OutputBoundsRoundTripPassesVerify) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\" targetLayer=\"@target\" "
+      "outputBounds=\"0,0,0.00001,0.00002\"><Layer id=\"target\">"
+      "<Rectangle position=\"0,0\" size=\"10,10\"/><Fill color=\"#FF0000\"/>"
+      "</Layer></pagx>");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_TRUE(doc->errors.empty());
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  auto attribute = xml.find("outputBounds=\"");
+  ASSERT_NE(attribute, std::string::npos);
+  auto valueStart = attribute + std::strlen("outputBounds=\"");
+  auto valueEnd = xml.find('"', valueStart);
+  ASSERT_NE(valueEnd, std::string::npos);
+  auto value = xml.substr(valueStart, valueEnd - valueStart);
+  // The schema requires decimal notation for outputBounds.
+  EXPECT_EQ(value.find_first_of("eE"), std::string::npos) << value;
+
+  auto path = WriteTempRenderFile("export_output_bounds_roundtrip.pagx", xml);
+  auto ret = CallRun(pagx::cli::RunVerify, {"verify", "--skip-render", "--skip-layout", path});
+  EXPECT_EQ(ret, 0);
+}
+
+CLI_TEST(PAGXCliTest, Render_TargetViewRejectsTimeAndInvalidFields) {
+  auto path = WriteTempRenderFile(
+      "render_target_view_time.pagx",
+      "<pagx width=\"100\" height=\"100\" targetLayer=\"@target\" outputBounds=\"0,0,100,100\">\n"
+      "  <Layer id=\"target\"/>\n"
+      "</pagx>\n");
+  EXPECT_TRUE(RenderCliFile({"render", "--time", "0"}, path).isEmpty());
+
+  auto invalidPath = WriteTempRenderFile(
+      "render_target_view_invalid.pagx",
+      "<pagx width=\"100\" height=\"100\" targetLayer=\"@missing\" outputBounds=\"0,0,10,10\">\n"
+      "  <Layer id=\"target\"/>\n"
+      "</pagx>\n");
+  EXPECT_TRUE(RenderCliFile({"render"}, invalidPath).isEmpty());
+  // An explicit selection must not mask an invalid target view.
+  EXPECT_TRUE(RenderCliFile({"render", "--id", "target"}, invalidPath).isEmpty());
 }
 
 //==============================================================================
@@ -1417,6 +1627,33 @@ CLI_TEST(PAGXCliTest, Verify_UnknownAttribute) {
   EXPECT_TRUE(output.find("attribute 'rotation' is not allowed") != std::string::npos);
 }
 
+CLI_TEST(PAGXCliTest, Verify_WarningKeepsSourceLine) {
+  auto inputPath = TempDir() + "/VerifyWarningSourceLine.pagx";
+  std::ofstream inputFile(inputPath);
+  ASSERT_TRUE(inputFile.is_open());
+  inputFile << R"PAGX(<pagx width="100" height="100">
+  <Layer width="100" height="100">
+    <TextureFilter id="texture" sizeY="150"/>
+  </Layer>
+</pagx>
+)PAGX";
+  inputFile.close();
+
+  StreamCapture capturedOut(std::cout);
+  StreamCapture capturedErr(std::cerr);
+  auto ret = CallRun(pagx::cli::RunVerify,
+                     {"verify", "--json", "--skip-render", "--skip-layout", inputPath});
+  auto stdoutText = capturedOut.str();
+  auto stderrText = capturedErr.str();
+
+  EXPECT_NE(ret, 0) << stderrText;
+  EXPECT_NE(stderrText.find("pagx verify: warning: line 3:"), std::string::npos) << stderrText;
+  EXPECT_EQ(stderrText.find("warning: warning:"), std::string::npos) << stderrText;
+  EXPECT_NE(stdoutText.find("\"lines\": [3]"), std::string::npos) << stdoutText;
+  EXPECT_NE(stdoutText.find("warning: TextureFilter sizeY was clamped"), std::string::npos)
+      << stdoutText;
+}
+
 CLI_TEST(PAGXCliTest, Verify_IncludeInLayoutWithoutFlexLayout) {
   auto inputPath = TestResourcePath("verify_include_in_layout_no_parent.pagx");
   auto doc = pagx::PAGXImporter::FromFile(inputPath);
@@ -1920,6 +2157,83 @@ CLI_TEST(PAGXCliTest, Import_Verbose) {
   EXPECT_TRUE(std::filesystem::exists(outputPath));
 }
 
+CLI_TEST(PAGXCliTest, Import_VerboseDoesNotDuplicateWarningPrefix) {
+  auto svgPath = TempDir() + "/ImportVerboseWarning.svg";
+  std::ofstream svgFile(svgPath);
+  ASSERT_TRUE(svgFile.is_open());
+  svgFile << R"SVG(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs>
+    <filter id="texture">
+      <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                    seed="-1" data-pagx-seed="-1" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                         xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <rect x="20" y="20" width="60" height="60" filter="url(#texture)"/>
+</svg>
+)SVG";
+  svgFile.close();
+
+  auto outputPath = TempDir() + "/ImportVerboseWarning.pagx";
+  StreamCapture capturedErr(std::cerr);
+  auto ret = CallRun(pagx::cli::RunImport,
+                     {"import", "--input", svgPath, "--output", outputPath, "--verbose"});
+  auto stderrText = capturedErr.str();
+  EXPECT_EQ(ret, 0) << stderrText;
+  EXPECT_NE(stderrText.find("pagx import: warning: line "), std::string::npos) << stderrText;
+  EXPECT_EQ(stderrText.find("warning: warning:"), std::string::npos) << stderrText;
+}
+
+CLI_TEST(PAGXCliTest, LoadDocumentUsesCanonicalDiagnosticSeverity) {
+  auto inputPath = TempDir() + "/CliUnprefixedDiagnostic.pagx";
+  std::ofstream inputFile(inputPath);
+  ASSERT_TRUE(inputFile.is_open());
+  inputFile << R"PAGX(<pagx width="100" height="100">
+  <Layer visible="maybe"/>
+</pagx>
+)PAGX";
+  inputFile.close();
+
+  StreamCapture capturedErr(std::cerr);
+  auto doc = pagx::cli::LoadDocument(inputPath, "pagx verify");
+  auto stderrText = capturedErr.str();
+  ASSERT_NE(doc, nullptr);
+  EXPECT_NE(
+      stderrText.find("pagx verify: error: line 2: Invalid value 'maybe' for 'visible' attribute."),
+      std::string::npos)
+      << stderrText;
+  EXPECT_EQ(stderrText.find("warning:"), std::string::npos) << stderrText;
+}
+
+CLI_TEST(PAGXCliTest, ExportHtmlUsesCanonicalWarningPrefix) {
+  auto inputPath = TempDir() + "/CliTextureWarning.pagx";
+  std::ofstream inputFile(inputPath);
+  ASSERT_TRUE(inputFile.is_open());
+  inputFile << R"PAGX(<pagx width="100" height="100">
+  <Layer width="100" height="100">
+    <Rectangle position="50,50" size="80,80"/>
+    <Fill color="#3366CC"/>
+    <TextureFilter sizeX="8" sizeY="8" radius="4"/>
+  </Layer>
+</pagx>
+)PAGX";
+  inputFile.close();
+
+  auto outputPath = TempDir() + "/CliTextureWarning.html";
+  std::filesystem::remove(outputPath);
+  StreamCapture capturedErr(std::cerr);
+  auto ret =
+      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", outputPath});
+  auto stderrText = capturedErr.str();
+  EXPECT_EQ(ret, 0) << stderrText;
+  EXPECT_NE(stderrText.find("pagx export: warning: TextureFilter"), std::string::npos)
+      << stderrText;
+  EXPECT_EQ(stderrText.find("HTMLExporter:"), std::string::npos) << stderrText;
+  EXPECT_EQ(stderrText.find("warning: warning:"), std::string::npos) << stderrText;
+}
+
 // RunImport with --images external (the default, spelled explicitly) succeeds.
 CLI_TEST(PAGXCliTest, Import_ImagesExternal) {
   auto svgPath = ExportToSVG("render_basic.pagx", "ImportImagesExternal.svg");
@@ -1940,6 +2254,15 @@ CLI_TEST(PAGXCliTest, Import_ImagesEmbed) {
   EXPECT_TRUE(std::filesystem::exists(outputPath));
 }
 
+CLI_TEST(PAGXCliTest, ImportRejectsIncompleteAndNonFiniteNumbers) {
+  for (const std::string value : {"0.25px", "nan", "inf", "1e309", "1e-400", " ", "0"}) {
+    EXPECT_EQ(CallRun(pagx::cli::RunImport,
+                      {"import", "sample.html", "--render", "--render-scale", value}),
+              2)
+        << value;
+  }
+}
+
 CLI_TEST(PAGXCliTest, Import_HTMLFontReplacementUsesExactFace) {
   auto input = TempDir() + "/font-replacement.html";
   auto output = TempDir() + "/font-replacement.pagx";
@@ -1958,6 +2281,11 @@ CLI_TEST(PAGXCliTest, Import_HTMLFontReplacementUsesExactFace) {
                     {"import", "--input", input, "--output", output, "--html-no-snapshot",
                      "--font-replacement", "Source", "NaN", "normal", "Target", "Bold"}),
             0);
+  EXPECT_EQ(CallRun(pagx::cli::RunImport,
+                    {"import", "--input", input, "--output", output, "--html-no-snapshot",
+                     "--font-replacement", "Source", "600", "normal", "Target", "Bold",
+                     "--font-replacement", "source", "600", "normal", "Other", "Medium"}),
+            2);
 }
 
 // A CSS font stack can start with a hyphenated family (-apple-system), which the positional value
@@ -2124,10 +2452,9 @@ CLI_TEST(PAGXCliTest, Export_PagxToPptx_DefaultOutput) {
 
 CLI_TEST(PAGXCliTest, Export_PagxToPptx_WriteFailure) {
   auto inputPath = TestResourcePath("render_basic.pagx");
-  auto outputPath = "/nonexistent_dir_xyz/output.pptx";
-  auto ret =
-      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", outputPath});
-  EXPECT_NE(ret, 0);
+  auto outputPath = TempSubdir("ExportWriteFailure.pptx");
+  ExpectWriteFailure(pagx::cli::RunExport,
+                     {"export", "--input", inputPath, "--output", outputPath});
 }
 
 CLI_TEST(PAGXCliTest, Export_PagxToPptx_Scale) {
@@ -2264,10 +2591,9 @@ CLI_TEST(PAGXCliTest, Export_DefaultOutputNoExtInput) {
 
 CLI_TEST(PAGXCliTest, Export_WriteFailure) {
   auto inputPath = TestResourcePath("render_basic.pagx");
-  auto outputPath = "/nonexistent_dir_xyz/output.svg";
-  auto ret =
-      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", outputPath});
-  EXPECT_NE(ret, 0);
+  auto outputPath = TempSubdir("ExportWriteFailure.svg");
+  ExpectWriteFailure(pagx::cli::RunExport,
+                     {"export", "--input", inputPath, "--output", outputPath});
 }
 
 // Multiple --input flags are only meaningful for the multi-slide pptx deck; every
@@ -2282,11 +2608,68 @@ CLI_TEST(PAGXCliTest, Export_MultipleInputsRejectedForSvg) {
   EXPECT_FALSE(std::filesystem::exists(outputPath));
 }
 
+// Animations are opt-in, so the flag that enables them is the positive, HTML-scoped one. Neither the
+// unprefixed spelling nor a negated alias exists: there is no compatibility layer to keep in step.
+CLI_TEST(PAGXCliTest, Export_HtmlAnimationsFlagIsPrefixed) {
+  auto inputPath = CopyResourceToTemp(
+      "resources/pagx_to_html/animations/fill/04_alpha_on_text.pagx", "CliHtmlAnim.pagx");
+  auto withAnimations = TempDir() + "/CliHtmlAnim_on.html";
+  auto staticOutput = TempDir() + "/CliHtmlAnim_static.html";
+
+  EXPECT_EQ(CallRun(pagx::cli::RunExport, {"export", "--html-animations", "--input", inputPath,
+                                           "--output", withAnimations}),
+            0);
+  EXPECT_EQ(
+      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", staticOutput}), 0);
+
+  EXPECT_NE(ReadTextFile(withAnimations).find("@keyframes"), std::string::npos);
+  EXPECT_EQ(ReadTextFile(staticOutput).find("@keyframes"), std::string::npos);
+  EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--html-no-animations", "--input", inputPath,
+                                           "--output", staticOutput}),
+            0);
+  EXPECT_NE(CallRun(pagx::cli::RunExport,
+                    {"export", "--no-animations", "--input", inputPath, "--output", staticOutput}),
+            0);
+}
+
+// A format-scoped flag used with another format used to be dropped without a word, so the export
+// silently produced output the caller did not ask for.
+CLI_TEST(PAGXCliTest, Export_RejectsFormatScopedFlagOnOtherFormat) {
+  auto inputPath = TestResourcePath("render_basic.pagx");
+  auto svgOutput = TempDir() + "/CliRejectFlag.svg";
+  auto htmlOutput = TempDir() + "/CliRejectFlag.html";
+  // The output directory survives between runs, so drop stale files before asserting nothing is
+  // written for the rejected invocations.
+  std::filesystem::remove(svgOutput);
+  std::filesystem::remove(htmlOutput);
+
+  EXPECT_NE(CallRun(pagx::cli::RunExport,
+                    {"export", "--html-animations", "--input", inputPath, "--output", svgOutput}),
+            0);
+  EXPECT_FALSE(std::filesystem::exists(svgOutput));
+
+  EXPECT_NE(CallRun(pagx::cli::RunExport,
+                    {"export", "--svg-indent", "4", "--input", inputPath, "--output", htmlOutput}),
+            0);
+  EXPECT_FALSE(std::filesystem::exists(htmlOutput));
+
+  EXPECT_NE(CallRun(pagx::cli::RunExport, {"export", "--ppt-ignore-glyphruns", "--input", inputPath,
+                                           "--output", svgOutput}),
+            0);
+  EXPECT_FALSE(std::filesystem::exists(svgOutput));
+
+  EXPECT_EQ(CallRun(pagx::cli::RunExport,
+                    {"export", "--svg-indent", "4", "--input", inputPath, "--output", svgOutput}),
+            0);
+  EXPECT_TRUE(std::filesystem::exists(svgOutput));
+}
+
 CLI_TEST(PAGXCliTest, Import_WriteFailure) {
-  auto svgPath = ExportToSVG("render_basic.pagx", "ImportSVG_WriteFail.svg");
-  auto outputPath = "/nonexistent_dir_xyz/output.pagx";
-  auto ret = CallRun(pagx::cli::RunImport, {"import", "--input", svgPath, "--output", outputPath});
-  EXPECT_NE(ret, 0);
+  auto svgPath = TestResourcePath("import_external.svg");
+  auto outputPath = TempDir() + "/ImportWriteFailure.pagx";
+  // Import rejects directories during argument parsing. Block the temporary file it writes instead.
+  std::filesystem::create_directories(outputPath + ".tmp");
+  ExpectWriteFailure(pagx::cli::RunImport, {"import", "--input", svgPath, "--output", outputPath});
 }
 
 CLI_TEST(PAGXCliTest, Import_DefaultOutputNoExtInput) {
@@ -3810,14 +4193,8 @@ CLI_TEST(PAGXCliTest, Resolve_UnexpectedArgument) {
 CLI_TEST(PAGXCliTest, Resolve_WriteFailure) {
   auto pagxPath = CopyToTemp("import_node_basic.pagx", "resolve_write_fail_input.pagx");
   CopyToTemp("import_external.svg", "import_external.svg");
-  std::streambuf* old = std::cerr.rdbuf();
-  std::ostringstream oss;
-  std::cerr.rdbuf(oss.rdbuf());
-  auto ret =
-      CallRun(pagx::cli::RunResolve, {"resolve", pagxPath, "-o", "/nonexistent_dir_xyz/out.pagx"});
-  std::cerr.rdbuf(old);
-  EXPECT_NE(ret, 0);
-  EXPECT_NE(oss.str().find("failed to write"), std::string::npos);
+  auto outputPath = TempSubdir("ResolveWriteFailure.pagx");
+  ExpectWriteFailure(pagx::cli::RunResolve, {"resolve", pagxPath, "-o", outputPath});
 }
 
 CLI_TEST(PAGXCliTest, Resolve_SvgFlattenTransformsOption) {

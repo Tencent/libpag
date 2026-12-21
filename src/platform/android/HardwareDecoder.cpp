@@ -19,18 +19,19 @@
 #include "HardwareDecoder.h"
 #include "base/utils/Log.h"
 #include "tgfx/core/Buffer.h"
-#include "tgfx/core/Task.h"
 
 namespace pag {
 
 static const int TIMEOUT_US = 1000;
 
-HardwareDecoder::HardwareDecoder(const VideoFormat& format) {
-  isValid = initDecoder(format);
+HardwareDecoder::HardwareDecoder(const VideoFormat& format)
+    : timeline(format.duration), outputReader(timeline) {
+  isValid = timeline.isValid() && initDecoder(format);
 }
 
 HardwareDecoder::~HardwareDecoder() {
-  releaseOutputBuffer(false);
+  outputReader.invalidate();
+  outputReader.discardPendingOutput(*this);
   if (videoDecoder != nullptr) {
     media_status_t status;
     status = AMediaCodec_stop(videoDecoder);
@@ -49,10 +50,6 @@ HardwareDecoder::~HardwareDecoder() {
     nativeWindow = nullptr;
   }
 
-  if (bufferInfo != nullptr) {
-    delete bufferInfo;
-    bufferInfo = nullptr;
-  }
   if (videoSurface.get() != nullptr) {
     JNIEnvironment environment;
     auto env = environment.current();
@@ -170,11 +167,14 @@ bool HardwareDecoder::initDecoder(const VideoFormat& format) {
     return false;
   }
 
-  bufferInfo = new AMediaCodecBufferInfo();
   return true;
 }
 
 DecodingResult HardwareDecoder::onSendBytes(void* bytes, size_t length, int64_t time) {
+  int64_t codecTime = 0;
+  if (!isValid || !timeline.encode(time, &codecTime)) {
+    return DecodingResult::Error;
+  }
   ssize_t inputBufferIndex = AMediaCodec_dequeueInputBuffer(videoDecoder, TIMEOUT_US);
   size_t outsize;
   if (inputBufferIndex >= 0) {
@@ -184,7 +184,7 @@ DecodingResult HardwareDecoder::onSendBytes(void* bytes, size_t length, int64_t 
       return pag::DecodingResult::Error;
     }
     memcpy(inputBuffer, bytes, length);
-    if (AMediaCodec_queueInputBuffer(videoDecoder, inputBufferIndex, 0, length, time, 0) !=
+    if (AMediaCodec_queueInputBuffer(videoDecoder, inputBufferIndex, 0, length, codecTime, 0) !=
         AMEDIA_OK) {
       LOGE("HardwareDecoder: Error on queuing input buffer in onSendBytes.\n");
       return pag::DecodingResult::Error;
@@ -196,41 +196,35 @@ DecodingResult HardwareDecoder::onSendBytes(void* bytes, size_t length, int64_t 
 }
 
 DecodingResult HardwareDecoder::onDecodeFrame() {
-  releaseOutputBuffer(false);
-  ssize_t outputBufferIndex = AMediaCodec_dequeueOutputBuffer(videoDecoder, bufferInfo, TIMEOUT_US);
-  if ((bufferInfo->flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0) {
-    if (outputBufferIndex >= 0) {
-      lastOutputBufferIndex = outputBufferIndex;
-    }
-    return pag::DecodingResult::EndOfStream;
-  }
-  if (outputBufferIndex >= 0) {
-    lastOutputBufferIndex = outputBufferIndex;
-  }
-
-  return lastOutputBufferIndex != -1 ? pag::DecodingResult::Success
-                                     : pag::DecodingResult::TryAgainLater;
+  return isValid ? outputReader.decode(*this) : DecodingResult::Error;
 }
 
 void HardwareDecoder::onFlush() {
-  if (disableFlush) {
+  if (disableFlush || !isValid || !timeline.isValid()) {
+    return;
+  }
+  if (!timeline.restart()) {
+    outputReader.invalidate();
+    isValid = false;
     return;
   }
   if (AMediaCodec_flush(videoDecoder) != AMEDIA_OK) {
+    outputReader.invalidate();
+    isValid = false;
     LOGE("HardwareDecoder: Error on Decoder Flush.");
+    return;
   }
-
-  bufferInfo->flags = 0;
-  bufferInfo->presentationTimeUs = 0;
-
-  lastOutputBufferIndex = -1;
+  outputReader.reset();
 }
 
 int64_t HardwareDecoder::presentationTime() {
-  return bufferInfo->presentationTimeUs;
+  return outputReader.presentationTime();
 }
 
 DecodingResult HardwareDecoder::onEndOfStream() {
+  if (!isValid || !timeline.isValid()) {
+    return DecodingResult::Error;
+  }
   ssize_t inputBufferIndex = AMediaCodec_dequeueInputBuffer(videoDecoder, TIMEOUT_US);
   if (inputBufferIndex >= 0) {
     if (AMediaCodec_queueInputBuffer(videoDecoder, inputBufferIndex, 0, 0, 0,
@@ -245,23 +239,36 @@ DecodingResult HardwareDecoder::onEndOfStream() {
 }
 
 std::shared_ptr<tgfx::ImageBuffer> HardwareDecoder::onRenderFrame() {
-  bool result = releaseOutputBuffer(true);
-  if (!result) {
-    return nullptr;
-  }
-  return imageReader->acquireNextBuffer();
+  return isValid ? outputReader.render(*this) : nullptr;
 }
 
-bool HardwareDecoder::releaseOutputBuffer(bool render) {
-  if (lastOutputBufferIndex != -1) {
-    if (AMediaCodec_releaseOutputBuffer(videoDecoder, lastOutputBufferIndex, render) == AMEDIA_OK) {
-      lastOutputBufferIndex = -1;
-      return true;
-    }
-    lastOutputBufferIndex = -1;
-    LOGE("HardwareDecoder: Error on releasing Output Buffer.");
+std::shared_ptr<FrameRead> HardwareDecoder::getFrameRead() {
+  return outputReader.getFrameRead();
+}
+
+DecodingResult HardwareDecoder::dequeue(CodecOutput* output) {
+  AMediaCodecBufferInfo bufferInfo = {};
+  auto index = AMediaCodec_dequeueOutputBuffer(videoDecoder, &bufferInfo, TIMEOUT_US);
+  if (index < 0) {
+    return DecodingResult::TryAgainLater;
   }
+  output->index = index;
+  output->timestamp = bufferInfo.presentationTimeUs;
+  output->size = bufferInfo.size;
+  output->endOfStream = (bufferInfo.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+  return DecodingResult::Success;
+}
+
+bool HardwareDecoder::release(int64_t index, bool render) {
+  if (AMediaCodec_releaseOutputBuffer(videoDecoder, index, render) == AMEDIA_OK) {
+    return true;
+  }
+  LOGE("HardwareDecoder: Error on releasing Output Buffer.");
   return false;
+}
+
+std::shared_ptr<tgfx::ImageBuffer> HardwareDecoder::acquire(int64_t timestampNanoseconds) {
+  return imageReader->acquireNextBuffer(timestampNanoseconds);
 }
 
 }  // namespace pag

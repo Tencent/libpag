@@ -197,6 +197,7 @@ bool IsLayoutOnlyWrapperBox(const HTMLBoxAttributes& box) {
 // fold so an intermediate `<div>` cannot quietly resize or offset the image relative to
 // the rounded outline emitted from the outer container.
 bool WrapperBoxCoversOuter(const HTMLBoxAttributes& wrapperBox, const HTMLBoxAttributes& outerBox) {
+  if (std::isfinite(wrapperBox.rightPx) || std::isfinite(wrapperBox.bottomPx)) return false;
   if (std::isnan(wrapperBox.widthPx) || std::isnan(outerBox.widthPx) ||
       !pag::FloatNearlyEqual(wrapperBox.widthPx, outerBox.widthPx,
                              HTML_IMAGE_WRAPPER_TOLERANCE_PX)) {
@@ -273,16 +274,15 @@ size_t SkipSvgWhitespace(const std::string& text, size_t offset) {
   return offset;
 }
 
-// Removes a leading `<?xml ... ?>` prolog — together with any UTF-8 BOM and whitespace in front of
-// it — from SVG text. Payloads without a prolog are returned untouched.
+// Remove any leading UTF-8 BOM and XML declaration before embedding SVG in another document.
 // A prolog is only legal at the very start of a document, so SVG bytes that keep one cannot be
 // embedded as an inline `<svg>` import directive: the stray declaration makes the entire PAGX
 // unparseable, and `pagx resolve` could never load the document to expand the directive it came
 // from. Hand-exported files (Sketch / Figma / Illustrator) inlined verbatim as data URIs by
 // html-snapshot are the usual source of one.
 std::string StripXmlProlog(std::string svg) {
-  size_t probe = svg.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
-  probe = SkipSvgWhitespace(svg, probe);
+  if (svg.compare(0, 3, "\xEF\xBB\xBF") == 0) svg.erase(0, 3);
+  size_t probe = SkipSvgWhitespace(svg, 0);
   if (svg.compare(probe, 5, "<?xml") != 0) {
     return svg;
   }
@@ -354,33 +354,6 @@ bool IsSvgImportSource(const std::string& src, std::string* decoded = nullptr) {
     *decoded = std::move(svg);
   }
   return true;
-}
-
-// Maps a `background-repeat` keyword onto a per-axis tile mode. CSS `repeat` / `repeat-x` /
-// `repeat-y` tile; `no-repeat` / `space` / `round` clamp to Decal so the single image is painted
-// once. An empty value falls back to the CSS default `repeat` (both axes tile). The exporter only
-// ever emits `repeat` / `no-repeat` (optionally per-axis), which this covers exactly.
-void ResolveBackgroundRepeat(const std::string& repeat, TileMode& outX, TileMode& outY) {
-  if (repeat.empty()) {
-    outX = TileMode::Repeat;
-    outY = TileMode::Repeat;
-    return;
-  }
-  outX = TileMode::Decal;
-  outY = TileMode::Decal;
-  auto tokens = SplitTopLevelWhitespace(repeat);
-  std::string x = tokens.empty() ? std::string() : tokens[0];
-  std::string y = tokens.size() > 1 ? tokens[1] : x;
-  if (x == "repeat") outX = TileMode::Repeat;
-  if (y == "repeat") outY = TileMode::Repeat;
-  // `repeat-x` / `repeat-y` are single-axis shorthands: a leading `repeat-x` tiles X only.
-  if (x == "repeat-x") {
-    outX = TileMode::Repeat;
-    outY = TileMode::Decal;
-  } else if (x == "repeat-y") {
-    outX = TileMode::Decal;
-    outY = TileMode::Repeat;
-  }
 }
 
 // Splits a CSS `<position>` value into its horizontal / vertical axis tokens. CSS resolves a
@@ -623,10 +596,11 @@ std::string BuildClipShapeGeometry(const std::string& value, float w, float h) {
 
 bool HTMLParserContext::foldRoundedImageWrapper(const std::shared_ptr<DOMNode>& element,
                                                 const HTMLBoxAttributes& box, Layer* layer) {
-  if (!box.borderRadiusSet || !box.clipOverflow) return false;
+  if (!box.borderRadiusSet || !box.clipOverflow || !box.boxShadow.empty()) return false;
   if (box.borderSet || box.paddingSet) return false;
   if (HTMLLayerBuilder::hasLayoutHostAttributes(box)) return false;
-  if (HTMLLayerBuilder::usesBackgroundLayout(box)) return false;
+  if (HTMLLayerBuilder::usesBackgroundLayout(box) || HTMLLayerBuilder::needsLayoutSize(layer, box))
+    return false;
 
   // Walk down through up to `HTML_ROUND_IMAGE_MAX_WRAPPER_DEPTH` intermediate
   // layout-only `<div>` wrappers that share `element`'s content box. The
@@ -675,10 +649,7 @@ bool HTMLParserContext::foldRoundedImageWrapper(const std::shared_ptr<DOMNode>& 
   layer->clipToBounds = false;
 
   auto fill = _document->makeNode<Fill>();
-  auto pattern = _document->makeNode<ImagePattern>();
-  pattern->image = imageNode;
-  pattern->scaleMode = ResolveImageScaleMode(imgBox.objectFit);
-  fill->color = pattern;
+  fill->color = makeObjectPattern(imageNode, ResolveImageScaleMode(imgBox.objectFit));
   layer->contents.push_back(fill);
 
   // The fold collapses the wrapper + inner `<img>` into a single layer. The wrapper's own
@@ -697,14 +668,23 @@ Layer* HTMLParserContext::convertImage(const std::shared_ptr<DOMNode>& element,
   const auto* srcAttr = element->findAttribute("src");
   const std::string src = srcAttr ? *srcAttr : std::string();
   std::string svgContent;
-  bool svg = IsSvgImportSource(src, &svgContent);
-  std::string svgSource = svg && svgContent.empty() ? resolveImageSource(src) : std::string();
-  Image* image = svg || src.empty() ? nullptr : registerImageResource(resolveImageSource(src));
+  std::string svgSource;
+  bool svg = resolveSvgSource(src, svgSource, svgContent);
+  Image* image =
+      svg || src.empty() || IsExternalSvgSrc(src) || DeclaredDataUriMime(src) == "image/svg+xml"
+          ? nullptr
+          : registerImageResource(resolveImageSource(src));
   if (!svg && !image) {
     warn("html: <img> missing src; image preserved with unresolved source");
     image = _imageResources->createPlaceholder();
   }
-  auto intrinsic = imageIntrinsicSize(element, image, svgSource, svgContent);
+  auto metadata = readImageMetadata(element, image, svgSource, svgContent);
+  if (metadata.invalidInlineSVG) {
+    svg = false;
+    svgContent.clear();
+    image = _imageResources->createPlaceholder();
+  }
+  const auto& intrinsic = metadata.size;
   auto* layer = _document->makeNode<Layer>();
   _layerBuilder->applySizeAndPosition(layer, box);
   _layerBuilder->applyLayerAttributes(layer, element, box);
@@ -713,14 +693,10 @@ Layer* HTMLParserContext::convertImage(const std::shared_ptr<DOMNode>& element,
   bool compact = !svg && box.objectPosition.isCenter() && box.objectFit != "none" &&
                  box.objectFit != "scale-down" && !box.paddingSet && !box.borderSet &&
                  box.maskImage.empty() && box.clipPathRef.empty() &&
-                 !(box.flexGrowSet && box.flexGrow > 0) && std::isfinite(box.widthPx) &&
-                 std::isfinite(box.heightPx);
+                 !HTMLLayerBuilder::needsLayoutSize(layer, box);
   if (compact) {
     auto* fill = _document->makeNode<Fill>();
-    auto* pattern = _document->makeNode<ImagePattern>();
-    pattern->image = image;
-    pattern->scaleMode = ResolveImageScaleMode(box.objectFit);
-    fill->color = pattern;
+    fill->color = makeObjectPattern(image, ResolveImageScaleMode(box.objectFit));
     _layerBuilder->applyBackgroundVisuals(layer, box, fill);
     _layerBuilder->applyBoxTransform(layer, box, element->name);
     auto* wrapper = _layerBuilder->maybeSplitBoxShadowFromClip(layer);
@@ -831,7 +807,7 @@ Layer* HTMLParserContext::convertInlineSvg(const std::shared_ptr<DOMNode>& eleme
       layer->children.push_back(borderOverlay);
     }
   }
-  importHost->importDirective.content = _svgEmitter->serialize(element);
+  importHost->importDirective.content = restrictSvg(_svgEmitter->serialize(element));
   importHost->importDirective.format = "svg";
   importHost->importDirective.useSVGViewport = true;
   auto* wrapper = _layerBuilder->maybeSplitBoxShadowFromClip(layer);
@@ -1029,7 +1005,7 @@ void HTMLParserContext::applyMaskOrClip(Layer* layer, const HTMLBoxAttributes& b
     maskType = MaskType::Contour;
   }
 
-  auto svgDoc = SVGImporter::ParseString(svgContent);
+  auto svgDoc = SVGImporter::ParseString(restrictSvg(svgContent));
   if (svgDoc == nullptr || svgDoc->layers.empty()) {
     warn("html: failed to rebuild mask geometry from SVG; ignored");
     return;
@@ -1170,9 +1146,7 @@ void HTMLParserContext::applyRoundedOverflowClip(Layer* layer, const HTMLBoxAttr
   // `borderRadiusSet` is also true for an explicit all-zero `border-radius: 0`, which rounds
   // nothing. Only a genuinely rounded shape (an inscribed ellipse, or at least one non-zero
   // corner) needs the shaped mask; a zero-radius box keeps the cheaper rectangular clipToBounds.
-  bool rounded = box.borderRadiusEllipse || box.borderRadiusTLPx > 0.0f ||
-                 box.borderRadiusTRPx > 0.0f || box.borderRadiusBRPx > 0.0f ||
-                 box.borderRadiusBLPx > 0.0f;
+  bool rounded = box.corners.rounded();
   if (!rounded) return;
   // `clipToBounds` is the marker that this layer is meant to clip. The fold path clears it after
   // baking the rounded image fill, and other paths never set it; in either case there is nothing
@@ -1268,392 +1242,29 @@ HTMLBackgroundImage HTMLParserContext::resolveBackgroundImage(const std::string&
   auto src = ExtractCssUrl(value);
   if (src.empty()) return result;
   std::string svgContent;
-  if (IsSvgImportSource(src, &svgContent) && IsResolvableSvgSource(src, svgContent)) {
-    auto source = resolveImageSource(src);
-    auto intrinsic =
-        resolveSvgIntrinsicSize(svgContent.empty() ? source : svgContent, svgContent.empty());
-    result.intrinsicWidth = intrinsic.first;
-    result.intrinsicHeight = intrinsic.second;
-    result.vectorTile = [this, source, svgContent, intrinsic](float width, float height) {
-      auto* host = _document->makeNode<Layer>();
-      host->includeInLayout = false;
-      host->width = width;
-      host->height = height;
-      host->clipToBounds = true;
-      // Keep the SVG's own viewport/aspect handling, then scale that rendered image to the
-      // CSS concrete object size. Explicit two-axis background-size can distort the aspect.
-      auto* svg = _document->makeNode<Layer>();
-      svg->includeInLayout = false;
-      svg->width = intrinsic.first > 0 ? intrinsic.first : width;
-      svg->height = intrinsic.second > 0 ? intrinsic.second : height;
-      svg->matrix = Matrix::Scale(width / svg->width, height / svg->height);
-      if (svgContent.empty()) svg->importDirective.source = source;
-      else
-        svg->importDirective.content = svgContent;
-      svg->importDirective.format = "svg";
-      svg->importDirective.useSVGViewport = true;
-      host->children.push_back(svg);
-      return host;
-    };
+  std::string source;
+  if (resolveSvgSource(src, source, svgContent) && IsResolvableSvgSource(src, svgContent)) {
+    if (source.empty() && svgContent.empty()) return result;
+    auto metadata = readImageMetadata(nullptr, nullptr, source, svgContent);
+    if (metadata.invalidInlineSVG) return result;
+    result.intrinsicWidth = metadata.size.width;
+    result.intrinsicHeight = metadata.size.height;
+    result.intrinsicRatio = metadata.size.ratio;
+    if (svgContent.empty()) result.svgSource = std::move(source);
+    else
+      result.svgContent = std::move(svgContent);
     return result;
   }
+  if (_options.resourcePolicy != HTMLImporter::ResourcePolicy::TrustedLocal &&
+      (IsExternalSvgSrc(src) || DeclaredDataUriMime(src) == "image/svg+xml"))
+    return result;
   auto* image = registerImageResource(resolveImageSource(src));
   if (!image) return result;
-  auto size = decodeImageNativeSize(image);
-  result.intrinsicWidth = static_cast<float>(size.first);
-  result.intrinsicHeight = static_cast<float>(size.second);
-  auto* pattern = _document->makeNode<ImagePattern>();
-  pattern->image = image;
-  pattern->scaleMode = ScaleMode::Stretch;
-  // The tile geometry supplies the image's boundary. Clamp sampling inside it so bilinear
-  // filtering does not mix transparent decal texels into the first/last source pixels.
-  pattern->tileModeX = TileMode::Clamp;
-  pattern->tileModeY = TileMode::Clamp;
-  result.color = pattern;
+  auto size = readImageMetadata(nullptr, image, {}, {}).size;
+  result.intrinsicWidth = size.width;
+  result.intrinsicHeight = size.height;
+  result.color = makeObjectPattern(image, ScaleMode::Stretch);
   return result;
-}
-
-bool HTMLParserContext::applyBackgroundImageFill(const HTMLBoxAttributes& box, Layer* layer) {
-  std::string src = ExtractCssUrl(box.backgroundImage);
-  if (src.empty()) return false;
-
-  // An SVG background rides the inline-`<svg>` import directive rather than a raster image:
-  // registering it as an `Image` would hand every consumer a payload no decoder is required to
-  // read (the supported set is PNG/JPEG/WebP/GIF), so the icon would silently never paint.
-  // A remote `.svg` URL is the one exception: `pagx resolve` reads a directive's `source` from
-  // disk, so expanding such a reference fails and drops the layer. It only reaches this point when
-  // the snapshot could not inline the bytes, and the raster path at least keeps the document
-  // resolvable, so that case stays where it was.
-  std::string svgContent;
-  if (IsSvgImportSource(src, &svgContent) && IsResolvableSvgSource(src, svgContent)) {
-    if (applyVectorBackgroundImageFill(box, layer, src, svgContent)) {
-      return true;
-    }
-  }
-
-  auto* imageNode = registerImageResource(resolveImageSource(src));
-  if (!imageNode) return false;
-
-  auto pattern = _document->makeNode<ImagePattern>();
-  pattern->image = imageNode;
-
-  // `background-size` keywords map onto a fitted scaleMode that centres the image and ignores
-  // repeat/position — the inverse of the exporter's letterbox/zoom/stretch emission. Anything
-  // else (an explicit pixel size, or a tiling repeat) becomes ScaleMode::None with the matrix
-  // carrying the per-axis scale and the position offset.
-  const std::string& size = box.backgroundSize;
-  bool fitted = false;
-  if (size == "contain") {
-    pattern->scaleMode = ScaleMode::LetterBox;
-    fitted = true;
-  } else if (size == "cover") {
-    pattern->scaleMode = ScaleMode::Zoom;
-    fitted = true;
-  } else if (size == "100% 100%") {
-    pattern->scaleMode = ScaleMode::Stretch;
-    fitted = true;
-  }
-
-  if (!fitted) {
-    float boxW = std::isnan(box.widthPx) ? _canvasWidth : box.widthPx;
-    float boxH = std::isnan(box.heightPx) ? _canvasHeight : box.heightPx;
-    // Per-axis scale: the on-screen tile size (`background-size`) divided by the image's native
-    // pixel size mirrors the exporter's `tileW = sx * imgW` emission. Percentages resolve against
-    // this element's own box and an `auto` axis keeps the image's aspect ratio — the hero band of a
-    // real page is `auto 100%`, where a px-only parse silently left the pattern at native scale and
-    // magnified the artwork. Without an explicit size the tile is the image's native size, i.e.
-    // scale 1.
-    auto nativeSize = decodeImageNativeSize(imageNode);
-    auto tile = ResolveCssTileSize(size, boxW, boxH, static_cast<float>(nativeSize.first),
-                                   static_cast<float>(nativeSize.second), *_valueParser);
-    TileMode tileX = TileMode::Decal;
-    TileMode tileY = TileMode::Decal;
-    ResolveBackgroundRepeat(box.backgroundRepeat, tileX, tileY);
-
-    // A single, fully resolved tile rides a child Layer sized to the tile instead of a
-    // ScaleMode::None pattern whose matrix states the placement in the image's own pixel space.
-    // Both express the same picture, but the two forms are not equally portable: a consumer that
-    // models an image fill as a *normalized* transform (the Ardot editor importer stores
-    // paint.transform in 0..1 space, so the renderer can rebuild the sampling matrix as
-    // `S(image) · transform · S(1/node)`) reads the pixel-space numbers as a normalized crop
-    // window and samples thousands of pixels outside the image — a 30px icon in a 90px circle
-    // silently disappears. An exactly tile-sized layer carries no placement at all: the fitted
-    // fill below fits the box by construction.
-    constexpr float TILE_SLACK = 0.5f;
-    bool tileResolved =
-        !std::isnan(tile.first) && tile.first > 0 && !std::isnan(tile.second) && tile.second > 0;
-    // A repeat whose tile already covers the box needs no tiling either — the declared repeat is
-    // a no-op there, so the single-tile form stays exact. The epsilon absorbs the sub-pixel slack
-    // of a size rounded against the box.
-    bool needsTiling = (tileX == TileMode::Repeat && tile.first + TILE_SLACK < boxW) ||
-                       (tileY == TileMode::Repeat && tile.second + TILE_SLACK < boxH);
-
-    if (tileResolved && !needsTiling) {
-      pattern->scaleMode = ScaleMode::Stretch;
-
-      // `background-position` places the tile origin inside this element's own box. Both are
-      // expressed in the element's coordinate space and the child's slot is relative to its
-      // parent's, so the resolved offset maps straight onto the child's left/top. Percentages and
-      // the `center` / `right` / `bottom` keywords resolve against the slack between the box and
-      // the on-screen tile, exactly like `mask-position`. Chromium's computed value for
-      // `background-position: center` is `50% 50%`, so a px-only parse would silently drop the
-      // offset — a 30px icon in a 90px circle lands in the top-left corner instead of being
-      // centred.
-      auto* host = _document->makeNode<Layer>();
-      host->width = tile.first;
-      host->height = tile.second;
-      std::string posX;
-      std::string posY;
-      SplitPositionTokens(box.backgroundPosition, posX, posY);
-      float tx = resolveMaskPositionAxis(posX, boxW, tile.first);
-      float ty = resolveMaskPositionAxis(posY, boxH, tile.second);
-      // An unset offset and a zero offset both place an out-of-flow layer at its parent's origin,
-      // so only a real offset is written (an explicit `left="0"` is redundant, and `pagx verify`
-      // says so).
-      if (!std::isnan(tx) && tx != 0.0f) {
-        host->left = tx;
-      }
-      if (!std::isnan(ty) && ty != 0.0f) {
-        host->top = ty;
-      }
-      host->includeInLayout = false;
-
-      auto* rect = _document->makeNode<Rectangle>();
-      rect->percentWidth = 100.0f;
-      rect->percentHeight = 100.0f;
-      host->contents.push_back(rect);
-
-      auto* tileFill = _document->makeNode<Fill>();
-      tileFill->color = pattern;
-      host->contents.push_back(tileFill);
-
-      // A `background-blend-mode` blends this image against the background-color the element
-      // paints underneath it (the fill emitted by applyBackgroundVisuals) — for a tile layer the
-      // blend therefore belongs on the layer, which composites against what is already drawn.
-      // The neighbouring pattern / gradient paths put the same blend on their `Fill`; a layer
-      // blend is the more robust of the two here: a non-Normal blend renders the subtree into an
-      // offscreen buffer and applies the mode when that buffer is composited (tgfx
-      // `Layer::drawLayer` → `drawOffscreen`), so the blend survives an isolating ancestor,
-      // whereas a `Fill` blend inside such a buffer would blend against the buffer's own
-      // transparent content and degrade to a no-op. The oversized-tile clip wrapper is a plain
-      // scrollRect clip (`Layer.clipToBounds`), not an isolating pass, so it does not interfere.
-      // As with the `Fill` form, the blend sees whatever the enclosing canvas already holds —
-      // CSS's isolation of the element's own background layers is not expressible in PAGX.
-      if (box.backgroundColorSet) {
-        host->blendMode = HTMLLayerBuilder::resolveBackgroundBlendMode(box.backgroundBlendMode);
-      }
-
-      // CSS clips a background to the element's border box, which the pattern-matrix form gets for
-      // free from its host geometry. An oversized tile (`background-size` larger than the box)
-      // paints past the element instead, so it needs an explicit clip slot — sized to the box and
-      // sharing the tile's coordinate origin, exactly like the vector background path.
-      Layer* tileHost = host;
-      if (tile.first > boxW + TILE_SLACK || tile.second > boxH + TILE_SLACK) {
-        auto* clip = _document->makeNode<Layer>();
-        clip->width = boxW;
-        clip->height = boxH;
-        clip->includeInLayout = false;
-        clip->clipToBounds = true;
-        clip->children.push_back(host);
-        tileHost = clip;
-      }
-      // A Layer's own contents render behind its children, and a CSS background paints behind the
-      // element's content, so the tile takes the leading child slot.
-      layer->children.insert(layer->children.begin(), tileHost);
-      return true;
-    }
-
-    pattern->scaleMode = ScaleMode::None;
-    pattern->tileModeX = tileX;
-    pattern->tileModeY = tileY;
-    if (!std::isnan(tile.first) && tile.first > 0 && nativeSize.first > 0) {
-      pattern->matrix.a = tile.first / static_cast<float>(nativeSize.first);
-    }
-    if (!std::isnan(tile.second) && tile.second > 0 && nativeSize.second > 0) {
-      pattern->matrix.d = tile.second / static_cast<float>(nativeSize.second);
-    }
-    std::string posX;
-    std::string posY;
-    SplitPositionTokens(box.backgroundPosition, posX, posY);
-    float tx = resolveMaskPositionAxis(posX, boxW, tile.first);
-    float ty = resolveMaskPositionAxis(posY, boxH, tile.second);
-    if (!std::isnan(tx)) pattern->matrix.tx = tx;
-    if (!std::isnan(ty)) pattern->matrix.ty = ty;
-  }
-
-  auto fill = _document->makeNode<Fill>();
-  fill->color = pattern;
-  // A `background-blend-mode` blends this url() image against the background-color that
-  // applyBackgroundFill emits underneath it, mirroring the gradient path. With no colour the
-  // image is the bottom-most background layer and has nothing to blend against, so it draws
-  // Normal (matching CSS, where a lone layer's blend mode is a no-op).
-  if (box.backgroundColorSet) {
-    fill->blendMode = HTMLLayerBuilder::resolveBackgroundBlendMode(box.backgroundBlendMode);
-  }
-  layer->contents.push_back(fill);
-  return true;
-}
-
-std::pair<float, float> HTMLParserContext::resolveSvgIntrinsicSize(const std::string& svgSource,
-                                                                   bool sourceIsFile) {
-  auto cacheKey = std::string(sourceIsFile ? "file:" : "data:") + svgSource;
-  auto cached = _svgIntrinsicSizeCache.find(cacheKey);
-  if (cached != _svgIntrinsicSizeCache.end()) {
-    return cached->second;
-  }
-  // The SVG importer is the single source of truth for how an SVG's own `width`/`height` /
-  // `viewBox` map onto a pixel box — the same mapping `pagx resolve` applies when the directive is
-  // expanded, so a size resolved here and there cannot disagree.
-  std::pair<float, float> size = {NAN, NAN};
-  auto svgDoc = sourceIsFile ? SVGImporter::Parse(svgSource) : SVGImporter::ParseString(svgSource);
-  if (svgDoc != nullptr && svgDoc->width > 0 && svgDoc->height > 0) {
-    size = {svgDoc->width, svgDoc->height};
-  }
-  _svgIntrinsicSizeCache.emplace(std::move(cacheKey), size);
-  return size;
-}
-
-bool HTMLParserContext::applyVectorBackgroundImageFill(const HTMLBoxAttributes& box, Layer* layer,
-                                                       const std::string& svgSource,
-                                                       const std::string& svgContent) {
-  if (layer == nullptr) return false;
-  float boxW = std::isnan(box.widthPx) ? _canvasWidth : box.widthPx;
-  float boxH = std::isnan(box.heightPx) ? _canvasHeight : box.heightPx;
-  if (!(boxW > 0) || !(boxH > 0)) return false;
-
-  bool sourceIsFile = svgContent.empty();
-  auto intrinsic = resolveSvgIntrinsicSize(
-      sourceIsFile ? resolveImageSource(svgSource) : svgContent, sourceIsFile);
-  float nativeW = intrinsic.first;
-  float nativeH = intrinsic.second;
-  bool sized = nativeW > 0 && nativeH > 0;
-
-  // Replay the CSS sizing model into an on-screen paint box plus an optional per-axis scale,
-  // mirroring what the raster path expresses with `scaleMode` / the pattern matrix. A fitted
-  // keyword yields a box that already shares the SVG's aspect, so the host needs only its size;
-  // an explicit pixel pair keeps the intrinsic size and puts the scale on the host matrix.
-  const std::string& size = box.backgroundSize;
-  float paintW = boxW;
-  float paintH = boxH;
-  float scaleX = 1.0f;
-  float scaleY = 1.0f;
-  // The on-screen tile box follows the same CSS sizing model the raster path applies, so it is
-  // resolved up front; it is also the fallback anchor when the intrinsic size is unknown.
-  auto tile = ResolveCssTileSize(size, boxW, boxH, nativeW, nativeH, *_valueParser);
-  bool hasTileSize = !std::isnan(tile.first) && tile.first > 0;
-
-  if (!sized) {
-    // Nothing states how large the icon is because the source is unavailable or does not parse, so
-    // the authored pixel size, when there is one, is the anchor; otherwise the element box is, and
-    // `pagx resolve` then fits the payload into whichever box the host carries. Filling the
-    // background beats dropping it, which is what registering an SVG as a raster `Image` amounts
-    // to.
-    if (hasTileSize) {
-      paintW = tile.first;
-      paintH = (!std::isnan(tile.second) && tile.second > 0) ? tile.second : tile.first;
-    }
-  } else if (size == "contain") {
-    float fit = std::min(boxW / nativeW, boxH / nativeH);
-    paintW = nativeW * fit;
-    paintH = nativeH * fit;
-  } else if (size == "cover") {
-    float fit = std::max(boxW / nativeW, boxH / nativeH);
-    paintW = nativeW * fit;
-    paintH = nativeH * fit;
-  } else if (size == "100% 100%") {
-    paintW = nativeW;
-    paintH = nativeH;
-    scaleX = boxW / nativeW;
-    scaleY = boxH / nativeH;
-  } else {
-    // `auto` (the CSS default) or an explicit length / percentage pair: the intrinsic box is the
-    // tile, rescaled per axis when the declaration states a different on-screen size. An unknown
-    // payload half leaves the intrinsic box untouched.
-    paintW = nativeW;
-    paintH = nativeH;
-    if (!std::isnan(tile.first) && tile.first > 0) {
-      scaleX = tile.first / nativeW;
-    }
-    if (!std::isnan(tile.second) && tile.second > 0) {
-      scaleY = tile.second / nativeH;
-    }
-  }
-
-  // The on-screen paint box. A fitted keyword states it directly in `paintW` / `paintH` (scale 1),
-  // while `100% 100%` / an explicit pixel pair keeps the intrinsic size on the host and carries the
-  // rescale on its matrix — so the CSS tile size is always `paint * scale`.
-  const float onScreenW = paintW * scaleX;
-  const float onScreenH = paintH * scaleY;
-
-  // A repeat whose on-screen tile is smaller than the element box needs the tile drawn several
-  // times, which a single import directive cannot express, so the caller falls back to the raster
-  // path. A repeat along an axis the tile already covers is a no-op, so only a genuinely tiled axis
-  // disqualifies. The epsilon absorbs the sub-pixel slack of an authored size that was rounded
-  // against the box (e.g. a native 80px icon in a 78px slot).
-  constexpr float TILE_SLACK = 0.5f;
-  TileMode tileX = TileMode::Decal;
-  TileMode tileY = TileMode::Decal;
-  ResolveBackgroundRepeat(box.backgroundRepeat, tileX, tileY);
-  if ((tileX == TileMode::Repeat && onScreenW + TILE_SLACK < boxW) ||
-      (tileY == TileMode::Repeat && onScreenH + TILE_SLACK < boxH)) {
-    warn("html: tiled SVG background needs repeated tiles; kept as a raster image");
-    return false;
-  }
-
-  // `background-position` places the paint box inside the element box. Both are expressed in the
-  // element's own coordinate space and the host's slot is relative to its parent, so the resolved
-  // offset maps straight onto the host's left/top. Percentages and the centring keywords resolve
-  // against the slack between the box and the *on-screen* tile, exactly like `mask-position`.
-  std::string posX;
-  std::string posY;
-  SplitPositionTokens(box.backgroundPosition, posX, posY);
-  float tx = resolveMaskPositionAxis(posX, boxW, onScreenW);
-  float ty = resolveMaskPositionAxis(posY, boxH, onScreenH);
-
-  // The directive host must hold nothing but the directive: `pagx resolve` refuses to expand one
-  // on a layer that also carries contents or children. It therefore lives in a child layer of the
-  // element, which is also where paint order requires it — a Layer's own contents render behind
-  // its children, and a CSS background paints behind the element's content.
-  auto* host = _document->makeNode<Layer>();
-  host->width = paintW;
-  host->height = paintH;
-  // An unset offset and a zero offset both place an out-of-flow layer at its parent's origin, so
-  // only a real offset is written (an explicit `left="0"` is redundant, and `pagx verify` says so).
-  if (tx != 0.0f) {
-    host->left = tx;
-  }
-  if (ty != 0.0f) {
-    host->top = ty;
-  }
-  host->includeInLayout = false;
-  if (scaleX != 1.0f || scaleY != 1.0f) {
-    host->matrix = Matrix::Scale(scaleX, scaleY);
-  }
-  if (svgContent.empty()) {
-    host->importDirective.source = resolveImageSource(svgSource);
-  } else {
-    host->importDirective.content = svgContent;
-  }
-  host->importDirective.format = "svg";
-  host->importDirective.useSVGViewport = true;
-
-  Layer* backgroundHost = host;
-  if (onScreenW > boxW + TILE_SLACK || onScreenH > boxH + TILE_SLACK) {
-    // `cover`, and an authored size larger than the box, paint past the element box while CSS
-    // clips a background to it. The clip sits on a dedicated wrapper so it cannot clip the
-    // element's own content. Known difference: the wrapper clips to a rectangle, so an element's
-    // `border-radius` does not round a vector background the way the raster path's rounded
-    // Rectangle geometry does.
-    auto* clip = _document->makeNode<Layer>();
-    clip->width = boxW;
-    clip->height = boxH;
-    clip->includeInLayout = false;
-    clip->clipToBounds = true;
-    clip->children.push_back(host);
-    backgroundHost = clip;
-  }
-  layer->children.insert(layer->children.begin(), backgroundHost);
-  return true;
 }
 
 std::pair<int, int> HTMLParserContext::decodeImageNativeSize(const Image* image) {
@@ -1711,8 +1322,50 @@ void HTMLParserContext::warnIfUnsupportedImageSource(const std::string& imageSou
        "platform");
 }
 
+std::string HTMLParserContext::restrictSvg(const std::string& content, const std::string& file) {
+  if (_options.resourcePolicy == HTMLImporter::ResourcePolicy::TrustedLocal) return content;
+  auto dom = file.empty()
+                 ? XMLDOM::Make(reinterpret_cast<const uint8_t*>(content.data()), content.size())
+                 : XMLDOM::MakeFromFile(file);
+  auto root = dom ? dom->getRootNode() : nullptr;
+  if (!root || ToLower(root->name) != "svg") return {};
+  std::vector<std::shared_ptr<DOMNode>> pending = {root};
+  while (!pending.empty()) {
+    auto node = pending.back();
+    pending.pop_back();
+    for (auto& attr : node->attributes) {
+      auto name = ToLower(attr.name);
+      if (name != "href" && name != "xlink:href") continue;
+      auto value = Trim(attr.value);
+      if (value.empty() || value.front() == '#' || IsDataUri(attr.value)) continue;
+      attr.value.clear();
+      warn("html: external SVG resource omitted by resource policy");
+    }
+    for (auto child = node->firstChild; child; child = child->nextSibling) pending.push_back(child);
+  }
+  return _svgEmitter->serialize(root);
+}
+
+bool HTMLParserContext::resolveSvgSource(const std::string& src, std::string& file,
+                                         std::string& content) {
+  if (!IsSvgImportSource(src, &content)) return false;
+  if (content.empty()) {
+    file = resolveImageSource(src);
+    if (file.empty()) return false;
+  }
+  if (_options.resourcePolicy != HTMLImporter::ResourcePolicy::TrustedLocal) {
+    content = restrictSvg(content, file);
+    file.clear();
+    return !content.empty();
+  }
+  return true;
+}
+
 std::string HTMLParserContext::resolveImageSource(const std::string& src) const {
-  return _imageResources->resolveSource(src);
+  auto resolved = _imageResources->resolveSource(src);
+  if (resolved.empty() && !src.empty())
+    _diagnostics->warn("html: external image omitted by resource policy");
+  return resolved;
 }
 
 }  // namespace pagx

@@ -10,7 +10,7 @@ import { generateContactSheet, validatePreviewOptions, type ContactSheetItem, ty
 import { launchBrowser, type LaunchOptions } from './browser-engine';
 import { SharedBrowser } from './shared-browser';
 import { withConversionTask, type ConversionTask } from './conversion-task';
-import { portableWebsiteSnapshot } from './website-snapshot';
+import { portableCapture } from './website-snapshot';
 import { runSnapshot } from './snapshot-runner';
 import { FontPreparation } from './font-download';
 import { errMessage } from './common';
@@ -156,10 +156,8 @@ function makeInProcessSnapshot(browsers: SharedBrowser, website = false): Snapsh
         log(`partial: prepare-timeout (${task.readiness.stages.join(', ')})`);
       }
       if (navigationError) throw new Error(navigationError);
-      const capturedFiles = new Map<string, string>();
       warnings.push(...(result.warnings || []));
-      for (const font of result.fonts || []) for (const url of font.urls || [font.url]) capturedFiles.set(url, font.path);
-      const html = website ? portableWebsiteSnapshot(result.html, snapshotArgs.imageDir, warnings, capturedFiles) : result.html;
+      const html = website || isHttpUrl(snapshotArgs.input) ? portableCapture(result, warnings) : result.html;
       await writeFileAtomic(snapshotArgs.output, html, { reuseExisting: false, task });
       task.checkpoint();
       const stderr = stderrChunks.join('\n');
@@ -190,6 +188,7 @@ export interface RunBatchOptions extends Pick<RunHtmlToPagxOptions, 'fontReplace
   pagxBin?: string;
   outputRoot?: string;
   skipExisting?: boolean;
+  cacheable?: boolean;
   dryRun?: boolean;
   browserEngine?: string;
   scale?: number;
@@ -311,6 +310,7 @@ export async function runBatchInputs(opts: RunBatchOptions, inputs: BatchInput[]
   validatePreviewOptions(opts);
   const log = opts.log || ((line: string) => process.stdout.write(line + '\n'));
   const total = inputs.length;
+  const cacheable = opts.cacheable !== false;
   const signatureFor = (item: BatchInput) => item.signature ?? batchSignature(opts, item.input);
 
   // Dry run never opens the browser.
@@ -320,7 +320,7 @@ export async function runBatchInputs(opts: RunBatchOptions, inputs: BatchInput[]
     inputs.forEach((item, idx) => {
       const { relative: rel, outputDir: outDir, outputName: stem } = item;
       const index = idx + 1;
-      if (opts.skipExisting && completeBatchResult(path.join(outDir, `${stem}.import.json`), signatureFor(item))) {
+      if (cacheable && opts.skipExisting && completeBatchResult(path.join(outDir, `${stem}.import.json`), signatureFor(item))) {
         log(`[${index}/${total}] skip      ${rel}`);
         skipped++;
         return;
@@ -375,9 +375,9 @@ export async function runBatchInputs(opts: RunBatchOptions, inputs: BatchInput[]
       const { input: file, relative: rel, outputDir: outDir, outputName: stem } = item;
       const index = i + 1;
       const record = path.join(outDir, `${stem}.import.json`);
-      const signature = signatureFor(item);
+      const signature = cacheable ? signatureFor(item) : undefined;
 
-      if (opts.skipExisting && completeBatchResult(record, signature)) {
+      if (signature !== undefined && opts.skipExisting && completeBatchResult(record, signature)) {
         log(`[${index}/${total}] skip      ${rel}`);
         skipped++;
         const pagx = item.outputFile || path.join(outDir, `${stem}.pagx`);
@@ -391,7 +391,12 @@ export async function runBatchInputs(opts: RunBatchOptions, inputs: BatchInput[]
       log(`[${index}/${total}] process   ${rel}`);
 
       try {
-        await writeFileAtomic(record, JSON.stringify({ version: 1, status: 'running', signature }), { reuseExisting: false });
+        if (cacheable) {
+          await writeFileAtomic(record, JSON.stringify({ version: 1, status: 'running', signature }), { reuseExisting: false });
+        } else {
+          // Replacing a previously cacheable output must invalidate its old record.
+          await fs.promises.rm(record, { force: true });
+        }
         const result = await convert(task => runHtmlToPagx({
           task,
           input: file,
@@ -431,17 +436,19 @@ export async function runBatchInputs(opts: RunBatchOptions, inputs: BatchInput[]
           if (!result.png) throw new Error(`preview requires a rendered PNG for ${rel}`);
           previewItems.push({ name: rel.split(path.sep).join('/'), png: result.png });
         }
-        const files = [result.pagx, ...result.fonts, ...pagxResourceFiles(result.pagx)];
-        if (result.png) files.push(result.png);
-        if (opts.keepSubsetHtml !== false) files.push(result.subsetHtml);
-        await writeFileAtomic(record, JSON.stringify({ version: 1,
-          status: result.readiness.status === 'partial' || result.warnings?.length ? 'partial' : 'complete', readiness: result.readiness, signature,
-          artifacts: artifactStamps(files) }), { reuseExisting: false });
+        if (cacheable) {
+          const files = [result.pagx, ...result.fonts, ...pagxResourceFiles(result.pagx)];
+          if (result.png) files.push(result.png);
+          if (opts.keepSubsetHtml !== false) files.push(result.subsetHtml);
+          await writeFileAtomic(record, JSON.stringify({ version: 1,
+            status: result.readiness.status === 'partial' || result.warnings?.length ? 'partial' : 'complete', readiness: result.readiness, signature,
+            artifacts: artifactStamps(files) }), { reuseExisting: false });
+        }
         await opts.onResult?.(item, { status: result.readiness.status === 'partial' || result.warnings?.length ? 'partial' : 'complete',
           pagx: result.pagx, png: result.png, warnings: result.warnings, readiness: result.readiness });
         processed++;
       } catch (err) {
-        await writeFileAtomic(record, JSON.stringify({ version: 1, status: 'failed', signature,
+        if (cacheable) await writeFileAtomic(record, JSON.stringify({ version: 1, status: 'failed', signature,
           error: errMessage(err) }), { reuseExisting: false });
         await opts.onResult?.(item, { status: 'failed', error: errMessage(err) });
         throwIfCancelled();

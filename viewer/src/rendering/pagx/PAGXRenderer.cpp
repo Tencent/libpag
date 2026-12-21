@@ -56,9 +56,9 @@ void PAGXRenderer::updateSize() {
   auto newHeight = static_cast<double>(drawable->height());
   if (oldWidth != newWidth || oldHeight != newHeight) {
     viewModel->setSurfaceSize(QSizeF(newWidth, newHeight));
-    viewModel->adjustForSurfaceResize(oldWidth, oldHeight, newWidth, newHeight,
-                                      static_cast<double>(viewModel->getWidth()),
-                                      static_cast<double>(viewModel->getHeight()));
+    auto contentSize = viewModel->getLogicalContentSize();
+    viewModel->adjustForSurfaceResize(oldWidth, oldHeight, newWidth, newHeight, contentSize.width(),
+                                      contentSize.height());
   }
   viewModel->markNeedsRender();
 }

@@ -30,6 +30,7 @@
 #include "base/PAGXTestCommon.h"
 #include "cli/CommandResolve.h"
 #include "cli/CommandVerify.h"
+#include "pagx/DocumentAccess.h"
 #include "pagx/FontConfig.h"
 #include "pagx/HTMLImporter.h"
 #include "pagx/PAGComposition.h"
@@ -41,7 +42,6 @@
 #include "pagx/PAGXOptimizer.h"
 #include "pagx/SVGImporter.h"
 #include "pagx/SystemFonts.h"
-#include "pagx/TextLayout.h"
 #include "pagx/html/importer/HTMLBackgroundLayout.h"
 #include "pagx/html/importer/HTMLCssCascade.h"
 #include "pagx/html/importer/HTMLDetail.h"
@@ -62,6 +62,7 @@
 #include "pagx/nodes/BlurFilter.h"
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/ColorMatrixFilter.h"
+#include "pagx/nodes/Composition.h"
 #include "pagx/nodes/ConicGradient.h"
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/DropShadowStyle.h"
@@ -88,11 +89,13 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/utils/Base64.h"
 #include "pagx/xml/XMLDOM.h"
 #include "renderer/LayerBuilder.h"
-#include "tgfx/core/Font.h"
+#include "tgfx/core/TextBlob.h"
 #include "tgfx/layers/Layer.h"
+#include "tgfx/layers/vectors/Text.h"
 #include "utils/PAGXTestUtils.h"
 #include "utils/ProjectPath.h"
 
@@ -146,6 +149,7 @@ DECLARE_PAGX_NODE_TYPE(DropShadowFilter);
 DECLARE_PAGX_NODE_TYPE(InnerShadowFilter);
 DECLARE_PAGX_NODE_TYPE(ColorMatrixFilter);
 DECLARE_PAGX_NODE_TYPE(BlendFilter);
+DECLARE_PAGX_NODE_TYPE(TextureFilter);
 
 #undef DECLARE_PAGX_NODE_TYPE
 
@@ -798,7 +802,7 @@ PAG_TEST(PAGXHTMLImporterTest, BorderRadiusPercentOnRectangleBecomesEllipse) {
 // A percentage radius on an element whose width/height is not given in px
 // cannot be resolved at parse time (the parent's layout would be needed) — the
 // importer drops the value with a warning rather than rendering a wrong shape.
-PAG_TEST(PAGXHTMLImporterTest, BorderRadiusPercentWithoutFixedSizeIsDropped) {
+PAG_TEST(PAGXHTMLImporterTest, BorderRadiusPercentUsesMeasuredSize) {
   auto doc = ParseFromString(R"HTML(
     <html><body style="width:50px;height:50px">
       <div style="width:50%;height:50%;background-color:#000;border-radius:50%"></div>
@@ -806,9 +810,8 @@ PAG_TEST(PAGXHTMLImporterTest, BorderRadiusPercentWithoutFixedSizeIsDropped) {
   )HTML");
   ASSERT_NE(doc, nullptr);
   auto* div = doc->layers.front()->children.front();
-  auto* rect = FindElementOfType<pagx::Rectangle>(div);
-  ASSERT_NE(rect, nullptr);
-  EXPECT_FLOAT_EQ(rect->roundness, 0.0f);
+  EXPECT_NE(FindElementOfType<pagx::Ellipse>(div), nullptr);
+  EXPECT_FALSE(HasDiagnosticContaining(doc, "percentage border-radius"));
 }
 
 PAG_TEST(PAGXHTMLImporterTest, BorderProducesStroke) {
@@ -4031,7 +4034,22 @@ PAG_TEST(PAGXHTMLImporterTest, FontWeightNumericMapsToBold) {
   EXPECT_FALSE(text->fauxItalic);
 }
 
-#ifdef PAG_TEST_ACCESS_PRIVATE
+// Inspect the glyphs produced by the document's layout through the same text blob used for drawing.
+static std::shared_ptr<tgfx::TextBlob> BuildTextBlob(pagx::PAGXDocument* doc,
+                                                     const pagx::Text* text) {
+  auto tree = pagx::LayerBuilder::BuildWithMap(doc);
+  auto rendered = tree.binding.get<tgfx::Text>(text);
+  return rendered ? rendered->textBlob() : nullptr;
+}
+
+static std::shared_ptr<tgfx::Typeface> FirstRenderedTypeface(pagx::PAGXDocument* doc,
+                                                             const pagx::Text* text) {
+  auto blob = BuildTextBlob(doc, text);
+  if (!blob) return nullptr;
+  auto first = blob->begin();
+  return first != blob->end() ? (*first).font.getTypeface() : nullptr;
+}
+
 PAG_TEST(PAGXHTMLImporterTest, MissingBoldFaceFallsBackWithoutFauxBold) {
   constexpr const char* family = "HTML Missing Bold Test";
   auto doc = ParseFromString(R"HTML(
@@ -4053,9 +4071,9 @@ PAG_TEST(PAGXHTMLImporterTest, MissingBoldFaceFallsBackWithoutFauxBold) {
                           "Regular");
   doc->applyLayout(&fontConfig);
 
-  ASSERT_NE(text->glyphData, nullptr);
-  ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-  for (const auto& run : text->glyphData->layoutRuns) {
+  auto blob = BuildTextBlob(doc.get(), text);
+  ASSERT_NE(blob, nullptr);
+  for (const auto& run : *blob) {
     auto typeface = run.font.getTypeface();
     ASSERT_NE(typeface, nullptr);
     EXPECT_EQ(typeface->fontStyle(), "Regular");
@@ -4063,7 +4081,6 @@ PAG_TEST(PAGXHTMLImporterTest, MissingBoldFaceFallsBackWithoutFauxBold) {
   }
   EXPECT_FALSE(text->fauxBold);
 }
-#endif
 
 PAG_TEST(PAGXHTMLImporterTest, SystemRegularTextUsesResolvedRegularFace) {
   for (const auto* family : {"Helvetica", "Arial", "PingFang SC", "DejaVu Sans"}) {
@@ -4076,9 +4093,9 @@ PAG_TEST(PAGXHTMLImporterTest, SystemRegularTextUsesResolvedRegularFace) {
     auto* text = FindElementOfType<pagx::Text>(doc->layers.front()->children.front());
     ASSERT_NE(text, nullptr);
     doc->applyLayout();
-    ASSERT_NE(text->glyphData, nullptr);
-    ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-    for (const auto& run : text->glyphData->layoutRuns) {
+    auto blob = BuildTextBlob(doc.get(), text);
+    ASSERT_NE(blob, nullptr);
+    for (const auto& run : *blob) {
       auto actual = run.font.getTypeface();
       ASSERT_NE(actual, nullptr);
       EXPECT_TRUE(pagx::SystemFonts::FontNamesMatch(actual->fontStyle(), expected->fontStyle()))
@@ -4174,9 +4191,8 @@ PAG_TEST(PAGXHTMLImporterTest, RegisteredCSSFacesUseMetadataAndKeepAliasKeys) {
     EXPECT_EQ(text->fontFamily, "CSS Registered Fixture");
     EXPECT_EQ(text->fontStyle, entry.second);
     doc->applyLayout();
-    ASSERT_NE(text->glyphData, nullptr);
-    ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-    auto face = text->glyphData->layoutRuns.front().font.getTypeface();
+    auto face = FirstRenderedTypeface(doc.get(), text);
+    ASSERT_NE(face, nullptr);
     EXPECT_EQ(face->fontStyle(), entry.first == "100%" ? "Bold" : "Condensed Black");
   }
 }
@@ -5388,6 +5404,8 @@ PAG_TEST(PAGXHTMLImporterTest, ImageObjectFitContainMapsToLetterBox) {
   auto* pattern = As<pagx::ImagePattern>(fill->color);
   ASSERT_NE(pattern, nullptr);
   EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::LetterBox);
+  EXPECT_EQ(pattern->tileModeX, pagx::TileMode::Decal);
+  EXPECT_EQ(pattern->tileModeY, pagx::TileMode::Decal);
 }
 
 PAG_TEST(PAGXHTMLImporterTest, ImageObjectFitCoverMapsToZoom) {
@@ -5403,6 +5421,8 @@ PAG_TEST(PAGXHTMLImporterTest, ImageObjectFitCoverMapsToZoom) {
   auto* pattern = As<pagx::ImagePattern>(fill->color);
   ASSERT_NE(pattern, nullptr);
   EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::Zoom);
+  EXPECT_EQ(pattern->tileModeX, pagx::TileMode::Clamp);
+  EXPECT_EQ(pattern->tileModeY, pagx::TileMode::Clamp);
 }
 
 PAG_TEST(PAGXHTMLImporterTest, ImagePreservesBorderEffectsAndTransform) {
@@ -5594,16 +5614,18 @@ PAG_TEST(PAGXHTMLImporterTest, BackgroundImageRepeatMapsToNoneTiled) {
   ASSERT_NE(fill, nullptr);
   auto* pattern = As<pagx::ImagePattern>(fill->color);
   ASSERT_NE(pattern, nullptr);
-  EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::Stretch);
+  EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::None);
+  EXPECT_EQ(pattern->tileModeX, pagx::TileMode::Repeat);
+  EXPECT_EQ(pattern->tileModeY, pagx::TileMode::Repeat);
+  EXPECT_FLOAT_EQ(pattern->matrix.tx, -20);
+  EXPECT_FLOAT_EQ(pattern->matrix.ty, -30);
   std::vector<pagx::Repeater*> repeats;
   CollectPaintElements(layer, repeats);
-  ASSERT_EQ(repeats.size(), 2u);
-  EXPECT_FLOAT_EQ(repeats[0]->copies, 2);
-  EXPECT_FLOAT_EQ(repeats[1]->copies, 2);
+  EXPECT_TRUE(repeats.empty());
   auto* run = FindBackgroundTileLayer(layer);
   ASSERT_NE(run, nullptr);
-  EXPECT_FLOAT_EQ(run->left, -20);
-  EXPECT_FLOAT_EQ(run->top, -30);
+  EXPECT_FLOAT_EQ(run->width, 160);
+  EXPECT_FLOAT_EQ(run->height, 120);
 }
 
 // Chromium's computed value for `background-position: center` is `50% 50%`, and a percentage
@@ -5844,6 +5866,8 @@ PAG_TEST(PAGXHTMLImporterTest, RoundedImageWrapperRespectsObjectFit) {
   auto* pattern = As<pagx::ImagePattern>(fill->color);
   ASSERT_NE(pattern, nullptr);
   EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::Zoom);
+  EXPECT_EQ(pattern->tileModeX, pagx::TileMode::Clamp);
+  EXPECT_EQ(pattern->tileModeY, pagx::TileMode::Clamp);
 }
 
 // Sibling assertion: the fold only kicks in when the wrapper is purely an image
@@ -6397,26 +6421,21 @@ PAG_TEST(PAGXHTMLImporterTest, RawSingleTransformIsAccepted) {
   }
 }
 
-PAG_TEST(PAGXHTMLImporterTest, RawEllipticalBorderRadiusDropped) {
-  // Elliptical syntax `<h>/<v>` cannot be expressed with PAGX's uniform roundness; warn and skip.
-  pagx::HTMLImporter::Options opts;
-  opts.autoNormalize = false;
-  auto doc = pagx::HTMLImporter::ParseString(R"HTML(
+PAG_TEST(PAGXHTMLImporterTest, EllipticalBorderRadiusUsesBothAxes) {
+  const std::string html = R"HTML(
     <html><body style="width:50px;height:50px">
       <div style="width:50px;height:50px;background-color:#000;border-radius:10px / 5px"></div>
     </body></html>
-  )HTML",
-                                             opts);
-  ASSERT_NE(doc, nullptr);
-  auto* div = doc->layers.front()->children.front();
-  auto* rect = FindElementOfType<pagx::Rectangle>(div);
-  ASSERT_NE(rect, nullptr);
-  EXPECT_FLOAT_EQ(rect->roundness, 0.0f);
-  bool warned = false;
-  for (const auto& msg : doc->errors) {
-    if (msg.find("elliptical border-radius") != std::string::npos) warned = true;
+  )HTML";
+  for (auto doc : {ParseRaw(html), ParseFromString(html)}) {
+    ASSERT_NE(doc, nullptr);
+    auto* div = doc->layers.front()->children.front();
+    auto* path = FindElementOfType<pagx::Path>(div);
+    ASSERT_NE(path, nullptr);
+    ASSERT_NE(path->data, nullptr);
+    EXPECT_NE(pagx::PAGXExporter::ToXML(*doc).find("M10 0L40 0"), std::string::npos);
+    EXPECT_NE(pagx::PAGXExporter::ToXML(*doc).find("50 5L50 45"), std::string::npos);
   }
-  EXPECT_TRUE(warned);
 }
 
 // Per-corner `border-radius` (e.g. the shorthand `4px 12px` which expands to TL=BR=4 /
@@ -6935,6 +6954,36 @@ PAG_TEST(PAGXHTMLImporterTest, RawLineHeightUnknownUnitWarns) {
   EXPECT_TRUE(warned);
 }
 
+PAG_TEST(PAGXHTMLImporterTest, PercentCornersAndSpreadShadowsRespectBothAxes) {
+  for (auto [radius, x, y] :
+       {std::make_tuple("25%", 25, 20), std::make_tuple("25% / 10%", 25, 8),
+        std::make_tuple("10px / 20px", 10, 20), std::make_tuple("100px / 50px", 50, 25)}) {
+    SCOPED_TRACE(radius);
+    auto doc =
+        ParseRaw(std::string("<html><body style='width:200px;height:100px'>"
+                             "<div style='width:100px;height:80px;background:red;border-radius:") +
+                 radius + ";box-shadow:0 0 0 3px green'></div></body></html>");
+    ASSERT_NE(doc, nullptr);
+    auto* outer = doc->layers.front()->children.front();
+    ASSERT_EQ(outer->children.size(), 2u);
+    auto* shadow = outer->children.front();
+    auto* mask = shadow->children.front();
+    auto* source = shadow->children.back()->children.front();
+    for (auto* layer : {outer->children.back(), mask, source}) {
+      auto* path = FindElementOfType<pagx::Path>(layer);
+      ASSERT_NE(path, nullptr);
+      ASSERT_NE(path->data, nullptr);
+      const int spread = layer == source ? 3 : 0;
+      const auto& points = path->data->points();
+      ASSERT_GE(points.size(), 5u);
+      EXPECT_FLOAT_EQ(points[0].x, x);
+      EXPECT_FLOAT_EQ(points[0].y, -spread);
+      EXPECT_FLOAT_EQ(points[4].x, 100 + spread);
+      EXPECT_FLOAT_EQ(points[4].y, y);
+    }
+  }
+}
+
 PAG_TEST(PAGXHTMLImporterTest, BoxShadowSpreadUsesBoxGeometryAndKnockout) {
   auto doc = ParseRaw(R"HTML(
     <html><body style="width:80px;height:80px">
@@ -6993,7 +7042,8 @@ PAG_TEST(PAGXHTMLImporterTest, SpreadShadowOrderInsetAndCollapsedNegativeSpread)
   }
   auto* content = outer->children.back();
   EXPECT_TRUE(content->clipToBounds);
-  ASSERT_EQ(content->children.size(), 1u);
+  ASSERT_EQ(content->children.size(), 2u);
+  EXPECT_NE(FindElementOfType<pagx::Stroke>(content->children.back()), nullptr);
   auto* inset = content->children.front();
   auto* mask = inset->children.front();
   auto* clip = FindElementOfType<pagx::Path>(mask);
@@ -7437,10 +7487,15 @@ PAG_TEST(PAGXHTMLImporterTest, DuplicateBodyIsMergedBySubsetTransformer) {
 // Web fonts: local @font-face registration for matching (spec/html_subset.md §3.5)
 //==================================================================================================
 
+// Use forward slashes in CSS url() strings because a backslash starts a CSS escape.
+static std::string CSSResourcePath(const std::string& path) {
+  return std::filesystem::path(ProjectPath::Absolute(path)).generic_string();
+}
+
 // A WOFF2 subset font whose glyphs sit at Private Use Area codepoints from U+E000 under the family
 // "pagx-font-f0", so only the file itself can render the test text.
 static std::string PuaWoff2FontPath() {
-  return ProjectPath::Absolute("resources/html/corpus/cli/spec/glyph_run/fonts/font_f0.woff2");
+  return CSSResourcePath("resources/html/corpus/cli/spec/glyph_run/fonts/font_f0.woff2");
 }
 
 static std::string WebFontPage(const std::string& fontPath) {
@@ -7495,8 +7550,9 @@ static void ExpectWebFontImported(const std::shared_ptr<pagx::PAGXDocument>& doc
   ASSERT_NE(text, nullptr);
   EXPECT_EQ(text->fontFamily, "pagx-font-f0");
   doc->applyLayout();
-  ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-  for (auto& run : text->glyphData->layoutRuns) {
+  auto blob = BuildTextBlob(doc.get(), text);
+  ASSERT_NE(blob, nullptr);
+  for (const auto& run : *blob) {
     ASSERT_NE(run.font.getTypeface(), nullptr);
     EXPECT_EQ(run.font.getTypeface()->fontFamily(), "pagx-font-f0");
   }
@@ -7514,7 +7570,7 @@ PAG_TEST(PAGXHTMLImporterTest, FontFaceRulesSharingFamilyStayReachable) {
   auto puaDataURI =
       "data:font/woff2;base64," +
       pagx::Base64Encode(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
-  auto cjkPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto cjkPath = CSSResourcePath("resources/font/NotoSansSC-Regular.otf");
   pagx::HTMLImporter::Options options;
   for (const auto& puaSource : {puaPath, puaDataURI}) {
     auto doc = pagx::HTMLImporter::ParseString(
@@ -7528,16 +7584,17 @@ PAG_TEST(PAGXHTMLImporterTest, FontFaceRulesSharingFamilyStayReachable) {
     auto* text = FindFirstText(doc.get());
     ASSERT_NE(text, nullptr);
     doc->applyLayout();
-    ASSERT_NE(text->glyphData, nullptr);
+    auto blob = BuildTextBlob(doc.get(), text);
+    ASSERT_NE(blob, nullptr);
     bool shapedWithPua = false;
     bool shapedWithCjk = false;
-    for (auto& run : text->glyphData->layoutRuns) {
+    for (const auto& run : *blob) {
       ASSERT_NE(run.font.getTypeface(), nullptr);
       auto family = run.font.getTypeface()->fontFamily();
       shapedWithPua |= family == "pagx-font-f0";
       shapedWithCjk |= family == "Noto Sans SC";
-      for (auto glyph : run.glyphs) {
-        EXPECT_NE(glyph, 0);
+      for (size_t i = 0; i < run.glyphCount; ++i) {
+        EXPECT_NE(run.glyphs[i], 0);
       }
     }
     EXPECT_TRUE(shapedWithPua);
@@ -7557,6 +7614,81 @@ PAG_TEST(PAGXHTMLImporterTest, FontFaceLocalFileRegistersForMatching) {
 }
 
 // A relative `url()` resolves against the importer's base path, the same anchor `<img src>` uses.
+PAG_TEST(PAGXHTMLImporterTest, DocumentResourcePolicyAppliesBeforeLoadingAndAfterRoundTrip) {
+  auto font = CSSResourcePath("resources/font/NotoSansSC-Regular.otf");
+  auto svg = std::string("<svg xmlns='http://www.w3.org/2000/svg' width='5' height='5'>") +
+             "<image href='private-file.png' width='5' height='5'/></svg>";
+  auto data = "data:image/svg+xml;base64," +
+              pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  auto html = "<html><head><style>@font-face{font-family:RestrictedFont;src:url('" + font +
+              "')}</style></head><body style='width:200px;height:100px'>"
+              "<div style='background-image:url(private-file.png);width:5px;height:5px'></div>"
+              "<img src='../private-file.png'/><img src='private-file.svg'/><img src='" +
+              data + "'/>" + svg + "</body></html>";
+  pagx::HTMLImporter::Options options;
+  options.resourcePolicy = pagx::HTMLImporter::ResourcePolicy::InlineOnly;
+  options.basePath = ProjectPath::Absolute("resources/font/");
+  auto doc = pagx::HTMLImporter::ParseString(html, options);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_FALSE(doc->fontConfig().containsFamily("RestrictedFont"));
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "subset:font-face-blocked"));
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_EQ(xml.find("private-file"), std::string::npos);
+  EXPECT_NE(xml.find("<svg"), std::string::npos);
+  auto restored = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(restored, nullptr);
+  restored->applyLayout();
+  EXPECT_EQ(pagx::PAGXExporter::ToXML(*restored).find("private-file"), std::string::npos);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, RestrictedLocalFontsRequireAContainedRelativePath) {
+  pagx::HTMLImporter::Options options;
+  const auto font = std::filesystem::u8path(PuaWoff2FontPath());
+  const auto path = std::filesystem::relative(font).generic_u8string();
+  ASSERT_TRUE(std::filesystem::is_regular_file(font));
+  // An unused CSS alias can only enter the config through successful @font-face loading.
+  // A family referenced by a text run may be present through its fallback chain alone.
+  const auto html = "<html><head><style>@font-face{font-family:LocalProbe;src:url('" + path +
+                    "')}</style></head><body style='width:200px;height:100px'></body></html>";
+  auto trusted = pagx::HTMLImporter::ParseString(html, options);
+  ASSERT_NE(trusted, nullptr);
+  ASSERT_TRUE(trusted->fontConfig().containsFamily("LocalProbe"));
+
+  options.resourcePolicy = pagx::HTMLImporter::ResourcePolicy::BaseDirectory;
+  auto missing = pagx::HTMLImporter::ParseString(html, options);
+  ASSERT_NE(missing, nullptr);
+  EXPECT_FALSE(missing->fontConfig().containsFamily("LocalProbe"));
+  EXPECT_TRUE(HasDiagnosticContaining(missing, "subset:font-face-blocked"));
+
+  options.basePath = ProjectPath::Absolute("resources/font");
+  const auto outside =
+      std::filesystem::relative(font, std::filesystem::u8path(options.basePath)).generic_u8string();
+  const auto fallback =
+      "<html><head><style>"
+      "@font-face{font-family:Outside;src:url('" +
+      outside +
+      "')}"
+      "@font-face{font-family:Inside;src:url('" +
+      outside +
+      "'),url(NotoSansSC-Regular.otf)}"
+      "</style></head><body style='width:200px;height:100px'></body></html>";
+  auto doc = pagx::HTMLImporter::ParseString(fallback, options);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->fontConfig().containsFamily("Inside"));
+  EXPECT_FALSE(doc->fontConfig().containsFamily("Outside"));
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "subset:font-face-blocked"));
+  EXPECT_FALSE(HasDiagnosticContaining(doc, outside));
+  auto absent = pagx::HTMLImporter::ParseString(WebFontPage("absent.woff2"), options);
+  ASSERT_NE(absent, nullptr);
+  EXPECT_FALSE(HasDiagnosticContaining(absent, "subset:font-face-blocked"));
+  EXPECT_TRUE(HasDiagnosticContaining(absent, "subset:font-face-unloadable"));
+  options.strict = true;
+  options.autoNormalize = false;
+  std::string error;
+  EXPECT_EQ(pagx::HTMLImporter::ParseString(fallback, options, &error), nullptr);
+  EXPECT_NE(error.find("subset:font-face-blocked"), std::string::npos);
+}
+
 PAG_TEST(PAGXHTMLImporterTest, FontFaceRelativeUrlResolvesAgainstBasePath) {
   auto fontPath = PuaWoff2FontPath();
   auto fontDir = std::filesystem::path(fontPath).parent_path().string() + "/";
@@ -7574,8 +7706,9 @@ PAG_TEST(PAGXHTMLImporterTest, FontFaceRelativeUrlResolvesAgainstBasePath) {
   auto* text = FindFirstText(doc.get());
   ASSERT_NE(text, nullptr);
   doc->applyLayout();
-  ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-  EXPECT_EQ(text->glyphData->layoutRuns[0].font.getTypeface()->fontFamily(), "pagx-font-f0");
+  auto face = FirstRenderedTypeface(doc.get(), text);
+  ASSERT_NE(face, nullptr);
+  EXPECT_EQ(face->fontFamily(), "pagx-font-f0");
 }
 
 // The tokenizer resolves CSS escapes in `@font-face` strings, keeps every url() source in order,
@@ -8257,30 +8390,33 @@ PAG_TEST(PAGXHTMLImporterTest, TranslationAnimationTargetsSourceLayerAcrossLayou
   ASSERT_NE(doc, nullptr);
   doc = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
   ASSERT_NE(doc, nullptr);
+  auto* host = doc->findNode<pagx::Layer>("host");
   auto* flow = doc->findNode<pagx::Layer>("flow");
   auto* absolute = doc->findNode<pagx::Layer>("absolute");
+  ASSERT_NE(host, nullptr);
   ASSERT_NE(flow, nullptr);
   ASSERT_NE(absolute, nullptr);
   EXPECT_TRUE(flow->children.empty());
   EXPECT_TRUE(absolute->children.empty());
   for (float width : {200.f, 300.f}) {
-    doc->findNode<pagx::Layer>("host")->width = width;
+    host->width = width;
     doc->applyLayout();
     auto scene = pagx::PAGScene::Make(doc);
     ASSERT_NE(scene, nullptr);
     auto timeline = scene->getDefaultTimeline();
     ASSERT_NE(timeline, nullptr);
-    auto* binding = scene->mutableBinding();
-    auto flowRuntime = binding->get<tgfx::Layer>(flow);
-    auto absoluteRuntime = binding->get<tgfx::Layer>(absolute);
+    auto flowRuntime = LayerHandleFor(scene.get(), flow);
+    auto absoluteRuntime = LayerHandleFor(scene.get(), absolute);
     ASSERT_NE(flowRuntime, nullptr);
     ASSERT_NE(absoluteRuntime, nullptr);
     for (int step = 0; step <= 4; ++step) {
       timeline->advanceAndApply(step == 0 ? 0 : 250'000);
-      EXPECT_NEAR(flowRuntime->matrix3D().getRowColumn(0, 3), 22 + step * 10, .001f);
-      EXPECT_NEAR(flowRuntime->matrix3D().getRowColumn(1, 3), 14 + step * 5, .001f);
-      EXPECT_NEAR(absoluteRuntime->matrix3D().getRowColumn(0, 3), width - 17 + step * 10, .001f);
-      EXPECT_NEAR(absoluteRuntime->matrix3D().getRowColumn(1, 3), 81 + step * 5, .001f);
+      auto flowMatrix = flowRuntime->getGlobalMatrix();
+      auto absoluteMatrix = absoluteRuntime->getGlobalMatrix();
+      EXPECT_NEAR(flowMatrix.tx, 22 + step * 10, kEps);
+      EXPECT_NEAR(flowMatrix.ty, 14 + step * 5, kEps);
+      EXPECT_NEAR(absoluteMatrix.tx, width - 17 + step * 10, kEps);
+      EXPECT_NEAR(absoluteMatrix.ty, 81 + step * 5, kEps);
     }
   }
 }
@@ -8520,6 +8656,46 @@ PAG_TEST(PAGXHTMLImporterTest, AnimationBackgroundColorProducesColorChannel) {
   EXPECT_TRUE(ColorNear(ch->keyframes.back().value, HexColor(0x0000FF)));
 }
 
+PAG_TEST(PAGXHTMLImporterTest, BackgroundAnimationFollowsDeferredPaintThroughShadowWrapper) {
+  for (const std::string width : {"100px", "50%"}) {
+    for (const std::string tag : {"div", "img src='missing.png'"}) {
+      SCOPED_TRACE(width + tag);
+      auto html =
+          "<html><head><style>@keyframes hue {from {background-color:red} "
+          "to {background-color:blue}}</style></head><body style='width:200px;height:100px'><" +
+          tag + " style='width:" + width +
+          ";height:80px;background-color:red;background-clip:content-box;"
+          "animation:hue 1s linear forwards;overflow:hidden;box-shadow:1px 2px 3px blue'/>"
+          "</body></html>";
+      for (auto doc : {ParseRaw(html), ParseFromString(html)}) {
+        ASSERT_NE(doc, nullptr);
+        doc = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
+        ASSERT_NE(doc, nullptr);
+        ASSERT_EQ(doc->animations.size(), 1u);
+        auto* anim = static_cast<pagx::Animation*>(doc->animations.front());
+        ASSERT_EQ(anim->objects.size(), 1u);
+        auto* paint = doc->findNode<pagx::SolidColor>(anim->objects.front()->target);
+        ASSERT_NE(paint, nullptr);
+        EXPECT_EQ(std::count_if(doc->nodes.begin(), doc->nodes.end(),
+                                [paint](const auto& node) {
+                                  return node->nodeType() == pagx::NodeType::Fill &&
+                                         static_cast<pagx::Fill*>(node.get())->color == paint;
+                                }),
+                  1);
+        auto* channel = FindChannel(anim, "color");
+        ASSERT_NE(channel, nullptr);
+        for (int frame : {0, 30, 60}) {
+          float t = frame / 60.0f;
+          auto value = channel->evaluateAt(frame);
+          auto* color = std::get_if<pagx::Color>(&value);
+          ASSERT_NE(color, nullptr);
+          EXPECT_TRUE(ColorNear(*color, {1 - t, 0, t, 1, pagx::ColorSpace::SRGB}));
+        }
+      }
+    }
+  }
+}
+
 PAG_TEST(PAGXHTMLImporterTest, TextAndBackgroundAnimationsBindIndependentPaints) {
   for (const std::string effects : {"", "overflow:hidden;box-shadow:2px 3px 4px black;"}) {
     SCOPED_TRACE(effects);
@@ -8568,6 +8744,42 @@ PAG_TEST(PAGXHTMLImporterTest, TextAndBackgroundAnimationsBindIndependentPaints)
     }
     EXPECT_TRUE(sawText);
     EXPECT_TRUE(sawBackground);
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, InheritedAnimationSharesOnlyTheOwnersTextPaint) {
+  const std::string html = R"HTML(
+    <html><head><style>
+      @keyframes tint {from {color:red} to {color:blue}}
+    </style></head><body style="width:320px;height:130px">
+      <div style="width:290px;height:110px;color:#111111;animation:tint 1s linear forwards">
+        <div><span>First</span><span style="font-weight:bold">Second</span><span style="color:#111111">Same</span><span style="color:lime">Fixed</span></div>
+        <div style="color:inherit">Block</div>
+      </div>
+    </body></html>
+  )HTML";
+  for (bool normalize : {false, true}) {
+    SCOPED_TRACE(normalize);
+    auto doc = normalize ? ParseFromString(html) : ParseRaw(html);
+    ASSERT_NE(doc, nullptr);
+    doc = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(doc->animations.size(), 1u);
+    auto* animation = static_cast<pagx::Animation*>(doc->animations.front());
+    ASSERT_EQ(animation->objects.size(), 1u);
+    auto* target = doc->findNode<pagx::SolidColor>(animation->objects.front()->target);
+    ASSERT_NE(target, nullptr);
+    size_t bound = 0;
+    size_t fixed = 0;
+    for (auto& node : doc->nodes) {
+      if (node->nodeType() != pagx::NodeType::Fill) continue;
+      auto* color = static_cast<pagx::Fill*>(node.get())->color;
+      if (color == target) ++bound;
+      else
+        ++fixed;
+    }
+    EXPECT_EQ(bound, 3u);
+    EXPECT_EQ(fixed, 2u);
   }
 }
 
@@ -10882,6 +11094,43 @@ PAG_TEST(PAGXHTMLImporterTest, ImgSvgDataUriRejectsInvalidMimeAndEncoding) {
   }
 }
 
+PAG_TEST(PAGXHTMLImporterTest, InvalidSvgImagesCannotBreakTheContainingDocument) {
+  const std::string malformed[] = {"<svg><rect bad/></svg>", "<svg/><svg/>", "<root/>",
+                                   "<!DOCTYPE svg><svg/>"};
+  for (const auto& svg : malformed) {
+    SCOPED_TRACE(svg);
+    std::string uri = "data:image/svg+xml;base64," +
+                      pagx::Base64Encode(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+    auto doc = ParseRaw(
+        "<html><body style='width:100px;height:80px'>"
+        "<div style='width:50%;height:60px;background-color:#112233;background-image:url(" +
+        uri + ")'></div><img style='width:40px;height:20px' src='" + uri + "'/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_FALSE(doc->layers.empty());
+    auto xml = pagx::PAGXExporter::ToXML(*doc);
+    auto reloaded = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_NE(reloaded, nullptr);
+    EXPECT_TRUE(reloaded->errors.empty());
+    EXPECT_NE(xml.find("#112233"), std::string::npos);
+    EXPECT_EQ(FindSvgImportLayer(doc->layers.front()), nullptr);
+    EXPECT_TRUE(HasDiagnosticContaining(doc, "invalid inline SVG"));
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, DimensionlessSvgWithByteOrderMarkIsEmbeddable) {
+  auto doc = ParseRaw(R"HTML(
+    <html><body style="width:100px;height:80px">
+      <img style="width:40px;height:20px" src="data:image/svg+xml,%EF%BB%BF%3Csvg/%3E"/>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_FALSE(doc->layers.empty());
+  auto* svg = FindSvgImportLayer(doc->layers.front());
+  ASSERT_NE(svg, nullptr);
+  EXPECT_EQ(svg->importDirective.content, "<svg/>");
+  EXPECT_NE(pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc)), nullptr);
+}
+
 PAG_TEST(PAGXHTMLImporterTest, SvgDataUriPrologStrippedFromImportDirective) {
   // Hand-exported SVG files (Sketch / Figma / Illustrator) open with an `<?xml ... ?>` prolog, and
   // html-snapshot inlines them verbatim as data URIs. A prolog is only legal at the very start of a
@@ -10966,6 +11215,24 @@ PAG_TEST(PAGXHTMLImporterTest, BackgroundImageSvgDataUriRoutesAsImportDirective)
 }
 
 // Repeating SVG images retain one vector import host per visible tile.
+PAG_TEST(PAGXHTMLImporterTest, PercentageBackgroundUsesMeasuredBoxWithoutEmptyStacks) {
+  auto doc = ParseRaw(R"HTML(
+    <html><body style="width:200px;height:120px">
+      <div style="width:50%;height:60px;background-image:linear-gradient(red,blue);
+                  background-size:50% 100%;background-repeat:no-repeat"><div style="width:3px;height:3px"></div></div>
+      <div style="width:50px;height:50px;background-image:unknown(red);background-size:10px 10px"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.front()->children.size(), 2u);
+  auto* host = doc->layers.front()->children.front();
+  ASSERT_EQ(host->children.size(), 2u);
+  EXPECT_FLOAT_EQ(host->children.front()->width, 100);
+  EXPECT_FLOAT_EQ(host->children.back()->width, 3);
+  EXPECT_TRUE(doc->layers.front()->children.back()->children.empty());
+  EXPECT_FALSE(doc->isLayoutApplied());
+}
+
 PAG_TEST(PAGXHTMLImporterTest, TiledSvgBackgroundPreservesVectorTiles) {
   auto doc = ParseFromString(R"HTML(
     <html><body style="width:100px;height:100px">
@@ -10977,9 +11244,20 @@ PAG_TEST(PAGXHTMLImporterTest, TiledSvgBackgroundPreservesVectorTiles) {
   ASSERT_FALSE(doc->layers.front()->children.empty());
   auto* layer = doc->layers.front()->children.front();
   EXPECT_FALSE(HasImagePatternFill(layer));
-  EXPECT_NE(FindSvgImportLayer(layer), nullptr);
   auto* clip = layer->children.front()->children.front();
-  EXPECT_EQ(clip->children.size(), 26u);  // 25 SVG tiles and one contour mask.
+  ASSERT_EQ(clip->children.size(), 26u);  // 25 SVG tiles and one contour mask.
+  auto* shared = clip->children.back()->composition;
+  ASSERT_NE(shared, nullptr);
+  ASSERT_EQ(shared->layers.size(), 1u);
+  EXPECT_NE(FindSvgImportLayer(shared->layers.front()), nullptr);
+  for (auto* tile : clip->children) {
+    if (tile != clip->mask) EXPECT_EQ(tile->composition, shared);
+  }
+  auto restored = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
+  ASSERT_NE(restored, nullptr);
+  auto stats = pagx::cli::ResolveDocument(restored.get(), "", {});
+  EXPECT_EQ(stats.resolvedCount, 1);
+  EXPECT_EQ(stats.errorCount, 0);
   EXPECT_FALSE(HasDiagnosticContaining(doc, "tiled SVG background"));
 }
 
@@ -13820,6 +14098,397 @@ PAG_TEST(PAGXHTMLImporterTest, SvgFilterRefUnsupportedPrimitivesWarns) {
   EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
 }
 
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterRejectsNonIdentityTransfer) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="10"
+                               xChannelSelector="R" yChannelSelector="G" result="displaced"/>
+            <feComponentTransfer in="displaced" result="tinted">
+              <feFuncR type="linear" slope="2"/>
+            </feComponentTransfer>
+            <feComposite in="tinted" in2="SourceGraphic" operator="atop"/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  EXPECT_TRUE(div->filters.empty());
+  for (const auto& node : doc->nodes) {
+    EXPECT_NE(node->nodeType(), pagx::NodeType::TextureFilter);
+  }
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterAcceptsIdentityClipTransfer) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="10"
+                               xChannelSelector="R" yChannelSelector="G" result="displaced"/>
+            <feComponentTransfer in="displaced" result="clipped">
+              <feFuncA type="identity"/>
+            </feComponentTransfer>
+            <feComposite in="clipped" in2="SourceGraphic" operator="atop"/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 1u);
+  auto* texture = As<pagx::TextureFilter>(div->filters.front());
+  ASSERT_NE(texture, nullptr);
+  EXPECT_TRUE(texture->clipToShape);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterReportsFiniteRangeClamp) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                          data-pagx-size-x="150" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="400"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 1u);
+  auto* texture = As<pagx::TextureFilter>(div->filters.front());
+  ASSERT_NE(texture, nullptr);
+  EXPECT_FLOAT_EQ(texture->sizeX, 100.0f);
+  EXPECT_FLOAT_EQ(texture->radius, 100.0f);
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "clamped"));
+  ASSERT_FALSE(doc->errors.empty());
+  EXPECT_EQ(doc->errors.front().rfind("warning: ", 0), 0u);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterIgnoresInvalidRadiusMetadata) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                          data-pagx-radius="nan" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 1u);
+  auto* texture = As<pagx::TextureFilter>(div->filters.front());
+  ASSERT_NE(texture, nullptr);
+  EXPECT_FLOAT_EQ(texture->radius, 4.0f);
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "metadata ignored"));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterRejectsMalformedBaseFrequency) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05 0.1 0.2" numOctaves="3"
+                          result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  EXPECT_TRUE(div->filters.empty());
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "baseFrequency"));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterWarnsWhenMetadataOverridesStandardRadius) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                          data-pagx-radius="20" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 1u);
+  auto* texture = As<pagx::TextureFilter>(div->filters.front());
+  ASSERT_NE(texture, nullptr);
+  EXPECT_FLOAT_EQ(texture->radius, 20.0f);
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "data-pagx-radius overrides"));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterRejectsSeedWhitespace) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"
+                          data-pagx-seed=" 7" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="10"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 1u);
+  auto* texture = As<pagx::TextureFilter>(div->filters.front());
+  ASSERT_NE(texture, nullptr);
+  EXPECT_EQ(texture->seed, 0U);
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "invalid Texture seed"));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterRejectsUnexpectedOctaveCount) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="5" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="10"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  EXPECT_TRUE(div->filters.empty());
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterRequiresExplicitOctaveCount) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="10"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  EXPECT_TRUE(div->filters.empty());
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterRejectsSourceAlphaAndUnknownNoise) {
+  const std::vector<std::string> inputs = {
+      R"HTML(<html><body style="width:80px;height:80px">
+        <svg style="position:absolute;width:0;height:0"><defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+            <feDisplacementMap in="SourceAlpha" in2="noise" scale="8"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs></svg>
+        <div style="width:68px;height:68px;filter:url(#texture)"></div>
+      </body></html>)HTML",
+      R"HTML(<html><body style="width:80px;height:80px">
+        <svg style="position:absolute;width:0;height:0"><defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="missing" scale="8"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs></svg>
+        <div style="width:68px;height:68px;filter:url(#texture)"></div>
+      </body></html>)HTML",
+      R"HTML(<html><body style="width:80px;height:80px">
+        <svg style="position:absolute;width:0;height:0"><defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="SourceAlpha" scale="8"
+                               xChannelSelector="R" yChannelSelector="G"/>
+          </filter>
+        </defs></svg>
+        <div style="width:68px;height:68px;filter:url(#texture)"></div>
+      </body></html>)HTML"};
+  for (const auto& html : inputs) {
+    SCOPED_TRACE(html);
+    auto doc = ParseFromString(html);
+    ASSERT_NE(doc, nullptr);
+    auto* div = doc->layers.front()->children.back();
+    EXPECT_TRUE(div->filters.empty());
+    EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterUsesImplicitNoiseInput) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0"><defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3"/>
+          <feDisplacementMap in="SourceGraphic" scale="8"
+                             xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+      </defs></svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 1u);
+  EXPECT_NE(As<pagx::TextureFilter>(div->filters.front()), nullptr);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterAcceptsIdentityTransferWithoutComposite) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0"><defs>
+        <filter id="texture">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G" result="texture"/>
+          <feComponentTransfer in="texture" result="identity">
+            <feFuncR type="identity"/>
+          </feComponentTransfer>
+        </filter>
+      </defs></svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 1u);
+  auto* texture = As<pagx::TextureFilter>(div->filters.front());
+  ASSERT_NE(texture, nullptr);
+  EXPECT_FALSE(texture->clipToShape);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterAcceptsBlendWithAlphaPrepass) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0"><defs>
+        <filter id="texture-blend">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G" result="displaced"/>
+          <feColorMatrix in="displaced" type="matrix"
+                         values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="alpha"/>
+          <feFlood flood-color="#FF0000" result="flood"/>
+          <feBlend in="flood" in2="displaced" mode="multiply" result="blend"/>
+          <feComposite in="blend" in2="alpha" operator="in" result="out"/>
+        </filter>
+      </defs></svg>
+      <div style="width:68px;height:68px;filter:url(#texture-blend)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 2u);
+  EXPECT_NE(As<pagx::TextureFilter>(div->filters[0]), nullptr);
+  EXPECT_NE(As<pagx::BlendFilter>(div->filters[1]), nullptr);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, SvgTextureFilterAcceptsChainedBlendWithAlphaPrepass) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0"><defs>
+        <filter id="texture-blend-chain">
+          <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+          <feDisplacementMap in="SourceGraphic" in2="noise" scale="8"
+                             xChannelSelector="R" yChannelSelector="G" result="displaced"/>
+          <feColorMatrix in="displaced" type="matrix"
+                         values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="alpha"/>
+          <feFlood flood-color="#FF0000" result="flood1"/>
+          <feBlend in="flood1" in2="displaced" mode="multiply" result="blend1"/>
+          <feComposite in="blend1" in2="alpha" operator="in" result="out1"/>
+          <feFlood flood-color="#00FF00" result="flood2"/>
+          <feBlend in="flood2" in2="out1" mode="multiply" result="blend2"/>
+          <feComposite in="blend2" in2="alpha" operator="in" result="out2"/>
+        </filter>
+      </defs></svg>
+      <div style="width:68px;height:68px;filter:url(#texture-blend-chain)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  ASSERT_EQ(div->filters.size(), 3u);
+  EXPECT_NE(As<pagx::TextureFilter>(div->filters[0]), nullptr);
+  auto* firstBlend = As<pagx::BlendFilter>(div->filters[1]);
+  auto* secondBlend = As<pagx::BlendFilter>(div->filters[2]);
+  ASSERT_NE(firstBlend, nullptr);
+  ASSERT_NE(secondBlend, nullptr);
+  EXPECT_FLOAT_EQ(firstBlend->color.red, 1.0f);
+  EXPECT_FLOAT_EQ(secondBlend->color.green, 1.0f);
+}
+
+PAG_TEST_PRIVATE(PAGXHTMLImporterTest, SvgFilterFailedDecodeRollsBackCreatedNodes) {
+  auto doc = ParseFromString(R"HTML(
+    <html><body style="width:80px;height:80px">
+      <svg style="position:absolute;width:0;height:0">
+        <defs>
+          <filter id="texture">
+            <feTurbulence type="fractalNoise" baseFrequency="0.05" numOctaves="3" result="noise"/>
+            <feDisplacementMap in="SourceGraphic" in2="noise" scale="10"
+                               xChannelSelector="R" yChannelSelector="G"/>
+            <feImage href="data:image/png;base64,AA=="/>
+          </filter>
+        </defs>
+      </svg>
+      <div style="width:68px;height:68px;filter:url(#texture)"></div>
+    </body></html>
+  )HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* div = doc->layers.front()->children.back();
+  EXPECT_TRUE(div->filters.empty());
+  for (const auto& node : doc->nodes) {
+    EXPECT_NE(node->nodeType(), pagx::NodeType::TextureFilter);
+  }
+  PAG_PRIVATE_ACCESS(EXPECT_EQ(doc->nodeSet.size(), doc->nodes.size());)
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "outside the supported set"));
+}
+
 // The decoded filter chain survives a PAGX serialisation round-trip: a DropShadowFilter recovered
 // from an SVG <filter> ref exports to PAGX XML and re-imports with its parameters intact, proving
 // the decoder yields a fully-formed, serialisable node.
@@ -14174,8 +14843,7 @@ PAG_TEST(PAGXHTMLImporterTest, RawBorderMultipleColorsWarns) {
   EXPECT_TRUE(HasDiagnosticContaining(doc, "has multiple colour tokens"));
 }
 
-PAG_TEST(PAGXHTMLImporterTest, RawBorderRadiusPercentResolvesAgainstMinDimension) {
-  // 25% (not the 50% inscribed-ellipse case) resolves per corner against min(width, height).
+PAG_TEST(PAGXHTMLImporterTest, RawBorderRadiusPercentOnSquareUsesUniformRoundness) {
   auto doc = ParseRaw(R"HTML(
     <html><body style="width:80px;height:80px">
       <div style="width:40px;height:40px;background-color:#000;border-radius:25%"></div>
@@ -14209,15 +14877,14 @@ PAG_TEST(PAGXHTMLImporterTest, RawBorderRadiusInvalidPercentTokenWarns) {
 }
 
 PAG_TEST(PAGXHTMLImporterTest, RawBorderRadiusPercentWithoutFixedSizeWarns) {
-  // A percentage border-radius on a box whose matching axis has no fixed px size cannot resolve,
-  // so it is dropped with a diagnostic.
+  // The empty auto-sized box still has no usable dimensions after layout.
   auto doc = ParseRaw(R"HTML(
     <html><body style="width:80px;height:80px">
       <div style="background-color:#000;border-radius:50%"></div>
     </body></html>
   )HTML");
   ASSERT_NE(doc, nullptr);
-  EXPECT_TRUE(HasDiagnosticContaining(doc, "requires fixed px width/height"));
+  EXPECT_TRUE(HasDiagnosticContaining(doc, "requires a positive used width and height"));
 }
 
 PAG_TEST(PAGXHTMLImporterTest, RawVerticalWritingModeFlipsFlexAxis) {
@@ -15309,11 +15976,35 @@ TEST(PAGXFontMappingTest, AppliesExactTargetFaceBeforeLayoutWithoutSourceAttribu
   EXPECT_EQ(mapped->fontStyle, "Bold");
   EXPECT_NE(unmatched->fontFamily, "Target");
   doc->applyLayout();
-  ASSERT_FALSE(mapped->glyphData->layoutRuns.empty());
-  EXPECT_EQ(mapped->glyphData->layoutRuns[0].font.getTypeface()->fontFamily(), "Noto Sans SC");
+  auto face = FirstRenderedTypeface(doc.get(), mapped);
+  ASSERT_NE(face, nullptr);
+  EXPECT_EQ(face->fontFamily(), "Noto Sans SC");
   EXPECT_EQ(mapped->fontStyle, "Bold");
   ASSERT_TRUE(doc->embed());
   EXPECT_FALSE(mapped->glyphRuns.empty());
+}
+
+TEST(PAGXFontMappingTest, RejectInvalidOrDuplicateNormalizedSource) {
+  const std::string html = "<html><body style='width:200px;height:100px'>Fixture</body></html>";
+  pagx::HTMLImporter::Options options;
+  options.fontReplacements = {{"Source, sans-serif", 550.5f, "normal", "Target", "Book"},
+                              {"'SOURCE',sans-serif", 550.5f, "normal", "Target", "Medium"}};
+  std::string error;
+  EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options), nullptr);
+  EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options, &error), nullptr);
+  EXPECT_NE(error.find("font replacement #2: duplicate"), std::string::npos);
+  options.fontReplacements.back().families = "sans-serif, Source";
+  EXPECT_NE(pagx::HTMLImporter::ParseString(html, options, &error), nullptr);
+  EXPECT_TRUE(error.empty());
+  options.fontReplacements.back().weight = NAN;
+  EXPECT_EQ(pagx::HTMLImporter::Parse(reinterpret_cast<const uint8_t*>(html.data()), html.size(),
+                                      options, &error),
+            nullptr);
+  EXPECT_NE(error.find("font replacement #2: weight"), std::string::npos);
+  options.fontReplacements.back().weight = 400;
+  options.fontReplacements.back().style = "upright";
+  EXPECT_EQ(pagx::HTMLImporter::ParseString(html, options, &error), nullptr);
+  EXPECT_NE(error.find("font replacement #2: style"), std::string::npos);
 }
 
 TEST(PAGXFontMappingTest, MatchesExactNumericWeightBeforeFaceRounding) {
@@ -15334,7 +16025,7 @@ TEST(PAGXFontMappingTest, MatchesExactNumericWeightBeforeFaceRounding) {
 }
 
 TEST(PAGXFontMappingTest, CanonicalTargetNamesResolveCapturedFontFilesAndData) {
-  auto path = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto path = CSSResourcePath("resources/font/NotoSansSC-Regular.otf");
   std::ifstream file(path, std::ios::binary);
   std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
   ASSERT_FALSE(bytes.empty());
@@ -15357,14 +16048,114 @@ TEST(PAGXFontMappingTest, CanonicalTargetNamesResolveCapturedFontFilesAndData) {
     EXPECT_EQ(text->fontFamily, "noto sans sc");
     EXPECT_EQ(text->fontStyle, "regular");
     doc->applyLayout();
-    ASSERT_NE(text->glyphData, nullptr);
-    ASSERT_FALSE(text->glyphData->layoutRuns.empty());
-    EXPECT_EQ(text->glyphData->layoutRuns[0].font.getTypeface()->fontFamily(), "Noto Sans SC");
-    EXPECT_EQ(text->glyphData->layoutRuns[0].font.getTypeface()->fontStyle(), "Regular");
+    auto face = FirstRenderedTypeface(doc.get(), text);
+    ASSERT_NE(face, nullptr);
+    EXPECT_EQ(face->fontFamily(), "Noto Sans SC");
+    EXPECT_EQ(face->fontStyle(), "Regular");
     ASSERT_TRUE(doc->embed());
     EXPECT_FALSE(text->glyphRuns.empty());
     EXPECT_EQ(text->fontFamily, "noto sans sc");
     EXPECT_EQ(text->fontStyle, "regular");
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, TemporaryLayoutDoesNotCommitOverflowClip) {
+  auto doc = ParseRaw(R"HTML(<html><body style="width:200px;height:100px">
+    <div style="width:50%;height:50px;overflow:hidden"></div>
+    <div style="width:10%;height:20px;background-color:lime;background-clip:content-box"></div>
+    </body></html>)HTML");
+  ASSERT_NE(doc, nullptr);
+  auto* body = doc->layers.front();
+  auto* clipped = body->children.front();
+  EXPECT_FALSE(doc->isLayoutApplied());
+  EXPECT_TRUE(clipped->clipToBounds);
+  EXPECT_FALSE(clipped->hasScrollRect);
+  body->width = 300;
+  doc->applyLayout();
+  EXPECT_FLOAT_EQ(clipped->layoutBounds().width, 150);
+  ASSERT_TRUE(clipped->hasScrollRect);
+  EXPECT_FLOAT_EQ(clipped->scrollRect.width, 150);
+}
+
+PAG_TEST(PAGXHTMLImporterTest, OppositeEdgesDetermineImageAndBackgroundPaintSize) {
+  for (const std::string sibling : {"",
+                                    "<div style='width:10%;height:20px;background-color:lime;"
+                                    "background-clip:content-box'></div>"}) {
+    SCOPED_TRACE(sibling);
+    for (const std::string tag : {"img src='test.png'", "div"}) {
+      auto doc =
+          ParseRaw("<html><body style='width:200px;height:100px'><" + tag +
+                   " style='position:absolute;left:10px;right:20px;top:4px;bottom:6px;"
+                   "width:50px;height:60px;background-color:red;background-clip:padding-box'/>" +
+                   sibling + "</body></html>");
+      ASSERT_NE(doc, nullptr);
+      auto* slot = doc->layers.front()->children.front();
+      ASSERT_FALSE(slot->children.empty());
+      auto* paint = slot->children.front();
+      EXPECT_FLOAT_EQ(paint->width, 170);
+      EXPECT_FLOAT_EQ(paint->height, 90);
+      doc->applyLayout();
+      EXPECT_EQ(paint->width, slot->layoutBounds().width);
+      EXPECT_EQ(paint->height, slot->layoutBounds().height);
+    }
+  }
+}
+
+PAG_TEST(PAGXHTMLImporterTest, MeasurementsPreserveExplicitScrollRect) {
+  auto doc =
+      ParseRaw("<html><body style='width:200px;height:100px;overflow:hidden'></body></html>");
+  ASSERT_NE(doc, nullptr);
+  auto* body = doc->layers.front();
+  body->hasScrollRect = true;
+  body->scrollRect = pagx::Rect::MakeXYWH(3, 7, 103, 55);
+  std::unordered_map<pagx::Layer*, pagx::Rect> bounds;
+  bounds.try_emplace(body);
+  pagx::detail::DocumentAccess::MeasureLayers(*doc, bounds);
+  EXPECT_FALSE(doc->isLayoutApplied());
+  EXPECT_FLOAT_EQ(bounds.at(body).width, 200);
+  EXPECT_TRUE(body->hasScrollRect);
+  EXPECT_EQ(body->scrollRect, pagx::Rect::MakeXYWH(3, 7, 103, 55));
+}
+
+PAG_TEST(PAGXHTMLImporterTest, BackgroundClipAndSpreadUseTheSameMeasuredCorners) {
+  for (const std::string width : {"100px", "50%"}) {
+    SCOPED_TRACE(width);
+    auto doc = ParseRaw(
+        "<html><body style='width:200px;height:100px'><div style='width:" + width +
+        ";height:80px;background-color:red;background-clip:content-box;border-radius:25% / 10%;"
+        "padding:4px;overflow:hidden;box-shadow:0 0 0 3px blue,inset 0 0 0 5px green'>"
+        "<div style='width:10px;height:10px;background-color:yellow'></div></div></body></html>");
+    ASSERT_NE(doc, nullptr);
+    EXPECT_FALSE(HasDiagnosticContaining(doc, "border-radius"));
+    EXPECT_FALSE(HasDiagnosticContaining(doc, "box-shadow spread"));
+    auto* wrapper = doc->layers.front()->children.front();
+    ASSERT_EQ(wrapper->children.size(), 2u);
+    auto* host = wrapper->children.back();
+    ASSERT_NE(host->mask, nullptr);
+    auto* outline = FindElementOfType<pagx::Path>(host->mask);
+    ASSERT_NE(outline, nullptr);
+    ASSERT_GE(outline->data->points().size(), 5u);
+    EXPECT_FLOAT_EQ(outline->data->points()[0].x, 25);
+    EXPECT_FLOAT_EQ(outline->data->points()[4].y, 8);
+    ASSERT_EQ(host->children.size(), 4u);
+    auto* background = host->children.front();
+    ASSERT_FALSE(background->children.empty());
+    auto* mask = background->children.front()->mask;
+    ASSERT_NE(mask, nullptr);
+    EXPECT_FLOAT_EQ(mask->left, 4);
+    auto* clip = FindElementOfType<pagx::Path>(mask);
+    ASSERT_NE(clip, nullptr);
+    ASSERT_GE(clip->data->points().size(), 5u);
+    EXPECT_FLOAT_EQ(clip->data->points()[0].x, 21);
+    EXPECT_FLOAT_EQ(clip->data->points()[0].y, 0);
+    EXPECT_FLOAT_EQ(clip->data->points()[4].y, 4);
+    doc->applyLayout();
+    for (auto* decoration : {background, host->children[1]}) {
+      EXPECT_FALSE(decoration->includeInLayout);
+      EXPECT_FLOAT_EQ(decoration->layoutBounds().x, 0);
+      EXPECT_FLOAT_EQ(decoration->layoutBounds().width, 100);
+    }
+    EXPECT_FLOAT_EQ(host->children[2]->layoutBounds().x, 4);
   }
 }
 
@@ -15488,6 +16279,10 @@ PAG_TEST(PAGXHTMLImporterTest, SvgImageViewportSurvivesRoundTripAndResolve) {
     auto doc = ParseRaw("<html><body style=\"width:40px;height:20px\"><img src=\"" + src +
                         "\" style=\"width:40px;height:20px\"/></body></html>");
     ASSERT_NE(doc, nullptr);
+    EXPECT_FALSE(doc->isLayoutApplied());
+    auto* original = FindSvgImportLayer(doc->layers.front());
+    ASSERT_NE(original, nullptr);
+    EXPECT_EQ(original->externalDoc, nullptr);
     doc = pagx::PAGXImporter::FromXML(pagx::PAGXExporter::ToXML(*doc));
     ASSERT_NE(doc, nullptr);
     ASSERT_FALSE(doc->layers.empty());

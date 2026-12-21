@@ -36,7 +36,7 @@ VideoSequence* ReadVideoSequence(DecodeStream* stream, bool hasAlpha) {
   sequence->headers.push_back(sps.release());
   sequence->headers.push_back(pps.release());
 
-  auto count = stream->readEncodedUint32();
+  auto count = stream->readEncodedArrayLength(16);
   for (uint32_t i = 0; i < count; i++) {
     if (stream->context->hasException()) {
       return sequence;
@@ -55,7 +55,7 @@ VideoSequence* ReadVideoSequence(DecodeStream* stream, bool hasAlpha) {
   }
 
   if (stream->bytesAvailable() > 0) {
-    count = stream->readEncodedUint32();
+    count = stream->readEncodedArrayLength(16);
     for (uint32_t i = 0; i < count; i++) {
       if (stream->context->hasException()) {
         return sequence;

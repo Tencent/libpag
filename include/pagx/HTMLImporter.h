@@ -40,8 +40,8 @@ class FontConfig;
  * targets.
  *
  * Input that uses constructs outside the subset is accepted on a best-effort basis: the
- * offending elements/properties are skipped or downgraded and a diagnostic is emitted via
- * `PAGXDocument::errors` (CLI surfaces these as warnings).
+ * offending elements/properties are skipped or downgraded and a `warning:` diagnostic is emitted
+ * via `PAGXDocument::errors` (CLI surfaces these as warnings).
  *
  * Traversal is bounded to 128 nested elements. Because document-wide ID collection visits the
  * whole tree before conversion, an over-deep document always reports at least one diagnostic via
@@ -59,7 +59,7 @@ class HTMLImporter {
   struct FontReplacement {
     /** Source CSS font-family value, including its ordered fallback families. */
     std::string families = {};
-    /** Source numeric CSS weight, before rounding to a named face. */
+    /** Finite CSS weight in [1, 1000], matched exactly before rounding to a named face. */
     float weight = 400;
     /** Source CSS slant: normal, italic or oblique. */
     std::string style = "normal";
@@ -67,6 +67,17 @@ class HTMLImporter {
     std::string targetFamily = {};
     /** Exact target face name. Takes precedence over the source numeric CSS weight. */
     std::string targetStyle = {};
+  };
+
+  /** File access granted to document-authored images, fonts, masks and SVG references. */
+  enum class ResourcePolicy {
+    /** Compatibility mode for trusted local documents, including absolute file paths. */
+    TrustedLocal,
+    /** Only relative files under a fixed, caller-controlled base directory. The directory must
+     * remain immutable during import and any later use of the resulting document. */
+    BaseDirectory,
+    /** Only inline data and document-local references. Use this for remote or uploaded content. */
+    InlineOnly
   };
 
   struct Options {
@@ -148,9 +159,15 @@ class HTMLImporter {
     /**
      * Font matching results applied during import, before text layout and embedding.
      * Unmatched CSS requests retain normal font resolution. No source metadata is written
-     * to the returned document. Source keys must be unique. Inline SVG is not affected.
+     * to the returned document. Keys use the ordered, ASCII case-insensitive CSS family names,
+     * exact weight and lower-case slant. Invalid or duplicate keys and empty targets make parsing
+     * fail. Inline SVG is not affected.
      */
     std::vector<FontReplacement> fontReplacements = {};
+
+    /** BaseDirectory requires an explicit basePath for memory input. A file input supplies
+     * its own parent. Both restricted policies require nested SVG images to be inline. */
+    ResourcePolicy resourcePolicy = ResourcePolicy::TrustedLocal;
 
     Options() {
     }
@@ -177,6 +194,40 @@ class HTMLImporter {
    */
   static std::shared_ptr<PAGXDocument> ParseString(const std::string& htmlContent,
                                                    const Options& options = Options());
+
+  /**
+   * Parses an HTML file and resolves relative resources from its parent directory.
+   * @param filePath path to the HTML file
+   * @param options settings for HTML conversion and resource access
+   * @param error optional output for the first fatal error, including invalid options. Cleared on
+   *              success. Pass nullptr to omit the diagnostic.
+   * @return the imported PAGX document, or nullptr on failure
+   */
+  static std::shared_ptr<PAGXDocument> Parse(const std::string& filePath, const Options& options,
+                                             std::string* error);
+
+  /**
+   * Parses HTML from a byte buffer.
+   * @param data pointer to the first byte of the HTML input
+   * @param length number of bytes to read from data
+   * @param options settings for HTML conversion and resource access, including the base path
+   * @param error optional output for the first fatal error, including invalid options. Cleared on
+   *              success. Pass nullptr to omit the diagnostic.
+   * @return the imported PAGX document, or nullptr on failure
+   */
+  static std::shared_ptr<PAGXDocument> Parse(const uint8_t* data, size_t length,
+                                             const Options& options, std::string* error);
+
+  /**
+   * Parses an HTML string.
+   * @param htmlContent UTF-8 encoded HTML input
+   * @param options settings for HTML conversion and resource access, including the base path
+   * @param error optional output for the first fatal error, including invalid options. Cleared on
+   *              success. Pass nullptr to omit the diagnostic.
+   * @return the imported PAGX document, or nullptr on failure
+   */
+  static std::shared_ptr<PAGXDocument> ParseString(const std::string& htmlContent,
+                                                   const Options& options, std::string* error);
 };
 
 }  // namespace pagx

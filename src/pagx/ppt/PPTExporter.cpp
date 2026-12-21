@@ -19,6 +19,7 @@
 #include "pagx/PPTExporter.h"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -45,6 +46,7 @@
 #include "pagx/types/Data.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/MemZip.h"
+#include "pagx/utils/OutputView.h"
 #include "pagx/utils/RasterUtils.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/utils/StrokeGeometryUtils.h"
@@ -689,11 +691,16 @@ bool PPTWriter::rasterizeLayerAsPicture(XMLBuilder& out, const Layer* layer,
   if (bounds.isEmpty() || bounds.width() <= 0 || bounds.height() <= 0) {
     return true;
   }
+  // RasterUtils allocates ceil(bounds * rasterScale) pixels. Keep the picture frame on the same
+  // integer logical bounds so the consumer does not resample the PNG across a fractional edge.
+  auto clipBounds = bounds;
+  bounds.roundOut();
 
   auto pixelScale = _rasterScale;
   auto pngData = withBackdrop ? RenderLayerCompositeWithBackdrop(&_gpu, buildResult.root, tgfxLayer,
-                                                                 pixelScale)
-                              : RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer, pixelScale);
+                                                                 bounds, clipBounds, pixelScale)
+                              : RenderMaskedLayer(&_gpu, buildResult.root, tgfxLayer,
+                                                  buildResult.root.get(), bounds, pixelScale);
   if (!pngData) {
     return false;
   }
@@ -979,6 +986,25 @@ struct SlideBuild {
   std::unique_ptr<PPTWriterContext> context;
 };
 
+PPTExportOptions NormalizePPTExportOptions(const PPTExportOptions& options) {
+  PPTExportOptions result = {};
+  result.convertTextToPath = ReadExportOption(
+      options, offsetof(PPTExportOptions, convertTextToPath), result.convertTextToPath);
+  result.ignoreGlyphRuns = ReadExportOption(options, offsetof(PPTExportOptions, ignoreGlyphRuns),
+                                            result.ignoreGlyphRuns);
+  result.bridgeContours =
+      ReadExportOption(options, offsetof(PPTExportOptions, bridgeContours), result.bridgeContours);
+  result.resolveModifiers = ReadExportOption(options, offsetof(PPTExportOptions, resolveModifiers),
+                                             result.resolveModifiers);
+  result.bakeUnsupported = ReadExportOption(options, offsetof(PPTExportOptions, bakeUnsupported),
+                                            result.bakeUnsupported);
+  result.rasterScale =
+      ReadExportOption(options, offsetof(PPTExportOptions, rasterScale), result.rasterScale);
+  result.fontConfig =
+      ReadExportOption(options, offsetof(PPTExportOptions, fontConfig), result.fontConfig);
+  return result;
+}
+
 // Serializes every document into its own slide. Returns an empty vector when the
 // input is invalid (empty list, nullptr entry, unresolved import, or a newly
 // reported layout error) so callers can bail out. A structurally valid document
@@ -986,10 +1012,24 @@ struct SlideBuild {
 // slide's media numbering is offset by the running image total so all slides can
 // share the single ppt/media/ directory without file-name collisions.
 std::vector<SlideBuild> BuildSlides(const std::vector<PAGXDocument*>& documents,
-                                    const PPTExportOptions& options) {
+                                    const PPTExportOptions& options, std::string* errorMsg) {
   std::vector<SlideBuild> slides;
   if (documents.empty()) {
     return slides;
+  }
+  // Reject every declared target view before laying out any page. ToFile() and ToData() both go
+  // through here, so a rejection cannot leave earlier pages partially laid out or let the two
+  // entry points disagree about which documents are exportable.
+  for (auto* doc : documents) {
+    if (doc != nullptr) {
+      std::string outputViewError;
+      if (!CheckOutputViewExportSupport(*doc, "PPT", &outputViewError)) {
+        if (errorMsg != nullptr) {
+          *errorMsg = std::move(outputViewError);
+        }
+        return {};
+      }
+    }
   }
   slides.reserve(documents.size());
   int imageBase = 0;
@@ -1094,7 +1134,8 @@ bool WriteZipEntries(zipFile zf, const std::vector<SlideBuild>& slides, float sl
 
 bool PPTExporter::ToFile(const std::vector<PAGXDocument*>& documents, const std::string& filePath,
                          const Options& options) {
-  auto slides = BuildSlides(documents, options);
+  auto normalized = NormalizePPTExportOptions(options);
+  auto slides = BuildSlides(documents, normalized, nullptr);
   if (slides.empty()) {
     return false;
   }
@@ -1128,10 +1169,13 @@ bool PPTExporter::ToFile(const std::vector<PAGXDocument*>& documents, const std:
 
 std::shared_ptr<Data> PPTExporter::ToData(const std::vector<PAGXDocument*>& documents,
                                           const Options& options, std::string* errorMsg) {
-  auto slides = BuildSlides(documents, options);
+  auto normalized = NormalizePPTExportOptions(options);
+  std::string buildError;
+  auto slides = BuildSlides(documents, normalized, &buildError);
   if (slides.empty()) {
     if (errorMsg) {
-      *errorMsg = "failed to build PPTX slides from the supplied documents.";
+      *errorMsg = buildError.empty() ? "failed to build PPTX slides from the supplied documents."
+                                     : buildError;
     }
     return nullptr;
   }

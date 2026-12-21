@@ -158,48 +158,59 @@ bool ParseHTMLLengthPercentage(const std::string& value, HTMLValueParser& parser
   return !source.empty() && LengthParser(source, parser).parse(result);
 }
 
+static bool IsHorizontalEdge(const std::string& s) {
+  return s == "left" || s == "right";
+}
+
+static bool IsVerticalEdge(const std::string& s) {
+  return s == "top" || s == "bottom";
+}
+
+static bool IsPositionKeyword(const std::string& s) {
+  return IsHorizontalEdge(s) || IsVerticalEdge(s) || s == "center";
+}
+
+static bool ParseAxis(HTMLValueParser& parser, const std::string& token,
+                      HTMLLengthPercentage& out) {
+  if (!IsPositionKeyword(token)) return ParseHTMLLengthPercentage(token, parser, out);
+  out = {token == "center" ? .5f : (token == "right" || token == "bottom" ? 1.f : 0.f), 0};
+  return true;
+}
+
 bool ParseHTMLCSSPosition(const std::string& value, HTMLValueParser& parser,
                           HTMLCSSPosition& result, bool allowBackgroundSyntax) {
   auto tokens = html::SplitTopLevelWhitespace(html::ToLower(html::Trim(value)));
   if (tokens.empty()) return false;
-  auto isX = [](const std::string& s) { return s == "left" || s == "right"; };
-  auto isY = [](const std::string& s) { return s == "top" || s == "bottom"; };
-  auto keyword = [&](const std::string& s) { return isX(s) || isY(s) || s == "center"; };
-  auto axis = [&](const std::string& token, HTMLLengthPercentage& out) {
-    if (keyword(token)) {
-      out = {token == "center" ? .5f : (token == "right" || token == "bottom" ? 1.f : 0.f), 0};
-      return true;
-    }
-    return ParseHTMLLengthPercentage(token, parser, out);
-  };
   HTMLCSSPosition parsed;
   if (tokens.size() <= 2) {
     if (tokens.size() == 1) {
-      if (isY(tokens[0])) tokens.insert(tokens.begin(), "center");
+      if (IsVerticalEdge(tokens[0])) tokens.insert(tokens.begin(), "center");
       else
         tokens.push_back("center");
     }
-    if (keyword(tokens[0]) && keyword(tokens[1]) && (isY(tokens[0]) || isX(tokens[1])))
+    if (IsPositionKeyword(tokens[0]) && IsPositionKeyword(tokens[1]) &&
+        (IsVerticalEdge(tokens[0]) || IsHorizontalEdge(tokens[1])))
       std::swap(tokens[0], tokens[1]);
-    if (isY(tokens[0]) || isX(tokens[1]) || !axis(tokens[0], parsed.x) ||
-        !axis(tokens[1], parsed.y))
+    if (IsVerticalEdge(tokens[0]) || IsHorizontalEdge(tokens[1]) ||
+        !ParseAxis(parser, tokens[0], parsed.x) || !ParseAxis(parser, tokens[1], parsed.y))
       return false;
   } else {
     if (tokens.size() != 4 && !(allowBackgroundSyntax && tokens.size() == 3)) return false;
     bool setX = false, setY = false;
     for (size_t i = 0; i < tokens.size(); ++i) {
       const auto& key = tokens[i];
-      bool horizontal = isX(key);
-      if (!horizontal && !isY(key) && !(allowBackgroundSyntax && key == "center")) return false;
+      bool horizontal = IsHorizontalEdge(key);
+      if (!horizontal && !IsVerticalEdge(key) && !(allowBackgroundSyntax && key == "center"))
+        return false;
       if (key == "center") {
         horizontal = !setX;
         // In the background-only three-token grammar, center can precede the other axis.
-        if (i == 0 && i + 1 < tokens.size()) horizontal = isY(tokens[i + 1]);
+        if (i == 0 && i + 1 < tokens.size()) horizontal = IsVerticalEdge(tokens[i + 1]);
       }
       if (horizontal ? setX : setY) return false;
       HTMLLengthPercentage position;
-      axis(key, position);
-      if (i + 1 < tokens.size() && !keyword(tokens[i + 1])) {
+      ParseAxis(parser, key, position);
+      if (i + 1 < tokens.size() && !IsPositionKeyword(tokens[i + 1])) {
         HTMLLengthPercentage offset;
         if (key == "center" || !ParseHTMLLengthPercentage(tokens[++i], parser, offset))
           return false;

@@ -44,7 +44,7 @@ flowchart TD
 
 | 模块 / 文件路径 | 说明 | 核心职责 |
 | :--- | :--- | :--- |
-| `include/pagx/HTMLExporter.h` | 公共接口 | 原有方法和选项保留 ABI。新增重载接受独立的 `HTMLExportRequest`、报告和错误参数。 |
+| `include/pagx/HTMLExporter.h` | 公共接口 | `HTMLExportOptions` 按 `structSize` 读取渲染选项。组合导出重载接受 `HTMLExportRequest`、报告和错误参数。 |
 | `src/cli/CommandExport.cpp` | CLI | 解析预设和显式选项，调用 `HTMLExporter::ToFiles`。 |
 | `src/pagx/html/HTMLExportSession.cpp` | 每次导出 | 布局准备、画板选择、旧 API 适配、资源写入、批量文件命名及 ZIP 归档。 |
 | `src/pagx/html/HTMLResourceLocator.cpp` | 每次导出 | 准备内嵌、本地和 hash 素材，以完整键区分变体。 |

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: three poses whose decomposed angles are 180, -90 and +90 degrees. The step direction has
+     to come from the raw pair (the runtime wraps its rotDiff and keeps both half turns), so the
+     emitted angles accumulate to 180, 270 and 450; comparing an accumulated angle with a raw one
+     turns the second half the other way.
+     Target: Layer  Channel: matrix  Type: matrix
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="halfTurn" x="0" y="0" width="320" height="200">
+    <Rectangle position="190,100" size="100,24" roundness="12"/>
+    <Fill color="#7C3AED"/>
+  </Layer>
+  <Animations>
+    <Animation id="halfTurnDirection" duration="90" frameRate="60" loop="once">
+      <Object target="halfTurn">
+        <Channel name="matrix" type="matrix" pivotInterpolation="true">
+          <Key time="0" value="-1,0,0,-1,320,200" interpolation="linear"/>
+          <Key time="45" value="0,-1,1,0,60,260" interpolation="linear"/>
+          <Key time="90" value="0,1,-1,0,260,-60"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

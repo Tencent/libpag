@@ -15,7 +15,7 @@ import { convertToArtifacts, isHttpUrl, runHtmlToPagx } from './pipeline';
 import { runScenarioToPagx, type RunScenarioToPagxOptions } from './scenario-pipeline';
 
 export interface ImportRequest extends RunScenarioToPagxOptions {
-  version: 1;
+  version: 1 | 2;
   input: string;
   format: 'html' | 'svg';
   pagxBin: string;
@@ -37,9 +37,17 @@ export function readImportRequest(args: string[]): ImportRequest {
   let request: ImportRequest;
   try { request = JSON.parse(args[1]) as ImportRequest; }
   catch (_) { return invalid('invalid import request JSON'); }
-  if (!request || request.version !== 1 || !['html', 'svg'].includes(request.format) ||
+  if (!request || (request.version !== 1 && request.version !== 2) || !['html', 'svg'].includes(request.format) ||
       typeof request.input !== 'string' || typeof request.pagxBin !== 'string') {
     invalid('unsupported import request');
+  }
+  // v2 is reserved for prepared subsets requiring a policy-aware native conversion.
+  if (request.version === 2) {
+    if (request.inlineResourcesOnly !== true || request.format !== 'html' || request.htmlNoSnapshot !== true) {
+      invalid('restricted imports require a prepared HTML subset');
+    }
+  } else if (request.inlineResourcesOnly !== undefined) {
+    invalid('inlineResourcesOnly requires import protocol v2');
   }
   return request;
 }
@@ -152,8 +160,7 @@ export function importNeedsBrowser(opts: ImportRequest): boolean {
 
 export async function validateImportArchive(opts: ImportRequest, scriptDir: string): Promise<void> {
   if (!isZipInput(opts.input)) return;
-  try { await preflightArchiveImport({ ...opts, scriptDir }); }
-  catch (error) { throw new ImportRequestError(error instanceof Error ? error.message : String(error)); }
+  await preflightArchiveImport({ ...opts, scriptDir }, true);
 }
 
 export function preflightImport(opts: ImportRequest): void {
@@ -178,13 +185,14 @@ export function importErrorMessage(error: unknown): string {
 
 export async function runImportRequest(opts: ImportRequest, scriptDir: string): Promise<number> {
   validateImportRequest(opts);
-  await validateImportArchive(opts, scriptDir);
   preflightImport(opts);
-  if (importNeedsBrowser(opts)) checkBrowserRuntime(opts.browserEngine);
+  if (!isZipInput(opts.input) && importNeedsBrowser(opts)) checkBrowserRuntime(opts.browserEngine);
   const log = (line: string) => process.stderr.write(line + '\n');
   return withCliLifecycle(async () => {
     if (isZipInput(opts.input)) {
-      const result = await runArchiveImport({ ...opts, scriptDir, log });
+      const result = await runArchiveImport({ ...opts, scriptDir, log }, {
+        checkBrowser: () => checkBrowserRuntime(opts.browserEngine),
+      });
       return result.failed ? 1 : 0;
     }
     if (opts.batchDir) {

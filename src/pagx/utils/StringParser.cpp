@@ -19,6 +19,8 @@
 #include "StringParser.h"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <clocale>
 #include <cmath>
 #include <cstdlib>
@@ -107,6 +109,8 @@ const char* NodeTypeName(NodeType type) {
       return "ColorMatrixFilter";
     case NodeType::NoiseFilter:
       return "NoiseFilter";
+    case NodeType::TextureFilter:
+      return "TextureFilter";
     case NodeType::Rectangle:
       return "Rectangle";
     case NodeType::Ellipse:
@@ -332,6 +336,69 @@ const char* SkipWhitespaceAndComma(const char* ptr, const char* end) {
     ++ptr;
   }
   return ptr;
+}
+
+namespace {
+
+enum class FloatEndPolicy {
+  RequireEnd,
+  AllowTrailingWhitespace,
+};
+
+bool ParseFloatWithPolicy(const std::string& text, float* outValue, FloatEndPolicy policy) {
+  if (outValue == nullptr) {
+    return false;
+  }
+  const char* start = text.c_str();
+  char* endPtr = nullptr;
+  float value = strtof(start, &endPtr);
+  if (endPtr == start) {
+    return false;
+  }
+  if (policy == FloatEndPolicy::AllowTrailingWhitespace) {
+    while (*endPtr != '\0' && std::isspace(static_cast<unsigned char>(*endPtr)) != 0) {
+      ++endPtr;
+    }
+  }
+  if (*endPtr != '\0' || !std::isfinite(value)) {
+    return false;
+  }
+  *outValue = value;
+  return true;
+}
+
+}  // namespace
+
+bool ParseStrictFloat(const std::string& text, float* outValue) {
+  return ParseFloatWithPolicy(text, outValue, FloatEndPolicy::RequireEnd);
+}
+
+bool ParseStrictInt(const std::string& text, int* outValue, bool* outOfRange) {
+  const char* start = text.c_str();
+  char* endPtr = nullptr;
+  errno = 0;
+  long long value = strtoll(start, &endPtr, 10);
+  bool malformed = endPtr == start || *endPtr != '\0';
+  if (outOfRange != nullptr) {
+    *outOfRange = !malformed && (errno == ERANGE || value < INT_MIN || value > INT_MAX);
+  }
+  if (malformed || errno == ERANGE || value < INT_MIN || value > INT_MAX) {
+    return false;
+  }
+  *outValue = static_cast<int>(value);
+  return true;
+}
+
+bool ParseStrictBool(const std::string& text, bool* outValue) {
+  if (text == "true" || text == "1") {
+    *outValue = true;
+    return true;
+  }
+  if (text == "false" || text == "0") {
+    *outValue = false;
+    return true;
+  }
+  return false;
 }
 
 Color ParseColor(const std::string& str, bool* outValid) {
@@ -842,6 +909,10 @@ std::string FloatToString(float value) {
     s.insert(s.begin(), '-');
   }
   return s;
+}
+
+bool ParseFiniteFloat(const std::string& text, float* value) {
+  return ParseFloatWithPolicy(text, value, FloatEndPolicy::AllowTrailingWhitespace);
 }
 
 std::string CoordToString(float value) {

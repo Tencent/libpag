@@ -25,6 +25,7 @@
 #include <cstring>
 #include <set>
 #include <unordered_set>
+#include <utility>
 #include "pagx/DocumentAccess.h"
 #include "pagx/nodes/BlurFilter.h"
 #include "pagx/nodes/DropShadowFilter.h"
@@ -34,6 +35,7 @@
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGParserContext.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "renderer/ToTGFX.h"
@@ -49,6 +51,24 @@ static constexpr int kMaxRotationSteps = 10000;
 // Tiling an indefinite loop up to a far begin time would otherwise expand into millions of
 // keyframes; stop well before that and let the tail hold the last value.
 static constexpr size_t kMaxTiledKeyframes = 200000;
+
+static void ReportUnsupportedTextureAnimation(PAGXDocument* doc, const DOMNode* node,
+                                              const std::string& attributeName) {
+  if (doc == nullptr) {
+    return;
+  }
+  auto message = "TextureFilter animation for '" + attributeName +
+                 "' is not supported; the static filter "
+                 "parameters are kept.";
+  auto position = node != nullptr ? "line " + std::to_string(node->line) + ": " : std::string();
+  doc->errors.push_back("warning: " + position + message);
+  doc->diagnostics.push_back({node != nullptr ? node->line : -1, std::move(message)});
+}
+
+static bool IsTextureFilterAnimationTarget(const AnimatedNodeInfo& nodeInfo) {
+  return nodeInfo.targetFilter != nullptr &&
+         nodeInfo.targetFilter->nodeType() == NodeType::TextureFilter;
+}
 
 // Two keyframes on the same frame describe an instantaneous jump (opacity 1 -> 0 -> 1 within one
 // frame). Marking the earlier key as Hold is not enough: tracks keyed by frame deduplicate by
@@ -2419,6 +2439,12 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
     return channels;
   }
 
+  if (nodeInfo.targetFilter != nullptr &&
+      nodeInfo.targetFilter->nodeType() == NodeType::TextureFilter) {
+    ReportUnsupportedTextureAnimation(doc, animElement.get(), attributeName);
+    return channels;
+  }
+
   auto target = resolveAnimateTarget(ctx, doc, attributeName, nodeInfo);
   if (target.node == nullptr) {
     // attributeName not supported (e.g. "transform"); skip this animation.
@@ -2710,6 +2736,12 @@ std::vector<Channel*> SMILAnimationParser::parseSet(SVGParserContext& ctx, PAGXD
   if (toStr.empty()) {
     // SMIL 2.0 spec (Section 3.5.2): when <set> has no `to` attribute, "no animation occurs".
     // Skipping is the normative behavior, not a missing fallback.
+    return channels;
+  }
+
+  if (nodeInfo.targetFilter != nullptr &&
+      nodeInfo.targetFilter->nodeType() == NodeType::TextureFilter) {
+    ReportUnsupportedTextureAnimation(doc, setElement.get(), attributeName);
     return channels;
   }
 
@@ -3444,11 +3476,33 @@ Animation* SMILAnimationParser::buildAnimation(
   // Solve begin/end timing for every SMIL element up front (syncbase references like
   // begin="id.end" need cross-element dependency resolution before any parsing).
   auto timings = ResolveAllTimings(ctx, smilAnimations);
+  // TextureFilter animations are rejected by parseAnimate, so syncbase cycles made only of those
+  // animations must not force the shared timeline to loop.
+  std::unordered_set<const DOMNode*> rejectedTextureAnimations = {};
+  for (const auto& entry : animatedNodeMap) {
+    if (entry.second.empty() ||
+        !std::all_of(entry.second.begin(), entry.second.end(), IsTextureFilterAnimationTarget)) {
+      continue;
+    }
+    auto smilIt = smilAnimations.find(entry.first);
+    if (smilIt == smilAnimations.end()) {
+      continue;
+    }
+    const auto& group = smilIt->second;
+    for (const auto* list :
+         {&group.animates, &group.sets, &group.animateTransforms, &group.animateMotions}) {
+      for (const auto& animation : *list) {
+        if (animation != nullptr) {
+          rejectedTextureAnimations.insert(animation.get());
+        }
+      }
+    }
+  }
   ResolvedTiming defaultTiming = {};
   // A syncbase cycle repeats by construction (each animation restarts the other), so the whole
   // timeline loops instead of playing a single lap.
   for (const auto& entry : timings) {
-    if (entry.second.cyclic) {
+    if (entry.second.cyclic && rejectedTextureAnimations.count(entry.first) == 0) {
       hasIndefiniteLoop = true;
       break;
     }
@@ -3471,6 +3525,7 @@ Animation* SMILAnimationParser::buildAnimation(
     }
     const auto& group = smilIt->second;
     for (const auto& nodeInfo : pair.second) {
+      const bool isTextureFilterTarget = IsTextureFilterAnimationTarget(nodeInfo);
       bool elementIndefinite = false;
 
       // Collect <animate>/<set> channels grouped by their actual target node id. A single SVG
@@ -3499,7 +3554,9 @@ Animation* SMILAnimationParser::buildAnimation(
         if (endFrame > layerEndFrame) {
           layerEndFrame = endFrame;
         }
-        if (IsIndefiniteRepeat(animEl)) {
+        // parseAnimate rejects TextureFilter animations; they must not change the loop mode of
+        // the timeline shared with supported animations.
+        if (!isTextureFilterTarget && IsIndefiniteRepeat(animEl)) {
           hasIndefiniteLoop = true;
           elementIndefinite = true;
           if (indefinitePeriod <= 0) {

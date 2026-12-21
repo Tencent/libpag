@@ -44,6 +44,9 @@ class LayoutContext {
  public:
   explicit LayoutContext(FontConfig* fontConfig);
 
+  // Importers may need final bounds before the tree is complete. Do not publish derived clips.
+  bool measureOnly = false;
+
   // Finds a typeface for the given family/style. Searches user-registered fonts first,
   // then falls back to system font lookup via MakeFromName.
   std::shared_ptr<tgfx::Typeface> findTypeface(const std::string& fontFamily,

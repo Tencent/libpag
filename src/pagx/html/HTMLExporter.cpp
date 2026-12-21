@@ -19,14 +19,19 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include "pagx/PAGXExporter.h"
+#include "pagx/html/HTMLAnimationWriter.h"
 #include "pagx/html/HTMLBuilder.h"
 #include "pagx/html/HTMLPage.h"
 #include "pagx/html/HTMLResourceLocator.h"
 #include "pagx/html/HTMLStructure.h"
 #include "pagx/html/HTMLStyleExtractor.h"
+#include "pagx/html/HTMLTextureFilterRenderer.h"
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/html/d2c/D2CEmitter.h"
+#include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
@@ -128,6 +133,19 @@ static std::string RoundPxInStyle(const std::string& style) {
       i = j;
       continue;
     }
+    // A number that is really part of an identifier - `pagx_border0px_0` in an animation name, say -
+    // is not a length. Rounding it renamed the rule and the declaration stopped matching the
+    // keyframes it was written for.
+    if (numStart > 0) {
+      const char prev = style[numStart - 1];
+      const bool identifierChar = (prev >= '0' && prev <= '9') || (prev >= 'a' && prev <= 'z') ||
+                                  (prev >= 'A' && prev <= 'Z') || prev == '_';
+      if (identifierChar) {
+        result += style.substr(numStart, j + 2 - numStart);
+        i = j + 2;
+        continue;
+      }
+    }
 
     std::string numStr = style.substr(numStart, j - numStart);
     float value = static_cast<float>(std::atof(numStr.c_str()));
@@ -188,11 +206,86 @@ static std::string FinishHTMLPage(const HTMLPageContent& page, HTMLOutputMode mo
          page.head + "\n</head>\n<body>\n" + page.body + "\n</body>\n</html>\n";
 }
 
+namespace {
+
+void CountMaskReferences(const Layer* layer, std::unordered_map<const Layer*, int>* counts,
+                         std::unordered_set<const Composition*>* activeCompositions, int depth) {
+  if (layer == nullptr || depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
+    return;
+  }
+  if (layer->mask != nullptr) {
+    (*counts)[layer->mask]++;
+  }
+  for (const auto* child : layer->children) {
+    CountMaskReferences(child, counts, activeCompositions, depth + 1);
+  }
+  auto* composition = layer->composition;
+  if (composition != nullptr && activeCompositions->insert(composition).second) {
+    for (const auto* compLayer : composition->layers) {
+      CountMaskReferences(compLayer, counts, activeCompositions, depth + 1);
+    }
+    activeCompositions->erase(composition);
+  }
+}
+
+bool MarkSharedMaskSubtrees(const Layer* layer,
+                            const std::unordered_set<const Layer*>& sharedMaskLayers,
+                            std::unordered_set<const Layer*>* sharedMaskSubtrees,
+                            std::unordered_set<const Composition*>* activeCompositions, int depth) {
+  if (layer == nullptr || depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
+    return false;
+  }
+  bool containsSharedMask = layer->mask != nullptr && sharedMaskLayers.count(layer->mask) != 0;
+  for (const auto* child : layer->children) {
+    containsSharedMask |= MarkSharedMaskSubtrees(child, sharedMaskLayers, sharedMaskSubtrees,
+                                                 activeCompositions, depth + 1);
+  }
+  auto* composition = layer->composition;
+  if (composition != nullptr && activeCompositions->insert(composition).second) {
+    for (const auto* compLayer : composition->layers) {
+      containsSharedMask |= MarkSharedMaskSubtrees(compLayer, sharedMaskLayers, sharedMaskSubtrees,
+                                                   activeCompositions, depth + 1);
+    }
+    activeCompositions->erase(composition);
+  }
+  if (containsSharedMask) {
+    sharedMaskSubtrees->insert(layer);
+  }
+  return containsSharedMask;
+}
+
+void CollectSharedMaskBakeScopes(const PAGXDocument& document, HTMLWriterContext* ctx) {
+  if (ctx == nullptr) {
+    return;
+  }
+  std::unordered_map<const Layer*, int> counts = {};
+  std::unordered_set<const Composition*> activeCompositions = {};
+  for (const auto* layer : document.layers) {
+    CountMaskReferences(layer, &counts, &activeCompositions, 0);
+  }
+  for (const auto& entry : counts) {
+    if (entry.second > 1) {
+      ctx->sharedMaskLayers.insert(entry.first);
+    }
+  }
+  if (ctx->sharedMaskLayers.empty()) {
+    return;
+  }
+  activeCompositions.clear();
+  for (const auto* layer : document.layers) {
+    MarkSharedMaskSubtrees(layer, ctx->sharedMaskLayers, &ctx->sharedMaskSubtrees,
+                           &activeCompositions, 0);
+  }
+}
+
+}  // namespace
+
 static HTMLPageContent BuildRenderedPage(PAGXDocument& doc, const d2c::Frame& frame,
                                          HTMLOutputMode mode, const HTMLExportRequest& request,
                                          HTMLWriterContext& ctx, d2c::Converter* converter,
-                                         HTMLD2CFrameReport& report) {
-  const auto& options = request.rendering;
+                                         HTMLD2CFrameReport& report, bool exportAnimations,
+                                         std::string* errorMsg) {
+  const auto options = NormalizeHTMLExportOptions(request.rendering);
   ctx.colorBindings = request.colorBindings;
   ctx.preserveColorFallbacks = request.colorBindings && request.graphics == HTMLGraphicsMode::Handoff;
   ctx.svgSymbols = request.svgIcons;
@@ -211,6 +304,8 @@ static HTMLPageContent BuildRenderedPage(PAGXDocument& doc, const d2c::Frame& fr
   ctx.docWidth = frame.bounds.width;
   ctx.docHeight = frame.bounds.height;
   ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
+
+  HTMLAnimationSession animSession(doc, ctx, exportAnimations);
 
   // Sample the preceding paint for each compatible PlusDarker occurrence on this page.
   // The layer writer embeds each sample in its arithmetic SVG filter.
@@ -253,9 +348,18 @@ static HTMLPageContent BuildRenderedPage(PAGXDocument& doc, const d2c::Frame& fr
     ctx.woff2Fonts[font] = std::move(result);
   }
 
+  CollectMaskReferenceLayers(doc, &ctx.maskReferenceLayers);
+  CollectSharedMaskBakeScopes(doc, &ctx);
+  if (ctx.animationsActive) {
+    HTMLTextureFilterRenderer::CollectAnimatedTextureLayers(doc, &ctx);
+  }
+  if (options.bakeUnsupported) {
+    HTMLTextureFilterRenderer::RenderAll(doc, &ctx, ctx.rasterScale, &ctx.bakedTextureLayers);
+  }
+
   HTMLBuilder html(0, 4096);
   HTMLBuilder defs(2, 4096);
-  HTMLWriter writer(&defs, &ctx);
+  HTMLWriter writer(&defs, &ctx, &doc);
 
   // Root div
   std::string rootStyle = "position:relative;width:" + CssFloatToString(ctx.docWidth) +
@@ -268,7 +372,6 @@ static HTMLPageContent BuildRenderedPage(PAGXDocument& doc, const d2c::Frame& fr
 
   // Render layers into body content
   HTMLBuilder body(1, 4096);
-  CollectMaskReferenceLayers(doc, &writer.maskReferenceLayers);
   if (frame.layer) {
     writer.writeLayer(body, frame.layer);
   } else {
@@ -277,25 +380,53 @@ static HTMLPageContent BuildRenderedPage(PAGXDocument& doc, const d2c::Frame& fr
       if (structure) structure->beginChild(body, nullptr, i);
       // A layer referenced as another layer's mask is a clip shape, not content. Importers keep it
       // visible for downstream consumers, so the visibility check alone cannot skip it.
-      if (!writer.maskReferenceLayers.count(layer)) writer.writeLayer(body, layer);
+      if (!ctx.maskReferenceLayers.count(layer)) writer.writeLayer(body, layer);
       if (structure) structure->endChild(body, nullptr, i);
     }
   }
+  std::string bodyStr = body.release();
 
-  // Insert SVG defs if any
-  std::string defsStr = defs.release();
-  if (!defsStr.empty()) {
-    html.openTag("svg");
-    html.addAttr("style", "position:absolute;width:0;height:0;overflow:hidden");
-    html.closeTagStart();
-    html.openTag("defs");
-    html.closeTagStart();
-    html.addRawContent(defsStr);
-    html.closeTag();  // </defs>
-    html.closeTag();  // </svg>
+  // The SVG defs go in front of the content, as they always have. They are part of the woven string
+  // because a filter primitive inside them can carry keyframes (the colour of a <feFlood>), and the
+  // weaver resolves its tags from the body it is given.
+  {
+    std::string defsStr = defs.release();
+    if (!defsStr.empty()) {
+      HTMLBuilder defsBlock(1, 4096);
+      defsBlock.openTag("svg");
+      defsBlock.addAttr("style", "position:absolute;width:0;height:0;overflow:hidden");
+      defsBlock.closeTagStart();
+      defsBlock.openTag("defs");
+      defsBlock.closeTagStart();
+      defsBlock.addRawContent(defsStr);
+      defsBlock.closeTag();  // </defs>
+      defsBlock.closeTag();  // </svg>
+      bodyStr = defsBlock.release() + bodyStr;
+    }
   }
 
-  html.addRawContent(body.release());
+  // Animation CSS is independent of the font rules: keep it in its own buffer and emit it in its
+  // own <style> so that changing how fonts are written can never drop the keyframes.
+  std::string animationCss;
+  if (animSession.isActive()) {
+    std::string weaveError;
+    animationCss = animSession.emitKeyframesAndWeave(bodyStr, &weaveError);
+    if (!weaveError.empty()) {
+      if (errorMsg != nullptr) {
+        *errorMsg = weaveError;
+      }
+      return {};
+    }
+  }
+
+  if (!animationCss.empty()) {
+    html.openTag("style");
+    html.closeTagStart();
+    html.addRawContent(animationCss);
+    html.closeTag();  // </style>
+  }
+
+  html.addRawContent(bodyStr);
   if (ctx.sources) html.addRawContent(ctx.sources->html());
 
   html.closeTag();  // </div>
@@ -371,13 +502,18 @@ static HTMLPageContent BuildRenderedPage(PAGXDocument& doc, const d2c::Frame& fr
 
 std::string BuildHTML(PAGXDocument& doc, const d2c::Frame& frame, HTMLOutputMode mode,
                       const HTMLExportRequest& request, HTMLWriterContext& ctx,
-                      d2c::Converter* converter, HTMLD2CFrameReport& report) {
+                      d2c::Converter* converter, HTMLD2CFrameReport& report, bool exportAnimations,
+                      std::string* errorMsg) {
   HTMLPageContent page;
   // The complete authored handoff preset has a public component-class and asset-slot contract.
   // Other combinations keep the native layer writer, including selectively requested slots.
   if (request.graphics == HTMLGraphicsMode::Handoff && request.text == HTMLTextMode::Authored &&
       request.layout == HTMLLayoutMode::Infer && request.semantics && request.controls &&
       request.sourceMap && request.colorBindings) {
+    if (exportAnimations) {
+      ctx.addWarning(
+          "HTMLExporter: warning: CSS animations are unavailable for D2C handoff pages.");
+    }
     auto tree = converter->buildPage(frame, report);
     d2c::SourceMap sources(converter->sourceRoot(frame.layer, report), doc.layers, *converter);
     d2c::Assets assets(ctx);
@@ -390,8 +526,10 @@ std::string BuildHTML(PAGXDocument& doc, const d2c::Frame& frame, HTMLOutputMode
       sources.emplace(converter->sourceRoot(frame.layer, report), doc.layers, *converter);
       ctx.sources = &*sources;
     }
-    page = BuildRenderedPage(doc, frame, mode, request, ctx, converter, report);
+    page = BuildRenderedPage(doc, frame, mode, request, ctx, converter, report, exportAnimations,
+                             errorMsg);
     ctx.sources = nullptr;
+    if (page.body.empty()) return {};
   }
   return FinishHTMLPage(page, mode);
 }

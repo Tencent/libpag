@@ -16,6 +16,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include <cstdlib>
+#include "pagx/DocumentAccess.h"
 #include "pagx/html/importer/HTMLBackgroundLayout.h"
 #include "pagx/html/importer/HTMLParserContext.h"
 #include "pagx/nodes/Fill.h"
@@ -32,13 +33,48 @@
 namespace pagx {
 using namespace html;
 
-HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
+static float SVGDimension(const DOMNode& root,
+                          const std::unordered_map<std::string, std::string>& style,
+                          HTMLValueParser& parser, const char* name) {
+  auto it = style.find(name);
+  auto* value = it == style.end() ? root.findAttribute(name) : &it->second;
+  if (!value || value->empty() || value->find('%') != std::string::npos) return NAN;
+  // SVG presentation dimensions also allow unitless user units.
+  float number = 0;
+  if (ParseScalarFloat(*value, number) && number >= 0) return number;
+  HTMLLengthPercentage length;
+  if (!ParseHTMLLengthPercentage(*value, parser, length) || length.pixels < 0) return NAN;
+  return length.pixels;
+}
+
+static void ReadNaturalDimension(const DOMNode& element, const char* name, float& value) {
+  const auto* attr = element.findAttribute(name);
+  float number = 0;
+  if (attr && ParseScalarFloat(*attr, number) && number > 0) value = number;
+}
+
+// Embedded SVG is written verbatim inside a Layer. Parse in that context so a document-only
+// declaration, a second root or malformed markup cannot invalidate the entire PAGX file.
+static std::shared_ptr<DOMNode> EmbeddedSVGRoot(const std::string& content) {
+  auto fragment = "<Layer>" + content + "</Layer>";
+  auto dom = XMLDOM::Make(reinterpret_cast<const uint8_t*>(fragment.data()), fragment.size());
+  auto root = dom ? dom->getRootNode()->firstChild : nullptr;
+  if (!root || root->type != DOMNodeType::Element || root->name != "svg" || root->nextSibling) {
+    return nullptr;
+  }
+  return root;
+}
+
+HTMLParserContext::ImageMetadata HTMLParserContext::readImageMetadata(
     const std::shared_ptr<DOMNode>& element, Image* image, const std::string& svgSource,
     const std::string& svgContent) {
-  std::string key = image ? "raster:" + image->id : "svg:" + svgSource + svgContent;
-  auto found = _imageIntrinsicSizes.find(key);
-  HTMLImageIntrinsicSize intrinsic;
-  if (found != _imageIntrinsicSizes.end()) intrinsic = found->second;
+  if (!image && svgSource.empty() && svgContent.empty()) return {};
+  std::string key = image ? "raster:" + image->id
+                          : (svgContent.empty() ? "file:" + svgSource : "data:" + svgContent);
+  auto found = _imageMetadata.find(key);
+  ImageMetadata metadata;
+  auto& intrinsic = metadata.size;
+  if (found != _imageMetadata.end()) metadata = found->second;
   else {
     if (image) {
       auto size = decodeImageNativeSize(image);
@@ -48,35 +84,22 @@ HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
         intrinsic.ratio = intrinsic.width / intrinsic.height;
       }
     } else {
-      auto dom = svgContent.empty()
-                     ? XMLDOM::MakeFromFile(svgSource)
-                     : XMLDOM::Make(reinterpret_cast<const uint8_t*>(svgContent.data()),
-                                    svgContent.size());
-      auto root = dom ? dom->getRootNode() : nullptr;
+      std::shared_ptr<DOMNode> root;
+      if (svgContent.empty()) {
+        auto dom = XMLDOM::MakeFromFile(svgSource);
+        if (dom) root = dom->getRootNode();
+      } else {
+        root = EmbeddedSVGRoot(svgContent);
+        if (!root) {
+          metadata.invalidInlineSVG = true;
+          warn("html: invalid inline SVG image omitted");
+        }
+      }
       if (root && root->name == "svg") {
         std::unordered_map<std::string, std::string> style;
         if (auto* attr = root->findAttribute("style")) ParseStyleString(*attr, style);
-        auto dimension = [&](const char* name) {
-          auto* attr = root->findAttribute(name);
-          auto value = style.count(name) ? style[name] : (attr ? *attr : "");
-          HTMLLengthPercentage length;
-          if (value.empty() || value.find('%') != std::string::npos ||
-              !ParseHTMLLengthPercentage(value, *_valueParser, length) || length.pixels < 0)
-            return NAN;
-          return length.pixels;
-        };
-        // SVG presentation dimensions also allow unitless user units.
-        auto svgDimension = [&](const char* name) {
-          auto* attr = root->findAttribute(name);
-          auto value = style.count(name) ? style[name] : (attr ? *attr : "");
-          char* end = nullptr;
-          float number = std::strtof(value.c_str(), &end);
-          if (end != value.c_str() && Trim(end).empty() && std::isfinite(number) && number >= 0)
-            return number;
-          return dimension(name);
-        };
-        intrinsic.width = svgDimension("width");
-        intrinsic.height = svgDimension("height");
+        intrinsic.width = SVGDimension(*root, style, *_valueParser, "width");
+        intrinsic.height = SVGDimension(*root, style, *_valueParser, "height");
         if (intrinsic.width > 0 && intrinsic.height > 0)
           intrinsic.ratio = intrinsic.width / intrinsic.height;
         else if (auto* attr = root->findAttribute("viewBox")) {
@@ -86,26 +109,30 @@ HTMLImageIntrinsicSize HTMLParserContext::imageIntrinsicSize(
         }
       }
     }
-    _imageIntrinsicSizes[key] = intrinsic;
+    _imageMetadata.emplace(std::move(key), metadata);
   }
+  if (!element) return metadata;
   // Browser-supplied natural sizes are per instance (density, orientation, and the browser's
   // fallback viewport for dimensionless SVG). They must never replace the cached resource
   // dimensions: a bare SVG viewBox supplies an aspect ratio, not a natural width/height.
-  {
-    auto read = [&](const char* name, float& value) {
-      if (auto* attr = element->findAttribute(name)) {
-        char* end = nullptr;
-        float number = std::strtof(attr->c_str(), &end);
-        if (end != attr->c_str() && Trim(end).empty() && std::isfinite(number) && number > 0)
-          value = number;
-      }
-    };
-    read("data-pagx-image-width", intrinsic.width);
-    read("data-pagx-image-height", intrinsic.height);
-    if (intrinsic.width > 0 && intrinsic.height > 0)
-      intrinsic.ratio = intrinsic.width / intrinsic.height;
+  ReadNaturalDimension(*element, "data-pagx-image-width", intrinsic.width);
+  ReadNaturalDimension(*element, "data-pagx-image-height", intrinsic.height);
+  if (intrinsic.width > 0 && intrinsic.height > 0)
+    intrinsic.ratio = intrinsic.width / intrinsic.height;
+  return metadata;
+}
+
+ImagePattern* HTMLParserContext::makeObjectPattern(Image* image, ScaleMode scaleMode) {
+  auto* pattern = _document->makeNode<ImagePattern>();
+  pattern->image = image;
+  pattern->scaleMode = scaleMode;
+  // Geometry bounds the painted object (including the explicit intersection for None).
+  // Clamp to avoid blending transparent texels into an upscaled edge. LetterBox needs
+  // transparent space where the image does not cover the geometry.
+  if (scaleMode != ScaleMode::LetterBox) {
+    pattern->tileModeX = pattern->tileModeY = TileMode::Clamp;
   }
-  return intrinsic;
+  return pattern;
 }
 
 void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& box,
@@ -120,9 +147,7 @@ void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& 
     return;
   }
   if (object.width <= 0 || object.height <= 0 || content.width <= 0 || content.height <= 0) return;
-  const bool rounded = box.borderRadiusEllipse || box.borderRadiusTLPx > 0 ||
-                       box.borderRadiusTRPx > 0 || box.borderRadiusBRPx > 0 ||
-                       box.borderRadiusBLPx > 0;
+  const bool rounded = box.corners.rounded();
   if (image && !rounded) {
     auto nativeSize = decodeImageNativeSize(image);
     if (nativeSize.first > 0 && nativeSize.second > 0) {
@@ -139,9 +164,7 @@ void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& 
       rect->width = right - left;
       rect->height = bottom - top;
       rect->position = {left + rect->width / 2, top + rect->height / 2};
-      auto* pattern = _document->makeNode<ImagePattern>();
-      pattern->image = image;
-      pattern->scaleMode = ScaleMode::None;
+      auto* pattern = makeObjectPattern(image, ScaleMode::None);
       pattern->matrix =
           Matrix::Translate(object.x, object.y) *
           Matrix::Scale(object.width / nativeSize.first, object.height / nativeSize.second);
@@ -176,11 +199,8 @@ void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& 
     auto* rect = _document->makeNode<Rectangle>();
     rect->percentWidth = rect->percentHeight = 100;
     objectLayer->contents.push_back(rect);
-    auto* pattern = _document->makeNode<ImagePattern>();
-    pattern->image = image;
-    pattern->scaleMode = ScaleMode::Stretch;
     auto* fill = _document->makeNode<Fill>();
-    fill->color = pattern;
+    fill->color = makeObjectPattern(image, ScaleMode::Stretch);
     objectLayer->contents.push_back(fill);
   } else {
     // This is an SVG viewport, not a transform of already-imported vector coordinates.
@@ -191,35 +211,53 @@ void HTMLParserContext::emitImageContent(Layer* layer, const HTMLBoxAttributes& 
   }
 }
 
-void HTMLParserContext::finishImageLayouts() {
-  if (_pendingImageLayouts.empty()) return;
-  std::unordered_map<Layer*, Layer*> parents;
-  auto visit = [&](auto&& self, Layer* parent) -> void {
-    for (auto* child : parent->children) {
-      parents[child] = parent;
-      self(self, child);
-    }
-  };
-  for (auto* layer : _document->layers) visit(visit, layer);
-  for (auto& pending : _pendingImageLayouts) {
-    auto found = parents.find(pending.layer);
-    if (pending.layer->flex <= 0 || found == parents.end()) continue;
-    // PAGX flex assigns its main-axis size only when that axis is not explicitly fixed.
-    if (found->second->layout == LayoutMode::Horizontal) pending.layer->width = NAN;
-    if (found->second->layout == LayoutMode::Vertical) pending.layer->height = NAN;
+static void CollectImageParents(Layer* parent, std::unordered_map<Layer*, Layer*>& parents) {
+  for (auto* child : parent->children) {
+    parents[child] = parent;
+    CollectImageParents(child, parents);
   }
-  _document->applyLayout();
+}
+
+void HTMLParserContext::finishImageLayouts() {
+  std::unordered_map<Layer*, Rect> measurements;
+  auto backgrounds = _layerBuilder->takePendingBackgrounds();
+  for (auto& pending : backgrounds) measurements.try_emplace(pending.layer);
+  std::unordered_map<Layer*, Layer*> parents;
+  for (const auto& pending : _pendingImageLayouts) {
+    if (pending.layer->flex > 0 && parents.empty()) {
+      for (auto* root : _document->layers) CollectImageParents(root, parents);
+    }
+    auto found = parents.find(pending.layer);
+    if (pending.layer->flex > 0 && found != parents.end()) {
+      // Flex allocates the main axis only if that dimension isn't fixed.
+      if (found->second->layout == LayoutMode::Horizontal) pending.layer->width = NAN;
+      if (found->second->layout == LayoutMode::Vertical) pending.layer->height = NAN;
+    }
+    if (HTMLLayerBuilder::needsLayoutSize(pending.layer, pending.box)) {
+      measurements.try_emplace(pending.layer);
+    }
+  }
+  detail::DocumentAccess::MeasureLayers(*_document, measurements);
+  for (auto& pending : backgrounds) {
+    const auto& bounds = measurements.at(pending.layer);
+    _styleCascade->resolveUsedBoxSize(pending.box, bounds.width, bounds.height);
+    _layerBuilder->finishBackground(pending);
+    applyRoundedOverflowClip(pending.layer, pending.box);
+  }
   for (auto& pending : _pendingImageLayouts) {
-    auto bounds = pending.layer->layoutBounds();
+    auto it = measurements.find(pending.layer);
+    auto bounds = it == measurements.end()
+                      ? Rect::MakeXYWH(0, 0, pending.box.widthPx, pending.box.heightPx)
+                      : it->second;
     auto box = pending.box;
-    _styleCascade->resolveUsedBoxSize(box, pending.element, bounds.width, bounds.height);
+    _styleCascade->resolveUsedBoxSize(box, bounds.width, bounds.height);
     // Keep the parent's layout slot separate from the fixed captured content and decorations.
     auto* paint = _document->makeNode<Layer>();
     paint->width = bounds.width;
     paint->height = bounds.height;
     paint->includeInLayout = false;
+    box.flexGrowSet = false;
     _layerBuilder->applyBackgroundVisuals(paint, box);
-    _layerBuilder->paintTargets(pending.layer) = _layerBuilder->paintTargets(paint);
     emitImageContent(paint, box, pending.intrinsic, pending.image, pending.svgSource,
                      pending.svgContent);
     pending.layer->children.push_back(_layerBuilder->maybeSplitBoxShadowFromClip(paint));
@@ -227,6 +265,5 @@ void HTMLParserContext::finishImageLayouts() {
     applyMaskOrClip(pending.layer, box);
   }
   _pendingImageLayouts.clear();
-  _document->applyLayout();
 }
 }  // namespace pagx

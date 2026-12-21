@@ -28,10 +28,11 @@ class PAGXDocument;
 /**
  * Collects diagnostics produced during HTML import.
  *
- * The importer surfaces user-visible warnings on `PAGXDocument::errors`, but the document is
- * only constructed mid-way through `HTMLParserContext::parseDOM` (after canvas-size resolution).
- * Diagnostics raised before that point are buffered in `_pending` and flushed onto the document
- * once `bindDocument()` is called; subsequent diagnostics write through directly.
+ * The importer surfaces user-visible warnings on `PAGXDocument::errors` with a leading `warning:`
+ * prefix, but the document is only constructed mid-way through
+ * `HTMLParserContext::parseDOM` (after canvas-size resolution). Diagnostics raised before that
+ * point are buffered in `_pending` and flushed onto the document once `bindDocument()` is called;
+ * subsequent diagnostics write through directly.
  *
  * `strict` mode upgrades every warning into a hard error so the importer can fail fast.
  */
@@ -42,7 +43,8 @@ class HTMLDiagnosticSink {
   /**
    * Wires the sink to the destination document. Any diagnostics buffered before this call are
    * appended to `document->errors` in the order they were recorded; subsequent calls bypass the
-   * buffer and append directly. The pointer is borrowed (no ownership taken).
+   * buffer and append directly. Recoverable warnings retain their `warning:` prefix. The pointer is
+   * borrowed (no ownership taken).
    */
   void bindDocument(PAGXDocument* document);
 
@@ -71,12 +73,17 @@ class HTMLDiagnosticSink {
     return _hadHardError;
   }
 
+  const std::string& firstError() const {
+    return _firstError;
+  }
+
  private:
   void push(std::string message);
 
   bool _strict = false;
   PAGXDocument* _document = nullptr;
   std::vector<std::string> _pending = {};
+  std::string _firstError;
   bool _hadHardError = false;
 };
 

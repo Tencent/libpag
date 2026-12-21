@@ -1,5 +1,7 @@
 // Copyright (C) 2026 Tencent. Licensed under the Apache License, Version 2.0.
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { zipLimits } from './zip-source';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -8,7 +10,7 @@ import { pipeline } from 'node:stream/promises';
 import { ZipFile } from 'yazl';
 import { ConversionTask } from './conversion-task';
 import { HttpError, setBoolParam } from './http-utils';
-import { runArchiveImport, preflightArchiveImport, type ArchiveImportOptions } from './archive-import';
+import { runArchiveImport, type ArchiveImportOptions } from './archive-import';
 import { websiteOrigins } from './website-proxy';
 import { validatePreviewOptions } from './contact-sheet';
 
@@ -91,8 +93,39 @@ export interface ArchiveHttpContext {
   browserEngine: string;
   scriptDir: string;
   maxBodyBytes: number;
-  readBody: (req: IncomingMessage, maxBytes: number) => Promise<Buffer>;
+  idleTimeoutMs: number;
   log?: (message: string) => void;
+}
+
+// Drain oversized requests for keep-alive but never buffer them or write beyond the limit.
+async function saveUpload(req: IncomingMessage, input: string, context: ArchiveHttpContext,
+                          task: ConversionTask, limit: number) {
+  const digest = createHash('sha256');
+  const file = await fs.promises.open(input, 'wx');
+  const stop = () => { if (!req.complete) req.destroy(); };
+  const idle = () => task.abort(new HttpError(408, 'Archive upload idle timeout'));
+  const socket = req.socket;
+  try {
+    task.signal.addEventListener('abort', stop, { once: true });
+    socket.setTimeout(context.idleTimeoutMs, idle);
+    if (task.signal.aborted) stop();
+    task.checkpoint();
+    let total = 0;
+    // Leave the socket writable for the HTTP error response when a chunk crosses the limit.
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      task.checkpoint();
+      total += chunk.length;
+      if (total > limit) throw new HttpError(413, 'Archive upload exceeds ' + limit + ' bytes');
+      digest.update(chunk);
+      await file.writeFile(chunk);
+    }
+    return digest.digest('hex');
+  } finally {
+    socket.off('timeout', idle);
+    socket.setTimeout(0);
+    task.signal.removeEventListener('abort', stop);
+    await file.close();
+  }
 }
 
 export async function handleArchiveHttp(req: IncomingMessage, res: ServerResponse, context: ArchiveHttpContext): Promise<void> {
@@ -112,22 +145,20 @@ export async function handleArchiveHttp(req: IncomingMessage, res: ServerRespons
   try {
     await task.run(async () => {
       task.checkpoint('archive-upload');
-      const stopUpload = () => { if (!req.complete) req.destroy(); };
-      task.signal.addEventListener('abort', stopUpload, { once: true });
-      let body: Buffer;
-      try { body = await context.readBody(req, context.maxBodyBytes); }
-      finally { task.signal.removeEventListener('abort', stopUpload); }
-      task.checkpoint('archive-prepare');
+      const limit = Math.min(context.maxBodyBytes, zipLimits().archiveBytes);
+      if (Number(req.headers['content-length']) > limit) {
+        throw new HttpError(413, 'Archive upload exceeds ' + limit + ' bytes');
+      }
       directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pagx-archive-http-'));
       const input = path.join(directory, 'input.zip'), outputDir = path.join(directory, 'outputs');
-      await fs.promises.writeFile(input, body);
+      const uploadDigest = await saveUpload(req, input, context, task, limit);
+      task.checkpoint('archive-prepare');
       const opts: ArchiveImportOptions = { ...options, input, outputDir, scriptDir: context.scriptDir,
         pagxBin: context.pagxBin, browserEngine: context.browserEngine, signal: task.signal, cleanupTask: task, log: context.log,
         allowOrigins: websiteOrigins((process.env.HTML_SNAPSHOT_ARCHIVE_ALLOW_ORIGINS || '').split(',').filter(Boolean)) };
-      try { await preflightArchiveImport(opts); }
-      catch (error) { task.checkpoint(); throw new HttpError(400, (error as Error).message); }
-      task.checkpoint('archive-convert');
-      const converted = await runArchiveImport(opts);
+      const converted = await runArchiveImport(opts, {
+        uploadDigest, onConvert: () => task.checkpoint('archive-convert'),
+      });
       task.checkpoint('archive-package');
       const result = path.join(directory, 'result.zip');
       await writeArtifactZip(outputDir, result, { signal: task.signal });
@@ -138,6 +169,12 @@ export async function handleArchiveHttp(req: IncomingMessage, res: ServerRespons
         'X-Snapshot-Status': converted.manifest.status, 'X-Snapshot-Pages': converted.total });
       await pipeline(fs.createReadStream(result), res, { signal: task.signal });
     });
+  } catch (error) {
+    task.checkpoint();
+    if (error instanceof HttpError && error.status === 413 && !req.complete && !res.headersSent) {
+      res.setHeader('Connection', 'close');
+    }
+    throw error;
   } finally {
     req.off('aborted', abort); res.off('close', abort);
     context.signal?.removeEventListener('abort', cancel);

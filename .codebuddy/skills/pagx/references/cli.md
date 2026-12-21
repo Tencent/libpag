@@ -333,7 +333,7 @@ Image embedding inlines external file references (Image nodes with `filePath`) a
 
 ## pagx import
 
-Import SVG or HTML into PAGX. HTML files and URLs normally run through the browser snapshot
+Import SVG, HTML or a ZIP website into PAGX. HTML files and URLs normally run through the browser snapshot
 runtime before native conversion. Prepared subset HTML can bypass the browser explicitly.
 Source format is inferred from the extension (URLs and batches use HTML), or set with `--format`.
 The native stage resolves import directives by default, optimizes the document and stores images.
@@ -347,16 +347,19 @@ pagx import motion.html -o motion.pagx --html-capture-animations
 pagx import app.html --html-scenario states.json --output-dir out --preview
 pagx import app.html --html-scenario states.json --html-checkpoint filled -o filled.pagx
 pagx import --html-batch pages --output-dir out --dry-run
+pagx import single-page.zip -o page.pagx
+pagx import website.zip --html-root site --output-dir out --dry-run
+pagx import website.zip --html-root site --output-dir out --html-allow-origin https://cdn.example.com
 ```
 
 ### Input, output and artifacts
 
 | Option | Description |
 |---|---|
-| `<file-or-url>` or `--input <file-or-url>` | One SVG/HTML source; choose one form, and omit it in batch mode |
+| `<file-or-url>` or `--input <file-or-url>` | One SVG, HTML or ZIP source. Choose one form and omit it in batch mode |
 | `-o, --output <file>` | Exact PAGX filename for one result; never an output directory |
 | `--output-dir <dir>` | Artifact directory; required for multiple results and batches; mutually exclusive with `--output` |
-| `--output-name <name>` | Base name with `--output-dir`; required for URL directory output; rejected in batch mode |
+| `--output-name <name>` | Base name with `--output-dir`; required for URL directory output; unavailable for directory batches and ZIP inputs |
 | `--format svg\|html` | Force the source format |
 | `--images external\|embed` | Native image storage, default external; see below |
 | `--image-base-dir <dir>` | Source directory for relative image references; normally the local input's directory |
@@ -403,8 +406,15 @@ HTML-specific options use the `--html-` prefix on `pagx import`. The batch contr
 | `--html-no-inline-icon-fonts` | Disable icon-webfont to SVG conversion |
 | `--html-cookie <name=value>`, `--html-header <Key: Value>` | Repeatable, URL inputs only |
 | `--html-batch <dir>` | Recursively import `.html`/`.htm`; requires `--output-dir` |
-| `--skip-existing` | Batch-only: reuse complete matching artifact sets, not merely existing PAGX files |
-| `--dry-run` | Batch-only: list planned work without starting/installing a browser or creating outputs |
+| `--html-root <dir>` | Serve this directory inside a ZIP as the site root. Defaults to the archive root. |
+| `--html-allow-origin <origin>` | Allow a remote HTTP(S) resource origin for ZIP import. Repeat for each origin, including redirect destinations. |
+| `--skip-existing` | Reuse complete matching artifact sets for directory batches and ZIP imports. Any allowed remote origin disables ZIP reuse. |
+| `--dry-run` | Plan directory batches and ZIP imports without installing or launching a browser or creating outputs. |
+
+A ZIP with exactly one HTML entry can use `-o`. For multiple pages use `--output-dir`.
+The ZIP browser can reach only the packaged site by default. Use `--html-root site` when
+the archive contains a `site/` directory that should serve as `/`. ZIP input conflicts
+with `--html-batch`, `--html-scenario`, `--html-no-snapshot` and `--output-name`.
 
 Scenario mode owns viewport and readiness. It rejects the ordinary viewport, wait, selector,
 scroll-reveal, animation-capture and batch options; use scenario fields and steps instead.

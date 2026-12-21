@@ -18,7 +18,11 @@ function checkImportPackage(directory) {
     }
   }
   const runtime = path.join(directory, 'html-snapshot');
-  for (const name of ['pngjs', 'opentype.js', 'wawoff2', 'yauzl', 'yazl', 'mime-types']) require.resolve(name, { paths: [runtime] });
+  const manifest = JSON.parse(fs.readFileSync(path.join(runtime, 'package.json')));
+  for (const name of require('./import-dependencies')) {
+    if (!manifest.dependencies?.[name]) throw new Error('missing import dependency: ' + name);
+    require.resolve(name, { paths: [runtime] });
+  }
   const env = { ...process.env, PAGX_HTML_SNAPSHOT_NO_AUTO_INSTALL: '1' };
   for (const key of ['PAGX_NODE_BIN', 'PAGX_IMPORT_BIN', 'PAGX_HTML_SNAPSHOT_BIN', 'PAGX_BIN']) delete env[key];
   const run = args => {

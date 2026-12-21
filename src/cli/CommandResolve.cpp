@@ -18,6 +18,7 @@
 
 #include "cli/CommandResolve.h"
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -141,7 +142,7 @@ static bool CanDowngradeMatrixToGroup(const Matrix& matrix) {
 }
 
 static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
-                            ImportFormatOptions formatOptions, PAGXDocument* doc) {
+                            const ImportFormatOptions& formatOptions, PAGXDocument* doc) {
   bool hasImportSource = !layer->importDirective.source.empty();
   bool hasImportContent = !layer->importDirective.content.empty();
 
@@ -170,16 +171,16 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
 
   ImportResult result;
   std::string resolvedFromDesc;
-  formatOptions.svgUseTargetAsViewport = layer->importDirective.useSVGViewport;
+  const bool useViewport = layer->importDirective.useSVGViewport;
 
   if (hasImportSource) {
     auto filePath = JoinPath(baseDir, layer->importDirective.source);
     result = ImportFile(filePath, layer->importDirective.format, formatOptions, layer->width,
-                        layer->height);
+                        layer->height, HTMLSource::Page, useViewport);
     resolvedFromDesc = layer->importDirective.source;
   } else {
     result = ImportString(layer->importDirective.content, layer->importDirective.format,
-                          formatOptions, layer->width, layer->height);
+                          formatOptions, layer->width, layer->height, useViewport);
     resolvedFromDesc = "inline svg";
   }
 
@@ -188,7 +189,7 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
     return false;
   }
   for (auto& warning : result.warnings) {
-    std::cerr << "pagx resolve: warning: " << warning << "\n";
+    PrintWarning("pagx resolve", warning);
   }
 
   auto& svgDoc = result.document;
@@ -266,6 +267,7 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
       group->elements = std::move(elemLayer->contents);
       group->customData = std::move(elemLayer->customData);
       group->sourceLine = elemLayer->sourceLine;
+      group->endLine = elemLayer->endLine;
       if (!elemLayer->matrix.isIdentity()) {
         group->position = {m.tx, m.ty};
         if (m.a != 1 || m.b != 0 || m.c != 0 || m.d != 1) {
@@ -461,7 +463,7 @@ int RunResolve(int argc, char* argv[]) {
   }
 
   auto xml = PAGXExporter::ToXML(*doc);
-  std::ofstream out(options.outputFile);
+  std::ofstream out(std::filesystem::u8path(options.outputFile));
   if (!out.is_open()) {
     std::cerr << "pagx resolve: error: failed to write '" << options.outputFile << "'\n";
     return 1;

@@ -4,27 +4,20 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
-jest.mock('../dist/lib/archive-import', () => ({ preflightArchiveImport: jest.fn(), runArchiveImport: jest.fn() }));
-const { preflightArchiveImport, runArchiveImport } = require('../dist/lib/archive-import');
+jest.mock('../dist/lib/archive-import', () => ({ runArchiveImport: jest.fn() }));
+const { runArchiveImport } = require('../dist/lib/archive-import');
 const { handleArchiveHttp } = require('../dist/lib/archive-http');
-const { HttpError } = require('../dist/lib/http-utils');
+const { ZipSourceError } = require('../dist/lib/zip-source');
 const { readZip } = require('./archive-helpers');
-let server, origin, context, work, error, savedEnv;
+let server, origin, context, work, error, savedEnv, readBody;
 beforeEach(async () => {
   jest.resetAllMocks();
   savedEnv = { ...process.env };
   delete process.env.HTML_SNAPSHOT_ARCHIVE_ALLOW_ORIGINS;
   delete process.env.HTML_SNAPSHOT_ARCHIVE_TIMEOUT_MS;
-  error = undefined;
+  error = readBody = undefined;
   context = { pagxBin: process.execPath, scriptDir: path.resolve(__dirname, '..'), browserEngine: 'puppeteer',
-    maxBodyBytes: 32, log: jest.fn(), readBody: jest.fn(async req => {
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const bytes = Buffer.concat(chunks);
-      if (bytes.length > context.maxBodyBytes) throw new HttpError(413, 'body too large');
-      return bytes;
-    }) };
-  preflightArchiveImport.mockResolvedValue({});
+    maxBodyBytes: 32, idleTimeoutMs: 1000, log: jest.fn() };
   runArchiveImport.mockImplementation(async opts => {
     fs.mkdirSync(path.join(opts.outputDir, 'nested'), { recursive: true });
     fs.writeFileSync(path.join(opts.outputDir, 'nested/page.html.pagx'), '<pagx/>');
@@ -34,6 +27,8 @@ beforeEach(async () => {
   });
   server = http.createServer((req, res) => {
     work = handleArchiveHttp(req, res, context).catch(reason => {
+      // Inspect application reads before the HTTP server auto-drains a completed request.
+      readBody = req.readableDidRead;
       error = reason;
       if (!res.headersSent && !res.destroyed) { res.writeHead(reason.status || 500); res.end(reason.message); }
     });
@@ -44,7 +39,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await work;
   await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-  for (const [opts] of preflightArchiveImport.mock.calls) expect(fs.existsSync(path.dirname(opts.input))).toBe(false);
+  for (const [opts] of runArchiveImport.mock.calls) expect(fs.existsSync(path.dirname(opts.input))).toBe(false);
   process.env = savedEnv;
 });
 const post = (query = '', options = {}) => fetch(origin + '/snapshot-archive' + query, {
@@ -69,7 +64,7 @@ test('streams final artifacts with status headers and removes all upload files a
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   expect(runArchiveImport).toHaveBeenCalledWith(expect.objectContaining({
     archiveRoot: 'site', keepSubsetHtml: true, doRender: true, waitMs: 0, allowOrigins: ['https://cdn.example'],
-  }));
+  }), { onConvert: expect.any(Function), uploadDigest: require('crypto').createHash('sha256').update('archive bytes').digest('hex') });
 });
 
 test.each([
@@ -88,15 +83,16 @@ test('missing native binaries fail before reading the upload', async () => {
   context.pagxBin = path.join(os.tmpdir(), 'missing-pagx-archive-binary');
   const response = await post();
   expect(response.status).toBe(503); await response.text();
-  expect(context.readBody).not.toHaveBeenCalled();
+  expect(readBody).toBe(false);
+  expect(runArchiveImport).not.toHaveBeenCalled();
 });
 
 test('invalid archives return 400, while conversion failures preserve their server error', async () => {
-  preflightArchiveImport.mockRejectedValueOnce(new Error('invalid ZIP'));
+  runArchiveImport.mockRejectedValueOnce(new ZipSourceError('invalid ZIP'));
   const invalid = await post();
   expect(invalid.status).toBe(400); expect(await invalid.text()).toBe('invalid ZIP');
   await work;
-  expect(runArchiveImport).not.toHaveBeenCalled();
+  expect(runArchiveImport).toHaveBeenCalledTimes(1);
   runArchiveImport.mockRejectedValueOnce(new Error('native conversion failed'));
   const failed = await post();
   expect(failed.status).toBe(500); expect(await failed.text()).toBe('native conversion failed');
@@ -104,21 +100,21 @@ test('invalid archives return 400, while conversion failures preserve their serv
 
 test('parent cancellation takes precedence over a preflight error', async () => {
   const controller = new AbortController(); context.signal = controller.signal;
-  preflightArchiveImport.mockImplementationOnce(async () => {
+  runArchiveImport.mockImplementationOnce(async () => {
     controller.abort(new Error('server stopping'));
     throw new Error('validation interrupted');
   });
   const response = await post(); await response.text(); await work;
   expect(error.message).toBe('server stopping');
   expect(error.status).not.toBe(400);
-  expect(runArchiveImport).not.toHaveBeenCalled();
 });
 
 test('an already cancelled owner never reads or converts an upload', async () => {
   const controller = new AbortController(); controller.abort(new Error('already stopped')); context.signal = controller.signal;
   const response = await post(); await response.text(); await work;
   expect(error.message).toBe('already stopped');
-  expect(context.readBody).not.toHaveBeenCalled();
+  expect(readBody).toBe(false);
+  expect(runArchiveImport).not.toHaveBeenCalled();
 });
 
 test('a disconnected client cancels conversion and waits for its finalizer before deleting inputs', async () => {
@@ -143,14 +139,53 @@ test('a disconnected client cancels conversion and waits for its finalizer befor
   expect(error.message).toBe('Archive client disconnected');
 });
 
+test.each([true, false])('rejects an unfinished oversized upload immediately (declared %s)', async declared => {
+  const headers = { 'Content-Type': 'application/zip' };
+  if (declared) headers['Content-Length'] = '33';
+  const result = await new Promise((resolve, reject) => {
+    const request = http.request(origin + '/snapshot-archive', { method: 'POST', headers }, response => {
+      response.on('error', reject);
+      response.resume();
+      response.on('end', () => { resolve(response); request.destroy(); });
+    });
+    request.on('error', reject);
+    // No terminal chunk. A reader waiting for EOF would hit the idle deadline.
+    if (declared) request.flushHeaders();
+    else request.write(Buffer.alloc(33));
+  });
+  expect(result.statusCode).toBe(413);
+  expect(result.headers.connection).toBe('close');
+  expect(readBody).toBe(!declared);
+  expect(runArchiveImport).not.toHaveBeenCalled();
+});
+
+test('accepts an upload exactly at the limit', async () => {
+  const response = await post('', { body: Buffer.alloc(32) });
+  expect(response.status).toBe(200);
+  await response.arrayBuffer();
+  expect(runArchiveImport).toHaveBeenCalledTimes(1);
+});
+
+test.each(['archive-prepare', 'archive-convert'])('reports deadlines during %s', async stage => {
+  process.env.HTML_SNAPSHOT_ARCHIVE_TIMEOUT_MS = '150';
+  runArchiveImport.mockImplementationOnce(async (opts, runtime) => {
+    if (stage === 'archive-convert') runtime.onConvert();
+    await new Promise(resolve => opts.signal.addEventListener('abort', resolve, { once: true }));
+    opts.signal.throwIfAborted();
+  });
+  const response = await post();
+  expect(response.status).toBe(408);
+  await response.text();
+  expect(error).toMatchObject({ status: 408, stage });
+});
+
 test('the archive deadline interrupts an unfinished upload', async () => {
   process.env.HTML_SNAPSHOT_ARCHIVE_TIMEOUT_MS = '40';
   let entered;
   const started = new Promise(resolve => { entered = resolve; });
-  const read = context.readBody.getMockImplementation();
-  context.readBody.mockImplementation(req => { entered(); return read(req); });
+  server.once('request', entered);
   const request = http.request(origin + '/snapshot-archive', { method: 'POST',
-    headers: { 'Content-Type': 'application/zip', 'Content-Length': '100' } });
+    headers: { 'Content-Type': 'application/zip', 'Content-Length': '32' } });
   const closed = new Promise(resolve => { request.on('error', resolve); request.on('close', resolve); });
   request.write('incomplete');
   await started; await closed; await work;

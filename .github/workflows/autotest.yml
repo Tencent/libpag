@@ -79,6 +79,9 @@ jobs:
           npm test --prefix tools/ppt-eval
         shell: bash
 
+      - name: Test Native Baseline Cache Validation
+        run: node --test test/baseline-cache.test.js
+
       - name: Check Code Format
         run: |
           chmod +x codeformat.sh
@@ -189,6 +192,104 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mac_metal_result
+          path: result
+          include-hidden-files: true
+
+  win_d3d12_warp:
+    name: win (d3d12-warp)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    # MSVC-only for now; private-access tests are compiled out until the clang-cl lane returns.
+    steps:
+      - name: Check Out Repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: true
+
+      - name: Get Third-Party Cache
+        id: third-party-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            third_party
+            test/baseline/.cache/d3d12-warp
+          key: third-party-autotest-d3d12-warp-msvc-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
+          restore-keys: third-party-autotest-d3d12-warp-msvc-
+
+      - name: Set Up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set Up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Build Tools
+        run: choco install yasm ffmpeg --yes --no-progress
+        shell: cmd
+
+      - name: Run depsync
+        run: |
+          npm install depsync@1.4.6 -g
+          depsync
+        shell: bash
+
+      - name: Set Up Visual Studio
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Get Puppeteer Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            test/node_modules
+            ~/.cache/puppeteer
+          key: puppeteer-autotest-win-${{ hashFiles('test/package-lock.json') }}
+          restore-keys: puppeteer-autotest-win-
+
+      - name: Install Puppeteer
+        run: npm ci --prefix test
+        shell: bash
+
+      - name: Update D3D12 WARP Baseline
+        # The scripts select clang-cl explicitly; vendor projects must inherit MSVC x64 instead
+        # of GNU-style clang, whose architecture is misidentified by vendor.cmake as x86.
+        env:
+          CC: cl.exe
+          CXX: cl.exe
+        run: |
+          if not exist third_party\tgfx\out\cache mkdir third_party\tgfx\out\cache
+          call .\update_baseline.bat USE_D3D12_WARP --skip-images
+          if errorlevel 1 exit /b 1
+        shell: cmd
+
+      - name: Run D3D12 WARP Autotest
+        env:
+          CC: cl.exe
+          CXX: cl.exe
+        run: |
+          call .\autotest.bat USE_D3D12_WARP
+          if errorlevel 1 exit /b 1
+        shell: cmd
+
+      - name: Save Third-Party Cache
+        if: ${{ (github.event_name == 'push') && (steps.third-party-cache.outputs.cache-hit != 'true') }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            third_party
+            test/baseline/.cache/d3d12-warp
+          key: third-party-autotest-d3d12-warp-msvc-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
+
+      - name: Upload D3D12 WARP Test Results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: win_d3d12_warp_result
           path: result
           include-hidden-files: true
 

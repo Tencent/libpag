@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const binary = process.env.PAGX_TEST_BIN || path.resolve(__dirname, '../../../cmake-build-debug/pagx');
+const binary = require('./native-binary')();
 const nativeTest = fs.existsSync(binary) ? test : test.skip;
 let dir, bridge;
 beforeEach(() => {

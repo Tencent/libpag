@@ -90,7 +90,7 @@ flowchart TD
 | 文件路径 | 行数 | 核心类 / 函数 | 职责与阶段产物 |
 | :--- | ---: | :--- | :--- |
 | `include/pagx/HTMLD2COptions.h` | 71 | `HTMLD2CFit`、`HTMLD2COptions`、`HTMLD2CReport` | 定义视口适配枚举、选板/剔除/图标/资源目录/作用域/字体等配置项，以及文档级与画板级诊断报告结构 |
-| `include/pagx/HTMLExporter.h` | 210 | `ToD2CHTML`、`ToD2CFiles`、`ToD2CData` | 在 `HTMLExporter` 上声明三态 D2C 静态导出入口，保持原有 `HTMLExportOptions` 二进制 ABI 兼容 |
+| `include/pagx/HTMLExporter.h` | 210 | `ToD2CHTML`、`ToD2CFiles`、`ToD2CData` | 在 `HTMLExporter` 上声明字符串、文件和 ZIP 三种 D2C 导出入口 |
 | `HTMLExportSession.cpp` | 316 | `Session`、`Destinations`、`Publish` | 会话生命周期管理、选项正则校验、多画板重名安全落盘路径推导、临时目录原子发布（`rename`）与内存 ZIP 编排 |
 | `D2CNode.h` | 153 | `D2CNode`、`Layout`、`TextRun`、`SvgContent`、`Frame` | 定义 6 类 IR 节点（`Box/Text/Input/Shape/Placeholder/Slot`）、Flex 和 Grid 描述、富文本分片与 SVG 载荷 |
 | `D2CConverter.h` / `D2CConverter.cpp` | 578 | `Converter::Converter`、`expand`、`cull`、`frames`、`sourceRoot` | 文档级索引初始化、`design`/`staticLayout` 判定、`__layout`/`__clip` 透明展开、保守遮挡剔除及画板发现过滤 |

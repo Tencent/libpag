@@ -42,6 +42,70 @@ test('shutdown closes a late launch and prevents subsequent launches', async () 
   expect(late.browser.close).toHaveBeenCalledTimes(1);
 });
 
+test.each(['resolve', 'reject'])('cancellation waits for newPage to %s before closing its context', async outcome => {
+  const handle = fakeBrowser();
+  let complete;
+  const page = { close: jest.fn() };
+  const context = {
+    newPage: jest.fn(() => new Promise((resolve, reject) => {
+      complete = () => outcome === 'resolve' ? resolve(page) : reject(new Error('target gone'));
+    })),
+    close: jest.fn(),
+  };
+  handle.browser.createBrowserContext.mockResolvedValueOnce(context);
+  const shared = new SharedBrowser(async () => handle);
+  const task = new ConversionTask();
+  const reason = new Error('client disconnected');
+  try {
+    const scope = await shared.context(task);
+    const opening = task.run(() => task.own(() => newPage(scope.value), value => value.close()));
+    expect(context.newPage).toHaveBeenCalledTimes(1);
+    task.abort(reason);
+    await expect(opening).rejects.toBe(reason);
+    const closing = scope.close();
+    expect(context.close).not.toHaveBeenCalled();
+    complete();
+    await closing;
+    expect(await task.finish()).toBe(true);
+    expect(context.close).toHaveBeenCalledTimes(1);
+    expect(page.close).toHaveBeenCalledTimes(outcome === 'resolve' ? 1 : 0);
+    expect(handle.browser.close).not.toHaveBeenCalled();
+  } finally {
+    complete?.();
+    await task.finish();
+    await shared.close();
+  }
+});
+
+test('a stuck page creation cannot prevent context shutdown on cancellation', async () => {
+  jest.useFakeTimers();
+  const handle = fakeBrowser();
+  let rejectPage;
+  const context = {
+    newPage: () => new Promise((_, reject) => { rejectPage = reject; }),
+    close: jest.fn(() => rejectPage(new Error('context closed'))),
+  };
+  handle.browser.createBrowserContext.mockResolvedValueOnce(context);
+  const shared = new SharedBrowser(async () => handle);
+  const task = new ConversionTask();
+  try {
+    const scope = await shared.context(task);
+    const opening = task.own(() => newPage(scope.value), value => value.close()).catch(error => error);
+    const reason = new Error('client disconnected');
+    task.abort(reason);
+    const finished = task.finish();
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(await finished).toBe(true);
+    expect(await opening).toBe(reason);
+    expect(context.close).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    jest.useRealTimers();
+    await task.finish();
+    await shared.close();
+  }
+});
+
 test.each(['puppeteer', 'playwright'])('%s replaces a disconnected browser before opening a page', async engine => {
   const launch = jest.fn(() => launchBrowser({ engine }));
   const shared = new SharedBrowser(launch);

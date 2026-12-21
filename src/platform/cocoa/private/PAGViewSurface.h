@@ -64,6 +64,12 @@ class __attribute__((visibility("hidden"))) PAGViewSurface {
    * updates can reenter rendering and cancellation can wait for an in-flight rendering task.
    */
   static std::unique_lock<std::mutex> Lock(std::mutex& mutex);
+
+  /**
+   * Updates window-dependent drawable sizes without blocking. Returns false only when the
+   * view-owned mutex is busy. Backends requiring no window update return true without locking.
+   */
+  static bool TryUpdateWindowSize(id view, ::PAGSurface* surface, std::mutex& mutex);
 };
 
 }  // namespace pag::cocoa

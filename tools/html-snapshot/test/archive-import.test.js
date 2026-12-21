@@ -71,7 +71,7 @@ test('retained snapshots inline captured files and remove uncaptured resources',
   const file = path.join(imageDir, 'image.png'); fs.writeFileSync(file, 'captured');
   const warnings = [];
   const html = portableWebsiteSnapshot(`<html><body><img src="${file}"/><img src="/etc/passwd"/>` +
-    '<div style="background-image:url(http://127.0.0.1:123/missing.png)"></div><svg><use href="#local"/></svg></body></html>', imageDir, warnings);
+    '<div style="background-image:url(http://127.0.0.1:123/missing.png)"></div><svg><use href="#local"/></svg></body></html>', warnings, new Map([[file, file]]));
   expect(html).toContain('data:image/png;base64,Y2FwdHVyZWQ=');
   expect(html).not.toContain('/etc/passwd'); expect(html).not.toContain('http://127.0.0.1:123');
   expect(html).toContain('href="#local"'); expect(warnings).toHaveLength(2);
@@ -82,7 +82,7 @@ test('sanitizes nested SVG and stylesheet resources and preserves captured webfo
   const svg = '<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///etc/image.png"/></svg>';
   const warnings = [];
   const html = portableWebsiteSnapshot('<html><head><style>@font-face{src:url("http://site/font.ttf")}</style></head><body>' +
-    `<img src="data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}"/></body></html>`, undefined, warnings,
+    `<img src="data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}"/></body></html>`, warnings,
     new Map([['http://site/font.ttf', font]]));
   expect(html).toContain('data:font/ttf;base64,Zm9udA==');
   expect(html).not.toContain('http://site');

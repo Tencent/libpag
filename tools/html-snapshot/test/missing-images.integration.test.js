@@ -6,7 +6,7 @@ const path = require('node:path');
 const exec = require('node:util').promisify(require('node:child_process').execFile);
 const { PNG } = require('pngjs');
 const root = path.resolve(__dirname, '../../..');
-const pagx = process.env.PAGX_TEST_BIN || path.join(root, 'cmake-build-debug/pagx');
+const pagx = require('./native-binary')();
 const native = fs.existsSync(pagx) ? test : test.skip;
 
 native.each(['puppeteer', 'playwright'])('%s retains failed image geometry and transparent masks without refetching', async engine => {

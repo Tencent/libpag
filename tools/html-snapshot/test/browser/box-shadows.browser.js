@@ -10,7 +10,7 @@ const { PNG } = require('pngjs');
 const { launchBrowser } = require('../../dist/lib/browser-engine');
 const { takeSnapshot } = require('../../dist/lib/browser-snapshot');
 
-const binary = process.env.PAGX_HTML_TEST_BIN || path.resolve(__dirname, '../../../../cmake-build-debug/pagx');
+const binary = require('../native-binary')(process.env.PAGX_HTML_TEST_BIN);
 
 describe('CSS spread shadows agree with Chromium', { skip: !fs.existsSync(binary) }, () => {
   let browser, page;
@@ -21,15 +21,17 @@ describe('CSS spread shadows agree with Chromium', { skip: !fs.existsSync(binary
   });
   after(async () => { if (browser) await browser.close(); });
 
-  async function compare(name, style, contents = '') {
+  async function compare(name, style, contents = '', subset = '') {
     await page.setContent(`<style>html,body{margin:0;padding:0;width:240px;height:180px}
       *{box-sizing:border-box}</style>
-      <div style="position:absolute;left:50px;top:40px;width:120px;height:80px;${style}">${contents}</div>`);
+      ${subset || `<div style="position:absolute;left:50px;top:40px;width:120px;height:80px;${style}">${contents}</div>`}`);
     const reference = PNG.sync.read(Buffer.from(await page.screenshot({ omitBackground: true })));
     const snapshot = await page.evaluate(takeSnapshot);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), `pagx-shadow-${name}-`));
     const input = path.join(dir, 'source.html'), output = path.join(dir, 'output.pagx');
-    fs.writeFileSync(input, snapshot.html);
+    fs.writeFileSync(input, subset
+      ? `<html><body style="width:240px;height:180px">${subset}</body></html>`
+      : snapshot.html);
     fs.writeFileSync(path.join(dir, 'reference.png'), PNG.sync.write(reference));
     for (const args of [
       ['import', '--input', input, '--output', output, '--html-no-snapshot'],
@@ -102,6 +104,31 @@ describe('CSS spread shadows agree with Chromium', { skip: !fs.existsSync(binary
   it('contracts both axes of an elliptical inset shadow', async () => {
     await compare('ellipse-inset', 'border-radius:50%;background:yellow;' +
       'box-shadow:inset 3px 2px 4px 6px red');
+  });
+
+  it('uses independent corner axes for the spread source and knockout', async () => {
+    await compare('two-axes', 'border-radius:10px / 26px;box-shadow:0 0 0 7px red');
+    await compare('percent', 'border-radius:25%;background:yellow;box-shadow:inset 3px 2px 0 6px blue');
+    await compare('negative-axes', 'border-radius:25% 15% / 20% 40%;' +
+      'box-shadow:12px 8px 0 -4px blue');
+  });
+
+  it('paints replaced content above inset shadows with fixed and measured sizes', async () => {
+    const sources = [[120, 80], [2, 2]].map(([width, height]) => {
+      const png = new PNG({ width, height });
+      png.data.fill(255);
+      return 'data:image/png;base64,' + PNG.sync.write(png).toString('base64');
+    });
+    for (const width of ['120px', '50%']) {
+      const box = `position:absolute;left:50px;top:40px;width:${width};height:80px;`;
+      for (const src of sources) {
+        await compare('image-order', '', '', `<img src="${src}" style="${box}background-color:red;` +
+          'background-clip:content-box;box-shadow:inset 0 0 0 8px lime"/>');
+      }
+      await compare('delayed-padding', '', '', `<div style="${box}padding:6px;border-radius:25% / 15%;` +
+        'overflow:hidden;background-color:red;background-clip:content-box;' +
+        'box-shadow:0 0 0 4px blue,inset 0 0 0 8px lime"></div>');
+    }
   });
 
   it('adjusts small, asymmetric corner radii when spread exceeds their radius', async () => {

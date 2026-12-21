@@ -34,6 +34,7 @@
 #pragma clang diagnostic pop
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Surface.h"
+#include "utils/DevicePool.h"
 #include "utils/TestDir.h"
 #include "utils/TestUtils.h"
 
@@ -113,14 +114,14 @@ bool Baseline::Compare(const std::shared_ptr<ByteData>& byteData, const std::str
 
 bool Baseline::IsNonGpuPixelComparison(const std::string& testSuite, const std::string& testName,
                                        const std::string& key) {
-  // CPU codec output and external Chromium screenshots do not use libpag's Metal glyph atlas.
+  // CPU codec output and external Chromium screenshots do not use libpag's shared glyph atlas.
   return (testSuite == "PAGImageTest" && testName == "image2" && key == "PAGImageTest/image2") ||
          (testSuite == "PAGXHtmlTest" && testName == "HtmlScreenshotCompare" &&
           key.rfind("PAGXTest/html/", 0) == 0);
 }
 
 bool Baseline::CheckPixelComparison(const std::string& key, bool allowNonGpu) {
-#if defined(TGFX_USE_METAL)
+#if PAG_TEST_HAS_SHARED_GLYPH_ATLAS
   if (PAGTest::IsPixelComparison()) {
     return true;
   }
@@ -129,10 +130,11 @@ bool Baseline::CheckPixelComparison(const std::string& key, bool allowNonGpu) {
       IsNonGpuPixelComparison(test->test_suite_name(), test->name(), key)) {
     return true;
   }
-  ADD_FAILURE() << "Metal pixel comparison requires a pixel-test declaration before rendering: "
-                << (test ? test->test_suite_name() : "<no test>") << "."
-                << (test ? test->name() : "<no test>") << ", key=" << key
-                << ". Use PAG_PIXEL_TEST, PAGX_PIXEL_TEST or CLI_PIXEL_TEST.";
+  ADD_FAILURE()
+      << "Shared-atlas pixel comparison requires a pixel-test declaration before rendering: "
+      << (test ? test->test_suite_name() : "<no test>") << "."
+      << (test ? test->name() : "<no test>") << ", key=" << key
+      << ". Use PAG_PIXEL_TEST, PAGX_PIXEL_TEST or CLI_PIXEL_TEST.";
   return false;
 #else
   USE(key);
@@ -336,6 +338,50 @@ Baseline::Baseline(const std::string& baselinePath, const std::string& cachePath
   }
 }
 
+static bool IsValidVersionLedger(const nlohmann::json& versions) {
+  if (!versions.is_object()) {
+    return false;
+  }
+  for (auto entry = versions.begin(); entry != versions.end(); ++entry) {
+    auto& key = entry.key();
+    if (key.empty() || key == "__proto__" || key == "constructor" || key == "prototype") {
+      return false;
+    }
+    if (entry.value().is_object()) {
+      if (!IsValidVersionLedger(entry.value())) {
+        return false;
+      }
+    } else if (!entry.value().is_string() || entry.value().get<std::string>().empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static nlohmann::json FilterRegisteredMD5(const nlohmann::json& md5,
+                                          const nlohmann::json& versions) {
+  auto filtered = nlohmann::json::object();
+  if (!md5.is_object() || !versions.is_object()) {
+    return filtered;
+  }
+  for (auto entry = md5.begin(); entry != md5.end(); ++entry) {
+    auto version = versions.find(entry.key());
+    if (version == versions.end()) {
+      continue;
+    }
+    if (entry.value().is_object()) {
+      auto child = FilterRegisteredMD5(entry.value(), version.value());
+      if (!child.empty()) {
+        filtered[entry.key()] = std::move(child);
+      }
+    } else if (entry.value().is_string() && version.value().is_string() &&
+               !version.value().get<std::string>().empty()) {
+      filtered[entry.key()] = entry.value();
+    }
+  }
+  return filtered;
+}
+
 bool Baseline::writeCacheData() {
   cacheError.clear();
   std::error_code error;
@@ -362,6 +408,19 @@ bool Baseline::writeCacheData() {
     cacheError = "cannot stage " + cacheVersionPath + ": " + error.message();
     return false;
   }
+  // Use the exact staged ledger so unregistered digests cannot form one-sided cache entries.
+  auto stagedVersions = ReadBaselineJSON(versionTempPath);
+  if (stagedVersions.empty() || !IsValidVersionLedger(stagedVersions)) {
+    cacheError = "missing or invalid staged version ledger";
+    std::filesystem::remove(versionTempPath, error);
+    return false;
+  }
+  auto registeredMD5 = FilterRegisteredMD5(outputMD5, stagedVersions);
+  if (registeredMD5.empty()) {
+    cacheError = "no registered MD5 values to publish";
+    std::filesystem::remove(versionTempPath, error);
+    return false;
+  }
   std::filesystem::rename(versionTempPath, cacheVersionPath, error);
   if (error) {
     auto message = error.message();
@@ -371,7 +430,7 @@ bool Baseline::writeCacheData() {
   }
   auto md5TempPath = cacheMD5Path + ".tmp";
   std::ofstream md5File(md5TempPath);
-  md5File << std::setw(4) << outputMD5 << std::endl;
+  md5File << std::setw(4) << registeredMD5 << std::endl;
   md5File.close();
   if (md5File.fail()) {
     cacheError = "cannot stage " + cacheMD5Path;

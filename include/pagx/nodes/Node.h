@@ -177,7 +177,6 @@ enum class NodeType {
    * A noise filter.
    */
   NoiseFilter,
-
   // Elements (geometry, painters, modifiers, containers)
   /**
    * A rectangle shape with optional rounded corners.
@@ -266,7 +265,12 @@ enum class NodeType {
    * A converter that transforms ViewModel property values before they are applied to render node
    * channels.
    */
-  DataConverter
+  DataConverter,
+  // Keep new node types at the end so existing public enum values remain stable.
+  /**
+   * A procedural texture displacement filter.
+   */
+  TextureFilter
 };
 
 /**
@@ -296,6 +300,14 @@ class Node {
    * PAGXImporter during parsing.
    */
   int sourceLine = -1;
+
+  /**
+   * The line number where this node's end tag appears in the source XML. Equals sourceLine for a
+   * single-line element (including a self-closing one written on that line); a self-closing tag
+   * split across lines may have endLine > sourceLine. -1 means unavailable (e.g. programmatically
+   * created nodes without a source span). Set by PAGXImporter during parsing.
+   */
+  int endLine = -1;
 
   virtual ~Node() = default;
 

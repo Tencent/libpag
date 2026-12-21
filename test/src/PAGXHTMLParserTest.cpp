@@ -103,7 +103,8 @@ PAG_TEST(PAGXHTMLParserTest, DiagnosticsBufferAcrossUnbindingWithoutDuplication)
   sink.hardError("between documents");
   sink.bindDocument(second.get());
   sink.bindDocument(second.get());
-  EXPECT_EQ(first->errors, (std::vector<std::string>{"before binding", "first document"}));
+  EXPECT_EQ(first->errors,
+            (std::vector<std::string>{"warning: before binding", "warning: first document"}));
   EXPECT_EQ(second->errors, (std::vector<std::string>{"between documents"}));
   EXPECT_TRUE(sink.hadHardError());
   pagx::HTMLDiagnosticSink strict(true);
@@ -420,6 +421,34 @@ PAG_TEST(PAGXHTMLParserTest, TransformerKeepsKeyframesAfterExistingHeadMetadata)
   ASSERT_NE(style, nullptr);
   ASSERT_NE(style->getFirstChild(), nullptr);
   EXPECT_NE(style->getFirstChild()->name.find("@keyframes fade"), std::string::npos);
+}
+
+static void RecordFontRequest(void* context, std::string&, std::string& style,
+                              const pagx::CSSFontStyle& request) {
+  auto* requests = static_cast<std::vector<pagx::CSSFontStyle>*>(context);
+  requests->push_back(request);
+  style = "Fixture Face";
+}
+
+PAG_TEST(PAGXHTMLParserTest, InheritedFaceOnlyRematchesChangedCssAxes) {
+  ParserInput input;
+  std::vector<pagx::CSSFontStyle> requests;
+  input.styles.setFontFaceNameSink(RecordFontRequest, &requests);
+  auto root = ParseNode(
+      "<div style='font-family:Fixture;font-weight:550.5'>"
+      "<span/><span style='font-weight:600'/><span style='font-stretch:75%'/>"
+      "<span style='font-style:oblique'/></div>");
+  ASSERT_NE(root, nullptr);
+  auto parent = input.styles.resolveInheritedStyle(root, {});
+  for (auto node = root->firstChild; node; node = node->nextSibling) {
+    auto child = input.styles.resolveInheritedStyle(node, parent);
+    EXPECT_EQ(child.fontStyleName, "Fixture Face");
+  }
+  ASSERT_EQ(requests.size(), 4u);
+  EXPECT_DOUBLE_EQ(requests[0].weight, 550.5);
+  EXPECT_DOUBLE_EQ(requests[1].weight, 600);
+  EXPECT_DOUBLE_EQ(requests[2].width, 75);
+  EXPECT_EQ(requests[3].slant, pagx::CSSFontSlant::Oblique);
 }
 
 PAG_TEST(PAGXHTMLParserTest, RelativeFontWeightsResolveAgainstTheParentComputedWeight) {

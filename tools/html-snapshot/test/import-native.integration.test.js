@@ -9,7 +9,7 @@ const { promisify } = require('util');
 const { PNG } = require('pngjs');
 const exec = promisify(execFile);
 const root = path.resolve(__dirname, '../../..');
-const pagx = process.env.PAGX_TEST_BIN || path.join(root, 'cmake-build-debug', process.platform === 'win32' ? 'pagx.exe' : 'pagx');
+const pagx = require('./native-binary')();
 const nativeTest = fs.existsSync(pagx) ? test : test.skip;
 const fixture = path.join(__dirname, 'fixtures/interaction.html');
 const scenario = path.join(__dirname, 'fixtures/interaction.scenario.json');
@@ -32,6 +32,67 @@ nativeTest('native bridge preserves arguments, child exit code, and the invoking
   expect(JSON.parse(forwarded[1])).toMatchObject({ pagxBin: fs.realpathSync(pagx),
     input: 'page 中文.html', scenario: "states ' & $x.json", outputDir: 'out space', preview: true,
     scale: 1.234567891234567 });
+});
+
+nativeTest('captured line fragments inherit animated paint without animating explicit colors', async () => {
+  const input = path.join(dir, 'paint.html');
+  const output = path.join(dir, 'paint.pagx');
+  fs.writeFileSync(input, [
+    '<!DOCTYPE html><style>@keyframes tint { from { color: red } to { color: blue } }</style>',
+    '<div style="width:480px;height:80px;color:#111;animation:tint 1s linear forwards">',
+    '<span>First</span><span style="font-weight:bold">Second</span>',
+    '<span style="color:#111">Same</span><span style="color:black">Black</span>',
+    '<span style="color:lime">Fixed</span></div>',
+  ].join(''));
+  await run(['import', input, '--html-capture-animations', '-o', output]);
+  const { DOMParser } = require('@xmldom/xmldom');
+  const doc = new DOMParser().parseFromString(fs.readFileSync(output, 'utf8'), 'application/xml');
+  const paints = {};
+  for (const text of Array.from(doc.getElementsByTagName('Text'))) {
+    paints[text.getAttribute('text')] = text.parentNode.getElementsByTagName('Fill')[0].getAttribute('color');
+  }
+  expect(paints).toMatchObject({ Same: '#111111', Black: '#000000', Fixed: '#00FF00' });
+  const targets = Array.from(doc.getElementsByTagName('Object'))
+    .filter(object => Array.from(object.getElementsByTagName('Channel')).some(ch => ch.getAttribute('name') === 'color'))
+    .map(object => '@' + object.getAttribute('target'));
+  for (const label of ['First', 'Second']) expect(targets).toContain(paints[label]);
+});
+
+nativeTest('opacity tracks preserve inherited paint across wrappers and equal static colors', async () => {
+  const input = path.join(dir, 'inherit.html');
+  const output = path.join(dir, 'inherit.pagx');
+  fs.writeFileSync(input, [
+    '<!DOCTYPE html><style>@keyframes tint{from{color:red}to{color:blue}}',
+    '@keyframes other{from{color:lime}to{color:purple}}',
+    '@keyframes fade{from{opacity:.6}to{opacity:1}}',
+    '.fixed{color:#111}.fade{animation:fade 1s linear forwards}</style>',
+    '<div style="width:480px;color:#111;animation:tint 1s linear forwards">',
+    '<div class="fade">Inherited</div><div class="fixed fade">Same</div>',
+    '<div><div style="color:inherit">Nested</div></div>',
+    '<div style="display:flex"><span style="color:currentColor">Flex</span></div>',
+    '<div class="fixed"><div>Static</div></div><div style="color:black">Black</div>',
+    '<div style="animation:other 1s linear forwards">Independent</div></div>',
+  ].join(''));
+  await run(['import', input, '--html-capture-animations', '--html-keep-subset', '-o', output]);
+  const subset = fs.readFileSync(path.join(dir, 'inherit.subset.html'), 'utf8');
+  expect(subset).not.toMatch(/<span[^>]*\bcolor:\s*[^;"]+[^>]*>Inherited</);
+  expect(subset).not.toContain('rgb(1, 67, 137)');
+  const { DOMParser } = require('@xmldom/xmldom');
+  const doc = new DOMParser().parseFromString(fs.readFileSync(output, 'utf8'), 'application/xml');
+  const paints = {};
+  for (const text of Array.from(doc.getElementsByTagName('Text'))) {
+    paints[text.getAttribute('text')] = text.parentNode.getElementsByTagName('Fill')[0].getAttribute('color');
+  }
+  const channels = Array.from(doc.getElementsByTagName('Channel'));
+  expect(channels.filter(c => c.getAttribute('name') === 'alpha')).toHaveLength(2);
+  const colors = channels.filter(c => c.getAttribute('name') === 'color')
+    .map(c => '@' + c.parentNode.getAttribute('target'));
+  expect(colors).toHaveLength(2);
+  expect(colors).toContain(paints.Inherited);
+  expect(colors).toContain(paints.Independent);
+  expect(paints.Independent).not.toBe(paints.Inherited);
+  expect(paints).toMatchObject({ Nested: paints.Inherited, Flex: paints.Inherited,
+    Same: '#111111', Static: '#111111', Black: '#000000' });
 });
 
 nativeTest('output aliases never overwrite the source', async () => {
@@ -191,4 +252,33 @@ nativeTest('ordinary and batch previews use current outputs and complete-artifac
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'interaction.captures.json')));
     expect(manifest).toMatchObject({ status: 'failed', outputs: [], error: expect.stringContaining('SIGTERM') });
   } finally { clearTimeout(timer); }
+});
+
+nativeTest('render and preview preserve inline-only resource policy for prepared HTML', async () => {
+  const png = new PNG({ width: 1, height: 1 });
+  png.data.set([255, 0, 0, 255]);
+  const bytes = PNG.sync.write(png);
+  fs.writeFileSync(path.join(dir, 'local.png'), bytes);
+  png.data.set([0, 0, 255, 255]);
+  const inline = 'data:image/png;base64,' + PNG.sync.write(png).toString('base64');
+  const input = path.join(dir, 'page.html');
+  fs.writeFileSync(input, '<html><body style="width:40px;height:20px">' +
+    '<img style="width:20px;height:20px" src="local.png"/>' +
+    '<img style="position:absolute;left:20px;top:0;width:20px;height:20px" src="' + inline + '"/>' +
+    '</body></html>');
+  for (const [name, flags] of [['plain', []], ['render', ['--render']], ['preview', ['--preview']]]) {
+    const output = path.join(dir, name + '.pagx');
+    await run(['import', input, '--html-no-snapshot', '--inline-resources-only', '--images', 'embed',
+      ...flags, '-o', output]);
+    const xml = fs.readFileSync(output, 'utf8');
+    expect(xml).not.toContain(bytes.toString('base64'));
+    expect(xml).toContain(inline);
+    if (flags.length) {
+      const actual = PNG.sync.read(fs.readFileSync(path.join(dir, name + '.png')));
+      expect(actual.data[(10 * 40 + 10) * 4 + 3]).toBe(0);
+      expect(actual.data[(10 * 40 + 30) * 4 + 2]).toBe(255);
+    }
+  }
+  await run(['import', input, '--html-no-snapshot', '--render', '--images', 'embed', '-o', 'trusted.pagx']);
+  expect(fs.readFileSync(path.join(dir, 'trusted.pagx'), 'utf8')).toContain(bytes.toString('base64'));
 });

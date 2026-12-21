@@ -75,30 +75,10 @@ std::vector<std::shared_ptr<tgfx::Typeface>> MakeTypefacesFromFile(const std::st
 std::vector<std::shared_ptr<tgfx::Typeface>> MakeTypefacesFromBytes(const void* bytes,
                                                                     size_t length);
 
-/**
- * Registers every face of a font file path or base64 data URI in fontConfig under the (family, style) its name table
- * carries, or under familyOverride when that is non-empty. Registering only face 0 would cover a
- * single-face file but merely the first face of a collection: PingFang.ttc holds 24 faces, and a
- * request for "PingFang SC Medium" resolves to face 7, which is unreachable unless every face has
- * its own key. When addToFallbackChain is true each face is also appended to the fallback chain,
- * which keeps unicode-range subset files sharing one (family, style) key reachable even though
- * the primary registration of that key holds only one of them. Returns the number of faces
- * registered, 0 when the file cannot be read. @param internalFamily when not null, receives the
- * family name stored inside the file's first face, regardless of familyOverride.
- */
-int RegisterFontFileFaces(FontConfig* fontConfig, const std::string& path, bool addToFallbackChain,
-                          const std::string& familyOverride = "",
-                          std::string* internalFamily = nullptr);
-
-/**
- * Registers every face of an in-memory font file the same way RegisterFontFileFaces registers a
- * file on disk, each face under the (family, style) its name table carries, or under
- * familyOverride when that is non-empty. WOFF2 data is decoded once and the decoded SFNT is what
- * gets registered, so the registrations never decode it again, and every face of the font shares
- * one buffer instead of holding a copy each. Returns the number of faces registered, 0 when the
- * bytes hold no usable font.
- */
-int RegisterFontDataFaces(FontConfig* fontConfig, const void* bytes, size_t length,
-                          bool addToFallbackChain, const std::string& familyOverride = "");
+/** Registers an already loaded face and its fallback entry without copying or decoding it. */
+struct FontFileLoader {
+  static void RegisterFace(FontConfig& config, const std::shared_ptr<tgfx::Typeface>& face,
+                           const std::string& family, const std::string& style);
+};
 
 }  // namespace pagx

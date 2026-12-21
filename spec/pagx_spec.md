@@ -297,10 +297,16 @@ PAGX uses a standard 2D Cartesian coordinate system:
 | `width` | float | (required) | Canvas width |
 | `height` | float | (required) | Canvas height |
 | `viewModel` | idref | — | ViewModel reference `"@id"` |
+| `targetLayer` | idref | — | Default static output target Layer reference `"@id"`; must be paired with `outputBounds` |
+| `outputBounds` | rect | — | Default static output window `x,y,width,height` in document-root coordinates; must be paired with `targetLayer` |
 
-**Canvas Clipping**: The canvas defined by `width` and `height` acts as the rendering boundary. Any content extending beyond the canvas area is clipped and not rendered.
+**Canvas Clipping**: For whole-canvas rendering, the canvas defined by `width` and `height` acts as the rendering boundary. Any content extending beyond the canvas area is clipped and not rendered.
 
 **Layer Rendering Order**: Layers are rendered sequentially in document order; layers earlier in the document render first (below); later layers render last (above).
+
+**Default Static Output View**: `targetLayer` and `outputBounds` together declare a static snapshot of one Layer as the document's default output. `width` and `height` remain the layout canvas; the output surface is the `outputBounds` rectangle, which may have a negative origin. `outputBounds` follows the schema's `RectType` lexical form: four decimal numbers separated by commas, with no exponent, leading `+`, or whitespace. Consumers that support the view render only the target Layer: its ancestors and earlier siblings supply coordinate context and backdrop pixels for backdrop-dependent styles (for example Glass and BackgroundBlur) but are not delivered as output, and later siblings are excluded. A target Layer inside a Composition resource is not addressable. Both attributes must be present; specifying only one is an error. The target must be a unique Layer reachable through the document's top-level layer tree. This round supports static snapshots only: documents that combine the target view with animations, state machines, or data binds are rejected. Consumers that do not support the view must reject the document explicitly instead of rendering the whole canvas.
+
+The target's output is not clipped by its ancestors or by the root canvas bounds. Content outside the layout canvas can therefore appear within `outputBounds`. The target's own transform, opacity, visibility, mask, and clipping remain in effect, including `scrollRect` and the clip produced by `clipToBounds`; the output window does not replace these target-level properties.
 
 ### 3.3 Resources
 
@@ -637,7 +643,9 @@ All three child Layers have no `width` set and `flex="1"`, equally sharing avail
 | `layout` | LayoutMode | none | Container layout mode for child layer arrangement |
 | `gap` | float | 0 | Spacing between adjacent child Layers |
 | `flex` | float | 0 | Flex weight for main-axis sizing. When a child has no explicit main-axis size: `flex=0` (default) uses content-measured size; `flex>0` takes a proportional share of remaining space by weight. Ignored when explicit `width`/`height` is set on the main axis |
-| `padding` | float or "t,r,b,l" | 0 | Insets the layout content area and the constraint reference frame for all contents (VectorElements and child Layers). Supports single value (uniform), two values (vertical,horizontal), four values (top,right,bottom,left), consistent with CSS shorthand |
+| `padding` | Padding | 0 | Default insets for this Layer's vector contents and child layout. Accepts one value, vertical and horizontal values, or top, right, bottom and left values. |
+| `contentsPadding` | Padding | This Layer's `padding` | Overrides the insets for this Layer's vector contents. Explicit `0` lets a background cover the entire Layer. |
+| `referencePadding` | Padding | Parent Layer's `padding` | Overrides the parent insets used for this child's constraints and percentage sizes outside flex flow. Explicit `0` uses the full parent bounds. Ignored in flex flow. |
 | `alignment` | Alignment | stretch | Cross-axis alignment |
 | `arrangement` | Arrangement | start | Main-axis arrangement |
 | `includeInLayout` | bool | true | Whether to participate in parent container layout; set to false to leave the layout flow |
@@ -990,7 +998,7 @@ Layer child elements are automatically categorized into five collections by type
 |-------------------|----------|-------------|
 | VectorElement | contents | Geometry elements, modifiers, painters (participate in accumulation processing) |
 | LayerStyle | styles | DropShadowStyle, InnerShadowStyle, BackgroundBlurStyle, NoiseStyle, GlassStyle |
-| LayerFilter | filters | BlurFilter, DropShadowFilter, InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter |
+| LayerFilter | filters | BlurFilter, DropShadowFilter, InnerShadowFilter, BlendFilter, ColorMatrixFilter, NoiseFilter, TextureFilter |
 | `<Timelines>` | timelines | Container of `<Animation ref="@id" playing="..."/>` and `<StateMachine ref="@id"/>` entries that drive animations or state machines on the referenced Composition |
 | Layer | children | Nested child layers |
 
@@ -1328,6 +1336,46 @@ Transforms colors using a 4×5 color matrix.
 
 Overlays procedural Perlin noise on the layer. Accepts the same noise parameters as NoiseStyle (§5.3.4).
 
+Procedural filters anchor to the layer's rendered content bounds. Changing a layout frame alone
+does not re-anchor the noise unless the rendered content bounds also change.
+
+#### 5.4.7 TextureFilter
+
+Displaces the layer content with a procedural GPU noise texture.
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `sizeX` | float | 0.5 | Horizontal texture cell size in layer-local units in [0, 100]; zero is identity |
+| `sizeY` | float | 0.5 | Vertical texture cell size in layer-local units in [0, 100]; zero is identity |
+| `radius` | float | 4 | Displacement radius in layer-local units in [0, 100] |
+| `seed` | uint32 | 0 | Deterministic texture pattern selector |
+| `clipToShape` | boolean | false | Clip displaced output to the input silhouette; transparent displaced samples smoothly converge to the undisplaced input color |
+
+Texture parameters use layer-local units and are serialized 1:1. Animated
+`sizeX`, `sizeY`, and `radius` values are resolved before serialization; PAGX does not apply an
+additional density or scale conversion. `seed` is a static unsigned 32-bit integer so every
+platform selects the same pattern. Only `sizeX`, `sizeY`, and `radius` are animatable.
+
+Deserializers report values outside `[0, 100]` and clamp finite values into that range. Non-finite
+numeric literals are invalid and are rejected by HTML and SVG import; PAGX XML import reports the
+warning and restores the documented default. Programmatic runtime values use the same finite range
+normalization defensively.
+
+SVG and HTML approximations retain an explicit identity Texture primitive when a size is zero or
+`radius` is zero, so the filter type and editable parameters survive a round trip. A zero size is
+serialized as zero noise frequency; `data-pagx-size-x`, `data-pagx-size-y`, and
+`data-pagx-radius` preserve the exact editable values when the approximation cannot infer them.
+The standard `baseFrequency` list must contain one or two finite non-negative values.
+Valid size and radius metadata takes precedence over the standard attributes and emits a warning
+when it materially differs from the standard-derived values. A zero size forces the exported
+displacement scale to zero, so radius metadata remains authoritative there without a warning.
+Malformed size or radius metadata is ignored with a warning, leaving the standard SVG attributes
+authoritative for the imported values.
+
+Within a layer, the `filters` array order is the filter application order. Layer styles are
+applied before layer filters; Texture keeps its authored position and is not reordered relative to
+other filters.
+
 ### 5.5 Clipping and Masking
 
 #### 5.5.1 scrollRect
@@ -1484,7 +1532,7 @@ boundingRect.right  = position.x + size.width / 2
 boundingRect.bottom = position.y + size.height / 2
 ```
 
-**Path Start Point**: Ellipse path starts from the **right midpoint** (3 o'clock position).
+**Path Start Point**: Ellipse path starts from the **top midpoint** (12 o'clock position). The default direction is clockwise; `reversed="true"` walks the contour counter-clockwise from the same start point.
 
 **Example**:
 
@@ -2965,7 +3013,7 @@ This appendix describes node categorization and nesting rules.
 | **ViewModel** | `ViewModel`, `Property`, `DataBind`, `DataConverter` | ViewModel schema and data binding definitions. |
 | **Color Sources** | `SolidColor`, `LinearGradient`, `RadialGradient`, `ConicGradient`, `DiamondGradient`, `ImagePattern`, `ColorStop` | Color definitions used by painters. |
 | **Layer Styles** | `DropShadowStyle`, `InnerShadowStyle`, `BackgroundBlurStyle`, `NoiseStyle`, `GlassStyle` | Visual effects applied to Layer content. |
-| **Layer Filters** | `BlurFilter`, `DropShadowFilter`, `InnerShadowFilter`, `BlendFilter`, `ColorMatrixFilter`, `NoiseFilter` | Post-processing effects applied to composited Layer. |
+| **Layer Filters** | `BlurFilter`, `DropShadowFilter`, `InnerShadowFilter`, `BlendFilter`, `ColorMatrixFilter`, `NoiseFilter`, `TextureFilter` | Post-processing effects applied to composited Layer. |
 | **Geometry Elements** | `Rectangle`, `Ellipse`, `Polystar`, `Path`, `Text`, `GlyphRun` | Drawable geometry (shapes and text). Must be inside Layer/Group. |
 | **Modifiers** | `TrimPath`, `RoundCorner`, `MergePath`, `TextModifier`, `RangeSelector`, `TextPath`, `Repeater` | Transform or combine geometry and text. |
 | **Painters** | `Fill`, `Stroke` | Apply color/gradient to geometry. Must be inside Layer/Group. |
@@ -2982,7 +3030,7 @@ pagx (required attributes: width, height)
 │   ├── <svg>* (import directive, see §7)
 │   ├── Timelines? → Animation* (ref="@id", playing) or StateMachine* (ref="@id")
 │   ├── LayerStyle* (DropShadow / InnerShadow / BackgroundBlur / Noise / Glass)
-│   ├── LayerFilter* (Blur / DropShadow / InnerShadow / Blend / ColorMatrix / Noise)
+│   ├── LayerFilter* (Blur / DropShadow / InnerShadow / Blend / ColorMatrix / Noise / Texture)
 │   └── Layer* (child layers, recursive)
 │
 ├── Resources (optional, reusable definitions)
@@ -3325,7 +3373,7 @@ The `spread` channel exists only on `DropShadowStyle` and `InnerShadowStyle`. It
 | `lightAngle` | float | Light source direction in degrees [-179, 180] |
 | `lightIntensity` | float | Edge highlight brightness [0, 100] |
 
-### D.9 Filters (Blur / DropShadow / InnerShadow / Blend)
+### D.9 Filters (Blur / DropShadow / InnerShadow / Blend / Noise / Texture)
 
 | Channel | Value Type | Description |
 |---------|------------|-------------|
@@ -3334,4 +3382,6 @@ The `spread` channel exists only on `DropShadowStyle` and `InnerShadowStyle`. It
 | `blurX`, `blurY` | float | Shadow blur (DropShadowFilter, InnerShadowFilter) |
 | `color` | color | Shadow / blend color (DropShadowFilter, InnerShadowFilter, BlendFilter) |
 | `shadowOnly` | boolean | Show shadow only (DropShadowFilter, InnerShadowFilter) |
+| `sizeX`, `sizeY` | float | Texture cell size (TextureFilter) |
+| `radius` | float | Texture displacement radius (TextureFilter) |
 

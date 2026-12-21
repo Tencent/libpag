@@ -41,10 +41,11 @@ void HTMLDiagnosticSink::warn(const std::string& message) {
     hardError(message);
     return;
   }
-  push(message);
+  push("warning: " + message);
 }
 
 void HTMLDiagnosticSink::hardError(const std::string& message) {
+  if (!_hadHardError) _firstError = message;
   _hadHardError = true;
   push(message);
 }

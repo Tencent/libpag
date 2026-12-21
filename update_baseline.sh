@@ -112,7 +112,8 @@ MarkerMatches() {
 
 CacheMatches() {
   [ -s "$1/version.json" ] && [ -s "$1/md5.json" ] &&
-    MarkerMatches "$1/toolchain.txt" "$2" && [ "$(cat "$1/version.json")" = "$3" ]
+    MarkerMatches "$1/toolchain.txt" "$2" && [ "$(cat "$1/version.json")" = "$3" ] &&
+    node "$WORKSPACE/test/baseline-cache.js" "$1" >/dev/null 2>&1
 }
 
 # Detect only compiler metadata before a cache hit. No dependency installation, depsync or full
@@ -127,8 +128,16 @@ if [ -n "$EXPECTED_TOOLCHAIN" ] && CacheMatches "$CACHE_DIR" "$EXPECTED_TOOLCHAI
   echo "Baseline cache for '$BACKEND_NAME' is up to date for '$EXPECTED_TOOLCHAIN'."
   exit 0
 fi
+if [ ! -s "$WORKSPACE/test/baseline-cache.js" ]; then
+  echo "Error: missing native baseline cache validator." >&2
+  exit 1
+fi
 BUILD_DIR="$WORKSPACE/build-update-baseline"
 rm -rf "$BUILD_DIR"
+mkdir -p "$BUILD_DIR"
+# Keep the caller's validator available when refreshing a main revision that predates it.
+CACHE_VALIDATOR="$BUILD_DIR/baseline-cache.js"
+cp "$WORKSPACE/test/baseline-cache.js" "$CACHE_VALIDATOR"
 CMAKE_IMAGE_ARGS=(-DPAG_SKIP_GENERATE_BASELINE_IMAGES=OFF)
 if [ "$SKIP_IMAGES" -eq 1 ]; then
   CMAKE_IMAGE_ARGS=(-DPAG_SKIP_GENERATE_BASELINE_IMAGES=ON)
@@ -210,6 +219,11 @@ if ! "$BUILD_DIR/$BASELINE_TARGET"; then
   echo "Baseline cache refresh for '$BACKEND_NAME' failed." >&2
   exit 1
 fi
+if ! node "$CACHE_VALIDATOR" "$GENERATED_CACHE_DIR"; then
+  rm -f "$GENERATED_CACHE_DIR/toolchain.txt"
+  echo "Error: $BASELINE_TARGET produced an invalid baseline cache." >&2
+  exit 1
+fi
 if [ ! -s "$GENERATED_CACHE_DIR/md5.json" ] ||
    [ ! -s "$GENERATED_CACHE_DIR/HEAD" ] ||
    ! cmp -s "$WORKSPACE/test/baseline/version.json" "$GENERATED_CACHE_DIR/version.json"; then
@@ -237,6 +251,11 @@ if [ "$GENERATED_CACHE_DIR" != "$CACHE_DIR" ]; then
     cp "$GENERATED_CACHE_DIR/$name" "$CACHE_DIR/$name.tmp"
     mv -f "$CACHE_DIR/$name.tmp" "$CACHE_DIR/$name"
   done
+  if ! node "$CACHE_VALIDATOR" "$CACHE_DIR"; then
+    rm -f "$CACHE_DIR/toolchain.txt"
+    echo "Error: importing the legacy OpenGL cache produced an invalid baseline cache." >&2
+    exit 1
+  fi
   echo "Imported the legacy OpenGL cache into '$BACKEND_NAME'."
 fi
 RestoreWorkspace

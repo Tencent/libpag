@@ -10,7 +10,7 @@ const { DOMParser } = require('@xmldom/xmldom');
 const { PNG } = require('pngjs');
 const exec = promisify(execFile);
 const root = path.resolve(__dirname, '../../..');
-const pagx = process.env.PAGX_TEST_BIN || path.join(root, 'cmake-build-debug/pagx');
+const pagx = require('./native-binary')();
 const nativeTest = fs.existsSync(pagx) ? test : test.skip;
 
 nativeTest.each(['puppeteer', 'playwright'])('%s preserves waited text, scroll images and embedded fonts', async engine => {

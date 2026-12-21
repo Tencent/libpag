@@ -366,6 +366,11 @@ void ResolveTree(const std::shared_ptr<DOMNode>& element, const PropertyMap& inh
           inherited[key] = it->second;
         }
       }
+      // Let the native cascade propagate a potentially animated color. Flattening its
+      // base value onto descendants would turn inheritance into an explicit override.
+      if (resolved->count("animation") || resolved->count("animation-name")) {
+        inherited.erase("color");
+      }
     }
   }
   // SVG subtrees are opaque to the cascade.

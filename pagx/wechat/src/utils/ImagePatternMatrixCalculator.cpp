@@ -399,14 +399,21 @@ void ResolveAllImagePatternMatrices(pagx::PAGXDocument* document,
   }
 }
 
-size_t ResolveImagePatternMatricesByFilePath(pagx::PAGXDocument* document,
-                                             const std::string& filePath,
-                                             const ImageOriginalSizeMap* origSizeMap,
-                                             float overrideWidth, float overrideHeight) {
-  if (!document || filePath.empty()) {
-    return 0;
+void ImagePatternMatrixUpdate::rollback() const {
+  for (const auto& change : changes) {
+    if (change.pattern != nullptr) {
+      change.pattern->matrix = change.previous;
+    }
   }
-  size_t updated = 0;
+}
+
+ImagePatternMatrixUpdate ResolveImagePatternMatricesByFilePath(
+    pagx::PAGXDocument* document, const std::string& filePath,
+    const ImageOriginalSizeMap* origSizeMap, float overrideWidth, float overrideHeight) {
+  ImagePatternMatrixUpdate result = {};
+  if (!document || filePath.empty()) {
+    return result;
+  }
   for (const auto& nodePtr : document->nodes) {
     if (!nodePtr || nodePtr->nodeType() != pagx::NodeType::ImagePattern) {
       continue;
@@ -415,11 +422,13 @@ size_t ResolveImagePatternMatricesByFilePath(pagx::PAGXDocument* document,
     if (!pattern->image || pattern->image->filePath != filePath) {
       continue;
     }
+    auto previous = pattern->matrix;
     if (ResolveImagePatternMatrix(pattern, origSizeMap, overrideWidth, overrideHeight)) {
-      ++updated;
+      result.changes.push_back({pattern, previous});
+      ++result.resolved;
     }
   }
-  return updated;
+  return result;
 }
 
 }  // namespace pagx

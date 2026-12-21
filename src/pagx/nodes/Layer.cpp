@@ -227,7 +227,7 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
   bool deferHeight = heightFromContent && canDefer;
   layoutWidth = deferWidth ? NAN : (!std::isnan(targetWidth) ? targetWidth : preferredWidth);
   layoutHeight = deferHeight ? NAN : (!std::isnan(targetHeight) ? targetHeight : preferredHeight);
-  updateScrollRect();
+  if (!context->measureOnly) updateScrollRect();
   updateLayout(context);
   bool sizeChanged = (!std::isnan(targetWidth) && targetWidth != preferredWidth) ||
                      (!std::isnan(targetHeight) && targetHeight != preferredHeight);
@@ -316,7 +316,7 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
   bool needSecondPass = (deferWidth && !std::isnan(layoutWidth) && layoutWidth != prevW) ||
                         (deferHeight && !std::isnan(layoutHeight) && layoutHeight != prevH);
   if (needSecondPass) {
-    updateScrollRect();
+    if (!context->measureOnly) updateScrollRect();
     updateLayout(context);
   }
 }

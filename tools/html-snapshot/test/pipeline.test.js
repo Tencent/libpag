@@ -146,8 +146,7 @@ describe('spawnCapture', () => {
     const cmd = makeArgvCapturingScript({ sleepMs: 5000 });
     const r = await spawnCapture(cmd, [], { timeoutMs: 50 });
     expect(r.stderr).toMatch(/killed by timeout \(50ms\)/);
-    // SIGKILLed children typically resolve to code: null on Node.
-    expect(r.code === null || typeof r.code === 'number').toBe(true);
+    expect(r.code).toBeNull();
   });
 });
 

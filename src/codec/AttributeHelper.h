@@ -134,12 +134,15 @@ template <typename T>
 std::vector<Keyframe<T>*> ReadKeyframes(DecodeStream* stream, const AttributeConfig<T>& config,
                                         const AttributeFlag& flag) {
   std::vector<Keyframe<T>*> keyframes;
-  auto numFrames = stream->readEncodedUint32();
+  auto numFrames = stream->readEncodedArrayLength();
   if (numFrames > MAX_KEYFRAMES) {
     PAGThrowError(stream->context, "number of keyframes is too large");
     return keyframes;
   }
   for (uint32_t i = 0; i < numFrames; i++) {
+    if (stream->context->hasException()) {
+      break;
+    }
     Keyframe<T>* keyframe;
     if (config.attributeType == AttributeType::DiscreteProperty) {
       // There is no need to read any bits here.
@@ -164,11 +167,17 @@ void ReadTimeAndValue(DecodeStream* stream, const std::vector<Keyframe<T>*>& key
   auto numFrames = static_cast<uint32_t>(keyframes.size());
   keyframes[0]->startTime = ReadTime(stream);
   for (uint32_t i = 0; i < numFrames; i++) {
+    if (stream->context->hasException()) {
+      return;
+    }
     auto time = ReadTime(stream);
     keyframes[i]->endTime = time;
     if (i < numFrames - 1) {
       keyframes[i + 1]->startTime = time;
     }
+  }
+  if (stream->context->hasException()) {
+    return;
   }
   auto list = new T[numFrames + 1];
   config.readValueList(stream, list, numFrames + 1);
@@ -265,13 +274,25 @@ Property<T>* ReadProperty(DecodeStream* stream, const AttributeConfig<T>& config
     if (flag.animatable) {
       auto keyframes = ReadKeyframes(stream, config, flag);
       if (keyframes.empty()) {
-        PAGThrowError(stream->context, "Wrong number of keyframes.");
+        if (!stream->context->hasException()) {
+          PAGThrowError(stream->context, "Wrong number of keyframes.");
+        }
         return property;
       }
-      ReadTimeAndValue(stream, keyframes, config);
-      ReadTimeEase(stream, keyframes, config);
-      if (flag.hasSpatial) {
+      if (!stream->context->hasException()) {
+        ReadTimeAndValue(stream, keyframes, config);
+      }
+      if (!stream->context->hasException()) {
+        ReadTimeEase(stream, keyframes, config);
+      }
+      if (flag.hasSpatial && !stream->context->hasException()) {
         ReadSpatialEase(stream, keyframes);
+      }
+      if (stream->context->hasException()) {
+        for (auto keyframe : keyframes) {
+          delete keyframe;
+        }
+        return property;
       }
       property = new AnimatableProperty<T>(keyframes);
     } else {

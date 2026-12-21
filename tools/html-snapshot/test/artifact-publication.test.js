@@ -107,7 +107,7 @@ test('an incomplete rollback retains the old bytes for recovery', async () => {
   expect(fs.readFileSync(path.join(publication.directory, 'backup-0'), 'utf8')).toBe('old png');
 });
 
-const native = process.env.PAGX_TEST_BIN || path.resolve(__dirname, '../../../cmake-build-debug/pagx');
+const native = require('./native-binary')();
 (fs.existsSync(native) ? test : test.skip)('external images are staged, rendered and retained immutably across replacement', async () => {
   const sourceDir = path.join(directory, 'source'), outputDir = path.join(directory, 'output');
   fs.mkdirSync(sourceDir); fs.mkdirSync(outputDir);

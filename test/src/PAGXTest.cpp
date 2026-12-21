@@ -21,6 +21,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include "../../playground/pagx-viewer/src/cpp/PAGXPlaybackClock.h"
+#include "../../playground/pagx-viewer/src/cpp/PAGXSelectionResolver.h"
 #include "cli/CommandResolve.h"
 #include "cli/CommandVerify.h"
 #include "pagx/FontConfig.h"
@@ -97,6 +99,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TransitionCondition.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/nodes/ViewModel.h"
@@ -107,6 +110,7 @@
 #include "pagx/types/Arrangement.h"
 #include "pagx/types/LayoutMode.h"
 #include "pagx/types/Padding.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/ImportResources.h"
 #include "pagx/utils/StringParser.h"
@@ -128,6 +132,7 @@
 #include "tgfx/layers/filters/BlurFilter.h"
 #include "tgfx/layers/filters/DropShadowFilter.h"
 #include "tgfx/layers/filters/NoiseFilter.h"
+#include "tgfx/layers/filters/TextureFilter.h"
 #include "tgfx/layers/layerstyles/DropShadowStyle.h"
 #include "tgfx/layers/layerstyles/GlassStyle.h"
 #include "tgfx/layers/layerstyles/InnerShadowStyle.h"
@@ -141,6 +146,7 @@
 #include "tgfx/layers/vectors/Text.h"
 #include "utils/Baseline.h"
 #include "utils/PAGXTestUtils.h"
+#include "utils/PAGXTextureTestUtils.h"
 #include "utils/ProjectPath.h"
 #include "utils/TestUtils.h"
 
@@ -782,6 +788,348 @@ PAGX_TEST(PAGXTest, GlassStyleRoundTripAndRuntime) {
   ASSERT_TRUE(timeline != nullptr);
   timeline->apply(1.0f);
   EXPECT_FLOAT_EQ(runtimeGlass->refraction(), 30);
+}
+
+/**
+ * Test case: TextureFilter survives PAGX round-trip and maps to the TGFX runtime filter.
+ */
+PAGX_TEST(PAGXTest, TextureFilterDefaults) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* texture = doc->makeNode<pagx::TextureFilter>("texture-defaults");
+  layer->filters = {texture};
+  doc->layers = {layer};
+
+  EXPECT_FLOAT_EQ(texture->sizeX, 0.5f);
+  EXPECT_FLOAT_EQ(texture->sizeY, 0.5f);
+  EXPECT_FLOAT_EQ(texture->radius, 4.0f);
+  EXPECT_FALSE(texture->clipToShape);
+
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_EQ(xml.find("sizeX="), std::string::npos);
+  EXPECT_EQ(xml.find("sizeY="), std::string::npos);
+  EXPECT_EQ(xml.find("radius="), std::string::npos);
+  EXPECT_EQ(xml.find("clipToShape="), std::string::npos);
+
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(reloaded != nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto* reloadedTexture = reloaded->findNode<pagx::TextureFilter>("texture-defaults");
+  ASSERT_NE(reloadedTexture, nullptr);
+  EXPECT_FLOAT_EQ(reloadedTexture->sizeX, 0.5f);
+  EXPECT_FLOAT_EQ(reloadedTexture->sizeY, 0.5f);
+  EXPECT_FLOAT_EQ(reloadedTexture->radius, 4.0f);
+  EXPECT_FALSE(reloadedTexture->clipToShape);
+}
+
+PAGX_TEST(PAGXTest, TextureFilterOutsetUsesFilterBoundsAndNormalization) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+  const auto defaultOutset = pagx::TextureFilterOutset(texture);
+  texture->radius = 20;
+  texture->clipToShape = false;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 50.0f);
+
+  texture->clipToShape = true;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
+
+  texture->clipToShape = false;
+  texture->radius = 0;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
+  texture->radius = 20;
+  texture->sizeX = 0;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
+
+  texture->sizeX = 0.5f;
+  texture->radius = NAN;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), defaultOutset);
+  texture->radius = 4;
+  texture->sizeX = NAN;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), defaultOutset);
+
+  texture->sizeX = 0.5f;
+  texture->radius = -10.0f;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
+  texture->radius = 20.0f;
+  texture->sizeY = -1.0f;
+  EXPECT_FLOAT_EQ(pagx::TextureFilterOutset(texture), 0.0f);
+}
+
+PAGX_TEST(PAGXTest, TextureFilterReportsInvalidNumericParameters) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer><TextureFilter id=\"texture\" "
+      "sizeX=\"nan\" sizeY=\"150\" radius=\"-1\"/></Layer></pagx>");
+  ASSERT_TRUE(doc != nullptr);
+  EXPECT_EQ(doc->errors.size(), 3u);
+  ASSERT_EQ(doc->diagnostics.size(), 3u);
+  for (size_t i = 0; i < doc->errors.size(); ++i) {
+    EXPECT_EQ(doc->errors[i].rfind("warning: line 1: ", 0), 0u) << doc->errors[i];
+    EXPECT_EQ(doc->diagnostics[i].line, 1);
+    EXPECT_FALSE(doc->diagnostics[i].message.empty());
+  }
+  auto* texture = doc->findNode<pagx::TextureFilter>("texture");
+  ASSERT_NE(texture, nullptr);
+  EXPECT_FLOAT_EQ(texture->sizeX, pagx::Default<pagx::TextureFilter>().sizeX);
+  EXPECT_FLOAT_EQ(texture->sizeY, 100.0f);
+  EXPECT_FLOAT_EQ(texture->radius, 0.0f);
+}
+
+PAGX_TEST(PAGXTest, TextureFilterChannelWritesClampAndRejectNonFinite) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* texture = doc->makeNode<pagx::TextureFilter>();
+
+  EXPECT_TRUE(pagx::SetNodeChannel(texture, "sizeX", pagx::KeyValue(-10.0f)));
+  EXPECT_FLOAT_EQ(texture->sizeX, 0.0f);
+  EXPECT_TRUE(pagx::SetNodeChannel(texture, "sizeY", pagx::KeyValue(150.0f)));
+  EXPECT_FLOAT_EQ(texture->sizeY, 100.0f);
+
+  texture->radius = 7.0f;
+  EXPECT_FALSE(pagx::SetNodeChannel(texture, "radius", pagx::KeyValue(NAN)));
+  EXPECT_FLOAT_EQ(texture->radius, 7.0f);
+  EXPECT_FALSE(pagx::SetNodeChannel(texture, "radius", pagx::KeyValue(INFINITY)));
+  EXPECT_FLOAT_EQ(texture->radius, 7.0f);
+
+  EXPECT_TRUE(pagx::SetNodeChannel(texture, "radius", pagx::KeyValue(200.0f)));
+  EXPECT_FLOAT_EQ(texture->radius, 100.0f);
+}
+
+PAGX_TEST(PAGXTest, DuplicateIdAcrossResourceAndTextureFilterKeepsTypesSafe) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\">"
+      "<Resources><Image id=\"shared\"/></Resources>"
+      "<Layer><TextureFilter id=\"shared\" sizeX=\"8\" sizeY=\"8\" radius=\"4\"/></Layer>"
+      "</pagx>");
+  ASSERT_NE(doc, nullptr);
+
+  auto* indexed = doc->findNode("shared");
+  ASSERT_NE(indexed, nullptr);
+  EXPECT_EQ(indexed->nodeType(), pagx::NodeType::TextureFilter);
+
+  int imageCount = 0;
+  int textureCount = 0;
+  for (const auto& node : doc->nodes) {
+    imageCount += node->nodeType() == pagx::NodeType::Image ? 1 : 0;
+    textureCount += node->nodeType() == pagx::NodeType::TextureFilter ? 1 : 0;
+  }
+  EXPECT_EQ(imageCount, 1);
+  EXPECT_EQ(textureCount, 1);
+  EXPECT_TRUE(std::any_of(doc->errors.begin(), doc->errors.end(), [](const std::string& error) {
+    return error.find("Duplicate node id 'shared'") != std::string::npos;
+  }));
+}
+
+static std::vector<uint8_t> RenderTextureOrderScene(bool blurFirst) {
+  constexpr int Width = 240;
+  constexpr int Height = 180;
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.width = Width;
+  fixtureOptions.height = Height;
+  fixtureOptions.rectX = Width / 2.0f;
+  fixtureOptions.rectY = Height / 2.0f;
+  fixtureOptions.rectWidth = 150;
+  fixtureOptions.rectHeight = 90;
+  fixtureOptions.sizeX = 24;
+  fixtureOptions.sizeY = 18;
+  fixtureOptions.radius = 12;
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
+  auto* blur = doc->makeNode<pagx::BlurFilter>();
+  blur->blurX = 10;
+  blur->blurY = 10;
+  fixture.layer->filters = blurFirst ? std::vector<pagx::LayerFilter*>{blur, fixture.texture}
+                                     : std::vector<pagx::LayerFilter*>{fixture.texture, blur};
+  doc->applyLayout();
+  auto scene = pagx::PAGScene::Make(doc);
+  if (scene == nullptr) {
+    return {};
+  }
+  auto surface = pagx::PAGSurface::MakeOffscreen(Width, Height);
+  if (surface == nullptr || !scene->draw(surface)) {
+    return {};
+  }
+  std::vector<uint8_t> pixels(static_cast<size_t>(Width) * Height * 4);
+  if (!surface->readPixels(pixels.data(), Width * 4)) {
+    return {};
+  }
+  return pixels;
+}
+
+PAGX_TEST(PAGXTest, TextureFilterOrderAffectsRuntime) {
+  auto blurFirst = RenderTextureOrderScene(true);
+  auto textureFirst = RenderTextureOrderScene(false);
+  ASSERT_EQ(blurFirst.size(), textureFirst.size());
+  ASSERT_FALSE(blurFirst.empty());
+  auto visiblePixels = pag::CountVisiblePixels(blurFirst);
+  auto changedPixels = pag::CountChangedPixels(blurFirst, textureFirst);
+  ASSERT_GE(visiblePixels, 0);
+  ASSERT_GE(changedPixels, 0);
+  EXPECT_GT(visiblePixels, 100);
+  EXPECT_GT(changedPixels, 100);
+}
+
+PAGX_TEST(PAGXTest, TextureFilterRoundTripAndRuntime) {
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.height = 150;
+  fixtureOptions.rectY = 75;
+  fixtureOptions.rectWidth = 120;
+  fixtureOptions.rectHeight = 80;
+  fixtureOptions.sizeX = 36;
+  fixtureOptions.sizeY = 18;
+  fixtureOptions.radius = 12;
+  fixtureOptions.seed = 3599059538U;
+  fixtureOptions.color = {0.2f, 0.5f, 0.8f, 1.0f};
+  fixtureOptions.textureId = "texture";
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
+
+  auto animation = doc->makeNode<pagx::Animation>("texture-animation");
+  animation->duration = 60;
+  animation->frameRate = 60;
+  doc->animations.push_back(animation);
+  auto object = doc->makeNode<pagx::AnimationObject>();
+  object->target = "texture";
+  animation->objects.push_back(object);
+  auto radius = doc->makeNode<pagx::TypedChannel<float>>();
+  radius->name = "radius";
+  radius->keyframes.push_back({0, 7.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  object->channels.push_back(radius);
+  auto sizeX = doc->makeNode<pagx::TypedChannel<float>>();
+  sizeX->name = "sizeX";
+  sizeX->keyframes.push_back({0, -50.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  object->channels.push_back(sizeX);
+  auto sizeY = doc->makeNode<pagx::TypedChannel<float>>();
+  sizeY->name = "sizeY";
+  sizeY->keyframes.push_back({0, 150.0f, pagx::KeyframeInterpolationType::Hold, {}, {}});
+  object->channels.push_back(sizeY);
+
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(xml.empty());
+  EXPECT_NE(xml.find("<TextureFilter"), std::string::npos);
+  EXPECT_NE(xml.find("sizeX=\"36\""), std::string::npos);
+  EXPECT_NE(xml.find("sizeY=\"18\""), std::string::npos);
+  EXPECT_NE(xml.find("radius=\"12\""), std::string::npos);
+  EXPECT_NE(xml.find("seed=\"3599059538\""), std::string::npos);
+  EXPECT_EQ(xml.find("clipToShape=\"false\""), std::string::npos);
+
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(reloaded != nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto* reloadedTexture = reloaded->findNode<pagx::TextureFilter>("texture");
+  ASSERT_NE(reloadedTexture, nullptr);
+  EXPECT_FLOAT_EQ(reloadedTexture->sizeX, 36.0f);
+  EXPECT_FLOAT_EQ(reloadedTexture->sizeY, 18.0f);
+  EXPECT_FLOAT_EQ(reloadedTexture->radius, 12.0f);
+  EXPECT_EQ(reloadedTexture->seed, 3599059538U);
+  EXPECT_FALSE(reloadedTexture->clipToShape);
+
+  ExpectAnimatableChannels(pagx::NodeType::TextureFilter, {"sizeX", "sizeY", "radius"},
+                           "TextureFilter");
+
+  reloaded->applyLayout();
+  auto scene = pagx::PAGScene::Make(reloaded);
+  ASSERT_TRUE(scene != nullptr);
+  auto binding = scene->mutableBinding();
+  ASSERT_TRUE(binding != nullptr);
+  auto runtimeTexture = binding->get<tgfx::TextureFilter>(reloadedTexture);
+  ASSERT_TRUE(runtimeTexture != nullptr);
+  EXPECT_FLOAT_EQ(runtimeTexture->sizeX(), 36.0f);
+  EXPECT_FLOAT_EQ(runtimeTexture->sizeY(), 18.0f);
+  EXPECT_FLOAT_EQ(runtimeTexture->radius(), 12.0f);
+  EXPECT_EQ(runtimeTexture->seed(), 3599059538U);
+  EXPECT_FALSE(runtimeTexture->preserveInputAlpha());
+
+  auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
+  ASSERT_TRUE(timeline != nullptr);
+  timeline->apply(1.0f);
+  EXPECT_FLOAT_EQ(runtimeTexture->radius(), 7.0f);
+  EXPECT_FLOAT_EQ(runtimeTexture->sizeX(), 0.0f);
+  EXPECT_FLOAT_EQ(runtimeTexture->sizeY(), 100.0f);
+
+  auto pagxPath = SavePAGXFile(xml, "PAGXTest/texture_filter_roundtrip.pagx");
+  VerifyFile(pagxPath, "texture_filter_roundtrip");
+}
+
+PAGX_TEST(PAGXTest, TextureFilterRuntimeNormalizesParameters) {
+  pag::TextureTestDocumentOptions fixtureOptions;
+  fixtureOptions.width = 100;
+  fixtureOptions.height = 100;
+  fixtureOptions.rectX = 50;
+  fixtureOptions.rectY = 50;
+  fixtureOptions.color = {1, 0, 0, 1};
+  fixtureOptions.textureId = "texture-normalized";
+  auto fixture = pag::MakeTextureTestDocument(fixtureOptions);
+  auto doc = fixture.document;
+  auto* texture = fixture.texture;
+  texture->sizeX = -5.0f;
+  texture->sizeY = 150.0f;
+  texture->radius = NAN;
+  doc->applyLayout();
+
+  auto build = pagx::LayerBuilder::BuildWithMap(doc.get());
+  ASSERT_NE(build.root, nullptr);
+  auto runtimeFilter = build.binding.get<tgfx::TextureFilter>(texture);
+  ASSERT_NE(runtimeFilter, nullptr);
+  EXPECT_FLOAT_EQ(runtimeFilter->sizeX(), 0.0f);
+  EXPECT_FLOAT_EQ(runtimeFilter->sizeY(), 100.0f);
+  EXPECT_FLOAT_EQ(runtimeFilter->radius(), pagx::Default<pagx::TextureFilter>().radius);
+}
+
+CLI_TEST(PAGXTextureFilterCliTest, ZeroSizeAndRangeClamp) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  ASSERT_TRUE(doc != nullptr);
+  auto layer = doc->makeNode<pagx::Layer>();
+  auto texture = doc->makeNode<pagx::TextureFilter>("texture-range");
+  texture->sizeX = 0.0f;
+  texture->sizeY = 101.0f;
+  texture->radius = -1.0f;
+  layer->filters.push_back(texture);
+  doc->layers.push_back(layer);
+
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(xml.empty());
+  EXPECT_NE(xml.find("sizeX=\"0\""), std::string::npos);
+  EXPECT_NE(xml.find("sizeY=\"100\""), std::string::npos);
+  EXPECT_NE(xml.find("radius=\"0\""), std::string::npos);
+  EXPECT_EQ(xml.find("clipToShape=\"true\""), std::string::npos)
+      << "The default Clip value should be omitted from PAGX output";
+
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(reloaded != nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto* reloadedTexture = reloaded->findNode<pagx::TextureFilter>("texture-range");
+  ASSERT_NE(reloadedTexture, nullptr);
+  EXPECT_FLOAT_EQ(reloadedTexture->sizeX, 0.0f);
+  EXPECT_FLOAT_EQ(reloadedTexture->sizeY, 100.0f);
+  EXPECT_FLOAT_EQ(reloadedTexture->radius, 0.0f);
+  EXPECT_FALSE(reloadedTexture->clipToShape);
+}
+
+CLI_TEST(PAGXTextureFilterCliTest, SeedUsesStrictUnsignedDecimal) {
+  for (const auto& seed : {"+1", " 1", "1 ", "0x10", "-1", "4294967296"}) {
+    SCOPED_TRACE(seed);
+    auto doc = pagx::PAGXImporter::FromXML(
+        "<pagx width=\"100\" height=\"100\"><Layer><TextureFilter id=\"texture\" seed=\"" +
+        std::string(seed) + "\"/></Layer></pagx>");
+    ASSERT_NE(doc, nullptr);
+    EXPECT_FALSE(doc->errors.empty());
+    EXPECT_EQ(doc->errors.front().rfind("warning: line 1: ", 0), 0u) << doc->errors.front();
+    ASSERT_EQ(doc->diagnostics.size(), 1u);
+    EXPECT_EQ(doc->diagnostics.front().line, 1);
+    EXPECT_NE(doc->diagnostics.front().message.find("seed"), std::string::npos);
+    auto* texture = doc->findNode<pagx::TextureFilter>("texture");
+    ASSERT_NE(texture, nullptr);
+    EXPECT_EQ(texture->seed, 0U);
+  }
+
+  auto valid = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer><TextureFilter id=\"texture\" "
+      "seed=\"3599059538\"/></Layer></pagx>");
+  ASSERT_NE(valid, nullptr);
+  EXPECT_TRUE(valid->errors.empty());
+  EXPECT_TRUE(valid->diagnostics.empty());
+  auto* texture = valid->findNode<pagx::TextureFilter>("texture");
+  ASSERT_NE(texture, nullptr);
+  EXPECT_EQ(texture->seed, 3599059538U);
 }
 
 /**
@@ -1941,7 +2289,11 @@ PAGX_TEST(PAGXTest, ConflictingExplicitSourcesAreRejected) {
         "<Resources><Composition id=\"inner\" width=\"20\" height=\"20\"/></Resources>"
         "<Layer composition=\"" +
         source + "\" import=\"file.svg\"/></pagx>";
-    EXPECT_EQ(pagx::PAGXImporter::FromXML(xml), nullptr);
+    auto doc = pagx::PAGXImporter::FromXMLWithDiagnostics(xml);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(doc->diagnostics.size(), 1u);
+    EXPECT_EQ(doc->diagnostics[0].line, 1);
+    EXPECT_NE(doc->diagnostics[0].message.find("cannot declare both"), std::string::npos);
   }
 
   auto doc = pagx::PAGXDocument::Make(100, 100);
@@ -2105,7 +2457,11 @@ PAGX_TEST(PAGXTest, InvalidCompositionReferenceDoesNotFallBackToInline) {
         source +
         "\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"/>"
         "</Layer></pagx>";
-    EXPECT_EQ(pagx::PAGXImporter::FromXML(xml), nullptr);
+    auto doc = pagx::PAGXImporter::FromXMLWithDiagnostics(xml);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_EQ(doc->diagnostics.size(), 1u);
+    EXPECT_EQ(doc->diagnostics[0].line, 1);
+    EXPECT_NE(doc->diagnostics[0].message.find("not found for 'composition'"), std::string::npos);
   }
   auto valid = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
   <Resources>
@@ -8546,6 +8902,36 @@ PAGX_TEST(PAGXTest, ExternalPAGXCompositionLoadFileData) {
   EXPECT_NEAR(tgfxChild->alpha(), 0.5f, 1.0e-3f);
 }
 
+PAGX_TEST(PAGXTest, ExternalCompositionForwardingPreservesWarningPrefix) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer id=\"slot\" composition=\"child.pagx\"/></pagx>");
+  ASSERT_NE(doc, nullptr);
+
+  std::string childXML =
+      "<pagx width=\"50\" height=\"50\">\n"
+      "  <Layer><TextureFilter id=\"texture\" sizeY=\"150\"/></Layer>\n"
+      "</pagx>\n";
+  ASSERT_TRUE(doc->loadFileData("child.pagx", MakePAGXData(childXML)));
+  ASSERT_FALSE(doc->errors.empty());
+  EXPECT_EQ(doc->errors.front().rfind("warning: [child.pagx] line ", 0), 0u) << doc->errors.front();
+  EXPECT_NE(doc->errors.front().find("sizeY was clamped"), std::string::npos)
+      << doc->errors.front();
+
+  auto errorDoc = pagx::PAGXImporter::FromXML(
+      "<pagx width=\"100\" height=\"100\"><Layer id=\"slot\" composition=\"error.pagx\"/></pagx>");
+  ASSERT_NE(errorDoc, nullptr);
+  std::string errorXML =
+      "<pagx width=\"50\" height=\"50\">\n"
+      "  <Layer visible=\"maybe\"/>\n"
+      "</pagx>\n";
+  ASSERT_TRUE(errorDoc->loadFileData("error.pagx", MakePAGXData(errorXML)));
+  ASSERT_FALSE(errorDoc->errors.empty());
+  EXPECT_EQ(errorDoc->errors.front().rfind("[error.pagx] ", 0), 0u) << errorDoc->errors.front();
+  EXPECT_NE(errorDoc->errors.front().find("Invalid value 'maybe' for 'visible' attribute."),
+            std::string::npos)
+      << errorDoc->errors.front();
+}
+
 /**
  * Test case: loadFileDataMap descends into resolved external composition documents so Image nodes
  * in nested child documents receive their file data in the same pass. getExternalImagePaths()
@@ -12538,8 +12924,8 @@ PAGX_TEST(PAGXTest, LayerTranslationWriteUsesDecomposedTranslationUnderPerspecti
 }
 
 /**
- * Test case: the constraint layout position stays outside the local transform. Authored x / y add
- * to it, and a matrix3D write replaces only the local transform.
+ * Verify that vector contents, flex children and absolute children keep their independent
+ * padding reference frames through parent resizing and XML serialization.
  */
 PAGX_TEST(PAGXTest, LayerIndependentLayoutFramesSurviveResizeAndSerialization) {
   auto doc = pagx::PAGXImporter::FromXML(R"XML(<pagx width="400" height="240">
@@ -12604,6 +12990,10 @@ PAGX_TEST(PAGXTest, LayerIndependentFramesMeasureIntrinsicContentOnce) {
   }
 }
 
+/**
+ * Test case: the constraint layout position stays outside the local transform. Authored x / y add
+ * to it, and a matrix3D write replaces only the local transform.
+ */
 PAGX_TEST(PAGXTest, LayerLayoutPositionStaysOutsideLocalTransform) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   auto* parent = doc->makeNode<pagx::Layer>("parent");
@@ -17389,6 +17779,523 @@ PAGX_TEST(PAGXTest, SMDataBindTypeMismatch) {
   vmBool->value(true);
   smTimeline->advance(0);
   EXPECT_EQ(smTimeline->getCurrentState("main"), "low");
+}
+
+/**
+ * Test case: resolving a click inside a <Layer composition="@X"> instance climbs from the top-most
+ * hit to the first Composition whose source node the document owns, so the referencing host layer is
+ * selected rather than the internal definition layer. The core supplies only the runtime primitives
+ * for this (getLayersUnderPoint / getParent / getNode / getTightGlobalBounds); the source-node to
+ * runtime-layer mapping is the host's, so this locks the primitives that mapping relies on.
+ */
+PAGX_TEST(PAGXTest, HitTestResolvesCompositionReference) {
+  const std::string xml = R"(<pagx version="1.0" width="200" height="200">
+  <Resources>
+    <Composition id="inner" width="40" height="40">
+      <Layer id="innerLayer" x="0" y="0" width="40" height="40">
+        <Rectangle width="40" height="40"/>
+        <Fill color="#3B82F6"/>
+      </Layer>
+    </Composition>
+  </Resources>
+  <Layer id="host" x="50" y="50" width="40" height="40" composition="@inner"/>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  auto* host = doc->findNode<pagx::Layer>("host");
+  auto* innerLayer = doc->findNode<pagx::Layer>("innerLayer");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(innerLayer, nullptr);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+
+  // The top-most hit is the internal definition layer, so the resolver has to climb to reach the
+  // referencing layer. Test the production resolver directly, not a copy of its climb loop.
+  auto hits = scene->getLayersUnderPoint(70, 70);
+  ASSERT_FALSE(hits.empty());
+  EXPECT_EQ(hits[0]->getNode(), innerLayer);
+
+  auto target = pagx::ResolveSelectionTarget(scene, doc.get(), 70, 70);
+  ASSERT_NE(target, nullptr);
+  EXPECT_EQ(target->getNode(), host);
+  EXPECT_NE(target->getNode(), innerLayer);
+  EXPECT_FALSE(scene->getTightGlobalBounds(target).isEmpty());
+
+  // A click in the empty area hits nothing.
+  EXPECT_TRUE(scene->getLayersUnderPoint(10, 10).empty());
+}
+
+/**
+ * Test case: a layer's scrollRect clip gates its whole subtree. A point inside the content's own
+ * bounds but outside the clip window yields no candidate at all, so no per-layer shape test is
+ * ever reached; inside the window the candidate also passes the shape test.
+ */
+PAGX_TEST(PAGXTest, HitTestRespectsScrollRectClip) {
+  const std::string xml = R"(<pagx version="1.0" width="200" height="200">
+  <Layer width="200" height="200" scrollRect="10,10,100,100" clipToBounds="true">
+    <Layer id="clipped" x="0" y="0" width="200" height="200">
+      <Rectangle width="200" height="200"/>
+      <Fill color="#3B82F6"/>
+    </Layer>
+  </Layer>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+
+  // Inside the clip window: the clipped layer is the top-most candidate and passes the shape test.
+  auto hits = scene->getLayersUnderPoint(50, 50);
+  ASSERT_FALSE(hits.empty());
+  EXPECT_EQ(hits[0]->getNode()->id, "clipped");
+  EXPECT_TRUE(hits[0]->hitTestPoint(50, 50, true));
+
+  // (150,150) is inside the content's own bounds but outside the clip window, so the clip - not
+  // the content's geometry - is what makes it miss.
+  EXPECT_TRUE(scene->getLayersUnderPoint(150, 150).empty());
+}
+
+/**
+ * Test case: notifyChange({owningLayer}, layoutChanged=true) after editing an element nested
+ * inside a Group re-runs layout over the whole document, so the nested element is re-measured
+ * through Group::elements and picks up the edited geometry.
+ */
+PAGX_TEST(PAGXTest, NotifyChangeRelayoutsNestedGroupContents) {
+  const std::string xml = R"(<pagx version="1.0" width="200" height="200">
+  <Layer id="host" x="10" y="10" width="180" height="180">
+    <Group>
+      <Rectangle id="r1" width="40" height="40"/>
+      <Fill color="#3B82F6"/>
+      <Group>
+        <Rectangle id="r2" width="30" height="30"/>
+        <Fill color="#10B981"/>
+      </Group>
+    </Group>
+  </Layer>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  doc->applyLayout();
+
+  auto* host = doc->findNode<pagx::Layer>("host");
+  auto* r2 = doc->findNode<pagx::Rectangle>("r2");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(r2, nullptr);
+
+  // Edit an element nested inside the inner Group and report the owning Layer: notifyChange's
+  // documented "prefer passing the owning Layer" route.
+  r2->height = 90;
+  doc->notifyChange({host}, /*layoutChanged=*/true);
+
+  // Compare the nested element's own geometry, not the host layer's: the host has authored
+  // width/height, so Layer::onMeasure skips content measurement and its layoutBounds stays
+  // (10,10,180,180) regardless. r2 is re-measured by the re-layout and reflects the edit.
+  EXPECT_FLOAT_EQ(r2->layoutBounds().height, 90.0f);
+}
+
+/**
+ * Test case: SetNodeChannelFromString's dimension parsing produces the same width/percentWidth
+ * pair as a full reparse of the same attribute value, including the strtof-accepted scientific
+ * notation ("1e2" parses on both paths even though the XSD DimensionType pattern does not list
+ * it). Malformed values are rejected by both paths: the incremental write returns false and
+ * leaves the node untouched, the reparse reports an error and leaves both members NaN. A percent
+ * write clears the absolute member and vice versa, and ResetNodeChannel clears both.
+ */
+PAGX_TEST(PAGXTest, SetNodeChannelFromStringMatchesFullReparse) {
+  const std::string validValues[] = {"100", "50%", "1e2", "0.5", "12.5%"};
+  for (const auto& raw : validValues) {
+    auto incrementalDoc = pagx::PAGXDocument::Make(100, 100);
+    auto* layer = incrementalDoc->makeNode<pagx::Layer>();
+    ASSERT_TRUE(pagx::SetNodeChannelFromString(layer, "width", raw));
+
+    auto fullDoc = pagx::PAGXImporter::FromXML(
+        "<pagx version=\"1.0\" width=\"100\" height=\"100\">\n  <Layer width=\"" + raw +
+        "\"/>\n</pagx>");
+    ASSERT_NE(fullDoc, nullptr);
+    EXPECT_TRUE(fullDoc->errors.empty()) << "raw: " << raw;
+    ASSERT_EQ(fullDoc->layers.size(), 1u);
+    auto* parsed = fullDoc->layers[0];
+
+    EXPECT_EQ(std::isnan(layer->width), std::isnan(parsed->width)) << "raw: " << raw;
+    EXPECT_EQ(std::isnan(layer->percentWidth), std::isnan(parsed->percentWidth)) << "raw: " << raw;
+    if (!std::isnan(layer->width) && !std::isnan(parsed->width)) {
+      EXPECT_FLOAT_EQ(layer->width, parsed->width) << "raw: " << raw;
+    }
+    if (!std::isnan(layer->percentWidth) && !std::isnan(parsed->percentWidth)) {
+      EXPECT_FLOAT_EQ(layer->percentWidth, parsed->percentWidth) << "raw: " << raw;
+    }
+  }
+
+  const std::string invalidValues[] = {"+5", "-3", "0x10", "50 %", " 10", "abc", "50%%"};
+  for (const auto& raw : invalidValues) {
+    // Incremental: rejected, and the previously written value survives untouched.
+    auto incrementalDoc = pagx::PAGXDocument::Make(100, 100);
+    auto* layer = incrementalDoc->makeNode<pagx::Layer>();
+    ASSERT_TRUE(pagx::SetNodeChannelFromString(layer, "width", "100"));
+    EXPECT_FALSE(pagx::SetNodeChannelFromString(layer, "width", raw)) << "raw: " << raw;
+    EXPECT_FLOAT_EQ(layer->width, 100.0f) << "raw: " << raw;
+    EXPECT_TRUE(std::isnan(layer->percentWidth)) << "raw: " << raw;
+
+    // Full reparse of the same raw value: error reported, both members stay NaN.
+    auto fullDoc = pagx::PAGXImporter::FromXML(
+        "<pagx version=\"1.0\" width=\"100\" height=\"100\">\n  <Layer width=\"" + raw +
+        "\"/>\n</pagx>");
+    ASSERT_NE(fullDoc, nullptr);
+    EXPECT_FALSE(fullDoc->errors.empty()) << "raw: " << raw;
+    ASSERT_EQ(fullDoc->layers.size(), 1u);
+    EXPECT_TRUE(std::isnan(fullDoc->layers[0]->width)) << "raw: " << raw;
+    EXPECT_TRUE(std::isnan(fullDoc->layers[0]->percentWidth)) << "raw: " << raw;
+  }
+
+  // The empty string is the one asymmetry: the reparse treats an empty attribute as absent
+  // (no error, both members NaN) while the incremental write rejects it — an editor pushing an
+  // empty field must not silently clear the node.
+  auto emptyDoc = pagx::PAGXImporter::FromXML(
+      "<pagx version=\"1.0\" width=\"100\" height=\"100\">\n  <Layer width=\"\"/>\n</pagx>");
+  ASSERT_NE(emptyDoc, nullptr);
+  EXPECT_TRUE(emptyDoc->errors.empty());
+  ASSERT_EQ(emptyDoc->layers.size(), 1u);
+  EXPECT_TRUE(std::isnan(emptyDoc->layers[0]->width));
+  EXPECT_TRUE(std::isnan(emptyDoc->layers[0]->percentWidth));
+
+  // Dimension writes clear the sibling member, matching ReadDimension's exactly-one-member rule.
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  ASSERT_TRUE(pagx::SetNodeChannelFromString(layer, "width", "100"));
+  EXPECT_FLOAT_EQ(layer->width, 100.0f);
+  EXPECT_TRUE(std::isnan(layer->percentWidth));
+  ASSERT_TRUE(pagx::SetNodeChannelFromString(layer, "width", "50%"));
+  EXPECT_TRUE(std::isnan(layer->width));
+  EXPECT_FLOAT_EQ(layer->percentWidth, 50.0f);
+
+  // ResetNodeChannel on a dimension channel clears both members to the "unspecified" default.
+  ASSERT_TRUE(pagx::ResetNodeChannel(layer, "width"));
+  EXPECT_TRUE(std::isnan(layer->width));
+  EXPECT_TRUE(std::isnan(layer->percentWidth));
+}
+
+/**
+ * Test case: a Fill color backed by a named SolidColor is a shared @id resource. String writes and
+ * resets must refuse it so the editor falls back to a full reparse: mutating in place would recolour
+ * every other layer referencing the same id and leave the source text disagreeing with the canvas.
+ * Reading the shared value stays available, and an inline unnamed SolidColor remains writable.
+ */
+PAGX_TEST(PAGXTest, SetNodeChannelFromStringRefusesSharedSolidColor) {
+  const std::string xml = R"(<pagx version="1.0" width="100" height="100">
+  <Resources>
+    <SolidColor id="red" color="#FF0000"/>
+  </Resources>
+  <Layer id="first">
+    <Rectangle width="20" height="20"/>
+    <Fill color="@red"/>
+  </Layer>
+  <Layer id="second">
+    <Rectangle width="20" height="20"/>
+    <Fill color="@red"/>
+  </Layer>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_TRUE(doc->errors.empty());
+  auto* first = doc->findNode<pagx::Layer>("first");
+  auto* second = doc->findNode<pagx::Layer>("second");
+  auto* shared = doc->findNode<pagx::SolidColor>("red");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_NE(shared, nullptr);
+  pagx::Fill* firstFill = nullptr;
+  for (auto* content : first->contents) {
+    if (content->nodeType() == pagx::NodeType::Fill) {
+      firstFill = static_cast<pagx::Fill*>(content);
+      break;
+    }
+  }
+  pagx::Fill* secondFill = nullptr;
+  for (auto* content : second->contents) {
+    if (content->nodeType() == pagx::NodeType::Fill) {
+      secondFill = static_cast<pagx::Fill*>(content);
+      break;
+    }
+  }
+  ASSERT_NE(firstFill, nullptr);
+  ASSERT_NE(secondFill, nullptr);
+  EXPECT_EQ(firstFill->color, shared);
+  EXPECT_EQ(secondFill->color, shared);
+
+  pagx::KeyValue current = {};
+  ASSERT_TRUE(pagx::GetNodeChannel(firstFill, "color", &current));
+  EXPECT_EQ(std::get<pagx::Color>(current), shared->color);
+
+  EXPECT_FALSE(pagx::SetNodeChannelFromString(firstFill, "color", "#00FF00"));
+  EXPECT_EQ(shared->color, (pagx::Color{1, 0, 0, 1}));
+  EXPECT_EQ(secondFill->color, shared);
+  EXPECT_FALSE(pagx::ResetNodeChannel(firstFill, "color"));
+  EXPECT_EQ(shared->color, (pagx::Color{1, 0, 0, 1}));
+
+  auto inlineDoc = pagx::PAGXImporter::FromXML(R"(<pagx version="1.0" width="100" height="100">
+  <Layer><Rectangle width="20" height="20"/><Fill color="#FF0000"/></Layer>
+</pagx>)");
+  ASSERT_NE(inlineDoc, nullptr);
+  ASSERT_EQ(inlineDoc->layers.size(), 1u);
+  pagx::Fill* inlineFill = nullptr;
+  for (auto* content : inlineDoc->layers[0]->contents) {
+    if (content->nodeType() == pagx::NodeType::Fill) {
+      inlineFill = static_cast<pagx::Fill*>(content);
+      break;
+    }
+  }
+  ASSERT_NE(inlineFill, nullptr);
+  auto* inlineSolid = static_cast<pagx::SolidColor*>(inlineFill->color);
+  ASSERT_NE(inlineSolid, nullptr);
+  EXPECT_TRUE(inlineSolid->id.empty());
+  EXPECT_TRUE(pagx::SetNodeChannelFromString(inlineFill, "color", "#00FF00"));
+  EXPECT_EQ(inlineSolid->color, (pagx::Color{0, 1, 0, 1}));
+}
+
+/**
+ * Test case: optional channels can be written from an unset state. The grammar is taken from the
+ * channel declaration rather than the current value, so a TextModifier whose fillColor,
+ * strokeColor and strokeWidth are all absent accepts the same strings a full reparse would.
+ */
+PAGX_TEST(PAGXTest, SetNodeChannelFromStringWritesUnsetOptionalChannels) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* modifier = doc->makeNode<pagx::TextModifier>();
+  ASSERT_FALSE(modifier->fillColor.has_value());
+  ASSERT_FALSE(modifier->strokeColor.has_value());
+  ASSERT_FALSE(modifier->strokeWidth.has_value());
+
+  ASSERT_TRUE(pagx::SetNodeChannelFromString(modifier, "fillColor", "#FF0000"));
+  ASSERT_TRUE(modifier->fillColor.has_value());
+  EXPECT_EQ(*modifier->fillColor, (pagx::Color{1, 0, 0, 1}));
+  ASSERT_TRUE(pagx::SetNodeChannelFromString(modifier, "strokeColor", "#0000FF"));
+  ASSERT_TRUE(modifier->strokeColor.has_value());
+  EXPECT_EQ(*modifier->strokeColor, (pagx::Color{0, 0, 1, 1}));
+  ASSERT_TRUE(pagx::SetNodeChannelFromString(modifier, "strokeWidth", "3"));
+  ASSERT_TRUE(modifier->strokeWidth.has_value());
+  EXPECT_FLOAT_EQ(*modifier->strokeWidth, 3.0f);
+}
+
+/**
+ * Test case: an integer string outside the int range is rejected on every platform, including
+ * LLP64 where long is 32 bits and strtol alone saturates to LONG_MAX. A failed write leaves the
+ * previous value untouched so the caller can fall back to a full reparse.
+ */
+PAGX_TEST(PAGXTest, SetNodeChannelFromStringRejectsOutOfRangeInt) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* selector = doc->makeNode<pagx::RangeSelector>();
+  ASSERT_TRUE(pagx::SetNodeChannelFromString(selector, "randomSeed", "5"));
+  EXPECT_FALSE(pagx::SetNodeChannelFromString(selector, "randomSeed", "3000000000"));
+  EXPECT_EQ(selector->randomSeed, 5);
+  EXPECT_FALSE(pagx::SetNodeChannelFromString(selector, "randomSeed", "10px"));
+  EXPECT_EQ(selector->randomSeed, 5);
+}
+
+/**
+ * Test case: the root composition spawns no timelines itself, so a scene-level query has to walk
+ * the runtime tree. A document with no <Timelines> reports false on both the root and the scene,
+ * while a composition instance whose owner layer carries a playing Animation reports true.
+ */
+PAGX_TEST(PAGXTest, SceneHasSpawnedTimelines) {
+  auto staticDoc = pagx::PAGXImporter::FromXML(
+      R"(<pagx version="1.0" width="100" height="100"><Layer width="10" height="10"/></pagx>)");
+  ASSERT_NE(staticDoc, nullptr);
+  auto staticScene = pagx::PAGScene::Make(staticDoc);
+  ASSERT_NE(staticScene, nullptr);
+  EXPECT_FALSE(staticScene->hasSpawnedTimelines());
+  ASSERT_NE(staticScene->rootComposition(), nullptr);
+  EXPECT_FALSE(staticScene->rootComposition()->hasTimelines());
+
+  const std::string xml = R"(<pagx version="1.0" width="100" height="100">
+  <Resources>
+    <Composition id="inner" width="40" height="40">
+      <Layer id="innerLayer" width="40" height="40">
+        <Rectangle width="40" height="40"/>
+        <Fill color="#FF0000"/>
+      </Layer>
+    </Composition>
+  </Resources>
+  <Layer composition="@inner">
+    <Timelines>
+      <Animation ref="@anim" playing="true"/>
+    </Timelines>
+  </Layer>
+  <Animations>
+    <Animation id="anim" duration="60" frameRate="60">
+      <Object target="innerLayer">
+        <Channel name="x" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="10"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  EXPECT_TRUE(scene->hasSpawnedTimelines());
+}
+
+/**
+ * Test case: currentTimeMicros() is consistent with the clock's three states. A clock with no scene
+ * reports 0; a nested-only document (no top-level timeline) advances a fallback clock; a document
+ * with a default animation reports that animation's playback position.
+ */
+PAGX_TEST(PAGXTest, PlaybackClockCurrentTimeThreeStates) {
+  pagx::PAGXPlaybackClock clock;
+  clock.reset(nullptr);
+  EXPECT_EQ(clock.currentTimeMicros(), 0);
+
+  auto nestedDoc = pagx::PAGXImporter::FromXML(
+      R"(<pagx version="1.0" width="100" height="100">
+  <Resources><Composition id="inner" width="10" height="10">
+    <Layer width="10" height="10"><Rectangle width="10" height="10"/><Fill color="#FF0000"/></Layer>
+  </Composition></Resources>
+  <Layer composition="@inner"/>
+</pagx>)");
+  ASSERT_NE(nestedDoc, nullptr);
+  auto nestedScene = pagx::PAGScene::Make(nestedDoc);
+  ASSERT_NE(nestedScene, nullptr);
+  clock.reset(nestedScene);
+  EXPECT_FALSE(clock.hasTimeline());
+  clock.advance(1000);
+  EXPECT_EQ(clock.currentTimeMicros(), 1000);
+  clock.advance(500);
+  EXPECT_EQ(clock.currentTimeMicros(), 1500);
+
+  auto animatedDoc = pagx::PAGXImporter::FromXML(
+      R"(<pagx version="1.0" width="100" height="100">
+  <Layer width="10" height="10"><Rectangle width="10" height="10"/><Fill color="#FF0000"/></Layer>
+  <Animations><Animation id="anim" duration="60" frameRate="60">
+    <Object target="root"><Channel name="x" type="float">
+      <Key time="0" value="0"/><Key time="60" value="10"/>
+    </Channel></Object>
+  </Animation></Animations>
+  <Timelines><Animation ref="@anim" playing="true"/></Timelines>
+</pagx>)");
+  ASSERT_NE(animatedDoc, nullptr);
+  auto animatedScene = pagx::PAGScene::Make(animatedDoc);
+  ASSERT_NE(animatedScene, nullptr);
+  clock.reset(animatedScene);
+  ASSERT_TRUE(clock.hasDefaultTimeline());
+  EXPECT_GE(clock.currentTimeMicros(), 0);
+}
+
+/**
+ * Test case: the viewer's source-map projection describes every authored node in document order —
+ * index, type, and channel list align with the node vector, parsed nodes carry a 1-based source
+ * span, and the line -> index lookup an editor selection needs resolves to the owning node. A
+ * composition referenced by multiple host layers appears once (one source definition) while the
+ * hosts are distinct entries. Programmatically created nodes have a valid index but no span.
+ */
+PAGX_TEST(PAGXTest, GetNodeSourceMapMultiInstanceComposition) {
+  const std::string xml = R"(<pagx version="1.0" width="200" height="100">
+  <Resources>
+    <Composition id="inner" width="40" height="40">
+      <Layer id="innerLayer" x="0" y="0" width="40" height="40">
+        <Rectangle width="40" height="40"/>
+        <Fill color="#3B82F6"/>
+      </Layer>
+    </Composition>
+  </Resources>
+  <Layer id="hostA" x="0" y="30" width="40" height="40" composition="@inner"/>
+  <Layer id="hostB" x="60" y="30" width="40" height="40" composition="@inner"/>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+
+  auto* hostA = doc->findNode<pagx::Layer>("hostA");
+  auto* hostB = doc->findNode<pagx::Layer>("hostB");
+  auto* innerComp = doc->findNode<pagx::Composition>("inner");
+  auto* innerLayer = doc->findNode<pagx::Layer>("innerLayer");
+  ASSERT_NE(hostA, nullptr);
+  ASSERT_NE(hostB, nullptr);
+  ASSERT_NE(innerComp, nullptr);
+  ASSERT_NE(innerLayer, nullptr);
+
+  struct SourceEntry {
+    int index = -1;
+    int startLine = -1;
+    int endLine = -1;
+    pagx::NodeType nodeType = pagx::NodeType::Document;
+    std::vector<std::string> channels = {};
+  };
+  auto buildSourceMap = [](const pagx::PAGXDocument* doc) {
+    std::vector<SourceEntry> result = {};
+    for (size_t i = 0; i < doc->nodes.size(); i++) {
+      const auto* node = doc->nodes[i].get();
+      if (doc->isMountedComposition(node)) {
+        continue;
+      }
+      SourceEntry entry = {};
+      entry.index = static_cast<int>(i);
+      entry.startLine = node->sourceLine;
+      entry.endLine = node->endLine;
+      entry.nodeType = node->nodeType();
+      entry.channels = pagx::ListChannels(node->nodeType());
+      result.push_back(std::move(entry));
+    }
+    return result;
+  };
+  auto map = buildSourceMap(doc.get());
+  ASSERT_EQ(map.size(), doc->nodes.size());
+
+  // Entries follow document order: entry i describes nodes[i] with a matching index, type, and
+  // channel list. Nodes with an XML element of their own carry a 1-based source span; nodes the
+  // importer derives implicitly from an attribute (e.g. the SolidColor behind a Fill's
+  // color="#..." shorthand) have no element, so their span stays -1 while their index is valid.
+  // Spans are all-or-nothing: the assertion below rejects a half-populated span even though the
+  // editor's line lookup would tolerate one, so synthesized nodes must set both lines or neither.
+  for (size_t i = 0; i < map.size(); i++) {
+    EXPECT_EQ(map[i].index, static_cast<int>(i));
+    EXPECT_EQ(map[i].nodeType, doc->nodes[i]->nodeType());
+    EXPECT_EQ(map[i].channels, pagx::ListChannels(doc->nodes[i]->nodeType()));
+    EXPECT_TRUE(map[i].startLine == -1 || map[i].startLine >= 1);
+    if (map[i].startLine != -1) {
+      EXPECT_GE(map[i].endLine, map[i].startLine);
+    }
+  }
+
+  // The two hosts are distinct entries with distinct indices and source lines; the referenced
+  // definition subtree appears exactly once no matter how many instances reference it.
+  EXPECT_NE(doc->indexOf(hostA), doc->indexOf(hostB));
+  EXPECT_NE(map[doc->indexOf(hostA)].startLine, map[doc->indexOf(hostB)].startLine);
+  EXPECT_EQ(map[doc->indexOf(hostA)].nodeType, pagx::NodeType::Layer);
+  EXPECT_EQ(map[doc->indexOf(hostB)].nodeType, pagx::NodeType::Layer);
+  EXPECT_EQ(map[doc->indexOf(innerComp)].nodeType, pagx::NodeType::Composition);
+  EXPECT_EQ(map[doc->indexOf(innerLayer)].startLine, innerLayer->sourceLine);
+
+  // The line -> index lookup an editor selection performs. Spans nest (the Composition's span
+  // contains its inner layers' spans), so a line inside innerLayer matches both the composition
+  // and the layer; the innermost matching span is the node the editor selected.
+  int line = innerLayer->sourceLine;
+  int lookupIndex = -1;
+  int lookupSpan = -1;
+  for (const auto& entry : map) {
+    if (entry.startLine == -1) {
+      continue;
+    }
+    if (entry.startLine <= line && line <= entry.endLine &&
+        (lookupSpan == -1 || entry.endLine - entry.startLine < lookupSpan)) {
+      lookupIndex = entry.index;
+      lookupSpan = entry.endLine - entry.startLine;
+    }
+  }
+  EXPECT_EQ(lookupIndex, doc->indexOf(innerLayer));
+  EXPECT_NE(lookupIndex, doc->indexOf(innerComp));
+
+  // A programmatically created node joins the map with a valid trailing index but no span.
+  auto* added = doc->makeNode<pagx::Layer>();
+  map = buildSourceMap(doc.get());
+  ASSERT_EQ(map.size(), doc->nodes.size());
+  ASSERT_EQ(map.back().index, doc->indexOf(added));
+  EXPECT_EQ(map.back().startLine, -1);
+  EXPECT_EQ(map.back().endLine, -1);
 }
 
 // Verifies the demo pagx's animation and viewmodel both reshape text through the runtime holder:

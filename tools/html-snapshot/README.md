@@ -614,10 +614,9 @@ ZIP browsers can access the package origin only. Add repeatable
 `--html-allow-origin https://cdn.example.com` options to permit specific remote
 resource origins; redirects to other origins require their own allowance. The
 browser proxy also applies to worker traffic. Native helper font reads use captured
-bytes. Uploaded websites must still run in appropriately isolated service workers
-or containers; the origin policy is not an OS sandbox. ZIP browsers retain the
-Chromium sandbox; only deployments that provide external isolation should set
-`HTML_SNAPSHOT_ZIP_NO_SANDBOX=1` when Chromium cannot sandbox itself.
+bytes. Use isolated workers or containers for uploaded websites. ZIP browsers
+retain Chromium's sandbox. See [the container check](#checking-zip-imports-in-docker)
+for the Linux runtime requirements.
 
 Used web fonts are captured and embedded automatically. Images follow `--images`;
 retained subset HTML inlines captured images and fonts. Missing resources produce
@@ -674,6 +673,43 @@ conversion deadline. `HTML_SNAPSHOT_ARCHIVE_MAX_CONCURRENT` defaults to 2; exces
 requests receive HTTP 429. Client disconnection and server shutdown cancel active
 archive work and clean up its private files. `/snapshot` retains its single-page
 request and response contract.
+
+### Checking ZIP imports in Docker
+
+The image runs as the `node` user. Mount an executable **Linux** `pagx` built for
+the image architecture and a compatible libc. From `tools/html-snapshot` with
+Node.js 22 and Docker, use the x64 CLI from the Linux build. For ARM64,
+set `binary` to the corresponding Linux ARM64 executable.
+
+```bash
+binary="$PWD/../../out/release/linux/x64/pagx"
+PUPPETEER_SKIP_DOWNLOAD=true PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+docker build -t html-snapshot-server .
+node docker/chromium-seccomp.js > chromium.json
+node docker/check-archive.js html-snapshot-server "$binary" chromium.json
+docker run --rm -p 127.0.0.1:8787:8787 --shm-size=1g \
+  --security-opt seccomp=chromium.json \
+  -v "$binary:/usr/local/bin/pagx:ro" html-snapshot-server
+```
+
+The check runs `pagx --version` inside the temporary container before uploading
+a ZIP containing a local PNG. It then verifies the response headers, manifest,
+PAGX and a rendered pixel. The image includes Mesa for surfaceless EGL rendering.
+If the loader reports a missing `GLIBC_*` or `GLIBCXX_*` version, rebuild the CLI
+on the same Debian release as the image or a compatible older build environment.
+For missing libraries, run `ldd /usr/local/bin/pagx` inside the image with the
+same mount and supply the matching runtime libraries in a derived image.
+
+The host kernel and its security policy must allow unprivileged user namespaces.
+The [profile generator](docker/chromium-seccomp.js) checks a pinned
+[Moby default profile](https://github.com/moby/profiles/blob/8c7b0d245fcc96dcb12ded02e1c2a976933cda90/seccomp/default.json)
+against its SHA-256 digest. It allows Chromium to create user, PID and network
+namespaces with `clone` and a user namespace with `unshare`. Review these
+exceptions for the deployment host. For offline use, supply a local copy of
+that same default JSON as the generator's first argument. If Chromium reports
+a sandbox or namespace error, check the host's user namespace and AppArmor
+settings before accepting uploads. See the [Playwright sandbox guidance](https://playwright.dev/docs/docker#crawling-and-scraping)
+and [Docker seccomp documentation](https://docs.docker.com/engine/security/seccomp/).
 
 ### Browser bundle (no Node, no puppeteer)
 

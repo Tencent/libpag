@@ -306,7 +306,7 @@ class JPAGImageViewRenderSession : public std::enable_shared_from_this<JPAGImage
       return {{}, nullptr};
     }
     auto image = tgfx::Image::MakeFrom(bitmap);
-    if (image != nullptr && cacheAllFramesInMemory) {
+    if (image != nullptr && cacheAllFramesInMemory && !decoder->checkFrameChanged(frame)) {
       images[frame] = {bitmap, image};
     }
     return {bitmap, image};

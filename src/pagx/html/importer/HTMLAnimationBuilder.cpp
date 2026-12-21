@@ -872,6 +872,25 @@ static Frame AnimationGroupingLength(LoopMode loop, Frame cycle, Frame delay, bo
   return loop == LoopMode::Once ? cycle + delay + (trailing ? 1 : 0) : cycle;
 }
 
+bool HTMLAnimationBuilder::AnimatesTextColor(
+    const std::unordered_map<std::string, std::string>& style,
+    const std::unordered_map<std::string, html::CssKeyframesRule>& keyframes) {
+  AnimationSpec spec = {};
+  bool multiple = false;
+  auto shorthand = style.find("animation");
+  if (shorthand != style.end()) ParseAnimationShorthand(shorthand->second, spec, multiple);
+  ApplyAnimationLonghands(style, spec, multiple);
+  auto rule = keyframes.find(spec.name);
+  if (rule == keyframes.end() || spec.durationSeconds <= 0 || AnimationSuppressesPlayback(spec))
+    return false;
+  for (const auto& stop : rule->second.stops) {
+    std::unordered_map<std::string, std::string> properties;
+    ParseStyleString(stop.declarations, properties);
+    if (properties.count("color")) return true;
+  }
+  return false;
+}
+
 void HTMLAnimationBuilder::prepareTiming(const std::unordered_map<std::string, std::string>& style,
                                          bool inlineSvg) {
   auto shorthand = style.find("animation");
@@ -1055,6 +1074,27 @@ int RouteTransformStops(const std::vector<std::pair<Frame, Matrix3D>>& stops, bo
     matrix3DKeys->push_back({stop.first, pose, interp, {}, {}});
   }
   return dropped;
+}
+
+void HTMLAnimationBuilder::emitColor(Animation* animation, std::vector<Keyframe<Color>>& keys,
+                                     SolidColor* target, const char* property,
+                                     const std::string& fillMode, bool loopOnce, Frame activeEnd) {
+  if (keys.empty()) return;
+  if (target == nullptr) {
+    _diagnostics.warn(std::string("html: '") + property +
+                      "' animation requires a solid semantic paint target; dropped "
+                      "[subset:animation-unsupported-property]");
+    return;
+  }
+  ApplyFillMode(keys, fillMode, target->color, loopOnce, activeEnd);
+  if (target->id.empty()) target->id = _idAllocator.generateUnique("anim");
+  auto* object = _document->makeNode<AnimationObject>();
+  object->target = target->id;
+  auto* channel = _document->makeNode<TypedChannel<Color>>();
+  channel->name = "color";
+  channel->keyframes = std::move(keys);
+  object->channels.push_back(channel);
+  animation->objects.push_back(object);
 }
 
 bool HTMLAnimationBuilder::buildForElement(
@@ -1699,27 +1739,9 @@ bool HTMLAnimationBuilder::buildForElement(
 
   // Bind semantic paints directly. Moving or removing an implementation Layer cannot change
   // the target, and a background animation must never pick a descendant's text/image Fill.
-  auto emitColor = [&](std::vector<Keyframe<Color>>& keys, SolidColor* target,
-                       const char* property) {
-    if (keys.empty()) return;
-    if (target == nullptr) {
-      _diagnostics.warn(std::string("html: '") + property +
-                        "' animation requires a solid semantic paint target; dropped "
-                        "[subset:animation-unsupported-property]");
-      return;
-    }
-    ApplyFillMode(keys, spec.fillMode, target->color, loopOnce, activeEnd);
-    if (target->id.empty()) target->id = _idAllocator.generateUnique("anim");
-    auto* object = _document->makeNode<AnimationObject>();
-    object->target = target->id;
-    auto* channel = _document->makeNode<TypedChannel<Color>>();
-    channel->name = "color";
-    channel->keyframes = std::move(keys);
-    object->channels.push_back(channel);
-    animation->objects.push_back(object);
-  };
-  emitColor(colorKeys, paints.text, "color");
-  emitColor(backgroundColorKeys, paints.background, "background-color");
+  emitColor(animation, colorKeys, paints.text, "color", spec.fillMode, loopOnce, activeEnd);
+  emitColor(animation, backgroundColorKeys, paints.background, "background-color", spec.fillMode,
+            loopOnce, activeEnd);
 
   // Filter channels. Drop-shadow / blur parameters map to their native scalar channels. The filter
   // nodes live on whichever layer still owns the visual content after transform/opacity wrappers

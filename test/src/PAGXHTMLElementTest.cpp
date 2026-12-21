@@ -25,14 +25,17 @@
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
+#include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
+#include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/PathData.h"
 #include "pagx/nodes/Rectangle.h"
+#include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/TextBox.h"
 #include "utils/ProjectPath.h"
 
@@ -55,7 +58,7 @@ std::shared_ptr<pagx::PAGXDocument> ParseElements(const std::string& content) {
 
 std::shared_ptr<pagx::PAGXDocument> ParseBackground(const std::string& source,
                                                     const std::string& properties) {
-  // Percentage dimensions exercise the fallback used before layout has resolved a box's size.
+  // Percentage dimensions require measuring the layout slot before painting the background.
   return ParseElements(
       "<div id=\"box\" style=\"width:100%;height:100%;background-image:url(&quot;" + source +
       "&quot;);" + properties + "\"></div>");
@@ -83,16 +86,50 @@ pagx::Layer* NamedLayer(const std::shared_ptr<pagx::PAGXDocument>& document,
   return nullptr;
 }
 
+// Backgrounds paint in an isolated stack below the content. Inspect the actual tile
+// geometry and any repeaters instead of inferring the layout from the image sampler.
+pagx::Layer* ImageClip(pagx::Layer* layer) {
+  if (!layer || layer->children.empty()) return nullptr;
+  auto* stack = layer->children.front();
+  EXPECT_FALSE(stack->includeInLayout);
+  EXPECT_FALSE(stack->passThroughBackground);
+  if (stack->children.empty()) return nullptr;
+  auto* clip = stack->children.back();
+  EXPECT_EQ(clip->maskType, pagx::MaskType::Contour);
+  if (!clip->mask) return nullptr;
+  EXPECT_FLOAT_EQ(clip->mask->width, 120);
+  EXPECT_FLOAT_EQ(clip->mask->height, 80);
+  return clip;
+}
+
+pagx::Layer* SingleTileRun(pagx::Layer* layer) {
+  auto* clip = ImageClip(layer);
+  if (!clip || clip->children.size() != 2 || clip->children.front() != clip->mask) return nullptr;
+  return clip->children.back();
+}
+
+pagx::Group* RasterTileGroup(pagx::Layer* layer) {
+  auto* run = SingleTileRun(layer);
+  if (!run || run->children.size() != 1) return nullptr;
+  auto& contents = run->children.front()->contents;
+  if (contents.size() != 1 || contents.front()->nodeType() != pagx::NodeType::Group) return nullptr;
+  auto* group = static_cast<pagx::Group*>(contents.front());
+  if (group->elements.size() < 2 || group->elements[0]->nodeType() != pagx::NodeType::Rectangle ||
+      group->elements[1]->nodeType() != pagx::NodeType::Fill)
+    return nullptr;
+  return group;
+}
+
 }  // namespace
 
-PAG_TEST(PAGXHTMLElementTest, PercentageRasterBackgroundUsesFittedScaleModes) {
+PAG_TEST(PAGXHTMLElementTest, PercentageRasterBackgroundUsesFittedTileSizes) {
   struct Case {
     const char* size;
-    pagx::ScaleMode mode;
+    float width;
+    float height;
   };
   for (const auto& test :
-       {Case{"contain", pagx::ScaleMode::LetterBox}, Case{"cover", pagx::ScaleMode::Zoom},
-        Case{"100% 100%", pagx::ScaleMode::Stretch}}) {
+       {Case{"contain", 120, 60}, Case{"cover", 160, 80}, Case{"100% 100%", 120, 80}}) {
     SCOPED_TRACE(test.size);
     auto document =
         ParseBackground(kRasterSource, std::string("background-size:") + test.size +
@@ -100,15 +137,17 @@ PAG_TEST(PAGXHTMLElementTest, PercentageRasterBackgroundUsesFittedScaleModes) {
     ASSERT_NE(document, nullptr);
     auto patterns = Nodes<pagx::ImagePattern>(document, pagx::NodeType::ImagePattern);
     ASSERT_EQ(patterns.size(), 1u);
-    EXPECT_EQ(patterns[0]->scaleMode, test.mode);
+    EXPECT_EQ(patterns[0]->scaleMode, pagx::ScaleMode::Stretch);
     ASSERT_NE(patterns[0]->image, nullptr);
     auto* layer = NamedLayer(document);
-    ASSERT_NE(layer, nullptr);
-    ASSERT_FALSE(layer->contents.empty());
-    ASSERT_EQ(layer->contents.back()->nodeType(), pagx::NodeType::Fill);
-    auto* fill = static_cast<pagx::Fill*>(layer->contents.back());
-    EXPECT_EQ(fill->color, patterns[0]);
-    EXPECT_EQ(fill->blendMode, pagx::BlendMode::Multiply);
+    auto* group = RasterTileGroup(layer);
+    ASSERT_NE(group, nullptr);
+    ASSERT_EQ(layer->children.front()->children.size(), 2u);
+    EXPECT_EQ(ImageClip(layer)->blendMode, pagx::BlendMode::Multiply);
+    auto* tile = static_cast<pagx::Rectangle*>(group->elements[0]);
+    EXPECT_FLOAT_EQ(tile->width, test.width);
+    EXPECT_FLOAT_EQ(tile->height, test.height);
+    EXPECT_EQ(static_cast<pagx::Fill*>(group->elements[1])->color, patterns[0]);
   }
 }
 
@@ -119,15 +158,14 @@ PAG_TEST(PAGXHTMLElementTest, PercentageRasterBackgroundPositionsSingleTileBefor
       "background-color:red;background-blend-mode:screen");
   ASSERT_NE(document, nullptr);
   auto* layer = NamedLayer(document);
-  ASSERT_NE(layer, nullptr);
-  ASSERT_EQ(layer->children.size(), 1u);
-  auto* tile = layer->children[0];
+  auto* tile = SingleTileRun(layer);
+  ASSERT_NE(tile, nullptr);
   EXPECT_FLOAT_EQ(tile->width, 20);
   EXPECT_FLOAT_EQ(tile->height, 10);
   EXPECT_FLOAT_EQ(tile->left, 100);
   EXPECT_FLOAT_EQ(tile->top, 70);
   EXPECT_FALSE(tile->includeInLayout);
-  EXPECT_EQ(tile->blendMode, pagx::BlendMode::Screen);
+  EXPECT_EQ(ImageClip(layer)->blendMode, pagx::BlendMode::Screen);
   auto patterns = Nodes<pagx::ImagePattern>(document, pagx::NodeType::ImagePattern);
   ASSERT_EQ(patterns.size(), 1u);
   EXPECT_EQ(patterns[0]->scaleMode, pagx::ScaleMode::Stretch);
@@ -139,34 +177,29 @@ PAG_TEST(PAGXHTMLElementTest, OversizedPercentageBackgroundClipsOnlyTheImage) {
       "background-size:160px 100px;background-repeat:no-repeat;background-position:center");
   ASSERT_NE(document, nullptr);
   auto* layer = NamedLayer(document);
-  ASSERT_NE(layer, nullptr);
-  ASSERT_EQ(layer->children.size(), 1u);
-  auto* clip = layer->children.front();
-  EXPECT_TRUE(clip->clipToBounds);
-  EXPECT_FLOAT_EQ(clip->width, 120);
-  EXPECT_FLOAT_EQ(clip->height, 80);
-  ASSERT_EQ(clip->children.size(), 1u);
-  auto* tile = clip->children.front();
+  auto* tile = SingleTileRun(layer);
+  ASSERT_NE(tile, nullptr);
+  EXPECT_TRUE(tile->clipToBounds);
   EXPECT_FLOAT_EQ(tile->width, 160);
   EXPECT_FLOAT_EQ(tile->height, 100);
   EXPECT_FLOAT_EQ(tile->left, -20);
   EXPECT_FLOAT_EQ(tile->top, -10);
   EXPECT_FALSE(layer->clipToBounds);
+  EXPECT_EQ(layer->mask, nullptr);
 }
 
 PAG_TEST(PAGXHTMLElementTest, PercentageBackgroundRepeatControlsEachAxisAndNativeScale) {
   struct Case {
     const char* repeat;
-    pagx::TileMode x;
-    pagx::TileMode y;
+    bool x;
+    bool y;
   };
-  const Case cases[] = {
-      {"", pagx::TileMode::Repeat, pagx::TileMode::Repeat},
-      {"repeat-x", pagx::TileMode::Repeat, pagx::TileMode::Decal},
-      {"repeat-y", pagx::TileMode::Decal, pagx::TileMode::Repeat},
-      {"repeat no-repeat", pagx::TileMode::Repeat, pagx::TileMode::Decal},
-      {"no-repeat repeat", pagx::TileMode::Decal, pagx::TileMode::Repeat},
-  };
+  const Case cases[] = {{"", true, true},
+                        {"repeat-x", true, false},
+                        {"repeat-y", false, true},
+                        {"repeat no-repeat", true, false},
+                        {"no-repeat repeat", false, true},
+                        {"no-repeat", false, false}};
   for (const auto& test : cases) {
     SCOPED_TRACE(test.repeat);
     auto document = ParseBackground(
@@ -174,16 +207,24 @@ PAG_TEST(PAGXHTMLElementTest, PercentageBackgroundRepeatControlsEachAxisAndNativ
         std::string("background-size:8px 4px;background-position:3px 5px;background-repeat:") +
             test.repeat);
     ASSERT_NE(document, nullptr);
-    auto patterns = Nodes<pagx::ImagePattern>(document, pagx::NodeType::ImagePattern);
-    ASSERT_EQ(patterns.size(), 1u);
-    auto* pattern = patterns[0];
-    EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::None);
-    EXPECT_EQ(pattern->tileModeX, test.x);
-    EXPECT_EQ(pattern->tileModeY, test.y);
-    EXPECT_FLOAT_EQ(pattern->matrix.a, 2);
-    EXPECT_FLOAT_EQ(pattern->matrix.d, 2);
-    EXPECT_FLOAT_EQ(pattern->matrix.tx, 3);
-    EXPECT_FLOAT_EQ(pattern->matrix.ty, 5);
+    auto* layer = NamedLayer(document);
+    auto* group = RasterTileGroup(layer);
+    ASSERT_NE(group, nullptr);
+    auto* run = SingleTileRun(layer);
+    EXPECT_FLOAT_EQ(run->left, test.x ? -5 : 3);
+    EXPECT_FLOAT_EQ(run->top, test.y ? -3 : 5);
+    auto* tile = static_cast<pagx::Rectangle*>(group->elements[0]);
+    EXPECT_FLOAT_EQ(tile->width, 8);
+    EXPECT_FLOAT_EQ(tile->height, 4);
+    ASSERT_EQ(group->elements.size(), 2u + test.x + test.y);
+    for (size_t i = 2; i < group->elements.size(); ++i) {
+      ASSERT_EQ(group->elements[i]->nodeType(), pagx::NodeType::Repeater);
+      auto* repeater = static_cast<pagx::Repeater*>(group->elements[i]);
+      bool horizontal = test.x && i == 2;
+      EXPECT_FLOAT_EQ(repeater->position.x, horizontal ? 8 : 0);
+      EXPECT_FLOAT_EQ(repeater->position.y, horizontal ? 0 : 4);
+      EXPECT_FLOAT_EQ(repeater->copies, horizontal ? 16 : 21);
+    }
   }
 }
 
@@ -200,21 +241,34 @@ PAG_TEST(PAGXHTMLElementTest, UnavailableRasterNativeSizeKeepsUnresolvedPattern)
   EXPECT_EQ(patterns[0]->image->filePath, "missing-background.png");
 }
 
+PAG_TEST(PAGXHTMLElementTest, UnknownRasterPreservesPositivePhaseOnTheRepeatedAxis) {
+  auto doc = ParseBackground("missing-background.png",
+                             "background-repeat:repeat-x;background-position:7px 11px");
+  ASSERT_NE(doc, nullptr);
+  auto patterns = Nodes<pagx::ImagePattern>(doc, pagx::NodeType::ImagePattern);
+  ASSERT_EQ(patterns.size(), 1u);
+  auto* pattern = patterns[0];
+  EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::None);
+  EXPECT_EQ(pattern->tileModeX, pagx::TileMode::Repeat);
+  EXPECT_EQ(pattern->tileModeY, pagx::TileMode::Decal);
+  EXPECT_FLOAT_EQ(pattern->matrix.tx, 7);
+  EXPECT_FLOAT_EQ(pattern->matrix.ty, 11);
+  auto* group = RasterTileGroup(NamedLayer(doc));
+  ASSERT_NE(group, nullptr);
+  EXPECT_EQ(group->elements.size(), 2u);
+}
+
 PAG_TEST(PAGXHTMLElementTest, PercentageVectorBackgroundResolvesFittingAndPosition) {
   struct Case {
     const char* size;
     float width;
     float height;
-    float sx;
-    float sy;
     float x;
     float y;
-    bool clip;
   };
   const Case cases[] = {
-      {"contain", 120, 60, 1, 1, 0, 10, false}, {"cover", 160, 80, 1, 1, -20, 0, true},
-      {"100% 100%", 40, 20, 3, 4, 0, 0, false}, {"20px 10px", 40, 20, .5f, .5f, 50, 35, false},
-      {"auto", 40, 20, 1, 1, 40, 30, false},
+      {"contain", 120, 60, 0, 10},   {"cover", 160, 80, -20, 0}, {"100% 100%", 120, 80, 0, 0},
+      {"20px 10px", 20, 10, 50, 35}, {"auto", 40, 20, 40, 30},
   };
   for (const auto& test : cases) {
     SCOPED_TRACE(test.size);
@@ -225,22 +279,19 @@ PAG_TEST(PAGXHTMLElementTest, PercentageVectorBackgroundResolvesFittingAndPositi
     auto* layer = NamedLayer(document);
     ASSERT_NE(layer, nullptr);
     ASSERT_EQ(layer->children.size(), 1u);
-    auto* tile = layer->children.front();
-    if (test.clip) {
-      EXPECT_TRUE(tile->clipToBounds);
-      EXPECT_FLOAT_EQ(tile->width, 120);
-      EXPECT_FLOAT_EQ(tile->height, 80);
-      ASSERT_EQ(tile->children.size(), 1u);
-      tile = tile->children.front();
-    }
-    EXPECT_EQ(tile->importDirective.format, "svg");
-    EXPECT_NE(tile->importDirective.content.find("<svg"), std::string::npos);
+    auto* tile = SingleTileRun(layer);
+    ASSERT_NE(tile, nullptr);
+    EXPECT_TRUE(tile->clipToBounds);
     EXPECT_FLOAT_EQ(tile->width, test.width);
     EXPECT_FLOAT_EQ(tile->height, test.height);
-    EXPECT_FLOAT_EQ(tile->matrix.a, test.sx);
-    EXPECT_FLOAT_EQ(tile->matrix.d, test.sy);
-    EXPECT_FLOAT_EQ(std::isnan(tile->left) ? 0 : tile->left, test.x);
-    EXPECT_FLOAT_EQ(std::isnan(tile->top) ? 0 : tile->top, test.y);
+    EXPECT_FLOAT_EQ(tile->left, test.x);
+    EXPECT_FLOAT_EQ(tile->top, test.y);
+    ASSERT_EQ(tile->children.size(), 1u);
+    auto* svg = tile->children.front();
+    EXPECT_EQ(svg->importDirective.format, "svg");
+    EXPECT_NE(svg->importDirective.content.find("<svg"), std::string::npos);
+    EXPECT_FLOAT_EQ(svg->width * svg->matrix.a, test.width);
+    EXPECT_FLOAT_EQ(svg->height * svg->matrix.d, test.height);
     EXPECT_TRUE(Nodes<pagx::Image>(document, pagx::NodeType::Image).empty());
   }
 }
@@ -255,22 +306,35 @@ PAG_TEST(PAGXHTMLElementTest, UnsizedVectorSourceUsesAuthoredTileOrCanvasFallbac
     auto* layer = NamedLayer(document);
     ASSERT_NE(layer, nullptr);
     ASSERT_EQ(layer->children.size(), 1u);
-    auto* tile = layer->children.front();
-    EXPECT_EQ(tile->importDirective.format, "svg");
+    auto* tile = SingleTileRun(layer);
+    ASSERT_NE(tile, nullptr);
+    ASSERT_EQ(tile->children.size(), 1u);
+    EXPECT_EQ(tile->children.front()->importDirective.format, "svg");
     EXPECT_FLOAT_EQ(tile->width, size == "auto" ? 120 : 20);
     EXPECT_FLOAT_EQ(tile->height, size == "auto" ? 80 : 10);
   }
 }
 
-PAG_TEST(PAGXHTMLElementTest, UnresolvedVectorRepeatFallsBackWithDiagnostic) {
+PAG_TEST(PAGXHTMLElementTest, PercentageVectorRepeatSharesOneImportAcrossVisibleTiles) {
   auto document =
       ParseBackground(kVectorSource, "background-size:20px 10px;background-repeat:repeat");
   ASSERT_NE(document, nullptr);
-  EXPECT_TRUE(HasWarning(document, "tiled SVG background"));
-  auto patterns = Nodes<pagx::ImagePattern>(document, pagx::NodeType::ImagePattern);
-  ASSERT_EQ(patterns.size(), 1u);
-  EXPECT_EQ(patterns[0]->tileModeX, pagx::TileMode::Repeat);
-  EXPECT_EQ(patterns[0]->tileModeY, pagx::TileMode::Repeat);
+  EXPECT_FALSE(HasWarning(document, "tiled SVG background"));
+  auto* clip = ImageClip(NamedLayer(document));
+  ASSERT_NE(clip, nullptr);
+  ASSERT_EQ(clip->children.size(), 1u + 6u * 8u);
+  auto* shared = clip->children[1]->composition;
+  ASSERT_NE(shared, nullptr);
+  ASSERT_EQ(shared->layers.size(), 1u);
+  ASSERT_EQ(shared->layers[0]->children.size(), 1u);
+  EXPECT_EQ(shared->layers[0]->children[0]->importDirective.format, "svg");
+  for (size_t i = 0; i < 48; ++i) {
+    auto* tile = clip->children[i + 1];
+    EXPECT_EQ(tile->composition, shared);
+    EXPECT_FLOAT_EQ(tile->left, (i % 6) * 20);
+    EXPECT_FLOAT_EQ(tile->top, (i / 6) * 10);
+  }
+  EXPECT_TRUE(Nodes<pagx::ImagePattern>(document, pagx::NodeType::ImagePattern).empty());
 }
 
 PAG_TEST(PAGXHTMLElementTest, BodyBackgroundUsesExplicitCanvasOptions) {
@@ -287,8 +351,10 @@ PAG_TEST(PAGXHTMLElementTest, BodyBackgroundUsesExplicitCanvasOptions) {
   EXPECT_FLOAT_EQ(document->height, 80);
   ASSERT_EQ(document->layers.size(), 1u);
   ASSERT_EQ(document->layers.front()->children.size(), 1u);
-  EXPECT_FLOAT_EQ(document->layers.front()->children.front()->width, 20);
-  EXPECT_FLOAT_EQ(document->layers.front()->children.front()->height, 10);
+  auto* tile = SingleTileRun(document->layers.front());
+  ASSERT_NE(tile, nullptr);
+  EXPECT_FLOAT_EQ(tile->width, 20);
+  EXPECT_FLOAT_EQ(tile->height, 10);
 }
 
 PAG_TEST(PAGXHTMLElementTest, BackgroundLayoutRejectsUnboundedTilesAndUnsupportedImages) {
@@ -430,9 +496,18 @@ PAG_TEST(PAGXHTMLElementTest, ExifOrientationControlsIntrinsicImageAndBackground
   EXPECT_FALSE(HasWarning(background, "intrinsic size unavailable"));
   auto patterns = Nodes<pagx::ImagePattern>(background, pagx::NodeType::ImagePattern);
   ASSERT_EQ(patterns.size(), 1u);
-  EXPECT_EQ(patterns[0]->scaleMode, pagx::ScaleMode::None);
-  EXPECT_NEAR(patterns[0]->matrix.a, .01f, 1e-6f);
-  EXPECT_NEAR(patterns[0]->matrix.d, .01f, 1e-6f);
+  EXPECT_EQ(patterns[0]->scaleMode, pagx::ScaleMode::Stretch);
+  auto* group = RasterTileGroup(NamedLayer(background));
+  ASSERT_NE(group, nullptr);
+  auto* tile = static_cast<pagx::Rectangle*>(group->elements[0]);
+  EXPECT_NEAR(tile->width / 3024, .01f, 1e-6f);
+  EXPECT_NEAR(tile->height / 4032, .01f, 1e-6f);
+  auto automatic =
+      ParseBackground(source, "background-size:30.24px auto;background-repeat:no-repeat");
+  ASSERT_NE(automatic, nullptr);
+  auto* run = SingleTileRun(NamedLayer(automatic));
+  ASSERT_NE(run, nullptr);
+  EXPECT_NEAR(run->height, 40.32f, 1e-4f);
 }
 
 PAG_TEST(PAGXHTMLElementTest, GenericDataUriTypesAreSniffedFromThePayload) {
@@ -479,10 +554,14 @@ PAG_TEST(PAGXHTMLElementTest, FlexImagesReleaseTheirIntrinsicMainAxisSize) {
     ASSERT_NE(document, nullptr);
     auto* layer = NamedLayer(document);
     ASSERT_NE(layer, nullptr);
+    EXPECT_FALSE(document->isLayoutApplied());
+    document->applyLayout();
     auto bounds = layer->layoutBounds();
     EXPECT_FLOAT_EQ(std::string(direction) == "row" ? bounds.width : bounds.height,
                     std::string(direction) == "row" ? 120 : 80);
-    EXPECT_FALSE(layer->children.empty());
+    ASSERT_FALSE(layer->children.empty());
+    EXPECT_FLOAT_EQ(layer->children.front()->width, bounds.width);
+    EXPECT_FLOAT_EQ(layer->children.front()->height, bounds.height);
   }
 }
 

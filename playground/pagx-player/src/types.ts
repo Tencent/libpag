@@ -27,6 +27,27 @@
 
 import type { PlayerModule, PlayerView } from './pagx-view-types';
 
+/** A source-editor diagnostic expressed in 1-based Monaco source coordinates. `owner` identifies
+ *  the provider that produced it and keeps markers from independent validators isolated, so a
+ *  provider can refresh its diagnostics without clearing XML syntax or another provider's markers. */
+export interface SourceDiagnostic {
+    owner: string;
+    severity: 'error' | 'warning' | 'info';
+    message: string;
+    startLine: number;
+    startColumn: number;
+    endLine?: number;
+    endColumn?: number;
+}
+
+/** Extensible source-editor validation hook. Providers may validate synchronously or asynchronously
+ *  (for example in a Worker or against a project-specific schema service). The player discards
+ *  stale async results after the source changes, and only errors block Apply/Save. */
+export interface SourceDiagnosticProvider {
+    id: string;
+    validate(xmlText: string): SourceDiagnostic[] | Promise<SourceDiagnostic[]>;
+}
+
 /** Menu item slot for the toolbar. External hosts (playground homepage buttons, etc.) inject
  *  their own entries around the built-in Reset / Source Editor buttons. */
 export interface ToolbarSlot {
@@ -60,7 +81,10 @@ export interface ToolbarSlot {
  *  discarded", etc.) are emitted by the editor itself into the same status slot on completion. */
 export interface EditorCallbacks {
     /** Called when the user clicks Apply. Should parse `xmlText` and rebuild the view. Return
-     *  '' (or a Promise resolving to '') for success, any other string signals an error. */
+     *  '' (or a Promise resolving to '') for success, any other string signals an error. Incremental
+     *  channel edits may already have been applied to the document before this callback runs; on
+     *  error the host MUST reload the document (`PAGXPlayer.load()`) to discard those writes, since
+     *  the player cannot roll them back without re-parsing and losing external resources. */
     onApply: (xmlText: string) => string | Promise<string>;
 
     /** Called when the user clicks Save. Same string convention as onApply. The component only
@@ -99,13 +123,18 @@ export interface PAGXPlayerOptions {
      *  '/static/icons/' when served by a dev server. */
     iconBaseUrl: string;
 
-    /** Enable the built-in Source Editor button and panel. CodeMirror is bundled inside the
+    /** Enable the built-in Source Editor button and panel. Monaco is loaded from CDN inside the
      *  component's shipped ESM, so hosts don't need to install any editor dependency
      *  themselves. Default false. */
     enableEditor?: boolean;
 
     /** Editor callbacks (required when enableEditor is true). */
     editorCallbacks?: EditorCallbacks;
+
+    /** Additional PAGX/XML diagnostic providers. They run after built-in XML well-formedness
+     *  validation; errors are rendered inline and block Apply/Save. Providers may be sync or
+     *  async, enabling future Worker- or service-backed project-specific schema rules. */
+    diagnosticProviders?: SourceDiagnosticProvider[];
 
     /** Extra items injected into the toolbar. `before` is prepended, `after` is appended; the
      *  built-in Reset View + Source Editor buttons sit between them. */
@@ -162,7 +191,9 @@ export interface LoadedEventDetail {
     duration: number;
     /** Animation frame rate; 0 when the document has no animation. */
     frameRate: number;
-    /** Convenience flag: duration > 0. */
+    /** True when the document has any animated content: a default timeline or a spawned
+     *  composition timeline. Duration-less timelines and nested-only animations count as animated
+     *  even though their duration is 0. */
     hasAnimation: boolean;
     /** XML source of the loaded pagx (only present when the editor is enabled or xmlText was
      *  provided; hosts can use this to feed the editor or dev tools). */
@@ -174,8 +205,8 @@ export interface LoadErrorEventDetail {
     error: Error;
 }
 
-/** Detail payload for the 'framechange' CustomEvent. Fires once per playback UI tick (~100ms)
- *  while playing, plus once on stop transition; not on every rAF. */
+/** Detail payload for the 'framechange' CustomEvent. Fires at most every 33ms while playing (the
+ *  UI itself refreshes on every rAF), plus once on stop transition. */
 export interface FrameChangeEventDetail {
     currentTimeMicros: number;
     currentFrame: number;

@@ -18,7 +18,9 @@
 
 #include "Drawable.h"
 #include "base/utils/Log.h"
+#if defined(TGFX_USE_D3D12)
 #include "rendering/gpu/Devices.h"
+#endif
 #include "tgfx/gpu/Context.h"
 
 namespace pagx {
@@ -33,7 +35,13 @@ std::shared_ptr<Drawable> Drawable::MakeFrom(std::shared_ptr<tgfx::Device> devic
     LOGE("pagx::Drawable::MakeFrom() requires a surface created on the supplied device.");
     return nullptr;
   }
+#if defined(TGFX_USE_D3D12)
+  // The device registry only exists for the D3D12 backend; on every other backend
+  // Devices::TrackContextDevice() is an empty function. Guarding the call keeps the pagx-only
+  // builds (the WeChat wasm target compiles src/pagx without the pag library) free of a
+  // dependency on a no-op.
   pag::Devices::TrackContextDevice(device);
+#endif
   return std::shared_ptr<Drawable>(new Drawable(std::move(device), std::move(surface)));
 }
 

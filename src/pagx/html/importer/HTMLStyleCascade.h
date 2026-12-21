@@ -18,8 +18,10 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include "pagx/HTMLImporter.h"
@@ -48,8 +50,14 @@ class HTMLValueParser;
 class HTMLStyleCascade {
  public:
   /** Supplies font matching results for conversion, without modifying the source DOM. */
-  void setFontReplacements(const std::vector<HTMLImporter::FontReplacement>& replacements) {
-    _fontReplacements = replacements;
+  using FontKey = std::tuple<std::vector<std::string>, float, std::string>;
+  using FontMap = std::map<FontKey, std::pair<std::string, std::string>>;
+  /** Validates and indexes ordered CSS source stacks for both CLI and native callers. */
+  static bool BuildFontMap(const std::vector<HTMLImporter::FontReplacement>& entries, FontMap& map,
+                           std::string* error = nullptr);
+  bool setFontReplacements(const std::vector<HTMLImporter::FontReplacement>& replacements,
+                           std::string* error) {
+    return BuildFontMap(replacements, _fontReplacements, error);
   }
 
   using PropertyMap = std::unordered_map<std::string, std::string>;
@@ -113,8 +121,7 @@ class HTMLStyleCascade {
   HTMLBoxAttributes computeBoxAttributes(const std::shared_ptr<DOMNode>& element);
 
   // Re-resolves size-dependent corner geometry after percentage/flex layout.
-  void resolveUsedBoxSize(HTMLBoxAttributes& box, const std::shared_ptr<DOMNode>& element,
-                          float width, float height);
+  void resolveUsedBoxSize(HTMLBoxAttributes& box, float width, float height);
   /**
    * Returns the box size `transform-origin` should resolve against, falling back to an `<svg>`'s
    * `width` / `height` attributes when CSS did not size the element.
@@ -140,7 +147,7 @@ class HTMLStyleCascade {
 
  private:
   bool applyFontReplacement(HTMLInheritedStyle& style);
-  std::vector<HTMLImporter::FontReplacement> _fontReplacements = {};
+  FontMap _fontReplacements = {};
 
   void parseStyleBlock(const std::shared_ptr<DOMNode>& styleNode);
   void mergeClassRules(const std::string& classAttribute, PropertyMap& out);
@@ -149,8 +156,7 @@ class HTMLStyleCascade {
   void parseBoxPositioning(HTMLBoxAttributes& box, const PropertyMap& props);
   void parseBoxLayout(HTMLBoxAttributes& box, const PropertyMap& props);
   void parseBoxMargin(HTMLBoxAttributes& box, const PropertyMap& props);
-  void parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap& props,
-                       bool deferBorderRadius = false);
+  void parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap& props);
   void parseBoxTransform(HTMLBoxAttributes& box, const PropertyMap& props,
                          const std::string& elementName, float referenceWidthPx,
                          float referenceHeightPx);

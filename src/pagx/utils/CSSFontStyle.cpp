@@ -96,7 +96,7 @@ std::string TrimAscii(const std::string& s) {
 // surprising style. `bolder`/`lighter` are treated as relative-to-normal because the cascade
 // upstream (browser snapshot or SVG resolver) normally resolves them to absolute numbers
 // before we get here; the keywords are kept as a defensive fallback.
-int CssFontWeightToNumeric(const std::string& cssFontWeight) {
+static int CssFontWeightToNumeric(const std::string& cssFontWeight) {
   std::string w = ToLowerAscii(TrimAscii(cssFontWeight));
   if (w.empty() || w == "normal") return 400;
   if (w == "bold") return 700;

@@ -68,8 +68,8 @@ class FontConfig {
    * @param fontFamily The registration family name. Empty to read from the font file.
    * @param fontStyle The registration style name. Empty to read from the font file.
    */
-  void registerFont(const std::string& path, int ttcIndex,
-                    const std::string& fontFamily = "", const std::string& fontStyle = "");
+  void registerFont(const std::string& path, int ttcIndex, const std::string& fontFamily = "",
+                    const std::string& fontStyle = "");
 
   /**
    * Registers a font from an in-memory buffer. When fontFamily is empty, the registration key is
@@ -81,18 +81,6 @@ class FontConfig {
    * @param fontStyle The registration style name. Empty to read from the font data.
    */
   void registerFont(const void* data, size_t length, int ttcIndex,
-                    const std::string& fontFamily = "", const std::string& fontStyle = "");
-
-  /**
-   * Registers a face from an in-memory buffer that several registrations share. The buffer is kept
-   * as-is instead of being copied, so registering every face of a collection holds one copy of its
-   * bytes rather than one per registration.
-   * @param bytes The font data, shared with the other faces of the same font file.
-   * @param ttcIndex The face index within a TTC font collection.
-   * @param fontFamily The registration family name. Empty to read from the font data.
-   * @param fontStyle The registration style name. Empty to read from the font data.
-   */
-  void registerFont(std::shared_ptr<const std::vector<uint8_t>> bytes, int ttcIndex,
                     const std::string& fontFamily = "", const std::string& fontStyle = "");
 
   /**
@@ -121,8 +109,8 @@ class FontConfig {
    * @param fontFamily The fallback family name. Empty to read from the font file.
    * @param fontStyle The fallback style name. Empty to read from the font file.
    */
-  void addFallbackFont(const std::string& path, int ttcIndex,
-                       const std::string& fontFamily = "", const std::string& fontStyle = "");
+  void addFallbackFont(const std::string& path, int ttcIndex, const std::string& fontFamily = "",
+                       const std::string& fontStyle = "");
 
   /**
    * Adds a fallback font from an in-memory buffer. When fontFamily is empty, the
@@ -135,17 +123,6 @@ class FontConfig {
    * @param fontStyle The fallback style name. Empty to read from the font data.
    */
   void addFallbackFont(const void* data, size_t length, int ttcIndex,
-                       const std::string& fontFamily = "", const std::string& fontStyle = "");
-
-  /**
-   * Adds a fallback face from an in-memory buffer that several registrations share, keeping the
-   * buffer as-is instead of copying it.
-   * @param bytes The font data, shared with the other faces of the same font file.
-   * @param ttcIndex The face index within a TTC font collection.
-   * @param fontFamily The fallback family name. Empty to read from the font data.
-   * @param fontStyle The fallback style name. Empty to read from the font data.
-   */
-  void addFallbackFont(std::shared_ptr<const std::vector<uint8_t>> bytes, int ttcIndex,
                        const std::string& fontFamily = "", const std::string& fontStyle = "");
 
   /**
@@ -197,6 +174,7 @@ class FontConfig {
   struct Data;
   std::unique_ptr<Data> data;
   friend class LayoutContext;
+  friend struct FontFileLoader;
 };
 
 }  // namespace pagx

@@ -182,6 +182,9 @@ void PAGComposition::doSetLayerIndex(std::shared_ptr<pag::PAGLayer> pagLayer, in
   layers.erase(layers.begin() + oldIndex);
   layers.insert(layers.begin() + index, pagLayer);
   notifyModified(true);
+  if (stage == this) {
+    stage->updateRootDuration();
+  }
 }
 
 bool PAGComposition::addLayer(std::shared_ptr<PAGLayer> pagLayer) {
@@ -339,6 +342,9 @@ void PAGComposition::doSwapLayerAt(int index1, int index2) {
   layers[index1] = layer2;
   layers[index2] = layer1;
   notifyModified(true);
+  if (stage == this) {
+    stage->updateRootDuration();
+  }
 }
 
 ByteData* PAGComposition::audioBytes() const {
@@ -793,6 +799,9 @@ void PAGComposition::updateDurationAndFrameRate() {
   }
   if (changed && _parent && _parent->emptyComposition) {
     _parent->updateDurationAndFrameRate();
+  }
+  if (stage == this) {
+    stage->updateRootDuration();
   }
 }
 

@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/PAGXExporter.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <set>
@@ -73,6 +74,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "pagx/nodes/TransitionCondition.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/nodes/ViewModel.h"
@@ -81,8 +83,10 @@
 #include "pagx/types/Data.h"
 #include "pagx/utils/ImageMime.h"
 #include "pagx/utils/ImportFormat.h"
+#include "pagx/utils/OutputView.h"
 #include "pagx/utils/PAGXArchiveWriter.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/TextureFilterUtils.h"
 #include "pagx/xml/XMLBuilder.h"
 
 namespace pagx {
@@ -1498,6 +1502,21 @@ static void WriteLayerFilter(XMLBuilder& xml, const LayerFilter* node) {
       xml.closeElementSelfClosing();
       break;
     }
+    case NodeType::TextureFilter: {
+      auto filter = static_cast<const TextureFilter*>(node);
+      auto normalized = NormalizeTextureFilterParams(filter->sizeX, filter->sizeY, filter->radius);
+      xml.openElement("TextureFilter");
+      xml.addAttribute("id", filter->id);
+      xml.addAttribute("sizeX", normalized.sizeX, Default<TextureFilter>().sizeX);
+      xml.addAttribute("sizeY", normalized.sizeY, Default<TextureFilter>().sizeY);
+      xml.addAttribute("radius", normalized.radius, Default<TextureFilter>().radius);
+      xml.addAttribute("seed", static_cast<int64_t>(filter->seed),
+                       static_cast<int64_t>(Default<TextureFilter>().seed));
+      xml.addAttribute("clipToShape", filter->clipToShape, Default<TextureFilter>().clipToShape);
+      WriteCustomData(xml, node);
+      xml.closeElementSelfClosing();
+      break;
+    }
     default:
       break;
   }
@@ -1988,6 +2007,20 @@ std::string PAGXSerializer::serialize(const PAGXDocument& doc) {
   xml.addAttribute("width", doc.width);
   xml.addAttribute("height", doc.height);
   if (doc.viewModel != nullptr) xml.addAttribute("viewModel", "@" + doc.viewModel->id);
+  // Replay attributes that failed to parse so an invalid declaration still fails validation on
+  // reload instead of becoming a whole-canvas document.
+  auto declaredTargetLayer = OutputViewDeclarationAccess::DeclaredTargetLayer(doc);
+  auto declaredOutputBounds = OutputViewDeclarationAccess::DeclaredBounds(doc);
+  if (!doc.targetLayerId.empty()) {
+    xml.addAttribute("targetLayer", "@" + doc.targetLayerId);
+  } else if (declaredTargetLayer.has_value()) {
+    xml.addRequiredAttribute("targetLayer", *declaredTargetLayer);
+  }
+  if (doc.outputBounds.has_value()) {
+    xml.addAttribute("outputBounds", RectToString(*doc.outputBounds));
+  } else if (declaredOutputBounds.has_value()) {
+    xml.addRequiredAttribute("outputBounds", *declaredOutputBounds);
+  }
   WriteCustomData(xml, &doc);
   xml.closeElementStart();
 

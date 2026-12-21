@@ -64,8 +64,8 @@ export function endUntransformedLayout(): void {
     { element: HTMLElement; style: string | null }[] | undefined;
   for (const { element, style } of changes || []) {
     if (style === null) {
-      element.style.cssText = '';
-      element.getAttribute('style');
+      // Flush pending CSSOM changes before removing the initially absent attribute.
+      element.setAttribute('style', '');
       element.removeAttribute('style');
     }
     else element.setAttribute('style', style);
@@ -210,8 +210,8 @@ export async function captureControlPaints(page: Page, engine: EngineName, budge
           isolated.sheet.remove();
           for (const { element, style } of isolated.saved) {
             if (style === null) {
-              element.style.cssText = '';
-              element.getAttribute('style');
+              // Flush pending CSSOM changes before removing the initially absent attribute.
+              element.setAttribute('style', '');
               element.removeAttribute('style');
             }
             else element.setAttribute('style', style);

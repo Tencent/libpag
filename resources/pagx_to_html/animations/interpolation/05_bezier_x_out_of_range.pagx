@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a bezier segment whose control points sit outside [0, 1] on the x axis. CSS rejects such
+     a cubic-bezier and drops the whole animation declaration, while the runtime plays it, so the
+     exporter keeps the two keys and puts the curve into a `linear()` timing function instead.
+     Target: Layer  Channel: x  Type: float
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="overshootBox" left="40" top="70" width="80" height="60">
+    <Rectangle position="40,30" size="80,60" roundness="8"/>
+    <Fill color="#1D4ED8"/>
+  </Layer>
+  <Animations>
+    <Animation id="overshoot" duration="60" frameRate="60" loop="once">
+      <Object target="overshootBox">
+        <Channel name="x" type="float">
+          <Key time="0" value="0" interpolation="bezier" bezierOut="1.6,0"/>
+          <Key time="60" value="160" bezierIn="1.4,1"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

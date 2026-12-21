@@ -39,6 +39,7 @@
 #include "pagx/VideoExportInternal.h"
 #include "pagx/VideoExporter.h"
 #include "pagx/types/Color.h"
+#include "pagx/utils/OutputView.h"
 #include "rendering/gpu/Devices.h"
 #include "tgfx/gpu/Context.h"
 #include "tgfx/gpu/GPU.h"
@@ -53,7 +54,6 @@ struct ExportOptions {
   HTMLD2COptions d2c = {};
   HTMLRasterBounds rasterBounds = {};
   bool htmlReport = false;
-  bool htmlOptionsUsed = false;
   bool htmlArtboards = false;
   bool htmlSourceMap = false;
   std::optional<HTMLLayoutMode> htmlLayout;
@@ -67,6 +67,7 @@ struct ExportOptions {
   int svgIndent = 2;
   bool svgNoXmlDeclaration = false;
   bool textToPath = false;
+  bool htmlExportAnimations = false;
   bool pptBakeUnsupported = true;
   bool pptIgnoreGlyphRuns = false;
   // Sampling options shared with the render command. Zero frame rate means "use the document
@@ -145,6 +146,8 @@ constexpr const char* kHTMLUsage = R"(HTML options:
   --html-webfont <provider>   none (default) or google
   --html-font-css <url>       Include an HTTP(S) font stylesheet
   --html-report               Print frame dimensions, element counts and diagnostics
+  --html-animations           Export the document's animations as CSS @keyframes and
+                              animation declarations (default: static frame)
 
 )";
 
@@ -318,9 +321,11 @@ static int ParseVideoOption(int argc, char* argv[], int* index, ExportOptions* o
 static bool ParseHTMLOption(int argc, char* argv[], int& i, ExportOptions& options) {
   const std::string arg = argv[i];
   auto& d = options.d2c;
-  options.htmlOptionsUsed = true;
-  if (arg == "--html-source-map") options.htmlSourceMap = true;
-  else if (arg == "--html-artboards") options.htmlArtboards = true;
+  if (arg == "--html-animations") options.htmlExportAnimations = true;
+  else if (arg == "--html-source-map")
+    options.htmlSourceMap = true;
+  else if (arg == "--html-artboards")
+    options.htmlArtboards = true;
   else if (arg == "--html-semantics")
     options.htmlSemantics = true;
   else if (arg == "--html-controls")
@@ -417,11 +422,6 @@ static int ResolveExportOptions(ExportOptions* options) {
     return 1;
   }
   auto* videoFormat = FindVideoFormat(options->format);
-  if (options->htmlOptionsUsed && options->format != "html") {
-    std::cerr << "pagx export: HTML options require --format html\n";
-    return 1;
-  }
-
   if (videoFormat == nullptr && !options->firstVideoOnlyOption.empty()) {
     std::cerr << "pagx export: error: " << options->firstVideoOnlyOption
               << " is only supported for video formats (mp4)\n";
@@ -443,7 +443,21 @@ static int ResolveExportOptions(ExportOptions* options) {
   return 0;
 }
 
+// Rejects a format-scoped flag used with another output format. Silently dropping such a flag would
+// produce output the caller did not ask for, so it is treated as a usage error.
+static int RejectFlagForFormat(const std::string& flag, const std::string& format,
+                               const char* expected) {
+  std::cerr << "pagx export: error: " << flag << " only applies to --format " << expected
+            << " (got " << format << ")\n";
+  return 1;
+}
+
 static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
+  // Format-scoped flags remember the spelling used, so the error can name the flag instead of a
+  // group of flags the caller may not have passed.
+  std::string svgFlagUsed = {};
+  std::string htmlFlagUsed = {};
+  std::string pptFlagUsed = {};
   int i = 1;
   while (i < argc) {
     std::string arg = argv[i];
@@ -461,6 +475,8 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
         std::cerr << "pagx export: invalid option or value for " << arg << "\n";
         return 1;
       }
+      htmlFlagUsed = arg;
+      MarkNonVideoOption(options, arg.c_str());
     } else if (arg == "--input" && i + 1 < argc) {
       options->inputFiles.emplace_back(argv[++i]);
     } else if (arg == "--output" && i + 1 < argc) {
@@ -475,18 +491,22 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
         return 1;
       }
       options->svgIndent = static_cast<int>(value);
+      svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-indent");
     } else if (arg == "--svg-no-xml-declaration") {
       options->svgNoXmlDeclaration = true;
+      svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-no-xml-declaration");
     } else if (arg == "--text-to-path") {
       options->textToPath = true;
       MarkNonVideoOption(options, "--text-to-path");
     } else if (arg == "--ppt-no-bake-unsupported") {
       options->pptBakeUnsupported = false;
+      pptFlagUsed = arg;
       MarkNonVideoOption(options, "--ppt-no-bake-unsupported");
     } else if (arg == "--ppt-ignore-glyphruns") {
       options->pptIgnoreGlyphRuns = true;
+      pptFlagUsed = arg;
       MarkNonVideoOption(options, "--ppt-ignore-glyphruns");
     } else if (arg == "--font" && i + 1 < argc) {
       options->fontFiles.emplace_back(argv[++i]);
@@ -508,7 +528,20 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
     i++;
   }
 
-  return ResolveExportOptions(options);
+  int resolved = ResolveExportOptions(options);
+  if (resolved != 0) {
+    return resolved;
+  }
+  if (!svgFlagUsed.empty() && options->format != "svg") {
+    return RejectFlagForFormat(svgFlagUsed, options->format, "svg");
+  }
+  if (!htmlFlagUsed.empty() && options->format != "html") {
+    return RejectFlagForFormat(htmlFlagUsed, options->format, "html");
+  }
+  if (!pptFlagUsed.empty() && options->format != "pptx") {
+    return RejectFlagForFormat(pptFlagUsed, options->format, "pptx");
+  }
+  return 0;
 }
 
 static void LimitOutputToTextureSize(const PAGXDocument& document, VideoExportOptions* options) {
@@ -697,13 +730,23 @@ static int ExportToSVG(const ExportOptions& options) {
   if (!PrepareDocumentForRendering(document.get(), nullptr, "pagx export")) {
     return 1;
   }
+  std::string outputViewError;
+  if (!CheckOutputViewExportSupport(*document, "SVG", &outputViewError)) {
+    std::cerr << "pagx export: error: " << outputViewError << "\n";
+    return 1;
+  }
 
   SVGExporter::Options svgOptions = {};
   svgOptions.indent = options.svgIndent;
   svgOptions.xmlDeclaration = !options.svgNoXmlDeclaration;
   svgOptions.convertTextToPath = options.textToPath;
 
-  if (!SVGExporter::ToFile(*document, options.outputFile, svgOptions)) {
+  std::vector<std::string> warnings;
+  auto written = SVGExporter::ToFile(*document, options.outputFile, svgOptions, &warnings);
+  for (const auto& warning : warnings) {
+    PrintWarning("pagx export", warning);
+  }
+  if (!written) {
     std::cerr << "pagx export: error: failed to write '" << options.outputFile << "'\n";
     return 1;
   }
@@ -720,7 +763,7 @@ static int ExportToHTML(const ExportOptions& options) {
     return 1;
   }
   for (auto& error : document->errors) {
-    std::cerr << "pagx export: warning: " << error << "\n";
+    PrintDiagnostic("pagx export", error);
   }
   const auto importWarnings = document->errors.size();
 
@@ -743,10 +786,20 @@ static int ExportToHTML(const ExportOptions& options) {
   if (options.htmlGraphics) request.graphics = *options.htmlGraphics;
   HTMLD2CReport report;
   std::vector<std::string> written;
-  bool ok = HTMLExporter::ToFiles(*document, options.outputFile, request, options.rasterBounds, &written,
-                                  options.htmlReport ? &report : nullptr, &errorMsg);
-  for (size_t i = importWarnings; i < document->errors.size(); ++i)
-    std::cerr << "pagx export: warning: " << document->errors[i] << "\n";
+  std::vector<std::string> warnings;
+  bool ok = HTMLExporter::ToFiles(*document, options.outputFile, request, options.rasterBounds,
+                                  options.htmlExportAnimations, &written,
+                                  options.htmlReport ? &report : nullptr, &errorMsg, &warnings);
+  constexpr char kHtmlWarningPrefix[] = "HTMLExporter: ";
+  for (auto& warning : warnings) {
+    if (warning.compare(0, sizeof(kHtmlWarningPrefix) - 1, kHtmlWarningPrefix) == 0) {
+      warning.erase(0, sizeof(kHtmlWarningPrefix) - 1);
+    }
+    PrintWarning("pagx export", warning);
+  }
+  for (size_t i = importWarnings; i < document->errors.size(); ++i) {
+    PrintDiagnostic("pagx export", document->errors[i]);
+  }
   for (auto& file : written) std::cout << "pagx export: wrote " << file << "\n";
   if (options.htmlReport) {
     std::cout << "positioning-conflicts=" << report.positioningConflicts
@@ -778,9 +831,10 @@ static int ExportToHTML(const ExportOptions& options) {
       for (auto& msg : f.diagnostics) std::cout << "  " << msg << "\n";
     }
   }
-  if (!ok) std::cerr << "pagx export: error: " << errorMsg << "\n";
+  if (!ok) {
+    std::cerr << "pagx export: error: " << (errorMsg.empty() ? "export failed" : errorMsg) << "\n";
+  }
   return ok ? 0 : 1;
-
 }
 
 static int ExportToPPT(const ExportOptions& options) {
@@ -793,7 +847,7 @@ static int ExportToPPT(const ExportOptions& options) {
       return 1;
     }
     for (auto& error : document->errors) {
-      std::cerr << "pagx export: warning: " << error << "\n";
+      PrintDiagnostic("pagx export", error);
     }
     auto errorCount = document->errors.size();
     if (!PrepareDocumentForRendering(document.get(), nullptr, "pagx export")) {
@@ -801,6 +855,11 @@ static int ExportToPPT(const ExportOptions& options) {
     }
     if (document->errors.size() != errorCount) {
       std::cerr << "pagx export: error: layout failed for '" << inputFile << "'\n";
+      return 1;
+    }
+    std::string outputViewError;
+    if (!CheckOutputViewExportSupport(*document, "PPT", &outputViewError)) {
+      std::cerr << "pagx export: error: " << inputFile << ": " << outputViewError << "\n";
       return 1;
     }
     documents.emplace_back(std::move(document));

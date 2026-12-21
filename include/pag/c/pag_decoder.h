@@ -37,6 +37,14 @@ PAG_EXPORT int pag_decoder_get_num_frames(pag_decoder* decoder);
 
 PAG_EXPORT float pag_decoder_get_frame_rate(pag_decoder* decoder);
 
+/**
+ * Returns whether the frame needs another read. A successful display-only read that omits a
+ * persistently failing video or contains unverified pixels remains changed and must not enter a
+ * persistent or all-frames memory cache.
+ * @param decoder The decoder to query.
+ * @param index The zero-based frame index.
+ * @returns True if the frame requires another read, including display-only pixels.
+ */
 PAG_EXPORT bool pag_decoder_check_frame_changed(pag_decoder* decoder, int index);
 
 PAG_EXPORT bool pag_decoder_read_frame(pag_decoder* decoder, int index, void* pixels, size_t rowBytes,

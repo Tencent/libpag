@@ -10,7 +10,7 @@ CLI 与 C++ 客户端使用同一个 HTML 导出会话。`HTMLExportRequest` 可
 pagx export --format html --html-profile d2c --input '落地页@1x.pagx' --output out/page.html --html-report
 ```
 
-旧 C++ 入口将 `HTMLD2COptions` 展开为 `HTMLExportRequest::D2C(options)`。通用 CLI 直接调用 `ToFiles`。新增重载显式接收报告和错误，原有函数符号与选项结构体保留原有 ABI。[公共 API](../../../../include/pagx/HTMLExporter.h) · [CLI 入口](../../../cli/CommandExport.cpp)
+旧 C++ 入口将 `HTMLD2COptions` 展开为 `HTMLExportRequest::D2C(options)`。通用 CLI 直接调用 `ToFiles`。新增重载显式接收报告和错误，D2C 预设沿用 `HTMLD2COptions`。[公共 API](../../../../include/pagx/HTMLExporter.h) · [CLI 入口](../../../cli/CommandExport.cpp)
 
 | 入口 | 画板选择与交付 |
 | --- | --- |

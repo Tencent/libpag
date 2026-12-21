@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tests: a matrix channel that shares its animation with an anchor channel. The anchor is the pivot
+     of the pose, not a pose of its own: the frame has to keep the matrix and conjugate it by the
+     animated anchor, otherwise the rotation disappears and only the anchor's translate pair is left.
+     Target: Layer  Channel: matrix, anchor.x, anchor.y  Type: mixed
+     Ref: - -->
+<pagx width="320" height="200">
+  <Layer left="0" right="0" top="0" bottom="0">
+    <Rectangle left="0" right="0" top="0" bottom="0"/>
+    <Fill color="#F8FAFC"/>
+  </Layer>
+  <Layer id="anchorPivot" x="40" y="60" width="90" height="60">
+    <Rectangle position="45,30" size="90,60"/>
+    <Fill color="#1D4ED8"/>
+  </Layer>
+  <Animations>
+    <Animation id="pivotSlide" duration="60" frameRate="60" loop="once">
+      <Object target="anchorPivot">
+        <Channel name="matrix" type="matrix">
+          <Key time="0" value="1,0,0,1,0,0" interpolation="linear"/>
+          <Key time="60" value="0,1,-1,0,0,0"/>
+        </Channel>
+        <Channel name="anchor.x" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="60" value="45"/>
+        </Channel>
+        <Channel name="anchor.y" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="60" value="30"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

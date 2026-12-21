@@ -42,6 +42,18 @@ namespace pagx::cli {
 /** Returns an error stream prefixed with "<command>: error: " for one diagnostic message. */
 std::ostream& CommandError(const std::string& command);
 
+/**
+ * Prints a warning prefixed with "<command>: warning: ". Messages that already carry the canonical
+ * "warning: " prefix are not prefixed a second time.
+ */
+void PrintWarning(const std::string& command, const std::string& message);
+
+/**
+ * Prints a parser diagnostic using the severity carried by its canonical prefix: `warning:` entries
+ * use PrintWarning, while unprefixed error-level entries use CommandError.
+ */
+void PrintDiagnostic(const std::string& command, const std::string& message);
+
 /** Parses an integer or numerator/denominator frame rate within VideoExporter's supported limits. */
 bool ParseVideoFrameRate(const char* text, VideoFrameRate* frameRate);
 

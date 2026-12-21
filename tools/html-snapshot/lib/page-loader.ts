@@ -26,7 +26,8 @@ import {
   type Page,
 } from './browser-engine';
 import { MAX_CAPTURE_HEIGHT_PX } from './common';
-import type { ConversionTask } from './conversion-task';
+import { CaptureLimitError } from './capture-budget';
+import { ConversionTimeoutError, type ConversionTask } from './conversion-task';
 import { RESOURCE_POLICY_INIT_SCRIPT } from './resource-policy';
 
 // Default React-CDN apps mount under <div id="root">. If the page has such a
@@ -323,14 +324,17 @@ async function settleLazyContent(page: Page, engine: EngineName, task?: Conversi
     const imageWaitMs = discoverOnly ? 0 : (task?.settleRemaining(cfg.imageWaitMs) ?? cfg.imageWaitMs);
     if (!discoverOnly && !imageWaitMs) task?.markPreparationTimeout('lazy-images');
     await page.evaluate(`${AUTO_SCROLL_FINALIZE_SCRIPT}(${JSON.stringify({ imageWaitMs })})`);
-  } catch (_) {
+  } catch (error) {
+    task?.checkpoint();
+    if (error instanceof ConversionTimeoutError || error instanceof CaptureLimitError) throw error;
     // Best-effort: still try to return the page to the origin so later framing
     // isn't thrown off by a mid-scroll failure.
     try {
       await page.evaluate(ROOT_SCROLL_RESET_EXPR);
     } catch (_e) { /* ignore */ }
   } finally {
-    await page.evaluate('window.__pagxScrollImages?.close()').catch(() => {});
+    if (!task?.signal.aborted) await page.evaluate('window.__pagxScrollImages?.close()').catch(() => {});
+    task?.checkpoint();
   }
 }
 

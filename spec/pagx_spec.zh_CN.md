@@ -294,10 +294,16 @@ PAGX 使用标准的 2D 笛卡尔坐标系：
 | `width` | float | (必填) | 画布宽度 |
 | `height` | float | (必填) | 画布高度 |
 | `viewModel` | idref | — | ViewModel 引用 `"@id"` |
+| `targetLayer` | idref | — | 默认静态输出目标 Layer 引用 `"@id"`，必须与 `outputBounds` 成对出现 |
+| `outputBounds` | rect | — | 文档根坐标下的默认静态输出窗口 `x,y,width,height`，必须与 `targetLayer` 成对出现 |
 
-**画布裁剪**：由 `width` 和 `height` 定义的画布作为渲染边界，超出画布区域的内容会被裁剪，不参与渲染。
+**画布裁剪**：渲染整个画布时，由 `width` 和 `height` 定义的画布作为渲染边界，超出画布区域的内容会被裁剪，不参与渲染。
 
 **图层渲染顺序**：图层按文档顺序依次渲染，文档中靠前的图层先渲染（位于下方），靠后的图层后渲染（位于上方）。
+
+**默认静态输出视图**：`targetLayer` 与 `outputBounds` 共同声明以某个 Layer 的静态快照作为文档默认输出。`width` 与 `height` 仍然是布局画布；输出 Surface 是 `outputBounds` 矩形，允许负原点。`outputBounds` 采用 schema 的 `RectType` 词法：四个以逗号分隔的十进制数，不允许指数、前导 `+` 或空白。支持该视图的消费者只渲染目标 Layer：其祖先与前序兄弟仅提供坐标上下文和背景采样像素（供 Glass、BackgroundBlur 等依赖背景的样式使用），不作为输出交付；后序兄弟不参与。Composition 资源内部的 Layer 不可寻址。两个属性必须同时出现，只指定其一是错误。目标必须是可通过文档顶层图层树唯一到达的 Layer。本期仅支持静态快照：目标视图与动画、状态机或数据绑定同时出现的文档会被拒绝。不支持该视图的消费者必须显式拒绝该文档，不能退化为渲染整页。
+
+目标的输出不受祖先裁剪或根画布边界的裁剪，因此布局画布之外的内容也可以出现在 `outputBounds` 窗口内。目标自身的变换、不透明度、可见性、蒙版和裁剪仍然生效，包括 `scrollRect` 以及 `clipToBounds` 产生的裁剪；输出窗口不会替代这些目标层属性。
 
 ### 3.3 资源区（Resources）
 
@@ -634,7 +640,7 @@ PAGX 文档采用层级结构组织内容：
 | `layout` | LayoutMode | none | 子图层容器布局模式 |
 | `gap` | float | 0 | 相邻子 Layer 之间的间距 |
 | `flex` | float | 0 | 主轴弹性权重。子元素无显式主轴尺寸时：`flex=0`（默认）使用内容测量尺寸；`flex>0` 按权重按比例分配剩余空间。设置了显式 `width`/`height` 时忽略此属性 |
-| `padding` | float 或 "t,r,b,l" | 0 | 内缩布局内容区域和所有内容（VectorElements 和子 Layers）的约束参考系。支持单值（四边均匀）、两值（垂直,水平）、四值（上,右,下,左），与 CSS shorthand 一致 |
+| `padding` | float 或 "t,r,b,l" | 0 | 内缩布局内容区域，并设置矢量内容和子 Layer 的默认约束参考系。支持单值（四边均匀）、两值（垂直,水平）、四值（上,右,下,左），与 CSS shorthand 一致 |
 | `alignment` | Alignment | stretch | 交叉轴对齐方式 |
 | `arrangement` | Arrangement | start | 主轴排布方式 |
 | `includeInLayout` | bool | true | 是否参与父容器的布局排列，设为 false 时脱离布局流 |
@@ -681,21 +687,30 @@ PAGX 文档采用层级结构组织内容：
 
 内容区域为 `width × height` 减去各边 `padding`。
 
+#### 独立的布局参考区域
+
+| Layer 属性 | 默认值 | 作用 |
+|-----------|--------|------|
+| `contentsPadding` | 本 Layer 的 `padding` | 设置本 Layer 矢量内容的参考区域，子 Layer 的布局仍使用 `padding`。 |
+| `referencePadding` | 父 Layer 的 `padding` | 设置本 Layer 的约束和百分比尺寸相对于父 Layer 使用的内边距。参与 flex 排列的子 Layer 忽略此属性。 |
+
+两个属性都支持与 `padding` 相同的单值、双值和四值写法。显式指定的值替换对应的默认内边距。测量时每个参考区域只计入一次内边距，父容器尺寸变化后，百分比尺寸和右侧、底部约束随各自的参考区域重新计算。
+
 #### 背景填充与 Padding
 
-由于 `padding` 会内缩所有内容的约束参考系，在有 padding 的 Layer 中使用 `width="100%" height="100%"` 的背景 Rectangle 只会填满内缩后的区域。如果背景需要铺满整个 Layer，应使用双层结构：外层放置背景，内层承载 `padding`：
+在同一个 Layer 上设置 `padding="16"` 和 `contentsPadding="0"`，背景矩形就能铺满整个 Layer，子 Layer 仍在内缩 16 的区域中排列。
 
 ```xml
-<Layer width="300" height="200">
+<Layer width="300" height="200" layout="horizontal" gap="8"
+       padding="16" contentsPadding="0">
   <Rectangle width="100%" height="100%" roundness="12"/>
   <Fill color="#FFF"/>
-  <Layer width="100%" height="100%" layout="horizontal" gap="8" padding="16">
-    <!-- 内容 -->
-  </Layer>
+  <Layer width="100" height="100%"/>
+  <Layer width="160" height="100%"/>
 </Layer>
 ```
 
-内层容器的选择：需要容器布局（`layout`、`gap`、`alignment`、`arrangement`）时使用 `Layer`；仅需 `padding` 内缩 VectorElements 时使用更轻量的 `Group`。
+若同一 Layer 中的部分矢量内容需要单独的内缩区域和绘制范围，可将这些内容放入带 `padding` 的 Group。需要独立裁剪或效果时可使用子 Layer。
 
 对内容测量的容器（未显式设置 `width`/`height`），padding 会加到测量值上，例如一个包裹 100×50 Rectangle 且 `padding="20"` 的 Group 测量尺寸为 140×90。
 
@@ -974,7 +989,7 @@ Layer 的子元素按类型自动归类为五个集合：
 |-----------|------|------|
 | VectorElement | contents | 几何元素、修改器、绘制器（参与累积处理） |
 | LayerStyle | styles | DropShadowStyle、InnerShadowStyle、BackgroundBlurStyle、NoiseStyle、GlassStyle |
-| LayerFilter | filters | BlurFilter、DropShadowFilter、InnerShadowFilter、BlendFilter、ColorMatrixFilter、NoiseFilter |
+| LayerFilter | filters | BlurFilter、DropShadowFilter、InnerShadowFilter、BlendFilter、ColorMatrixFilter、NoiseFilter、TextureFilter |
 | Timeline | timelines | `<Timelines>` 容器内的 `<Animation ref="@id" playing="..."/>` 和 `<StateMachine ref="@id"/>` 条目，用于驱动引用合成上的动画或状态机 |
 | Layer | children | 嵌套子图层 |
 
@@ -1312,6 +1327,40 @@ SVG 的 `rotate(θ, cx, cy)` 可以用 `anchor="cx,cy"` 加只含线性部分（
 
 在图层上叠加程序化柏林噪声。接受与 NoiseStyle（§5.3.4）相同的噪声参数。
 
+程序化滤镜以图层的实际渲染内容边界作为锚点。仅修改布局框宽高不会重新锚定噪声，除非渲染
+内容边界也发生变化。
+
+#### 5.4.7 纹理滤镜（TextureFilter）
+
+使用程序化 GPU 噪声纹理对图层内容进行位移。
+
+| 属性 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `sizeX` | float | 0.5 | 图层局部坐标中的水平纹理单元尺寸，范围 [0, 100]；0 表示恒等 |
+| `sizeY` | float | 0.5 | 图层局部坐标中的垂直纹理单元尺寸，范围 [0, 100]；0 表示恒等 |
+| `radius` | float | 4 | 图层局部坐标中的位移半径，范围 [0, 100] |
+| `seed` | uint32 | 0 | 确定纹理图案的随机种子 |
+| `clipToShape` | boolean | false | 将位移输出裁剪到输入轮廓；透明区域中的位移采样会平滑收敛到未位移的原始输入颜色 |
+
+纹理参数使用图层局部单位，并按 1:1 序列化。动画中的 `sizeX`、`sizeY` 和
+`radius` 在导出前完成数值解析，PAGX 不再执行额外的密度或缩放换算。`seed` 是静态的无符号
+32 位整数，用于保证不同平台选择相同图案。仅 `sizeX`、`sizeY`、`radius` 可动画。
+
+反序列化器会报告 `[0, 100]` 之外的数值，并将有限值限制到该范围。非有限数值字面量属于非法
+输入：HTML 和 SVG 导入会拒绝该滤镜；PAGX XML 导入会输出 warning 并恢复文档规定的默认值。程序运行时
+传入的数值也会执行相同的有限范围规范化作为防御。
+
+当任一尺寸或 `radius` 为零时，SVG 与 HTML 近似输出仍保留一个显式的恒等纹理原语，使滤镜类型
+和可编辑参数能够往返保存。size 为 0 时序列化为 0 noise frequency；
+`data-pagx-size-x`、`data-pagx-size-y` 和 `data-pagx-radius` 用于保存近似格式无法自行推导的
+精确可编辑值。标准 `baseFrequency` 列表必须包含一个或两个 finite 非负值。size 或 radius
+metadata 有效时优先于标准属性，并在与标准推导值存在实质差异时输出 warning。size 为 0 会强制
+导出的 displacement scale 为 0，此时 radius metadata 仍是权威值且不报告差异。metadata 非法时
+输出 warning 并忽略该 metadata，标准 SVG 属性仍是导入值的推导依据。
+
+图层内的 `filters` 数组顺序就是滤镜应用顺序。图层样式先于图层滤镜应用；纹理保持其原始
+位置，不会相对其他滤镜重排。
+
 ### 5.5 裁剪与遮罩（Clipping and Masking）
 
 #### 5.5.1 scrollRect（滚动裁剪）
@@ -1472,7 +1521,7 @@ boundingRect.bottom = position.y + size.height / 2
 
 > [Sample](samples/ellipse.pagx)
 
-**路径起点**：椭圆路径从**右侧中点**（3 点钟方向）开始。
+**路径起点**：椭圆路径从**顶部中点**（12 点钟方向）开始。默认方向为顺时针；`reversed="true"` 时，从同一起点沿逆时针方向绘制。
 
 #### 6.2.3 多边形/星形（Polystar）
 
@@ -2942,7 +2991,7 @@ ViewModel 是属性的模式定义，包含名称、类型、默认值和可选�
 | **ViewModel** | `ViewModel`, `Property`, `DataBind`, `DataConverter` | ViewModel 模式与数据绑定定义。 |
 | **颜色源** | `SolidColor`, `LinearGradient`, `RadialGradient`, `ConicGradient`, `DiamondGradient`, `ImagePattern`, `ColorStop` | 绘制器使用的颜色定义。 |
 | **图层样式** | `DropShadowStyle`, `InnerShadowStyle`, `BackgroundBlurStyle`, `NoiseStyle`, `GlassStyle` | 应用于图层内容的视觉效果。 |
-| **图层滤镜** | `BlurFilter`, `DropShadowFilter`, `InnerShadowFilter`, `BlendFilter`, `ColorMatrixFilter`, `NoiseFilter` | 应用于合成图层的后期处理效果。 |
+| **图层滤镜** | `BlurFilter`, `DropShadowFilter`, `InnerShadowFilter`, `BlendFilter`, `ColorMatrixFilter`, `NoiseFilter`, `TextureFilter` | 应用于合成图层的后期处理效果。 |
 | **几何元素** | `Rectangle`, `Ellipse`, `Polystar`, `Path`, `Text`, `GlyphRun` | 可绘制的几何（形状和文本）。必须在 Layer/Group 内。 |
 | **修改器** | `TrimPath`, `RoundCorner`, `MergePath`, `TextModifier`, `RangeSelector`, `TextPath`, `Repeater` | 变换或组合几何图形和文本。 |
 | **绘制器** | `Fill`, `Stroke` | 对几何图形应用颜色/渐变。必须在 Layer/Group 内。 |
@@ -2959,7 +3008,7 @@ pagx（必需属性：width、height）
 │   ├── <svg>*（导入指令，见 §7）
 │   ├── Timelines? → Animation* (ref="@id", playing) 或 StateMachine* (ref="@id")
 │   ├── LayerStyle*（DropShadow / InnerShadow / BackgroundBlur / Noise / Glass）
-│   ├── LayerFilter*（Blur / DropShadow / InnerShadow / Blend / ColorMatrix / Noise）
+│   ├── LayerFilter*（Blur / DropShadow / InnerShadow / Blend / ColorMatrix / Noise / Texture）
 │   └── Layer*（子图层，递归）
 │
 ├── Resources（可选，可复用定义）
@@ -3302,7 +3351,7 @@ Group 和 TextBox 共享以下变换通道，可对内部元素整体施加动�
 | `lightAngle` | float | 光源方向（角度）[-179, 180] |
 | `lightIntensity` | float | 边缘高光亮度 [0, 100] |
 
-### D.9 滤镜（Blur / DropShadow / InnerShadow / Blend）
+### D.9 滤镜（Blur / DropShadow / InnerShadow / Blend / Noise / Texture）
 
 | 通道 | 值类型 | 说明 |
 |------|--------|------|
@@ -3311,4 +3360,6 @@ Group 和 TextBox 共享以下变换通道，可对内部元素整体施加动�
 | `blurX`, `blurY` | float | 阴影模糊（DropShadowFilter, InnerShadowFilter） |
 | `color` | color | 阴影/混合颜色（DropShadowFilter, InnerShadowFilter, BlendFilter） |
 | `shadowOnly` | boolean | 仅显示阴影（DropShadowFilter, InnerShadowFilter） |
+| `sizeX`, `sizeY` | float | 纹理单元尺寸（TextureFilter） |
+| `radius` | float | 纹理位移半径（TextureFilter） |
 
