@@ -67,7 +67,7 @@ class HardwareDecoder : public VideoDecoder, private CodecOutputSource {
   bool initDecoder(const VideoFormat& format);
   DecodingResult dequeue(CodecOutput* output) override;
   bool release(int64_t index, bool render) override;
-  std::shared_ptr<tgfx::ImageBuffer> acquire(int64_t timestampNanoseconds) override;
+  std::shared_ptr<tgfx::ImageBuffer> acquire(int64_t timestampMicroseconds) override;
 
   friend class HardwareDecoderFactory;
 };
