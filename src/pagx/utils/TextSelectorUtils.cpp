@@ -28,7 +28,6 @@ std::shared_ptr<tgfx::TextSelector> ToTGFXTextSelector(const TextSelector* selec
   }
   auto* range = static_cast<const RangeSelector*>(selector);
   auto result = std::make_shared<tgfx::RangeSelector>();
-  result->setSourceTag(range);
   result->setStart(range->start);
   result->setEnd(range->end);
   result->setOffset(range->offset);

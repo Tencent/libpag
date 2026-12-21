@@ -192,7 +192,7 @@ bool IsSVGChannelSupported(NodeType type, const std::string& channel);
  * decision comes from the channel descriptors; a type without a proved prepared representation is
  * rejected rather than guessed.
  */
-bool IsSVGPreparedTrackNode(NodeType type);
+bool IsSVGDocumentTrackNode(NodeType type);
 
 /**
  * Returns whether any animatable channel of this effect type has a supported native output.

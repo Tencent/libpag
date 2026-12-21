@@ -1356,11 +1356,12 @@ function inspectSourceDraws(options) {
       number + ')(?:px)?\\s*$'));
     if (!match) return null;
     const first = Number(match[1]), second = Number(match[2]);
-    if (!Number.isFinite(first) || !Number.isFinite(second) || first <= 0 || second <= 0) return null;
+    if (!Number.isFinite(first) || !Number.isFinite(second) || first < 0 || second < 0) return null;
     return [first, second];
   }
   function parseDashOffset(value) {
     if (typeof value !== 'string') return null;
+    if (!value.trim()) return 0;
     const match = value.match(/^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?:px)?\s*$/);
     if (!match) return null;
     const number = Number(match[1]);
@@ -1416,41 +1417,53 @@ function inspectSourceDraws(options) {
     return result;
   }
   function hasNativeRevealSmil(element) {
-    const children = directElementChildren(element);
-    if (children.length !== 2) return false;
     const numberPattern = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
     const secondsPattern = /^\d+(?:\.\d+)?s$/;
-    let animateFound = false, setFound = false;
-    for (let index = 0; index < children.length; index++) {
-      const child = children[index];
-      const attribute = function attribute(name) { return child.getAttribute(name); };
-      if (child.localName === 'animate') {
-        if (animateFound) return false;
-        animateFound = true;
-        if (attribute('attributeName') !== 'stroke-dashoffset' ||
-            attribute('calcMode') !== 'linear' || attribute('fill') !== 'freeze' ||
-            attribute('keyTimes') !== '0;1' || attribute('begin') !== '0s' ||
-            !secondsPattern.test(attribute('dur') || '')) return false;
-        const values = attribute('values');
-        if (typeof values !== 'string') return false;
-        const parts = values.split(';');
-        if (parts.length !== 2) return false;
-        const first = parts[0].trim(), second = parts[1].trim();
-        if (!numberPattern.test(first) || !numberPattern.test(second)) return false;
-        const start = Number(first), end = Number(second);
-        if (!Number.isFinite(start) || start <= 0 || end !== 0) return false;
-      } else if (child.localName === 'set') {
-        if (setFound) return false;
-        setFound = true;
-        if (attribute('attributeName') !== 'stroke-dasharray' ||
-            attribute('to') !== 'none' || attribute('dur') !== 'indefinite' ||
-            attribute('fill') !== 'freeze' ||
-            !secondsPattern.test(attribute('begin') || '')) return false;
-      } else {
-        return false;
-      }
+    if (element.localName !== 'path') return false;
+    const pathLengthValue = element.getAttribute('pathLength');
+    if (typeof pathLengthValue !== 'string') return false;
+    const pathLengthText = pathLengthValue.trim();
+    if (!numberPattern.test(pathLengthText)) return false;
+    const pathLength = Number(pathLengthText);
+    if (!Number.isFinite(pathLength) || pathLength <= 0) return false;
+    const children = directElementChildren(element);
+    if (children.length !== 1 || children[0].localName !== 'animate') return false;
+    const animate = children[0];
+    function attribute(name) { return animate.getAttribute(name); }
+    if (attribute('attributeName') !== 'stroke-dasharray' || attribute('begin') !== '0s' ||
+        attribute('calcMode') !== 'linear' || attribute('fill') !== 'freeze') return false;
+    const dur = attribute('dur');
+    if (typeof dur !== 'string' || !secondsPattern.test(dur) || !(Number(dur.slice(0, -1)) > 0)) return false;
+    const values = attribute('values');
+    if (typeof values !== 'string') return false;
+    const pairTexts = values.split(';');
+    if (pairTexts.length !== 2 && pairTexts.length !== 3) return false;
+    const pairs = [];
+    for (let index = 0; index < pairTexts.length; index++) {
+      const parts = pairTexts[index].trim().split(/\s+/);
+      if (parts.length !== 2 || !numberPattern.test(parts[0]) || !numberPattern.test(parts[1])) return false;
+      const on = Number(parts[0]), off = Number(parts[1]);
+      if (!Number.isFinite(on) || !Number.isFinite(off) || on < 0 || off < 0) return false;
+      pairs.push([on, off]);
     }
-    return animateFound && setFound;
+    const first = pairs[0], last = pairs[pairs.length - 1];
+    if (first[0] !== 0 || first[1] !== 1 || last[0] !== 1 || last[1] !== 1) return false;
+    if (pairs.length === 3 && (pairs[1][0] !== 1 || pairs[1][1] !== 1)) return false;
+    const keyTimes = attribute('keyTimes');
+    if (typeof keyTimes !== 'string') return false;
+    const keyParts = keyTimes.split(';');
+    if (keyParts.length !== pairs.length) return false;
+    let previous = -Infinity;
+    for (let index = 0; index < keyParts.length; index++) {
+      const text = keyParts[index].trim();
+      if (!numberPattern.test(text)) return false;
+      const key = Number(text);
+      if (!Number.isFinite(key) || key < 0 || key > 1 || !(key > previous)) return false;
+      if (index === 0 && key !== 0) return false;
+      if (index === keyParts.length - 1 && key !== 1) return false;
+      previous = key;
+    }
+    return true;
   }
   function isAxisAlignedRectangle(outline) {
     if (!outline || !outline.points || outline.points.length !== 4) return false;
@@ -1539,7 +1552,13 @@ function inspectSourceDraws(options) {
     const strokeWidth = parseFloat(style.strokeWidth);
     if (!Number.isFinite(strokeWidth) || strokeWidth <= 0) return null;
     const pathLength = element.getAttribute('pathLength');
-    if (pathLength !== null && pathLength !== '') return null;
+    if (pathLength !== null && pathLength !== '') {
+      if (typeof pathLength !== 'string') return null;
+      const text = pathLength.trim();
+      const parsed = Number(text);
+      if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text) ||
+          !Number.isFinite(parsed) || parsed <= 0) return null;
+    }
     for (let current = element; current; current = current.parentElement) {
       const currentStyle = getComputedStyle(current);
       if (currentStyle.filter !== 'none' || currentStyle.maskImage !== 'none' ||
@@ -1556,19 +1575,22 @@ function inspectSourceDraws(options) {
     if (element.localName !== 'path' || !visible(element)) return null;
     if (!hasNativeRevealSmil(element)) return null;
     if (getComputedStyle(element).strokeDasharray === 'none') return null;
+    const pathLengthValue = element.getAttribute('pathLength');
+    if (typeof pathLengthValue !== 'string') return null;
+    const pathLength = Number(pathLengthValue.trim());
+    if (!Number.isFinite(pathLength) || pathLength <= 0) return null;
     const shape = narrowStrokeShape(element);
     if (!shape) return null;
     const style = shape.style, outline = shape.outline;
     const dashPair = parseDashPair(style.strokeDasharray);
     if (!dashPair) return null;
-    const offset = parseDashOffset(style.strokeDashoffset);
-    if (offset === null) return null;
-    if (!(offset >= 0 && offset <= outline.length)) return null;
-    const on = dashPair[0], off = dashPair[1];
-    const candidateTolerance = 1e-4 * outline.length;
-    // Candidate admission only; visibility below always uses the real computed on/off values.
-    if (on !== off || Math.abs(on - outline.length) > candidateTolerance ||
-        Math.abs(off - outline.length) > candidateTolerance) return null;
+    const rawOffset = parseDashOffset(style.strokeDashoffset);
+    if (rawOffset === null) return null;
+    const scale = outline.length / pathLength;
+    if (!Number.isFinite(scale) || scale <= 0) return null;
+    const on = dashPair[0] * scale, off = dashPair[1] * scale, offset = rawOffset * scale;
+    if (!Number.isFinite(on) || !Number.isFinite(off) || !Number.isFinite(offset) ||
+        on < 0 || off < 0) return null;
     const period = on + off;
     if (!Number.isFinite(period) || period <= 0) return null;
     const phase = offset % period;
@@ -1576,15 +1598,15 @@ function inspectSourceDraws(options) {
     // phase(s) = (s + offset) mod period; certify only one on-interval prefix from s = 0 or a
     // provably empty on-interval gap over [0, L).
     if (phase < on) {
+      if (!(period - phase >= outline.length)) return null;
       const remaining = on - phase;
       if (!(remaining > 0)) return null;
-      if (period - phase < outline.length) return null;
       visibleLength = Math.min(outline.length, remaining);
     } else {
-      if (period - phase < outline.length) return null;
+      if (!(period - phase >= outline.length)) return null;
       visibleLength = 0;
     }
-    if (visibleLength < 0 || visibleLength > outline.length) return null;
+    if (!Number.isFinite(visibleLength) || visibleLength < 0 || visibleLength > outline.length) return null;
     let maxCoordinate = 0;
     for (let index = 0; index < outline.points.length; index++) {
       maxCoordinate = Math.max(maxCoordinate, Math.abs(outline.points[index].x),
@@ -1684,7 +1706,9 @@ function inspectSourceDraws(options) {
       const sourceTopology = parseSourcePathTopology(draw.pathData);
       if (sourceTopology && sourceTopology.singleContour) {
         if (narrow) {
-          if (sourceTopology.closed) {
+          // Full on-interval coverage paints the closed outline as a solid contour.
+          const coversOutline = narrow.visibleLength >= narrow.length - narrow.errorBound;
+          if (sourceTopology.closed && !coversOutline) {
             closureError = 'source path is closed while the computed dash pattern still paints a dashed contour';
           }
         } else if (hasNativeRevealSmil(element)) {

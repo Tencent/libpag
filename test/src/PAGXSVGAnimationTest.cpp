@@ -37,12 +37,13 @@
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGCoverageLedger.h"
-#include "pagx/svg/SVGExportSession.h"
+#include "pagx/svg/SVGDocumentSceneRuntime.h"
 #include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/utils/ColorSpaceUtils.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "tgfx/layers/vectors/Repeater.h"
+#include "tgfx/layers/vectors/VectorGroup.h"
 #include "utils/TestUtils.h"
 
 namespace pag {
@@ -459,13 +460,12 @@ std::string ExportLayerTransformAnimates(pagx::PAGXDocument* document, const pag
                                          std::string* failure) {
   pagx::SVGExportOptions options = {};
   options.animation.selection = pagx::SVGAnimationSelection::All;
-  auto session = pagx::SVGExportSession::Make(document, options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document, options);
   if (session == nullptr) {
     *failure = "SVG export session creation failed";
     return {};
   }
   pagx::SVGAnimationWriter writer(session->animationPlan());
-  writer.setFrameOracle(session.get());
   pagx::XMLBuilder output;
   output.openElement("g").closeElementStart();
   if (!writer.WriteLayerTransformAnimates(output, layer) || writer.failed()) {
@@ -1346,14 +1346,14 @@ TEST(PAGXSVGAnimationTest, VisibilityOffsetAndPingPongMatchActualIntegerClock) {
         document->layers = {slot};
         const auto instancePath = std::string("root/layer[0]/composition");
         document->applyLayout();
-        auto session = pagx::SVGExportSession::Make(document.get());
+        auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
         ASSERT_NE(session, nullptr);
         auto initial = session->PrepareFrame(0);
         ASSERT_NE(initial, nullptr);
-        auto initialValue =
-            initial->LookupLayer(instancePath, layer)->visible ? "visible" : "hidden";
+        auto initialValue = initial->LookupLayer(instancePath, layer)->runtimeLayer->visible()
+                                ? "visible"
+                                : "hidden";
         pagx::SVGAnimationWriter writer(session->animationPlan());
-        writer.setFrameOracle(session.get());
         writer.BeginInstance(instancePath);
         pagx::XMLBuilder output;
         output.openElement("g").closeElementStart();
@@ -1363,7 +1363,9 @@ TEST(PAGXSVGAnimationTest, VisibilityOffsetAndPingPongMatchActualIntegerClock) {
         for (auto elapsedUs : times) {
           auto frame = session->PrepareFrame(elapsedUs);
           ASSERT_NE(frame, nullptr);
-          auto expected = frame->LookupLayer(instancePath, layer)->visible ? "visible" : "hidden";
+          auto expected = frame->LookupLayer(instancePath, layer)->runtimeLayer->visible()
+                              ? "visible"
+                              : "hidden";
           EXPECT_EQ(ReconstructedAttributeAt(xml, "visibility", elapsedUs, initialValue), expected)
               << xml << " at " << elapsedUs << " offset " << offset;
         }
@@ -1518,11 +1520,10 @@ TEST(PAGXSVGAnimationTest, OrderedMatrixComponentsAndAnchorsReconstructPreparedP
   document->applyLayout();
   pagx::SVGExportOptions options;
   options.animation.selection = pagx::SVGAnimationSelection::All;
-  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   ASSERT_FALSE(session->animationPlan()->rejected());
   pagx::SVGAnimationWriter writer(session->animationPlan());
-  writer.setFrameOracle(session.get());
   writer.SetTransformExtent(1000);
   auto initial = writer.LayerTransformBaseMatrix(layer);
   pagx::XMLBuilder output;
@@ -1539,17 +1540,18 @@ TEST(PAGXSVGAnimationTest, OrderedMatrixComponentsAndAnchorsReconstructPreparedP
     const auto* snapshot = frame->LookupLayer("root", layer);
     ASSERT_NE(snapshot, nullptr);
     auto actual = ReconstructedTransformAt(xml, elapsedUs, initial);
-    auto w = snapshot->matrix3D.getRowColumn(3, 3);
+    auto expectedMatrix = snapshot->runtimeLayer->matrix3D();
+    auto w = expectedMatrix.getRowColumn(3, 3);
     for (const auto& point : points) {
       auto mapped = actual.mapPoint(point);
-      auto expectedX = (snapshot->matrix3D.getRowColumn(0, 0) * point.x +
-                        snapshot->matrix3D.getRowColumn(0, 1) * point.y +
-                        snapshot->matrix3D.getRowColumn(0, 3)) /
-                       w;
-      auto expectedY = (snapshot->matrix3D.getRowColumn(1, 0) * point.x +
-                        snapshot->matrix3D.getRowColumn(1, 1) * point.y +
-                        snapshot->matrix3D.getRowColumn(1, 3)) /
-                       w;
+      auto expectedX =
+          (expectedMatrix.getRowColumn(0, 0) * point.x +
+           expectedMatrix.getRowColumn(0, 1) * point.y + expectedMatrix.getRowColumn(0, 3)) /
+          w;
+      auto expectedY =
+          (expectedMatrix.getRowColumn(1, 0) * point.x +
+           expectedMatrix.getRowColumn(1, 1) * point.y + expectedMatrix.getRowColumn(1, 3)) /
+          w;
       EXPECT_NEAR(mapped.x, expectedX, 0.25) << elapsedUs << xml;
       EXPECT_NEAR(mapped.y, expectedY, 0.25) << elapsedUs << xml;
     }
@@ -1614,10 +1616,9 @@ TEST(PAGXSVGAnimationTest, AffineMatrix3DWithHomogeneousScaleIsGeneratedNotField
   document->layers = {layer};
   document->animations = {MakeSceneAnimation(document.get(), "affine", "layer", {matrix})};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   pagx::SVGAnimationWriter writer(session->animationPlan());
-  writer.setFrameOracle(session.get());
   pagx::XMLBuilder output;
   output.openElement("g").closeElementStart();
   ASSERT_TRUE(writer.WriteLayerTransformAnimates(output, layer)) << writer.failureReason();
@@ -1626,7 +1627,7 @@ TEST(PAGXSVGAnimationTest, AffineMatrix3DWithHomogeneousScaleIsGeneratedNotField
   for (int64_t time : {0LL, 1LL, 250000LL, 999999LL, 1000000LL, 1000001LL}) {
     auto frame = session->PrepareFrame(time);
     ASSERT_NE(frame, nullptr);
-    const auto& expected = frame->LookupLayer("root", layer)->matrix3D;
+    const auto expected = frame->LookupLayer("root", layer)->runtimeLayer->matrix3D();
     auto actual = ReconstructedTransformAt(xml, time);
     EXPECT_NEAR(actual.tx, expected.getRowColumn(0, 3) / expected.getRowColumn(3, 3), 0.25)
         << time << xml;
@@ -1692,10 +1693,9 @@ TEST(PAGXSVGAnimationTest, WrappedOperationChainRebuildsPreparedDocumentGeometry
   document->layers = {layer};
   document->animations = {MakeSceneAnimation(document.get(), "rotation", "group", {rotation})};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   pagx::SVGAnimationWriter writer(session->animationPlan());
-  writer.setFrameOracle(session.get());
   writer.SetTransformExtent(100);
   auto flattened = parent * pagx::BuildGroupMatrix(group);
   pagx::XMLBuilder output;
@@ -1711,11 +1711,13 @@ TEST(PAGXSVGAnimationTest, WrappedOperationChainRebuildsPreparedDocumentGeometry
     ASSERT_NE(frame, nullptr);
     const auto* snapshot = frame->LookupLayer("root", layer);
     ASSERT_NE(snapshot, nullptr);
-    ASSERT_FALSE(snapshot->draws.empty());
+    auto runtimeGroup = frame->instances.front()->actors.binding.get<tgfx::VectorGroup>(group);
+    ASSERT_NE(runtimeGroup, nullptr);
     auto wrapper = ReconstructedTransformAt(xml, time);
+    auto groupMatrix = runtimeGroup->getMatrix();
     for (const auto& point : points) {
       auto actual = wrapper.mapPoint(flattened.mapPoint(point));
-      auto geometry = snapshot->draws.front().finalMatrix.mapXY(point.x, point.y);
+      auto geometry = groupMatrix.mapXY(point.x, point.y);
       auto expected = parent.mapPoint({geometry.x, geometry.y});
       EXPECT_NEAR(actual.x, expected.x, 0.25) << time << xml;
       EXPECT_NEAR(actual.y, expected.y, 0.25) << time << xml;
@@ -1839,7 +1841,7 @@ TEST(PAGXSVGAnimationTest, CopyAlphaSupremumAndCeilEventsMatchActualPrepare) {
   document->applyLayout();
   pagx::SVGExportOptions options;
   options.animation.selection = pagx::SVGAnimationSelection::All;
-  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   pagx::SVGAnimationWriter writer(session->animationPlan());
   pagx::SVGExpressionEvaluator expression;
@@ -1880,7 +1882,7 @@ TEST(PAGXSVGAnimationTest, CopyAlphaSupremumAndCeilEventsMatchActualPrepare) {
   for (int64_t time = 0; time <= 1000000; time += 10000) {
     auto frame = session->PrepareFrame(time);
     ASSERT_NE(frame, nullptr);
-    auto runtime = frame->Bindings("root")->get<tgfx::Repeater>(repeater);
+    auto runtime = frame->instances.front()->actors.binding.get<tgfx::Repeater>(repeater);
     ASSERT_NE(runtime, nullptr);
     auto count = std::ceil(runtime->copies());
     auto progress = 2.0f + runtime->offset();
@@ -1891,7 +1893,7 @@ TEST(PAGXSVGAnimationTest, CopyAlphaSupremumAndCeilEventsMatchActualPrepare) {
     }
     EXPECT_NEAR(CompiledNumericAt(track, static_cast<double>(time)), expected, budget.tolerance)
         << time;
-    ASSERT_FALSE(frame->LookupLayer("root", layer)->draws.empty());
+    ASSERT_NE(frame->LookupLayer("root", layer), nullptr);
   }
 }
 
@@ -2103,7 +2105,7 @@ TEST(PAGXSVGAnimationTest, LayerContextKeepsAnimationOnOnlyActualBindingCopy) {
   document->layers = {layer, layer};
   document->animations = {MakeSceneAnimation(document.get(), "move", "layer", {x})};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(500000);
   ASSERT_NE(frame, nullptr);
@@ -2111,15 +2113,24 @@ TEST(PAGXSVGAnimationTest, LayerContextKeepsAnimationOnOnlyActualBindingCopy) {
   ASSERT_FALSE(frame->layers[0].isBindingTarget);
   ASSERT_TRUE(frame->layers[1].isBindingTarget);
   pagx::SVGAnimationWriter writer(session->animationPlan());
-  writer.setFrameOracle(session.get());
-  writer.SetLayerContext(&frame->layers[0]);
+  pagx::SVGDocumentLayerContext firstContext = {};
+  firstContext.source = frame->layers[0].source;
+  firstContext.instancePath = frame->layers[0].instancePath;
+  firstContext.layerPath = frame->layers[0].layerPath;
+  firstContext.isBindingTarget = frame->layers[0].isBindingTarget;
+  writer.SetLayerContext(&firstContext);
   EXPECT_FALSE(writer.HasTransformAnimation(layer));
   EXPECT_EQ(writer.FindBinding(layer, "x"), nullptr);
   EXPECT_EQ(writer.LayerTransformBaseMatrix(layer).tx, 0);
   pagx::XMLBuilder first;
   EXPECT_FALSE(writer.WriteLayerTransformAnimates(first, layer));
   EXPECT_TRUE(first.release().empty());
-  writer.SetLayerContext(&frame->layers[1]);
+  pagx::SVGDocumentLayerContext secondContext = {};
+  secondContext.source = frame->layers[1].source;
+  secondContext.instancePath = frame->layers[1].instancePath;
+  secondContext.layerPath = frame->layers[1].layerPath;
+  secondContext.isBindingTarget = frame->layers[1].isBindingTarget;
+  writer.SetLayerContext(&secondContext);
   EXPECT_TRUE(writer.HasTransformAnimation(layer));
   EXPECT_NE(writer.FindBinding(layer, "x"), nullptr);
   pagx::XMLBuilder second;
@@ -2187,10 +2198,9 @@ TEST(PAGXSVGAnimationTest, AffineMatrix3DZeroAxesHaveRealGeneratedRepresentation
   document->layers = {layer};
   document->animations = {MakeSceneAnimation(document.get(), "scale", "layer", {channel})};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   pagx::SVGAnimationWriter writer(session->animationPlan());
-  writer.setFrameOracle(session.get());
   writer.SetTransformExtent(1000);
   pagx::XMLBuilder output;
   ASSERT_TRUE(writer.WriteLayerTransformAnimates(output, layer)) << writer.failureReason();
@@ -2198,7 +2208,7 @@ TEST(PAGXSVGAnimationTest, AffineMatrix3DZeroAxesHaveRealGeneratedRepresentation
   for (int64_t time : {0LL, 1LL, 10LL, 500000LL, 999999LL, 1000000LL}) {
     auto frame = session->PrepareFrame(time);
     ASSERT_NE(frame, nullptr);
-    const auto& expected = frame->LookupLayer("root", layer)->matrix3D;
+    const auto expected = frame->LookupLayer("root", layer)->runtimeLayer->matrix3D();
     auto actual = ReconstructedTransformAt(xml, time);
     EXPECT_NEAR(actual.a * 1000, expected.getRowColumn(0, 0) * 1000, 0.25) << time;
     EXPECT_NEAR(actual.d * 1000, expected.getRowColumn(1, 1) * 1000, 0.25) << time;
@@ -2232,10 +2242,9 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
   document->applyLayout();
   pagx::SVGExportOptions options = {};
   options.animation.selection = pagx::SVGAnimationSelection::All;
-  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   pagx::SVGAnimationWriter writer(session->animationPlan());
-  writer.setFrameOracle(session.get());
   pagx::XMLBuilder output;
   output.openElement("g").closeElementStart();
   ASSERT_TRUE(writer.WriteLayerOuterAnimates(output, layer));
@@ -2402,6 +2411,13 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
     auto dur = SMILAttribute(*element, "dur");
     EXPECT_EQ(dur.find_first_of("eE"), std::string::npos) << dur;
     auto begin = SMILAttribute(*element, "begin");
+    auto beginSuffix = begin.find(".begin+");
+    if (beginSuffix == std::string::npos) {
+      beginSuffix = begin.find(".begin");
+    }
+    if (beginSuffix != std::string::npos) {
+      begin = begin.substr(beginSuffix + 6);
+    }
     EXPECT_EQ(begin.find_first_of("eE"), std::string::npos) << begin;
   }
 
@@ -2437,10 +2453,9 @@ TEST(PAGXSVGAnimationTest, MultiOperationLayerTransformUsesOrderedNestedHosts) {
   document->applyLayout();
   pagx::SVGExportOptions options = {};
   options.animation.selection = pagx::SVGAnimationSelection::All;
-  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   pagx::SVGAnimationWriter writer(session->animationPlan());
-  writer.setFrameOracle(session.get());
   bool hosted = false;
   ASSERT_TRUE(writer.PrepareLayerTransform(layer, &hosted)) << writer.failureReason();
   EXPECT_TRUE(hosted);
@@ -2492,17 +2507,18 @@ TEST(PAGXSVGAnimationTest, MultiOperationLayerTransformUsesOrderedNestedHosts) {
     const auto* snapshot = frame->LookupLayer("root", layer);
     ASSERT_NE(snapshot, nullptr);
     auto actual = ReconstructedTransformAt(xml, elapsedUs, initial);
-    auto w = snapshot->matrix3D.getRowColumn(3, 3);
+    auto expectedMatrix = snapshot->runtimeLayer->matrix3D();
+    auto w = expectedMatrix.getRowColumn(3, 3);
     for (const auto& point : points) {
       auto mapped = actual.mapPoint(point);
-      auto expectedX = (snapshot->matrix3D.getRowColumn(0, 0) * point.x +
-                        snapshot->matrix3D.getRowColumn(0, 1) * point.y +
-                        snapshot->matrix3D.getRowColumn(0, 3)) /
-                       w;
-      auto expectedY = (snapshot->matrix3D.getRowColumn(1, 0) * point.x +
-                        snapshot->matrix3D.getRowColumn(1, 1) * point.y +
-                        snapshot->matrix3D.getRowColumn(1, 3)) /
-                       w;
+      auto expectedX =
+          (expectedMatrix.getRowColumn(0, 0) * point.x +
+           expectedMatrix.getRowColumn(0, 1) * point.y + expectedMatrix.getRowColumn(0, 3)) /
+          w;
+      auto expectedY =
+          (expectedMatrix.getRowColumn(1, 0) * point.x +
+           expectedMatrix.getRowColumn(1, 1) * point.y + expectedMatrix.getRowColumn(1, 3)) /
+          w;
       EXPECT_NEAR(mapped.x, expectedX, 0.25) << elapsedUs << xml;
       EXPECT_NEAR(mapped.y, expectedY, 0.25) << elapsedUs << xml;
     }

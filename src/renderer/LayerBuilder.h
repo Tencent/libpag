@@ -29,6 +29,7 @@
 #include "base/utils/Log.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/TextLayout.h"
 #include "pagx/nodes/Channel.h"
 #include "pagx/utils/ImageFormatUtils.h"
 #include "tgfx/layers/Layer.h"
@@ -439,6 +440,12 @@ class LayerBuilder {
 
   // Counts the actual pre-layout glyph inputs without populating text or font render caches.
   static bool GetLayoutGlyphCount(const Text* text, size_t* out);
+
+  /** Returns the export-owned runtime shaping runs for a laid-out Text, or null when unmounted. */
+  static const std::vector<TextLayoutGlyphRun>* GetLayoutGlyphRuns(const Text* text);
+
+  /** True when layout produced a valid empty run set for the Text (e.g. hidden overflow). */
+  static bool IsLayoutTextEmpty(const Text* text);
 
   /**
    * Builds a layer tree from a PAGXDocument.

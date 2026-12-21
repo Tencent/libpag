@@ -76,6 +76,11 @@ struct RepeaterIdentity {
   size_t copyIndex = 0;
 };
 
+/** Converts one shape element with the same primitive geometry used by the runtime renderer. */
+bool ShapeElementToTGFXPath(const Element* element,
+                            const std::vector<ShapeGeometryOverride>& overrides,
+                            tgfx::Path* result);
+
 struct ShapeProvenance {
   const Element* source = nullptr;
   const Element* geometry = nullptr;

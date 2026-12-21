@@ -46,8 +46,9 @@
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/Path.h"
 #include "tgfx/core/PathEffect.h"
-#include "tgfx/core/PathMeasure.h"
+#include "tgfx/core/PathGeometry.h"
 #include "tgfx/core/PathTypes.h"
+#include "tgfxPath/PathGeometry.h"
 
 namespace pagx {
 
@@ -129,7 +130,6 @@ static tgfx::Path PrimitiveToTGFXPath(const Element* el,
   }
   if (type == NodeType::Rectangle) {
     auto* r = static_cast<const Rectangle*>(el);
-    tgfx::Path tp = {};
     auto renderSize = r->renderSize();
     auto renderPos = r->renderPosition();
     float roundness = r->roundness;
@@ -146,19 +146,17 @@ static tgfx::Path PrimitiveToTGFXPath(const Element* el,
     }
     float halfW = renderSize.width * 0.5f;
     float halfH = renderSize.height * 0.5f;
-    tgfx::Rect rect = tgfx::Rect::MakeLTRB(renderPos.x - halfW, renderPos.y - halfH,
-                                           renderPos.x + halfW, renderPos.y + halfH);
     float rad = std::min({roundness, halfW, halfH});
     if (rad < 0.0f) {
       rad = 0.0f;
     }
-    // Mirror the tgfx renderer (Rectangle::apply): always go through
-    // addRoundRect with startIndex=2 so a TrimPath / RoundCorner downstream
-    // sees the same vertex order. Using addRect (default startIndex=0) starts
-    // the contour at the top-left corner instead of mid-right, which made
-    // trimmed rectangles render at a different position than the tgfx
-    // baseline.
-    tp.addRoundRect(rect, rad, rad, r->reversed, 2);
+    tgfx::Path tp = {};
+    if (!tgfx::MakeRectangleOutline(tgfx::Point::Make(renderPos.x, renderPos.y),
+                                    tgfx::Size::Make(renderSize.width, renderSize.height),
+                                    {rad, rad, rad, rad}, r->reversed, &tp)) {
+      // Non-finite input leaves no outline, matching tgfx's vector rectangle builder.
+      return {};
+    }
     return tp;
   }
   if (type == NodeType::Ellipse) {
@@ -188,6 +186,21 @@ static tgfx::Path PrimitiveToTGFXPath(const Element* el,
     return PolystarToTGFXPath(SamplePolystar(ps));
   }
   return tgfx::Path();
+}
+
+bool ShapeElementToTGFXPath(const Element* element,
+                            const std::vector<ShapeGeometryOverride>& overrides,
+                            tgfx::Path* result) {
+  if (element == nullptr || result == nullptr) {
+    return false;
+  }
+  auto type = element->nodeType();
+  if (type != NodeType::Rectangle && type != NodeType::Ellipse && type != NodeType::Path &&
+      type != NodeType::Polystar) {
+    return false;
+  }
+  *result = PrimitiveToTGFXPath(element, overrides);
+  return true;
 }
 
 // Appends the pre-shaped glyph outlines of `text` to `combined`. Each glyph carries its own
@@ -272,6 +285,242 @@ static void AppendGeometryToPath(const Element* el, const tgfx::Matrix& parent,
   }
 }
 
+static bool SameTGFXPoint(const tgfx::Point& point, const tgfx::Point& other) {
+  return point.x == other.x && point.y == other.y;
+}
+
+static bool IsFiniteTGFXPoint(const tgfx::Point& point) {
+  return std::isfinite(point.x) && std::isfinite(point.y);
+}
+
+static bool TGFXFillTypeToPathGeometry(tgfx::PathFillType fillType,
+                                       tgfxPath::FillRule* outFillRule) {
+  switch (fillType) {
+    case tgfx::PathFillType::Winding:
+      *outFillRule = tgfxPath::FillRule::Winding;
+      return true;
+    case tgfx::PathFillType::EvenOdd:
+      *outFillRule = tgfxPath::FillRule::EvenOdd;
+      return true;
+    case tgfx::PathFillType::InverseWinding:
+      *outFillRule = tgfxPath::FillRule::InverseWinding;
+      return true;
+    case tgfx::PathFillType::InverseEvenOdd:
+      *outFillRule = tgfxPath::FillRule::InverseEvenOdd;
+      return true;
+  }
+  return false;
+}
+
+static bool PathGeometryFillRuleToTGFX(tgfxPath::FillRule fillRule,
+                                       tgfx::PathFillType* outFillType) {
+  switch (fillRule) {
+    case tgfxPath::FillRule::Winding:
+      *outFillType = tgfx::PathFillType::Winding;
+      return true;
+    case tgfxPath::FillRule::EvenOdd:
+      *outFillType = tgfx::PathFillType::EvenOdd;
+      return true;
+    case tgfxPath::FillRule::InverseWinding:
+      *outFillType = tgfx::PathFillType::InverseWinding;
+      return true;
+    case tgfxPath::FillRule::InverseEvenOdd:
+      *outFillType = tgfx::PathFillType::InverseEvenOdd;
+      return true;
+  }
+  return false;
+}
+
+static bool AppendPathGeometryPoints(tgfxPath::PathGeometry* geometry, const tgfx::Point* points,
+                                     size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    if (!IsFiniteTGFXPoint(points[i])) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < count; ++i) {
+    geometry->points.push_back({points[i].x, points[i].y});
+  }
+  return true;
+}
+
+// The public tgfx::Path iterator emits an explicit closing Line before Close when a closed contour
+// ends away from its start point. Keeping both verbs preserves the contour order and direction.
+static bool TGFXPathToPathGeometry(const tgfx::Path& path, tgfxPath::PathGeometry* outGeometry) {
+  if (outGeometry == nullptr) {
+    return false;
+  }
+  tgfxPath::PathGeometry geometry;
+  if (!TGFXFillTypeToPathGeometry(path.getFillType(), &geometry.fillRule)) {
+    return false;
+  }
+  bool hasCurrentPoint = false;
+  tgfx::Point currentPoint = {};
+  for (const auto& segment : path) {
+    switch (segment.verb) {
+      case tgfx::PathVerb::Move:
+        if (!AppendPathGeometryPoints(&geometry, segment.points, 1)) {
+          return false;
+        }
+        geometry.verbs.push_back(tgfxPath::PathVerb::Move);
+        currentPoint = segment.points[0];
+        hasCurrentPoint = true;
+        break;
+      case tgfx::PathVerb::Line:
+        if (!hasCurrentPoint || !SameTGFXPoint(segment.points[0], currentPoint) ||
+            !AppendPathGeometryPoints(&geometry, segment.points, 2)) {
+          return false;
+        }
+        geometry.verbs.push_back(tgfxPath::PathVerb::Line);
+        currentPoint = segment.points[1];
+        break;
+      case tgfx::PathVerb::Quad:
+        if (!hasCurrentPoint || !SameTGFXPoint(segment.points[0], currentPoint) ||
+            !AppendPathGeometryPoints(&geometry, segment.points, 3)) {
+          return false;
+        }
+        geometry.verbs.push_back(tgfxPath::PathVerb::Quad);
+        currentPoint = segment.points[2];
+        break;
+      case tgfx::PathVerb::Conic:
+        if (!hasCurrentPoint || !SameTGFXPoint(segment.points[0], currentPoint) ||
+            !std::isfinite(segment.conicWeight) ||
+            !AppendPathGeometryPoints(&geometry, segment.points, 3)) {
+          return false;
+        }
+        geometry.verbs.push_back(tgfxPath::PathVerb::Conic);
+        geometry.conicWeights.push_back(segment.conicWeight);
+        currentPoint = segment.points[2];
+        break;
+      case tgfx::PathVerb::Cubic:
+        if (!hasCurrentPoint || !SameTGFXPoint(segment.points[0], currentPoint) ||
+            !AppendPathGeometryPoints(&geometry, segment.points, 4)) {
+          return false;
+        }
+        geometry.verbs.push_back(tgfxPath::PathVerb::Cubic);
+        currentPoint = segment.points[3];
+        break;
+      case tgfx::PathVerb::Close:
+        if (!hasCurrentPoint) {
+          return false;
+        }
+        geometry.verbs.push_back(tgfxPath::PathVerb::Close);
+        hasCurrentPoint = false;
+        break;
+      default:
+        return false;
+    }
+  }
+  *outGeometry = std::move(geometry);
+  return true;
+}
+
+static bool ReadPathGeometryPoint(const tgfxPath::PathGeometry& geometry, size_t* pointIndex,
+                                  tgfx::Point* outPoint) {
+  if (pointIndex == nullptr || outPoint == nullptr || *pointIndex >= geometry.points.size()) {
+    return false;
+  }
+  const auto& point = geometry.points[*pointIndex];
+  if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+    return false;
+  }
+  outPoint->x = point.x;
+  outPoint->y = point.y;
+  ++(*pointIndex);
+  return true;
+}
+
+static bool PathGeometryToTGFXPath(const tgfxPath::PathGeometry& geometry, tgfx::Path* outPath) {
+  if (outPath == nullptr) {
+    return false;
+  }
+  tgfx::PathFillType fillType = tgfx::PathFillType::Winding;
+  if (!PathGeometryFillRuleToTGFX(geometry.fillRule, &fillType)) {
+    return false;
+  }
+  tgfx::Path path = {};
+  path.setFillType(fillType);
+  size_t pointIndex = 0;
+  size_t weightIndex = 0;
+  bool hasCurrentPoint = false;
+  tgfx::Point currentPoint = {};
+  for (const auto verb : geometry.verbs) {
+    tgfx::Point p0 = {};
+    tgfx::Point p1 = {};
+    tgfx::Point p2 = {};
+    tgfx::Point p3 = {};
+    switch (verb) {
+      case tgfxPath::PathVerb::Move:
+        if (!ReadPathGeometryPoint(geometry, &pointIndex, &p0)) {
+          return false;
+        }
+        path.moveTo(p0);
+        currentPoint = p0;
+        hasCurrentPoint = true;
+        break;
+      case tgfxPath::PathVerb::Line:
+        if (!hasCurrentPoint || !ReadPathGeometryPoint(geometry, &pointIndex, &p0) ||
+            !ReadPathGeometryPoint(geometry, &pointIndex, &p1) ||
+            !SameTGFXPoint(p0, currentPoint)) {
+          return false;
+        }
+        path.lineTo(p1);
+        currentPoint = p1;
+        break;
+      case tgfxPath::PathVerb::Quad:
+        if (!hasCurrentPoint || !ReadPathGeometryPoint(geometry, &pointIndex, &p0) ||
+            !ReadPathGeometryPoint(geometry, &pointIndex, &p1) ||
+            !ReadPathGeometryPoint(geometry, &pointIndex, &p2) ||
+            !SameTGFXPoint(p0, currentPoint)) {
+          return false;
+        }
+        path.quadTo(p1, p2);
+        currentPoint = p2;
+        break;
+      case tgfxPath::PathVerb::Conic:
+        if (!hasCurrentPoint || weightIndex >= geometry.conicWeights.size() ||
+            !ReadPathGeometryPoint(geometry, &pointIndex, &p0) ||
+            !ReadPathGeometryPoint(geometry, &pointIndex, &p1) ||
+            !ReadPathGeometryPoint(geometry, &pointIndex, &p2) ||
+            !SameTGFXPoint(p0, currentPoint)) {
+          return false;
+        }
+        if (!std::isfinite(geometry.conicWeights[weightIndex])) {
+          return false;
+        }
+        path.conicTo(p1, p2, geometry.conicWeights[weightIndex]);
+        ++weightIndex;
+        currentPoint = p2;
+        break;
+      case tgfxPath::PathVerb::Cubic:
+        if (!hasCurrentPoint || !ReadPathGeometryPoint(geometry, &pointIndex, &p0) ||
+            !ReadPathGeometryPoint(geometry, &pointIndex, &p1) ||
+            !ReadPathGeometryPoint(geometry, &pointIndex, &p2) ||
+            !ReadPathGeometryPoint(geometry, &pointIndex, &p3) ||
+            !SameTGFXPoint(p0, currentPoint)) {
+          return false;
+        }
+        path.cubicTo(p1, p2, p3);
+        currentPoint = p3;
+        break;
+      case tgfxPath::PathVerb::Close:
+        if (!hasCurrentPoint) {
+          return false;
+        }
+        path.close();
+        hasCurrentPoint = false;
+        break;
+      default:
+        return false;
+    }
+  }
+  if (pointIndex != geometry.points.size() || weightIndex != geometry.conicWeights.size()) {
+    return false;
+  }
+  *outPath = std::move(path);
+  return true;
+}
+
 //==============================================================================
 // Modifier appliers. Each returns the new pagx::Path replacement(s).
 //==============================================================================
@@ -292,13 +541,28 @@ Element* ModifierResolver::applyTrimToElement(Element* shape, const TrimPath* tr
     _status = ResolveStatus::Failed;
     return nullptr;
   }
-  auto effect = tgfx::PathEffect::MakeTrim(start, end);
-  if (effect == nullptr) {
-    return shape;
-  }
-  if (!effect->filterPath(&tp)) {
+  tgfxPath::PathGeometry geometry;
+  if (!TGFXPathToPathGeometry(tp, &geometry)) {
     _status = ResolveStatus::Failed;
     return nullptr;
+  }
+  tgfxPath::PathGeometry trimmed;
+  const auto trimResult = tgfxPath::TrimPathByLength(geometry, start, end, &trimmed);
+  switch (trimResult) {
+    case tgfxPath::TrimPathResult::Invalid:
+      _status = ResolveStatus::Failed;
+      return nullptr;
+    case tgfxPath::TrimPathResult::Unchanged:
+      return shape;
+    case tgfxPath::TrimPathResult::Empty:
+      tp.reset();
+      break;
+    case tgfxPath::TrimPathResult::Path:
+      if (!PathGeometryToTGFXPath(trimmed, &tp)) {
+        _status = ResolveStatus::Failed;
+        return nullptr;
+      }
+      break;
   }
   auto* result = makePathFromTGFX(tp);
   RecordBake(shape, result);
@@ -318,102 +582,76 @@ void ModifierResolver::applyContinuousTrim(const std::vector<GeometrySlot>& shap
     _status = ResolveStatus::Failed;
     return;
   }
-  bool reversed = end < start;
-  if (reversed) {
-    start = 1.0f - start;
-    end = 1.0f - end;
-  }
-  float shift = std::floor(start);
-  start -= shift;
-  end -= shift;
 
   size_t shapeCount = shapeSlots.size();
   std::vector<tgfx::Path> paths(shapeCount);
   std::vector<float> lengths(shapeCount, 0.0f);
-  float totalLength = 0.0f;
   for (size_t i = 0; i < shapeCount; ++i) {
-    size_t order = reversed ? (shapeCount - 1 - i) : i;
-    const auto& slot = shapeSlots[order];
+    const auto& slot = shapeSlots[i];
     auto path = ElementToTGFXPath((*slot.elements)[slot.index], shapeOverrides);
-    if (reversed) {
-      path.reverse();
-    }
-    auto pathMeasure = tgfx::PathMeasure::MakeFrom(path);
-    float length = 0.0f;
-    if (pathMeasure != nullptr) {
-      do {
-        length += pathMeasure->getLength();
-      } while (pathMeasure->nextContour());
-    }
-    lengths[order] = length;
-    totalLength += length;
-    if (!std::isfinite(totalLength)) {
+    tgfxPath::PathGeometry geometry;
+    if (!TGFXPathToPathGeometry(path, &geometry)) {
       _status = ResolveStatus::Failed;
       return;
     }
-    paths[order] = std::move(path);
+    float length = 0.0f;
+    if (!tgfxPath::MeasureTrimLength(geometry, &length) || !std::isfinite(length) ||
+        length < 0.0f) {
+      _status = ResolveStatus::Failed;
+      return;
+    }
+    lengths[i] = length;
+    paths[i] = std::move(path);
   }
-  if (totalLength <= 0.0f) {
-    return;
-  }
-
-  float trimStart = start * totalLength;
-  float trimEnd = end * totalLength;
-  if (!std::isfinite(trimStart) || !std::isfinite(trimEnd)) {
+  std::vector<tgfxPath::TrimSlotPlan> slots;
+  if (!tgfxPath::PlanContinuousTrim(lengths, start, end, &slots) || slots.size() != shapeCount) {
     _status = ResolveStatus::Failed;
     return;
   }
-  float addedLength = 0.0f;
   for (size_t i = 0; i < shapeCount; ++i) {
-    size_t order = reversed ? (shapeCount - 1 - i) : i;
-    float shapeLength = lengths[order];
-    if (shapeLength <= 0.0f) {
-      continue;
-    }
-    float shapeStart = addedLength;
-    float shapeEnd = addedLength + shapeLength;
-    float localStart = 0.0f;
-    float localEnd = 0.0f;
-    bool hasSegment = false;
-    if (trimEnd <= totalLength) {
-      if (trimStart < shapeEnd && trimEnd > shapeStart) {
-        localStart = std::max(0.0f, trimStart - shapeStart) / shapeLength;
-        localEnd = std::min(shapeLength, trimEnd - shapeStart) / shapeLength;
-        hasSegment = true;
+    const auto& plan = slots[i];
+    const auto& slot = shapeSlots[i];
+    auto& path = paths[i];
+    switch (plan.action) {
+      case tgfxPath::TrimSlotAction::Keep:
+        continue;
+      case tgfxPath::TrimSlotAction::Drop:
+        path.reset();
+        break;
+      case tgfxPath::TrimSlotAction::Apply: {
+        if (plan.reverseInput) {
+          path.reverse();
+        }
+        tgfxPath::PathGeometry geometry;
+        if (!TGFXPathToPathGeometry(path, &geometry)) {
+          _status = ResolveStatus::Failed;
+          return;
+        }
+        tgfxPath::PathGeometry trimmed;
+        const auto trimResult =
+            tgfxPath::TrimPathByLength(geometry, plan.localStart, plan.localEnd, &trimmed);
+        switch (trimResult) {
+          case tgfxPath::TrimPathResult::Invalid:
+            _status = ResolveStatus::Failed;
+            return;
+          case tgfxPath::TrimPathResult::Unchanged:
+            break;
+          case tgfxPath::TrimPathResult::Empty:
+            path.reset();
+            break;
+          case tgfxPath::TrimPathResult::Path:
+            if (!PathGeometryToTGFXPath(trimmed, &path)) {
+              _status = ResolveStatus::Failed;
+              return;
+            }
+            break;
+        }
+        break;
       }
-    } else {
-      float seg1Start = trimStart;
-      float seg1End = totalLength;
-      float seg2Start = 0.0f;
-      float seg2End = trimEnd - totalLength;
-      bool hasSeg1 = seg1Start < shapeEnd && seg1End > shapeStart;
-      bool hasSeg2 = seg2Start < shapeEnd && seg2End > shapeStart;
-      if (hasSeg1 && hasSeg2) {
-        localStart = std::max(0.0f, seg1Start - shapeStart) / shapeLength;
-        localEnd = std::min(shapeLength, seg2End - shapeStart) / shapeLength + 1.0f;
-        hasSegment = true;
-      } else if (hasSeg1) {
-        localStart = std::max(0.0f, seg1Start - shapeStart) / shapeLength;
-        localEnd = std::min(shapeLength, seg1End - shapeStart) / shapeLength;
-        hasSegment = true;
-      } else if (hasSeg2) {
-        localStart = std::max(0.0f, seg2Start - shapeStart) / shapeLength;
-        localEnd = std::min(shapeLength, seg2End - shapeStart) / shapeLength;
-        hasSegment = true;
-      }
-    }
-    addedLength += shapeLength;
-    auto& path = paths[order];
-    if (!hasSegment) {
-      path.reset();
-    } else {
-      auto effect = tgfx::PathEffect::MakeTrim(localStart, localEnd);
-      if (effect != nullptr && !effect->filterPath(&path)) {
+      default:
         _status = ResolveStatus::Failed;
         return;
-      }
     }
-    const auto& slot = shapeSlots[order];
     auto*& element = (*slot.elements)[slot.index];
     auto* after = makePathFromTGFX(path);
     RecordBake(element, after);

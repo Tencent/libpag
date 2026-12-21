@@ -221,7 +221,7 @@ bool TextHolder::fail(Text* node, const char* reason) {
     entry.failureReason = reason;
     auto text = entry.target->getObject<tgfx::Text>();
     if (text != nullptr) {
-      text->clearTextBlob();
+      text->setTextBlob(nullptr);
     }
   }
   LOGE("TextHolder::flush: %s for Text '%s'.", reason, node != nullptr ? node->id.c_str() : "");
@@ -318,7 +318,6 @@ bool TextHolder::flush(FontConfig* fontConfig) {
         return fail(entry.node, "text-position-failed");
       }
       update.created->setPosition({*positionX, *positionY});
-      update.created->setSourceTag(entry.node);
     }
     updates.push_back(std::move(update));
   }
@@ -333,7 +332,7 @@ bool TextHolder::flush(FontConfig* fontConfig) {
     auto text = entry.target->getObject<tgfx::Text>();
     if (text != nullptr) {
       if (update.glyphs.status == TextLayoutStatus::ValidEmpty) {
-        text->clearTextBlob();
+        text->setTextBlob(nullptr);
       } else {
         text->setTextBlob(update.glyphs.textBlob, std::move(update.glyphs.anchors));
       }

@@ -84,17 +84,15 @@
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGBlendMode.h"
-#include "pagx/svg/SVGCompositePlan.h"
 #include "pagx/svg/SVGCoverageLedger.h"
-#include "pagx/svg/SVGEffectEmitter.h"
+#include "pagx/svg/SVGDocumentComposite.h"
+#include "pagx/svg/SVGDocumentEmitter.h"
+#include "pagx/svg/SVGDocumentSceneRuntime.h"
 #include "pagx/svg/SVGExportBudget.h"
-#include "pagx/svg/SVGExportSession.h"
 #include "pagx/svg/SVGFeatureProbe.h"
 #include "pagx/svg/SVGNativeTrim.h"
 #include "pagx/svg/SVGNoiseUtils.h"
 #include "pagx/svg/SVGPathParser.h"
-#include "pagx/svg/SVGPreparedEmitter.h"
-#include "pagx/svg/SVGPreparedTrackCompiler.h"
 #include "pagx/svg/SVGTextureFilterUtils.h"
 #include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/types/Rect.h"
@@ -120,8 +118,6 @@
 #include "tgfx/core/Data.h"
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/layers/Layer.h"
-#include "tgfx/layers/VectorDraw.h"
-#include "tgfx/layers/VectorLayer.h"
 #include "tgfx/layers/vectors/ImagePattern.h"
 
 namespace pagx {
@@ -196,8 +192,8 @@ static bool HasExplicitLayerSize(const Layer* layer) {
 struct SVGLayoutOwnership {
   std::unordered_map<LayoutNode*, LayoutNode::LayoutOutputs> layoutOutputs = {};
   std::unordered_map<Text*, Text::TextOutputs> textOutputs = {};
-  // The session shapes into its own glyph storage so the authored Text keeps the glyphs the host
-  // already rendered from.
+  // Export-owned layout shapes into its own glyph storage so the authored Text keeps the glyphs
+  // the host already rendered from.
   std::vector<std::unique_ptr<Text::GlyphData>> glyphStorage = {};
   // The document-level flag follows the layout products: a document whose nodes were never
   // written must stay "not laid out" so a later consumer re-measures instead of reading NaN.
@@ -314,7 +310,13 @@ static std::string MatrixToSVGTransform(const Matrix& matrix) {
   return "matrix(" + JoinFloats(values, 6, ' ') + ")";
 }
 
-static std::string GetImageHref(const Image* image, SVGExportSession* session,
+static bool IsImageBudgetFailure(const std::string& reason) {
+  return reason.find("budget") != std::string::npos ||
+         reason.find("maxEncodedBytes") != std::string::npos ||
+         reason.find("consumer allocation limits") != std::string::npos;
+}
+
+static std::string GetImageHref(const Image* image, SVGDocumentSceneRuntime* sceneRuntime,
                                 const std::string& instancePath, SVGExportBudget* budget = nullptr,
                                 bool* mimeRecognized = nullptr,
                                 ImageConsumer consumer = ImageConsumer::ImagePattern,
@@ -334,8 +336,8 @@ static std::string GetImageHref(const Image* image, SVGExportSession* session,
   // Every consumer selects, decodes and measures the image once here, so the emitted href and the
   // dimensions that drive the placement always describe the same bytes.
   std::shared_ptr<const ResourceResult> result = nullptr;
-  if (session != nullptr) {
-    result = session->resolveImage(image, consumer, limits, context, instancePath);
+  if (sceneRuntime != nullptr) {
+    result = sceneRuntime->resolveImage(image, consumer, limits, context, instancePath);
   } else {
     result =
         std::make_shared<ResourceResult>(ResolveImageResource(image, consumer, limits, context));
@@ -348,6 +350,17 @@ static std::string GetImageHref(const Image* image, SVGExportSession* session,
   }
   if (result->state != ResourceState::Ready || result->encodedData == nullptr ||
       result->encodedData->size() == 0) {
+    if (budget != nullptr && IsImageBudgetFailure(result->reason)) {
+      if (result->encodedData != nullptr && result->encodedData->size() > limits.maxEncodedBytes) {
+        budget->consume(SVGBudgetKind::EncodedBytes, result->encodedData->size(), instancePath,
+                        image);
+      } else if (!budget->failed()) {
+        budget->reject("budget exceeded: " + result->reason, instancePath, image);
+      }
+      if (failureReason != nullptr && budget->failed()) {
+        *failureReason = budget->failureReason();
+      }
+    }
     return {};
   }
   if (budget != nullptr &&
@@ -380,32 +393,34 @@ static std::string BuildLayerTransform(const Layer* layer) {
 // True when any authored node in the subtree owns an animation binding. Layer-level channels are
 // handled separately; gradient stops, painters and nested groups can animate without making the
 // layer itself an animation host, and baking such a layer would freeze them.
-static bool HasNodeAnimation(const SVGAnimationWriter& writer, const Node* node) {
+static bool HasNodeBindings(const SVGAnimationWriter& writer, const SVGAnimationPlan* plan,
+                            const std::string* scope, const Node* node) {
   if (node == nullptr) {
     return false;
   }
-  if (writer.BindingsFor(node) != nullptr) {
+  const bool scoped = plan != nullptr && scope != nullptr && !scope->empty();
+  if (scoped ? plan->BindingsFor(*scope, node) != nullptr : writer.BindingsFor(node) != nullptr) {
     return true;
   }
   switch (node->nodeType()) {
     case NodeType::Layer: {
       const auto* layer = static_cast<const Layer*>(node);
-      if (HasNodeAnimation(writer, layer->mask)) {
+      if (HasNodeBindings(writer, plan, scope, layer->mask)) {
         return true;
       }
       for (const auto* element : layer->contents) {
-        if (HasNodeAnimation(writer, element)) {
+        if (HasNodeBindings(writer, plan, scope, element)) {
           return true;
         }
       }
       for (const auto* child : layer->children) {
-        if (HasNodeAnimation(writer, child)) {
+        if (HasNodeBindings(writer, plan, scope, child)) {
           return true;
         }
       }
       if (layer->composition != nullptr) {
         for (const auto* compLayer : layer->composition->layers) {
-          if (HasNodeAnimation(writer, compLayer)) {
+          if (HasNodeBindings(writer, plan, scope, compLayer)) {
             return true;
           }
         }
@@ -415,24 +430,25 @@ static bool HasNodeAnimation(const SVGAnimationWriter& writer, const Node* node)
     case NodeType::Group:
     case NodeType::TextBox: {
       for (const auto* element : static_cast<const Group*>(node)->elements) {
-        if (HasNodeAnimation(writer, element)) {
+        if (HasNodeBindings(writer, plan, scope, element)) {
           return true;
         }
       }
       return false;
     }
     case NodeType::Fill:
-      return HasNodeAnimation(writer, static_cast<const Fill*>(node)->color);
+      return HasNodeBindings(writer, plan, scope, static_cast<const Fill*>(node)->color);
     case NodeType::Stroke:
-      return HasNodeAnimation(writer, static_cast<const Stroke*>(node)->color);
+      return HasNodeBindings(writer, plan, scope, static_cast<const Stroke*>(node)->color);
     case NodeType::ImagePattern:
-      return writer.BindingsFor(node) != nullptr;
+      return scoped ? plan->BindingsFor(*scope, node) != nullptr
+                    : writer.BindingsFor(node) != nullptr;
     case NodeType::LinearGradient:
     case NodeType::RadialGradient:
     case NodeType::ConicGradient:
     case NodeType::DiamondGradient: {
       for (const auto* stop : static_cast<const Gradient*>(node)->colorStops) {
-        if (HasNodeAnimation(writer, stop)) {
+        if (HasNodeBindings(writer, plan, scope, stop)) {
           return true;
         }
       }
@@ -440,7 +456,7 @@ static bool HasNodeAnimation(const SVGAnimationWriter& writer, const Node* node)
     }
     case NodeType::Text: {
       for (const auto* run : static_cast<const Text*>(node)->glyphRuns) {
-        if (HasNodeAnimation(writer, run)) {
+        if (HasNodeBindings(writer, plan, scope, run)) {
           return true;
         }
       }
@@ -448,7 +464,7 @@ static bool HasNodeAnimation(const SVGAnimationWriter& writer, const Node* node)
     }
     case NodeType::TextModifier: {
       for (const auto* selector : static_cast<const TextModifier*>(node)->selectors) {
-        if (HasNodeAnimation(writer, selector)) {
+        if (HasNodeBindings(writer, plan, scope, selector)) {
           return true;
         }
       }
@@ -459,10 +475,61 @@ static bool HasNodeAnimation(const SVGAnimationWriter& writer, const Node* node)
   }
 }
 
+static bool HasNodeAnimation(const SVGAnimationWriter& writer, const Node* node) {
+  return HasNodeBindings(writer, nullptr, nullptr, node);
+}
+
+static bool HasNodeAnimationInScope(const SVGAnimationWriter& writer, const SVGAnimationPlan* plan,
+                                    const std::string& scope, const Node* node) {
+  return HasNodeBindings(writer, plan, &scope, node);
+}
+
 // A folded transform is written onto the emitted elements, where an animated transform channel
 // replaces rather than composes with it. Bodies with any binding keep their wrapper <g>.
 static bool LayerBodyIsAnimated(const SVGAnimationWriter& writer, const Layer* layer) {
   return writer.HasLayerAnimates(layer) || HasNodeAnimation(writer, layer);
+}
+
+// A nested <svg> is its own SMIL time container, so a root pause/seek would not reach animations
+// hosted inside it. Alpha and visibility on the layer itself keep the documented viewport host;
+// transform, filter and descendant animations must stay in the root time container.
+static bool LayerOwnChannelNeedsRootClock(const SVGAnimationWriter& writer, const Layer* layer) {
+  const auto* bindings = writer.BindingsFor(layer);
+  if (bindings == nullptr) {
+    return false;
+  }
+  for (const auto& binding : *bindings) {
+    if (binding.channel == nullptr) {
+      continue;
+    }
+    const auto& name = binding.channel->name;
+    if (name == "alpha" || name == "visibility") {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+static bool LayerContentHasAnimation(const SVGAnimationWriter& writer, const Layer* layer) {
+  for (const auto* element : layer->contents) {
+    if (HasNodeAnimation(writer, element)) {
+      return true;
+    }
+  }
+  for (const auto* child : layer->children) {
+    if (HasNodeAnimation(writer, child)) {
+      return true;
+    }
+  }
+  if (layer->composition != nullptr) {
+    for (const auto* compLayer : layer->composition->layers) {
+      if (HasNodeAnimation(writer, compLayer)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 // Inverse of a 2D affine matrix; identity when the matrix is singular.
@@ -481,21 +548,6 @@ static Matrix InvertAffineMatrix(const Matrix& matrix) {
   result.ty = -(result.b * matrix.tx + result.d * matrix.ty);
   return result;
 }
-
-using TextOpacitySamples =
-    std::vector<std::unordered_map<SVGPreparedLeafKey, double, SVGPreparedLeafKeyHash>>;
-using TextLeafGlyphMap = std::unordered_map<SVGPreparedLeafKey, size_t, SVGPreparedLeafKeyHash>;
-using TextMatrixSamples =
-    std::vector<std::unordered_map<SVGPreparedLeafKey, tgfx::Matrix, SVGPreparedLeafKeyHash>>;
-
-/** Static per-leaf inputs for the text transform certificate. */
-struct TextTransformBase {
-  tgfx::Point anchor = {};
-  size_t glyphIndex = 0;
-};
-
-using TextTransformBaseMap =
-    std::unordered_map<SVGPreparedLeafKey, TextTransformBase, SVGPreparedLeafKeyHash>;
 
 // Real face axes agreed on by every reachable Text that uses one embedded Font. Each axis stays
 // unresolved when those Texts disagree so the @font-face rule never claims a false descriptor.
@@ -530,10 +582,8 @@ class SVGWriterContext {
  public:
   std::shared_ptr<SVGExportBudget> budget = nullptr;
   std::shared_ptr<SVGBuilder::Budget> xmlBudget = nullptr;
-  std::unique_ptr<SVGExportSession> session = nullptr;
-  std::shared_ptr<const SVGFrameSnapshot> initialFrame = nullptr;
-  // Structure snapshot keeps pre-built Repeater copies while other channels stay at t=0.
-  std::shared_ptr<const SVGFrameSnapshot> preparedFrame = nullptr;
+  std::unique_ptr<SVGDocumentSceneRuntime> sceneRuntime = nullptr;
+  std::shared_ptr<const SVGDocumentSceneFrame> sceneFrame = nullptr;
   std::string instancePath = "root";
 
   // A generated id must never shadow an id the document itself uses, otherwise a later reference
@@ -593,8 +643,8 @@ class SVGWriterContext {
   std::unordered_set<std::string> usedIds = {};
 
   // Font* → Woff2FontResult mapping. Populated by SVGExporter::ToSVG's pre-processing pass for
-  // every embedded vector Font resource. The prepared emitter checks this mapping to decide whether
-  // to render Text via the WOFF2 <text> path or fall back to the SVG <path> outline path.
+  // every embedded vector Font resource. The document emitter checks this mapping to decide
+  // whether to render Text via the WOFF2 <text> path or fall back to the SVG <path> outline path.
   // The relativeUrl field stores a `data:font/woff2;base64,...` URI so each SVG is self-contained.
   // `woff2FontOrder` records the registration order so @font-face rules are emitted
   // deterministically across runs — iterating the unordered_map directly would expose pointer-hash
@@ -658,63 +708,15 @@ class SVGWriterContext {
   int nextDefId = 0;
 };
 
-//==============================================================================
-// Distinguishes "nothing to certify" from a real certificate failure so Strict only rejects the
-// latter.
-enum class TextCertificateResult { NotApplicable, Certified, Failed };
-
-// SVGWriter - encapsulates all SVG writing operations
-//==============================================================================
-
-// Collects the prepared draws of a vector layer so the writer can emit prepared shapes with the
-// painter topology produced by the shared tgfx traversal instead of replaying element semantics.
-struct PreparedDrawRecord {
-  std::shared_ptr<tgfx::Shape> shape = nullptr;
-  tgfx::Matrix matrix = {};
-  float paintAlpha = 1.0f;
-  const void* sourceTag = nullptr;
-  const void* painterTag = nullptr;
-};
-
-class PreparedDrawCollector : public tgfx::VectorDrawSink {
- public:
-  void drawShape(const tgfx::VectorDrawOp& op) override {
-    PreparedDrawRecord record = {};
-    record.shape = op.shape;
-    record.matrix = op.matrix;
-    record.paintAlpha = op.paints.empty() ? 1.0f : op.paints.front().color.alpha;
-    record.sourceTag = op.sourceTag;
-    record.painterTag = op.painterTag;
-    draws.push_back(std::move(record));
-    hasMultiplePaints = hasMultiplePaints || op.paints.size() > 1;
-  }
-
-  void drawGlyphRun(const tgfx::VectorDrawOp& /*op*/) override {
-    hasGlyphRun = true;
-  }
-
-  void drawOwnGeometry(const tgfx::VectorDrawOp& /*op*/) override {
-    hasOwnGeometry = true;
-  }
-
-  std::vector<PreparedDrawRecord> draws = {};
-  bool hasGlyphRun = false;
-  bool hasOwnGeometry = false;
-  bool hasMultiplePaints = false;
-};
-
 static bool CompatibleSampledClock(const SVGAnimationBinding* primary,
                                    const SVGAnimationBinding* binding);
-static bool MergeSampledClock(const std::vector<const SVGAnimationBinding*>& bindings,
-                              double* totalSeconds, double* frameRate, bool* repeatIndefinite,
-                              bool* paused);
 
 struct SVGShadowOverrides {
   std::unordered_map<const Node*, bool> showBehind = {};
   std::unordered_map<const Node*, bool> shadowOnly = {};
 };
 
-class SVGWriter {
+class SVGWriter : private SVGDocumentEmitterHost {
   friend class SVGExporter;
 
  public:
@@ -753,7 +755,6 @@ class SVGWriter {
     }
     _animWriter.ConfigureBudget(_context->budget, positionError, alphaError);
     _animWriter.SetIdPools(&_context->reservedIds, &_context->usedIds);
-    _animWriter.setFrameOracle(_context->session.get());
     _animWriter.SetStrictPolicy(_animationStrict);
     _animWriter.SetDiagnostics(_diagnostics);
     _animWriter.SetImageHrefResolver(&SVGWriter::ResolveImageHrefCallback, this);
@@ -763,6 +764,10 @@ class SVGWriter {
     return _rejected || _animWriter.failed() ||
            (_context->budget != nullptr && _context->budget->failed()) ||
            (_context->xmlBudget != nullptr && _context->xmlBudget->failed);
+  }
+
+  bool hasXmlBudgetFailure() const {
+    return _context->xmlBudget != nullptr && _context->xmlBudget->failed;
   }
 
   std::string rejectionReason() const {
@@ -811,10 +816,10 @@ class SVGWriter {
   bool _rejected = false;
   float _rasterScale = 2.0f;
   SVGExportOptions _exportOptions = {};
-  std::unique_ptr<SVGPreparedEmitter> _preparedEmitter = nullptr;
-  std::unordered_set<const Node*> _authoredSources = {};
-  std::unordered_set<const void*> _primitiveExclusions = {};
-  // Actual instance scope currently being written, matching the session's instance paths.
+  std::unique_ptr<SVGDocumentEmitter> _documentEmitter = nullptr;
+  Matrix _foldedBodyMatrix = {};
+  std::string _foldedBodyLayerId = {};
+  // Actual instance scope currently being written, matching the document scene's instance paths.
   std::vector<std::string> _scopePaths = {};
   const std::string _rootScopePath = "root";
   std::string _currentLayerPath = {};
@@ -828,13 +833,13 @@ class SVGWriter {
   GPUContext _gpu;
   LayerBuildResult _buildResult = {};
 
-  // Closed composite replacements, keyed by every layer path the patch consumes. A layer is either
-  // fully replaced by the patch or partially consumed as an open ancestor whose own content is
-  // already baked while its remaining children stay vector.
+  // Closed composite replacements, keyed by every layer path the patch consumes. A fully consumed
+  // layer is skipped; a partially consumed pass-through container keeps its remaining children.
   struct CompositePatch {
     std::string href = {};
     tgfx::Rect region = tgfx::Rect::MakeEmpty();
     const tgfx::Layer* coordinateSpace = nullptr;
+    std::string blendStyle = {};
     bool emitted = false;
   };
   struct CompositeLayerUse {
@@ -844,17 +849,11 @@ class SVGWriter {
   std::vector<CompositePatch> _compositePatches = {};
   std::unordered_map<std::string, CompositeLayerUse> _compositeLayerUses = {};
 
-  // Group pose steps consumed by prepared leaves instead of a second authored walk.
-  const std::vector<SVGGroupTransformStep>* _preparedGroupSteps = nullptr;
   SVGShadowOverrides* _shadowOverrides = nullptr;
 
   // Total transform applied to the mask layer body while a <mask> / <clipPath> def is being
   // written. Set by writeMaskOrClipDef so the content writers do not have to recompute it.
   Matrix _maskContentTransform = {};
-
-  // Actual mask layer copy selected through the owner's runtime mask link. Using it keeps a shared
-  // or cross-parent mask bound to the exact prepared draws the renderer consumes.
-  const SVGInstanceLayerSnapshot* _maskBodySnapshot = nullptr;
 
   // True while emitting a <clipPath> body. Inside <clipPath> the inside/outside test is driven by
   // clip-rule, not fill-rule, so the even-odd flag has to be written under a different name.
@@ -864,13 +863,21 @@ class SVGWriter {
   // geometry there, so those layers keep plain <g> containers instead of nested <svg> viewports.
   bool _definitionBody = false;
 
-  std::string generateId(const std::string& prefix) {
+  std::string generateId(const std::string& prefix) override {
     return _context->generateId(prefix);
+  }
+
+  std::string uniqueId(const std::string& desired) override {
+    return _context->uniqueId(desired);
+  }
+
+  std::string uniqueDefinitionId(const std::string& desired) override {
+    return _context->uniqueDefinitionId(desired);
   }
 
   void addWarning(std::string message, const char* reasonCode = "unsupported",
                   SVGDiagnosticAction action = SVGDiagnosticAction::Dropped,
-                  const Node* source = nullptr) {
+                  const Node* source = nullptr) override {
     if (_warnings != nullptr) {
       _warnings->push_back(message);
     }
@@ -905,7 +912,7 @@ class SVGWriter {
     std::string resolved;
     const bool runtimeImage = image->getRuntimeImage() != nullptr;
     auto* context = runtimeImage ? _gpu.lockContext() : nullptr;
-    resolved = GetImageHref(image, _context->session.get(), currentScopePath(),
+    resolved = GetImageHref(image, _context->sceneRuntime.get(), currentScopePath(),
                             _context->budget.get(), &mimeRecognized, ImageConsumer::ImagePattern,
                             context, nullptr, nullptr, &failureReason);
     if (runtimeImage) {
@@ -925,6 +932,54 @@ class SVGWriter {
     return true;
   }
 
+  bool resolveImageHref(const Image* image, ImageConsumer consumer, const std::string& instancePath,
+                        int* outWidth, int* outHeight, std::string* href, bool* mimeRecognized,
+                        std::string* reason) override {
+    if (image == nullptr || href == nullptr) {
+      return false;
+    }
+    bool recognized = true;
+    std::string failureReason;
+    const bool runtimeImage = image->getRuntimeImage() != nullptr;
+    auto* context = runtimeImage ? _gpu.lockContext() : nullptr;
+    std::string resolved =
+        GetImageHref(image, _context->sceneRuntime.get(), instancePath, _context->budget.get(),
+                     &recognized, consumer, context, outWidth, outHeight, &failureReason);
+    if (runtimeImage) {
+      _gpu.unlock();
+    }
+    if (mimeRecognized != nullptr) {
+      *mimeRecognized = recognized;
+    }
+    if (resolved.empty()) {
+      if (reason != nullptr) {
+        *reason = !failureReason.empty()
+                      ? failureReason
+                      : (_context->budget != nullptr && _context->budget->failed()
+                             ? _context->budget->failureReason()
+                             : "image bytes are unavailable");
+      }
+      return false;
+    }
+    *href = std::move(resolved);
+    return true;
+  }
+
+  std::string writeDocumentFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
+                                              const std::vector<LayerStyle*>& styles,
+                                              const Layer* owner,
+                                              const std::string& filterId) override {
+    return writeFilterAndStyleDefs(filters, styles, owner, nullptr, &filterId);
+  }
+
+  const Woff2FontResult* matchedWoff2Font(const Font* font) override {
+    if (font == nullptr) {
+      return nullptr;
+    }
+    auto found = _context->woff2Fonts.find(font);
+    return found == _context->woff2Fonts.end() ? nullptr : &found->second;
+  }
+
   const LayerBuildResult& ensureBuildResult();
 
   // Bakes one isolated layer into a PNG. ValidEmpty is a successful no-contribution, while Failed
@@ -935,51 +990,29 @@ class SVGWriter {
   bool renderLayerAsImage(const Layer* layer, ExternalMaskMode maskMode, tgfx::Rect* bounds,
                           std::string* href);
 
-  // Tries one layer's closed source scope before the isolated masked-layer raster. Returns false
-  // when the plan cannot splice this layer at the current output position.
-  bool tryClosedLayerConsumption(SVGBuilder& out, const Layer* layer);
-
   // Plans and renders every closed composite consumption needed by backdrop-dependent styles.
-  // PreserveAppearance rejects and only BestEffort keeps the explicitly degraded vector output.
   bool prepareClosedCompositeBakes();
 
-  // Emits the raster patch for one consumption at the anchor layer's document position.
-  void writeCompositePatch(SVGBuilder& out, size_t patchIndex, const std::string& layerPath);
-
-  // Emits one replacement image, mapped from the consumption's coordinate space to `targetSpace`.
-  bool writeCompositeImage(SVGBuilder& out, const std::string& href, const tgfx::Rect& region,
-                           const tgfx::Layer* coordinateSpace, const tgfx::Layer* targetSpace);
+  // Emits the replacement image for one consumption at the anchor layer's document position.
+  void writeCompositePatch(SVGBuilder& out, size_t patchIndex, const std::string& layerPath,
+                           const Layer* anchorLayer, bool fullyConsumed);
 
   // Strict policies reject a missing closed bake; only BestEffort reports the dropped backdrop.
-  void reportClosedCompositeFailure(const std::string& reason);
+  void reportClosedCompositeFailure(const std::string& reason,
+                                    const char* reasonCode = "backdrop-composite");
 
-  // Result of the prepared-content path. Output and ValidEmpty mirror SVGPreparedEmitResult;
-  // Unavailable means the prepared snapshot or resource cannot serve this layer, so the caller must
-  // report the loss; Failed is a contract, budget or serialization failure that must reject.
-  enum class PreparedWriteResult { Output, ValidEmpty, Unavailable, Failed };
+  /** True when the layer body is served by the document emitter. */
+  bool layerUsesDocumentEmitter(const Layer* layer) const;
 
-  // True when the layer's prepared draws can be emitted for both placements, with every animated
-  // content node hosted by a prepared track or sampled text path and every image pattern resolvable.
-  bool canEmitPreparedContents(const Layer* layer) const;
+  /** Returns the document emitter shared by every layer in this export. */
+  SVGDocumentEmitter& ensureDocumentEmitter();
 
-  // Emits the layer contents by pairing every prepared draw in placement with its prepared
-  // geometry and painter. ValidEmpty is a successful no-contribution; only Failed rejects.
-  PreparedWriteResult writePreparedContents(
-      SVGBuilder& out, const Layer* layer, float alpha, LayerPlacement placement,
-      const std::vector<SVGGroupTransformStep>* groupSteps = nullptr);
+  /** Applies the active instance, layer and definition state to the shared document emitter. */
+  SVGDocumentEmitter& documentEmitterForScope();
 
-  // Returns the text container whose animation the prepared draws must be wrapped in, if any.
-  const Node* preparedWrapperNode(const Layer* layer) const;
-
-  // Returns the single animated Group whose pose must decorate every prepared leaf, if any.
-  const Group* preparedGroupTransform(const Layer* layer) const;
-
-  // Emits one prepared placement inside the wrapper emitted for its container animation.
-  PreparedWriteResult writeWrappedPreparedContents(SVGBuilder& out, const Layer* layer, float alpha,
-                                                   LayerPlacement placement);
-
-  /** Returns the prepared leaf emitter shared by every static layer in this export. */
-  SVGPreparedEmitter& ensurePreparedEmitter();
+  /** Emits one content pass through the document emitter. */
+  void writeDocumentLayerContents(SVGBuilder& out, const Layer* layer, float alpha,
+                                  LayerPlacement placement, bool acceptAnyPlacement);
 
   // Folds a wrapper's transform (and optional layer id) onto the elements the next body emits, so
   // callers can skip a container that would carry nothing else. endFoldedBodyTransform restores
@@ -987,80 +1020,29 @@ class SVGWriter {
   void beginFoldedBodyTransform(const Matrix& matrix, const std::string& layerId = {});
   void endFoldedBodyTransform();
 
-  /** Collects TextModifier nodes whose alpha or transform channels animate inside this layer. */
-  void collectAnimatedTextModifiers(const std::vector<Element*>& elements,
-                                    std::vector<const TextModifier*>* modifiers) const;
-  void collectAnimatedTextSelectors(const std::vector<Element*>& elements,
-                                    std::vector<const RangeSelector*>* selectors) const;
-  void collectTextModifiers(const std::vector<Element*>& elements,
-                            std::vector<const TextModifier*>* modifiers) const;
-  void collectAnimatedTextNodes(const std::vector<Element*>& elements,
-                                std::vector<const Text*>* texts) const;
-  bool hasTextAnimation(const Layer* layer) const;
-  bool hasDiscreteTextAnimation(const Layer* layer) const;
-  bool buildTextTracks(const Layer* layer);
-  TextCertificateResult buildTextAlphaCertificate(const Layer* layer, const Text* text,
-                                                  const std::vector<const TextModifier*>& modifiers,
-                                                  const std::vector<double>& frames,
-                                                  const TextOpacitySamples& opacitySamples,
-                                                  const TextLeafGlyphMap& leafGlyphs,
-                                                  double duration, double frameRate, bool periodic);
-  TextCertificateResult buildTextTransformCertificate(
-      const Layer* layer, const Text* text, const std::vector<const TextModifier*>& modifiers,
-      const std::vector<double>& frames, const TextMatrixSamples& matrixSamples,
-      const TextTransformBaseMap& bases, double duration, double frameRate, bool periodic);
-  bool buildTextVariants(const Layer* layer);
-  void writeTextVariants(SVGBuilder& out, const Layer* layer, float alpha);
   bool hasStructuralFilterAnimation(const Layer* layer) const;
   bool buildFilterVariants(const Layer* layer);
   void writeFilterStructureAnimates(SVGBuilder& out);
-  using LeafOpacityTracks =
-      std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafOpacityTrack, SVGPreparedLeafKeyHash>;
-  using LeafTransformTracks =
-      std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafTransformTrack, SVGPreparedLeafKeyHash>;
-  using LeafPaintTracks =
-      std::unordered_map<SVGPreparedLeafKey, SVGPreparedLeafPaintTrack, SVGPreparedLeafKeyHash>;
-  LeafOpacityTracks _leafOpacityTracks = {};
-  LeafTransformTracks _leafTransformTracks = {};
-  LeafPaintTracks _leafPaintTracks = {};
-  struct TextVariant {
-    std::string key = {};
-    std::shared_ptr<const SVGFrameSnapshot> frame = nullptr;
-    LeafOpacityTracks opacity = {};
-    LeafTransformTracks transform = {};
-    LeafPaintTracks paint = {};
-  };
-  struct TextVariantSegment {
-    double start = 0;
-    double end = 0;
-    size_t variant = 0;
-  };
-  bool buildVariantTracks(const Layer* layer, TextVariant* variant,
-                          const std::vector<TextVariantSegment>& segments, size_t variantIndex,
-                          double duration, double frameRate);
-  std::vector<TextVariant> _textVariants = {};
   struct FilterVariant {
     std::string id = {};
     std::string state = {};
   };
+  struct FilterVariantSegment {
+    double start = 0;
+    double end = 0;
+    size_t variant = 0;
+  };
   std::vector<FilterVariant> _filterVariants = {};
-  std::vector<TextVariantSegment> _filterVariantSegments = {};
+  std::vector<FilterVariantSegment> _filterVariantSegments = {};
   double _filterVariantDurationSeconds = 0;
   LoopMode _filterVariantLoop = LoopMode::Once;
   bool _filterVariantPaused = false;
-  std::vector<TextVariantSegment> _textVariantSegments = {};
-  double _textVariantDurationSeconds = 0;
-  LoopMode _textVariantLoop = LoopMode::Once;
-  bool _textVariantPaused = false;
 
-  /** Finds the session snapshot of a layer in the instance scope currently being written. */
-  const SVGInstanceLayerSnapshot* preparedSnapshot(const Layer* layer) const;
-  // True when the layer owns no child nodes and its prepared body is a single element, so the
+  // True when the layer owns no child nodes and its document body is a single element, so the
   // layer itself can be written as that element instead of a wrapper <g>.
   bool layerEmitsSingleElement(const Layer* layer) const;
-  // Resolves a layer that is not the one currently being written, such as a mask body or a shared
-  // mask layer, to its single actual copy in the active scope.
-  const SVGInstanceLayerSnapshot* scopedSnapshot(const Layer* layer) const;
+  /** Returns the actual layer slot in the active scope, used for runtime rasterization and masks. */
+  const SVGDocumentSceneLayer* scopedLayer(const Layer* layer) const;
 
   /** Returns the geometry radius a layer transform error acts on, in document pixels. */
   double layerTransformExtent(const Layer* layer) const;
@@ -1068,12 +1050,6 @@ class SVGWriter {
   /** Writes the layer transform tracks with the document-space certificate extent applied. */
   size_t writeLayerTransformTracks(SVGBuilder& out, const Layer* layer);
 
-  /** Emits the prepared draws of one static layer for one placement through the unified emitter. */
-  PreparedWriteResult writePreparedSnapshot(SVGBuilder& out, const Layer* layer, float alpha,
-                                            const SVGFrameSnapshot* snapshot,
-                                            const LeafOpacityTracks* opacity,
-                                            const LeafTransformTracks* transform,
-                                            const LeafPaintTracks* paint, LayerPlacement placement);
   bool isSoftLightInnerShadowLayer(const Layer* layer) const;
   void writeSoftLightInnerShadowLayer(SVGBuilder& out, const Layer* layer);
 
@@ -1143,24 +1119,13 @@ class SVGWriter {
   std::string writeFilterAndStyleDefs(const std::vector<LayerFilter*>& filters,
                                       const std::vector<LayerStyle*>& styles, const Layer* owner,
                                       const SVGShadowOverrides* overrides = nullptr,
+                                      const std::string* forcedFilterId = nullptr,
                                       bool applyScrollRect = true);
-
-  // Unavailable keeps the legacy aggregated filter, Emitted means the actual stack was written
-  // natively (possibly as a proven no-op), Rejected means the policy refused the whole layer.
-  enum class EffectDefsResult { Unavailable, Emitted, Rejected };
-  EffectDefsResult writeNativeEffectDefs(const Layer* layer, std::string* filterId);
-  EffectDefsResult rejectNativeEffectDefs(const Layer* layer, const std::string& reason);
-  // Compiles every plan binding through the prepared writer's expression compiler.
-  bool compileEffectTracks(const SVGNativeEffectPlan& plan,
-                           std::vector<SVGEffectCompiledAttribute>* tracks, std::string* reason);
-  tgfx::Rect effectSourceBounds(const SVGInstanceLayerSnapshot& snapshot) const;
 
   // Mask / clip-path defs
   using ContentWriter = void (SVGWriter::*)(SVGBuilder&, const Layer*);
   std::string writeMaskOrClipDef(const Layer* maskLayer, const Layer* owner, MaskType maskType);
-  const SVGInstanceLayerSnapshot* actualMask(const Layer* owner) const;
-  bool writePreparedMaskLayer(SVGBuilder& out, const SVGInstanceLayerSnapshot& snapshot,
-                              const tgfx::Matrix& matrix, bool contour, bool root);
+  const SVGDocumentSceneLayer* actualMask(const Layer* owner) const;
 
   // Transform from the mask layer's local space into the owner's parent space, matching
   // Layer::getRelativeMatrix3D(owner) which excludes the owner's own matrix.
@@ -1175,13 +1140,13 @@ class SVGWriter {
   Matrix accumulatedLayerMatrix(const Layer* layer);
   void writeMaskContent(SVGBuilder& out, const Layer* layer);
   void writeClipPathContent(SVGBuilder& out, const Layer* layer);
-  void writePreparedClipPathContent(SVGBuilder& out, const Layer* layer, const Matrix& transform);
+  void writeDocumentClipPathContent(SVGBuilder& out, const Layer* layer, const Matrix& transform);
   void writeClipPathContentRecursive(SVGBuilder& out, const Layer* layer,
                                      const Matrix& parentMatrix = {});
   std::string writeMaskDef(const Layer* maskLayer, const Layer* owner,
                            MaskType maskType = MaskType::Alpha);
   std::string writeClipPathDef(const Layer* maskLayer, const Layer* owner);
-  // Returns the actual parent layer of `layer` in the export session's instance graph, or nullptr
+  // Returns the actual parent layer of `layer` in the document scene's instance graph, or nullptr
   // for top-level layers. writeMaskDef/writeClipPathDef use it to detect cross-parent mask
   // references, where the mask no longer shares the owner's parent space.
   const Layer* findLayerParent(const Layer* layer) const;
@@ -1351,17 +1316,10 @@ std::string SVGWriter::alphaChainInput(const std::string& source, int* alphaInde
   if (source.empty() || source == "SourceGraphic") {
     return "SourceAlpha";
   }
-  // Keep only the alpha channel: the shadow silhouette is the alpha of the previous stage's full
-  // output, which may already carry its own color and offset.
-  auto idx = std::to_string((*alphaIndex)++);
-  std::string result = "chainAlpha" + idx;
-  _defs->openElement("feColorMatrix");
-  _defs->addAttribute("in", source);
-  _defs->addAttribute("type", "matrix");
-  _defs->addAttribute("values", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0");
-  _defs->addAttribute("result", result);
-  _defs->closeElementSelfClosing();
-  return result;
+  // Filter primitives consume the alpha channel directly; feeding the previous shadow result keeps
+  // the chain's accumulated offset without an extra alpha extraction matrix.
+  (void)alphaIndex;
+  return source;
 }
 
 std::string SVGWriter::writeDropShadowFragment(float blurX, float blurY, float offsetX,
@@ -2143,6 +2101,7 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
                                                const std::vector<LayerStyle*>& styles,
                                                const Layer* owner,
                                                const SVGShadowOverrides* overrides,
+                                               const std::string* forcedFilterId,
                                                bool applyScrollRect) {
   if (filters.empty() && styles.empty()) {
     return {};
@@ -2170,6 +2129,13 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
   }
   if (filters.empty() && !hasEffectiveStyle) {
     return {};
+  }
+  if (!styles.empty() && hasEffectiveStyle) {
+    auto name = owner != nullptr && !owner->id.empty() ? owner->id : std::string("(unnamed)");
+    addWarning("layer '" + name +
+                   "' effects are not provably native: styles are emitted through the aggregated "
+                   "SVG filter approximation.",
+               "effect-plan-unsupported", SVGDiagnosticAction::Approximated, owner);
   }
 
   // Pre-scan all filters and styles to find the maximum extent the filter
@@ -2263,7 +2229,9 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
                "differ from the native PAGX output.");
   }
 
-  std::string filterId = generateId("filter");
+  std::string filterId = forcedFilterId != nullptr && !forcedFilterId->empty()
+                             ? *forcedFilterId
+                             : generateId("filter");
   _defs->openElement("filter");
   _defs->addAttribute("id", filterId);
   tgfx::Rect textureBounds = {};
@@ -2318,266 +2286,9 @@ std::string SVGWriter::writeFilterAndStyleDefs(const std::vector<LayerFilter*>& 
 
 // A playing effect channel must land on an emitted primitive attribute; dropping it silently would
 // freeze the source animation without an equivalent SVG track.
-static bool EffectChannelsHaveTargets(const SVGNativeEffectPlan& plan,
-                                      const SVGInstanceLayerSnapshot& layer,
-                                      const SVGFrameSnapshot& frame,
-                                      const SVGAnimationPlan* animation) {
-  if (animation == nullptr) {
-    return true;
-  }
-  const std::vector<SVGEffectSnapshot>* groups[] = {&layer.filterSnapshots, &layer.styleSnapshots};
-  for (const auto* group : groups) {
-    for (const auto& snapshot : *group) {
-      if (snapshot.source == nullptr ||
-          !frame.IsBindingEndpoint(layer.instancePath, snapshot.source, snapshot.runtimeEndpoint)) {
-        continue;
-      }
-      const auto* bindings = animation->BindingsFor(layer.instancePath, snapshot.source);
-      if (bindings == nullptr) {
-        continue;
-      }
-      for (const auto& binding : *bindings) {
-        if (!binding.playing || binding.channel == nullptr) {
-          continue;
-        }
-        bool covered = false;
-        for (const auto& attribute : plan.bindings) {
-          for (const auto& input : attribute.inputs) {
-            if (input.channel == binding.channel) {
-              covered = true;
-              break;
-            }
-          }
-          if (covered) {
-            break;
-          }
-        }
-        if (!covered) {
-          return false;
-        }
-      }
-    }
-  }
-  return true;
-}
-
-static bool EffectPlanIsNative(const SVGNativeEffectPlan& plan) {
-  return plan.capability == SVGCapabilityClass::Native ||
-         plan.capability == SVGCapabilityClass::Generated;
-}
-
-static std::string DescriptorEffectRejection(const std::vector<SVGEffectSnapshot>& snapshots) {
-  for (const auto& snapshot : snapshots) {
-    std::string reason = {};
-    if (!SVGEffectHasDescriptorOutput(snapshot.type, &reason) && !reason.empty()) {
-      return reason;
-    }
-  }
-  return {};
-}
-
-tgfx::Rect SVGWriter::effectSourceBounds(const SVGInstanceLayerSnapshot& snapshot) const {
-  tgfx::Rect bounds = tgfx::Rect::MakeEmpty();
-  for (const auto& op : snapshot.draws) {
-    tgfx::Rect geometry = tgfx::Rect::MakeEmpty();
-    if (op.shape != nullptr) {
-      geometry = op.shape->getBounds();
-    } else if (op.textBlob != nullptr) {
-      geometry = op.textBlob->getBounds();
-    }
-    if (!geometry.isEmpty() && op.matrix.isFinite()) {
-      bounds.join(op.matrix.mapRect(geometry));
-    }
-  }
-  // Tight runtime bounds include child layers and painters that this layer's draws omit.
-  if (snapshot.runtimeLayer != nullptr) {
-    auto runtimeBounds = snapshot.runtimeLayer->getBounds(nullptr, true);
-    if (!runtimeBounds.isEmpty()) {
-      bounds.join(runtimeBounds);
-    }
-  }
-  if (!std::isfinite(bounds.left) || !std::isfinite(bounds.top) || !std::isfinite(bounds.right) ||
-      !std::isfinite(bounds.bottom)) {
-    return tgfx::Rect::MakeEmpty();
-  }
-  return bounds;
-}
 
 bool SVGWriter::scrollRectNeedsClip(const Layer* layer) const {
-  if (layer == nullptr || !layer->hasScrollRect) {
-    return false;
-  }
-  // A content envelope that changes over time is not proved by one prepared frame.
-  if (_animWriter.plan() != nullptr) {
-    return true;
-  }
-  const auto* snapshot = preparedSnapshot(layer);
-  if (snapshot == nullptr) {
-    return true;
-  }
-  auto bounds = effectSourceBounds(*snapshot);
-  const auto& scroll = layer->scrollRect;
-  if (bounds.isEmpty() || !std::isfinite(scroll.x) || !std::isfinite(scroll.y) ||
-      !std::isfinite(scroll.width) || !std::isfinite(scroll.height) || scroll.width < 0 ||
-      scroll.height < 0) {
-    return true;
-  }
-  constexpr float tolerance = 1e-3f;
-  return bounds.left < scroll.x - tolerance || bounds.top < scroll.y - tolerance ||
-         bounds.right > scroll.x + scroll.width + tolerance ||
-         bounds.bottom > scroll.y + scroll.height + tolerance;
-}
-
-SVGWriter::EffectDefsResult SVGWriter::rejectNativeEffectDefs(const Layer* layer,
-                                                              const std::string& reason) {
-  auto name = layer->id.empty() ? std::string("(unnamed)") : layer->id;
-  auto message = "layer '" + name + "' effects are not provably native: " + reason;
-  if (_rejectUnsupported) {
-    addWarning(message + " The static policy rejects the layer.", "effect-plan-unsupported",
-               SVGDiagnosticAction::Rejected, layer);
-    _rejected = true;
-    return EffectDefsResult::Rejected;
-  }
-  addWarning(message + " The legacy aggregated filter is kept as an explicit approximation.",
-             "effect-plan-unsupported", SVGDiagnosticAction::Dropped, layer);
-  return EffectDefsResult::Unavailable;
-}
-
-SVGWriter::EffectDefsResult SVGWriter::writeNativeEffectDefs(const Layer* layer,
-                                                             std::string* filterId) {
-  filterId->clear();
-  const auto* snapshot = scopedSnapshot(layer);
-  if (snapshot == nullptr ||
-      (snapshot->filterSnapshots.empty() && snapshot->styleSnapshots.empty())) {
-    return EffectDefsResult::Unavailable;
-  }
-  const auto* animation =
-      _context->session == nullptr ? nullptr : _context->session->animationPlan();
-  // Only effect attributes are compiled into tracks; a moving layer changes its filter region over
-  // time, and the source bounds below are certified for the initial frame only.
-  const bool contentAnimated = HasNodeAnimation(_animWriter, layer);
-  if (contentAnimated) {
-    return rejectNativeEffectDefs(
-        layer, "the layer content animates so one full-time source bound is unproved.");
-  }
-  auto bounds = effectSourceBounds(*snapshot);
-  if (bounds.isEmpty()) {
-    return rejectNativeEffectDefs(layer, "the layer has no finite source bounds.");
-  }
-  auto documentMatrix = ToTGFX(accumulatedLayerMatrix(layer));
-  SVGEffectNativeContext context = {};
-  context.scope = snapshot->layerPath.empty() ? snapshot->instancePath : snapshot->layerPath;
-  context.sourceInputId = "SourceGraphic";
-  context.fullTimeBounds = bounds;
-  // SVG filter lengths are layer user units, so no device or raster pixel scale applies.
-  context.scale = 1;
-  context.maxDocumentScale = documentMatrix.isFinite() ? documentMatrix.getMaxScale() : 0;
-  context.frame = _context->initialFrame.get();
-  context.animation = animation;
-  // The bounds proof above is the reason the source is complete for the whole time range.
-  context.inputs.fullTimeComplete = !contentAnimated;
-  // The filter input is the same vector replay the static policy already certifies, so the effect
-  // adds no further source channel error of its own.
-  context.inputs.channelResidual = 0;
-  // The layer <g> that carries the filter is itself the source, so its content/contour cannot also
-  // be referenced as a viewport image, and no integer pixel grid, downsampling or spread evidence
-  // exists. Kernel, sampling, style-input and spread proofs stay unavailable rather than assumed.
-  context.inputs.viewportImages = false;
-  context.inputs.sourcePixelGrid = false;
-  context.inputs.noDownsampling = false;
-  std::vector<SVGNativeEffectPlan> plans = {};
-  if (!snapshot->filters.empty()) {
-    auto plan = BuildSVGNativeFilterPlan(*snapshot, context, _context->budget);
-    if (!EffectPlanIsNative(plan)) {
-      auto descriptorReason = DescriptorEffectRejection(snapshot->filterSnapshots);
-      if (!descriptorReason.empty()) {
-        return rejectNativeEffectDefs(layer, descriptorReason);
-      }
-      return rejectNativeEffectDefs(layer, plan.reason);
-    }
-    if (!plan.noOp) {
-      plans.push_back(std::move(plan));
-    }
-  }
-  for (size_t index = 0; index < snapshot->styles.size(); index++) {
-    auto plan = BuildSVGNativeStylePlan(*snapshot, index, context, _context->budget);
-    if (!EffectPlanIsNative(plan)) {
-      auto descriptorReason = DescriptorEffectRejection(snapshot->styleSnapshots);
-      if (!descriptorReason.empty()) {
-        return rejectNativeEffectDefs(layer, descriptorReason);
-      }
-      return rejectNativeEffectDefs(layer, plan.reason);
-    }
-    if (!plan.noOp) {
-      plans.push_back(std::move(plan));
-    }
-  }
-  if (plans.empty()) {
-    return EffectDefsResult::Emitted;
-  }
-  // One layer <g> has a single filter attribute; plans are independent graphs rooted at
-  // SourceGraphic, so a second plan cannot consume the previous plan's output.
-  if (plans.size() > 1) {
-    return rejectNativeEffectDefs(
-        layer, "independent effect plans cannot compose into the single filter of one layer.");
-  }
-  auto& plan = plans.front();
-  // Animated attributes are only native once every playing channel reached a primitive target.
-  if (!EffectChannelsHaveTargets(plan, *snapshot, *_context->initialFrame, animation)) {
-    return rejectNativeEffectDefs(
-        layer, "an animated effect channel has no proved primitive attribute target.");
-  }
-  std::vector<SVGEffectCompiledAttribute> tracks = {};
-  std::string compileReason = {};
-  if (!compileEffectTracks(plan, &tracks, &compileReason)) {
-    if (_context->budget != nullptr && _context->budget->failed()) {
-      // An exhausted sample quota is an atomic export failure, not an approximable layer.
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' effect tracks exceed the shared export quota.",
-                 "effect-plan-budget", SVGDiagnosticAction::Rejected, layer);
-      _rejected = true;
-      return EffectDefsResult::Rejected;
-    }
-    return rejectNativeEffectDefs(layer, compileReason);
-  }
-  if (!EmitSVGNativeEffectPlan(*_defs, plan, tracks, &_animWriter, _context->budget)) {
-    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                   "' native effect defs failed their emission contract.",
-               "effect-plan-emit", SVGDiagnosticAction::Rejected, layer);
-    _rejected = true;
-    return EffectDefsResult::Rejected;
-  }
-  *filterId = plan.filterId;
-  return EffectDefsResult::Emitted;
-}
-
-bool SVGWriter::compileEffectTracks(const SVGNativeEffectPlan& plan,
-                                    std::vector<SVGEffectCompiledAttribute>* tracks,
-                                    std::string* reason) {
-  if (plan.bindings.empty()) {
-    return true;
-  }
-  // A local proof budget keeps an unprovable attribute a layer-level rejection instead of failing
-  // the whole export; the accepted samples are still charged to the shared export quota below.
-  SVGTrackBudget local = _animWriter.TrackBudget();
-  local.shared = nullptr;
-  local.failed = false;
-  local.failureReason.clear();
-  local.instancePath = currentScopePath();
-  const auto before = local.totalSamples;
-  if (!CompileSVGEffectAttributes(plan, &local, tracks)) {
-    *reason = local.failureReason.empty()
-                  ? "the effect attributes lack a continuous reconstruction proof."
-                  : local.failureReason;
-    return false;
-  }
-  const auto used = local.totalSamples - before;
-  if (used > 0 &&
-      (_context->budget == nullptr || !_context->budget->consume(SVGBudgetKind::Samples, used))) {
-    *reason = "the effect tracks exceed the shared export sample quota.";
-    return false;
-  }
-  return true;
+  return layer != nullptr && layer->hasScrollRect;
 }
 
 //==============================================================================
@@ -2714,11 +2425,6 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
                            _doc, _bakeUnsupported, _rasterScale, _warnings, _animWriter.plan(),
                            _rejectUnsupported, _animationStrict, _diagnostics, _budget, _nativeText);
     nestedWriter._maskContentTransform = maskRelativeMatrix(maskLayer, owner);
-    nestedWriter._maskBodySnapshot = actualMask(owner);
-    if (nestedWriter._maskBodySnapshot == nullptr ||
-        nestedWriter._maskBodySnapshot->source != maskLayer) {
-      nestedWriter._maskBodySnapshot = scopedSnapshot(maskLayer);
-    }
     nestedWriter._nestedMaskRef = nestedMaskId;
     nestedWriter._clipPathContent = isClipPath;
     nestedWriter._definitionBody = true;
@@ -2738,55 +2444,36 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
 }
 
 void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
-  // The <mask> element itself lives in the owner's parent space (we attach
-  // mask="url(...)" on the layer's outer <g>, which has no transform). PAGX
-  // semantics: the mask layer's own matrix participates in mask placement
-  // (Layer::getMaskData computes mask->getRelativeMatrix3D(owner), which
-  // when mask and owner share a parent reduces to mask->matrix). Wrap the
-  // mask body in a <g transform="..."> so the mask layer's own left/top/
-  // matrix moves the mask shape correctly without leaking onto the owner.
-  // The mask body is placed in the owner's parent space. _maskContentTransform carries the full
-  // relative matrix (mask -> common ancestor -> owner parent), which is exactly what
-  // Layer::getRelativeMatrix3D(owner) computes, so a cross-parent mask no longer drifts.
-  const SVGInstanceLayerSnapshot* snapshot = _maskBodySnapshot;
-  if (snapshot == nullptr || snapshot->source != layer ||
-      snapshot->instancePath != currentScopePath()) {
-    snapshot = scopedSnapshot(layer);
-  }
-  const bool bestEffort = !_rejectUnsupported && !_bakeUnsupported;
-  const bool preparedBody = snapshot != nullptr && layer->composition == nullptr &&
-                            (layer->contents.empty() || !snapshot->draws.empty());
-  if (!preparedBody && !bestEffort) {
-    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                   "' mask content has no prepared draws under the selected static policy.",
-               "mask-prepared-unavailable", SVGDiagnosticAction::Rejected, layer);
-    _rejected = true;
+  if (layer == nullptr) {
     return;
   }
-  std::string transform = MatrixToSVGTransform(_maskContentTransform);
   std::string filterId;
   if (!layer->filters.empty() || !layer->styles.empty()) {
-    filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer, nullptr, false);
+    const bool hasTextureFilter =
+        std::any_of(layer->filters.begin(), layer->filters.end(), IsTextureFilterNode);
+    if (hasTextureFilter) {
+      filterId =
+          writeFilterAndStyleDefs(layer->filters, layer->styles, layer, nullptr, nullptr, false);
+    } else {
+      auto& emitter = documentEmitterForScope();
+      filterId = emitter.writeLayerEffectDefs(layer, false);
+      if (emitter.failed()) {
+        _rejected = true;
+      }
+    }
   }
   const char* blendStr =
       layer->blendMode != BlendMode::Normal ? BlendModeToSVGString(layer->blendMode) : nullptr;
-  // A wrapper that only carries the placement matrix is redundant when the body has no child
-  // layers: SVG lets every emitted element carry that matrix itself, so the mask keeps the same
-  // geometry without a group that only exists to hold a transform. Animated bodies keep the group
-  // because their transform channels replace, not extend, the element's own transform attribute.
-  const bool maskBodyAnimated = LayerBodyIsAnimated(_animWriter, layer);
-  const bool foldTransform = preparedBody && !maskBodyAnimated && !transform.empty() &&
-                             layer->alpha >= 1.0f && filterId.empty() && blendStr == nullptr &&
-                             _nestedMaskRef.empty() && layer->children.empty();
-  bool needsWrapper = (!transform.empty() && !foldTransform) || layer->alpha < 1.0f ||
-                      !filterId.empty() || blendStr != nullptr || !_nestedMaskRef.empty();
+  std::string transform = MatrixToSVGTransform(_maskContentTransform);
+  bool needsWrapper = !transform.empty() || layer->alpha < 1.0f || !filterId.empty() ||
+                      blendStr != nullptr || !_nestedMaskRef.empty();
   if (needsWrapper) {
     out.openElement("g");
     if (!transform.empty()) {
       out.addAttribute("transform", transform);
     }
     if (layer->alpha < 1.0f) {
-      out.addAttribute("opacity", FloatToString(layer->alpha));
+      out.addAttribute("opacity", CssFloatToString(layer->alpha));
     }
     if (blendStr != nullptr) {
       out.addAttribute("style", std::string("mix-blend-mode:") + blendStr);
@@ -2799,67 +2486,18 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
     }
     out.closeElementStart();
   }
-  bool bodyWritten = false;
-  if (preparedBody) {
-    // Prepared draws stay in layer space; the wrapper above (or the folded base transform) supplies
-    // the mask placement matrix.
-    SVGLayerPathScope activePath(&_currentLayerPath, snapshot->layerPath);
-    _animWriter.SetLayerContext(snapshot);
-    if (foldTransform) {
-      beginFoldedBodyTransform(_maskContentTransform);
-    }
-    bool hasBackgroundPaint = false;
-    bool hasForegroundPaint = false;
-    for (const auto& op : snapshot->draws) {
-      for (const auto& paint : op.paints) {
-        if (paint.placement == tgfx::LayerPlacement::Foreground) {
-          hasForegroundPaint = true;
-        } else {
-          hasBackgroundPaint = true;
-        }
-      }
-    }
-    auto background = hasBackgroundPaint
-                          ? writePreparedContents(out, layer, 1.0f, LayerPlacement::Background)
-                          : PreparedWriteResult::ValidEmpty;
-    auto foreground = PreparedWriteResult::ValidEmpty;
-    if (hasForegroundPaint && (background == PreparedWriteResult::Output ||
-                               background == PreparedWriteResult::ValidEmpty)) {
-      foreground = writePreparedContents(out, layer, 1.0f, LayerPlacement::Foreground);
-    }
-    if (foldTransform) {
-      endFoldedBodyTransform();
-    }
-    if (background == PreparedWriteResult::Failed || foreground == PreparedWriteResult::Failed) {
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' mask content failed its prepared draw contract.",
-                 "mask-prepared-failed", SVGDiagnosticAction::Rejected, layer);
-      _rejected = true;
-      bodyWritten = true;
-    } else if (background == PreparedWriteResult::Unavailable ||
-               foreground == PreparedWriteResult::Unavailable) {
-      if (!bestEffort) {
-        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                       "' mask content cannot be served by its prepared snapshot.",
-                   "mask-prepared-unavailable", SVGDiagnosticAction::Rejected, layer);
-        _rejected = true;
-        bodyWritten = true;
-      }
-    } else {
-      bodyWritten = true;
-    }
-  }
-  if (!bodyWritten) {
-    if (layer->composition != nullptr) {
-      for (const auto* compLayer : layer->composition->layers) {
+  if (layer->composition != nullptr) {
+    for (const auto* compLayer : layer->composition->layers) {
+      if (compLayer != nullptr) {
         writeLayer(out, compLayer);
       }
-    } else {
-      // A mask needs the alpha union of both placements; a per-layer bitmap here would be
-      // transformed and alpha-weighted twice, so the body is dropped instead of reinterpreted.
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' mask content has no prepared draws and is dropped.",
-                 "mask-prepared-dropped", SVGDiagnosticAction::Dropped, layer);
+    }
+  } else {
+    auto& emitter = documentEmitterForScope();
+    _animWriter.SetTransformExtent(layerTransformExtent(layer));
+    emitter.writeMaskLayerContents(out, layer, Matrix{});
+    if (emitter.failed()) {
+      _rejected = true;
     }
   }
   for (const auto* child : layer->children) {
@@ -2918,7 +2556,7 @@ void SVGWriter::writeClipPathContent(SVGBuilder& out, const Layer* layer) {
   // <mask> instead, because a clip region cannot include it.
   // _maskContentTransform already includes the mask layer's own matrix, so the root layer is
   // emitted with it directly and children keep accumulating their own transforms.
-  writePreparedClipPathContent(out, layer, _maskContentTransform);
+  writeDocumentClipPathContent(out, layer, _maskContentTransform);
   for (const auto* child : layer->children) {
     writeClipPathContentRecursive(out, child, _maskContentTransform);
   }
@@ -2929,7 +2567,7 @@ void SVGWriter::writeClipPathContentRecursive(SVGBuilder& out, const Layer* laye
   Matrix layerMatrix = BuildLayerMatrix(layer);
   Matrix combined = parentMatrix * layerMatrix;
 
-  writePreparedClipPathContent(out, layer, combined);
+  writeDocumentClipPathContent(out, layer, combined);
   // The contour root keeps its own alpha, but a hidden or fully transparent descendant covers
   // nothing and must not enlarge the clip region.
   for (const auto* child : layer->children) {
@@ -2939,90 +2577,28 @@ void SVGWriter::writeClipPathContentRecursive(SVGBuilder& out, const Layer* laye
     writeClipPathContentRecursive(out, child, combined);
   }
 }
-
-void SVGWriter::writePreparedClipPathContent(SVGBuilder& out, const Layer* layer,
+void SVGWriter::writeDocumentClipPathContent(SVGBuilder& out, const Layer* layer,
                                              const Matrix& transform) {
-  const bool bestEffort = !_rejectUnsupported && !_bakeUnsupported;
-  const SVGInstanceLayerSnapshot* snapshot = _maskBodySnapshot;
-  if (snapshot == nullptr || snapshot->source != layer ||
-      snapshot->instancePath != currentScopePath()) {
-    snapshot = scopedSnapshot(layer);
-  }
-  if (snapshot == nullptr) {
-    if (!bestEffort) {
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' clip content has no prepared draws under the selected policy.",
-                 "clip-prepared-unavailable", SVGDiagnosticAction::Rejected, layer);
-      _rejected = true;
-      return;
-    }
-    // <clipPath> only accepts shapes, so a bitmap cannot replace the missing vector body.
-    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                   "' clip content has no prepared draws and is dropped.",
-               "clip-prepared-dropped", SVGDiagnosticAction::Dropped, layer);
+  if (layer == nullptr) {
     return;
   }
-  // A wrapper that only carries this clip body's placement is redundant: SVG lets every emitted
-  // element carry that matrix itself. Animated bodies keep the group because their transform
-  // channels replace, not extend, the element's own transform attribute.
-  const bool bodyAnimated = LayerBodyIsAnimated(_animWriter, layer);
-  std::string transformString = MatrixToSVGTransform(transform);
-  const bool foldTransform = !transformString.empty() && !bodyAnimated;
-  bool wrapped = !transformString.empty() && !foldTransform;
-  if (wrapped) {
-    out.openElement("g");
-    out.addAttribute("transform", transformString);
-    out.closeElementStart();
-  }
-  SVGLayerPathScope activePath(&_currentLayerPath, snapshot->layerPath);
-  _animWriter.SetLayerContext(snapshot);
-  if (foldTransform) {
-    beginFoldedBodyTransform(transform);
-  }
-  bool hasBackgroundPaint = false;
-  bool hasForegroundPaint = false;
-  for (const auto& op : snapshot->draws) {
-    for (const auto& paint : op.paints) {
-      if (paint.placement == tgfx::LayerPlacement::Foreground) {
-        hasForegroundPaint = true;
-      } else {
-        hasBackgroundPaint = true;
+  if (layer->composition != nullptr) {
+    for (const auto* compLayer : layer->composition->layers) {
+      if (compLayer != nullptr) {
+        writeClipPathContentRecursive(out, compLayer, transform);
       }
     }
-  }
-  auto background = hasBackgroundPaint
-                        ? writeWrappedPreparedContents(out, layer, 1.0f, LayerPlacement::Background)
-                        : PreparedWriteResult::ValidEmpty;
-  auto foreground = PreparedWriteResult::ValidEmpty;
-  if (hasForegroundPaint && (background == PreparedWriteResult::Output ||
-                             background == PreparedWriteResult::ValidEmpty)) {
-    foreground = writeWrappedPreparedContents(out, layer, 1.0f, LayerPlacement::Foreground);
-  }
-  if (foldTransform) {
-    endFoldedBodyTransform();
-  }
-  if (wrapped) {
-    out.closeElement();
-  }
-  if (background == PreparedWriteResult::Failed || foreground == PreparedWriteResult::Failed) {
-    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                   "' clip content failed its prepared draw contract.",
-               "clip-prepared-failed", SVGDiagnosticAction::Rejected, layer);
-    _rejected = true;
     return;
   }
-  if (background == PreparedWriteResult::Unavailable ||
-      foreground == PreparedWriteResult::Unavailable) {
-    if (!bestEffort) {
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' clip content cannot be served by its prepared snapshot.",
-                 "clip-prepared-unavailable", SVGDiagnosticAction::Rejected, layer);
-      _rejected = true;
-      return;
-    }
-    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                   "' clip content cannot be served by its prepared snapshot and is dropped.",
-               "clip-prepared-dropped", SVGDiagnosticAction::Dropped, layer);
+  auto& emitter = ensureDocumentEmitter();
+  emitter.setInstancePath(currentScopePath());
+  emitter.setClipPathContent(true);
+  emitter.setDefinitionBody(true);
+  emitter.setLayerPath(_currentLayerPath);
+  _animWriter.SetTransformExtent(layerTransformExtent(layer));
+  emitter.writeClipPathLayerContents(out, layer, transform);
+  if (emitter.failed()) {
+    _rejected = true;
   }
 }
 
@@ -3036,46 +2612,46 @@ std::string SVGWriter::writeClipPathDef(const Layer* maskLayer, const Layer* own
 }
 
 const Layer* SVGWriter::findLayerParent(const Layer* layer) const {
-  if (layer == nullptr || _context->initialFrame == nullptr) {
+  if (layer == nullptr || _context->sceneFrame == nullptr) {
     return nullptr;
   }
-  const auto* snapshot = scopedSnapshot(layer);
-  if (snapshot == nullptr || snapshot->parentLayer >= _context->initialFrame->layers.size()) {
+  const auto* instance = scopedLayer(layer);
+  if (instance == nullptr || instance->parentLayer >= _context->sceneFrame->layers.size()) {
     return nullptr;
   }
-  return _context->initialFrame->layers[snapshot->parentLayer].source;
+  return _context->sceneFrame->layers[instance->parentLayer].source;
 }
 
 std::string SVGWriter::maskSpaceKey(const Layer* owner) const {
-  if (owner == nullptr || _context->initialFrame == nullptr) {
+  if (owner == nullptr || _context->sceneFrame == nullptr) {
     return {};
   }
-  const auto* snapshot = scopedSnapshot(owner);
-  if (snapshot == nullptr) {
+  const auto* instance = scopedLayer(owner);
+  if (instance == nullptr) {
     return {};
   }
-  if (snapshot->parentLayer < _context->initialFrame->layers.size()) {
-    return _context->initialFrame->layers[snapshot->parentLayer].layerPath;
+  if (instance->parentLayer < _context->sceneFrame->layers.size()) {
+    return _context->sceneFrame->layers[instance->parentLayer].layerPath;
   }
-  return "root:" + snapshot->instancePath;
+  return "root:" + instance->instancePath;
 }
 
 bool SVGWriter::isMaskOwner(const Layer* layer) const {
-  if (layer == nullptr || _context->initialFrame == nullptr) {
+  if (layer == nullptr || _context->sceneFrame == nullptr) {
     return false;
   }
   // Every actual copy of this authored node in the current scope must be consumed as a mask; a
   // copy that another layer still paints stays visible. The lookup cannot depend on the current
   // layer path because callers test children before descending into them.
   bool found = false;
-  for (const auto& candidate : _context->initialFrame->layers) {
+  for (const auto& candidate : _context->sceneFrame->layers) {
     if (candidate.source != layer || candidate.runtimeLayer == nullptr ||
         candidate.instancePath != currentScopePath()) {
       continue;
     }
     found = true;
     bool usedAsMask = false;
-    for (const auto& owner : _context->initialFrame->layers) {
+    for (const auto& owner : _context->sceneFrame->layers) {
       if (owner.instancePath == candidate.instancePath && owner.runtimeLayer != nullptr &&
           owner.runtimeLayer->mask() == candidate.runtimeLayer) {
         usedAsMask = true;
@@ -3089,40 +2665,37 @@ bool SVGWriter::isMaskOwner(const Layer* layer) const {
   return found;
 }
 
-const SVGInstanceLayerSnapshot* SVGWriter::actualMask(const Layer* owner) const {
-  const auto* snapshot = scopedSnapshot(owner);
-  if (snapshot == nullptr || snapshot->maskLayer >= _context->initialFrame->layers.size()) {
+const SVGDocumentSceneLayer* SVGWriter::actualMask(const Layer* owner) const {
+  const auto* instance = scopedLayer(owner);
+  if (instance == nullptr || _context->sceneFrame == nullptr ||
+      instance->maskLayer >= _context->sceneFrame->layers.size()) {
     return nullptr;
   }
-  const auto* mask = &_context->initialFrame->layers[snapshot->maskLayer];
-  return mask->runtimeLayer != nullptr && _context->initialFrame->root->contains(mask->runtimeLayer)
+  const auto* mask = &_context->sceneFrame->layers[instance->maskLayer];
+  return mask->runtimeLayer != nullptr && _context->sceneFrame->root->contains(mask->runtimeLayer)
              ? mask
              : nullptr;
 }
 
 bool SVGWriter::hasValidMask(const Layer* layer) const {
-  const auto* snapshot = scopedSnapshot(layer);
-  if (snapshot == nullptr || snapshot->runtimeLayer == nullptr ||
-      _context->initialFrame->root == nullptr) {
+  const auto* instance = scopedLayer(layer);
+  if (instance == nullptr || instance->runtimeLayer == nullptr || _context->sceneFrame == nullptr ||
+      _context->sceneFrame->root == nullptr) {
     return false;
   }
-  // A hidden authored mask is ignored by the renderer even though the runtime build makes the
-  // mask layer visible for tgfx's hasValidMask check.
   if (layer->mask != nullptr && !layer->mask->visible) {
     return false;
   }
-  auto mask = snapshot->runtimeLayer->mask();
+  auto mask = instance->runtimeLayer->mask();
   if (mask == nullptr && layer->mask != nullptr) {
-    // tgfx allows one mask owner at a time, but the authored document may share one mask Layer
-    // between owners; the export keeps the shared def and references it from every owner.
-    const auto* maskSnapshot = scopedSnapshot(layer->mask);
-    if (maskSnapshot != nullptr) {
-      mask = maskSnapshot->runtimeLayer;
+    const auto* maskInstance = scopedLayer(layer->mask);
+    if (maskInstance != nullptr) {
+      mask = maskInstance->runtimeLayer;
     }
   }
-  bool valid = mask != nullptr && mask != snapshot->runtimeLayer && mask->visible() &&
-               _context->initialFrame->root->contains(snapshot->runtimeLayer) &&
-               _context->initialFrame->root->contains(mask);
+  bool valid = mask != nullptr && mask != instance->runtimeLayer && mask->visible() &&
+               _context->sceneFrame->root->contains(instance->runtimeLayer) &&
+               _context->sceneFrame->root->contains(mask);
   return valid;
 }
 
@@ -3184,7 +2757,7 @@ bool SVGWriter::needsLayerIsolation(const Layer* layer) const {
 void SVGWriter::applyFloodColor(const Color& color, const Node* owner, const char* channelName) {
   _defs->addAttribute("flood-color", ColorToSVGString(color));
   if (color.alpha < 1.0f) {
-    _defs->addAttribute("flood-opacity", FloatToString(color.alpha));
+    _defs->addAttribute("flood-opacity", CssFloatToString(color.alpha));
   }
   bool animated = owner != nullptr && channelName != nullptr &&
                   _animWriter.HasFloodColorAnimates(owner, channelName);
@@ -3204,7 +2777,7 @@ void SVGWriter::applyFloodColor(const Color& color, const Node* owner, const cha
     style += ";flood-color:";
     style += ColorToDisplayP3String(color);
     style += ";flood-opacity:";
-    style += FloatToString(color.alpha);
+    style += CssFloatToString(color.alpha);
     style += ';';
     _defs->addAttribute("style", style);
   }
@@ -3213,9 +2786,9 @@ void SVGWriter::applyFloodColor(const Color& color, const Node* owner, const cha
 
 const LayerBuildResult& SVGWriter::ensureBuildResult() {
   _buildResult.layerMap.clear();
-  _buildResult.root = _context->initialFrame == nullptr ? nullptr : _context->initialFrame->root;
-  if (_context->initialFrame != nullptr) {
-    for (const auto& layer : _context->initialFrame->layers) {
+  _buildResult.root = _context->sceneFrame == nullptr ? nullptr : _context->sceneFrame->root;
+  if (_context->sceneFrame != nullptr) {
+    for (const auto& layer : _context->sceneFrame->layers) {
       if (layer.instancePath == currentScopePath()) {
         _buildResult.layerMap.emplace(layer.source, layer.runtimeLayer);
       }
@@ -3371,14 +2944,6 @@ bool SVGWriter::renderLayerAsImage(const Layer* layer, ExternalMaskMode maskMode
 }
 
 SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, const Layer* layer) {
-  // A closed consumption keeps the layer's real mask/alpha/effect closure; the isolated masked
-  // bake below remains for positions the plan cannot close at this output point. Texture layers
-  // use the bounded isolated raster so the replacement image keeps integer placement bounds.
-  const bool hasTextureFilter =
-      std::any_of(layer->filters.begin(), layer->filters.end(), IsTextureFilterNode);
-  if (!hasTextureFilter && tryClosedLayerConsumption(out, layer)) {
-    return RasterizeResult::Baked;
-  }
   auto& buildResult = ensureBuildResult();
   auto layerIt = buildResult.layerMap.find(layer);
   if (layerIt != buildResult.layerMap.end() && layerIt->second != nullptr &&
@@ -3413,9 +2978,38 @@ SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, con
   return RasterizeResult::Baked;
 }
 
-// Closed composite planning reserves only what the shared export still owns, so a BestEffort
-// attempt cannot poison the document budget when the plan is abandoned.
-static SVGBudget CompositePlanBudgetLimits(const std::shared_ptr<SVGExportBudget>& shared) {
+static bool LayerHasDirectBackdropStyle(const Layer* layer);
+
+static bool DocumentCompositeLayerRendered(const tgfx::Layer* layer) {
+  for (auto* current = layer; current != nullptr; current = current->parent()) {
+    if (!current->visible() || !(current->alpha() > 0.0f)) {
+      return false;
+    }
+  }
+  return layer != nullptr;
+}
+
+static bool FrameHasActiveBackdropStyle(const SVGDocumentSceneFrame* frame,
+                                        const SVGAnimationPlan* animation) {
+  if (frame == nullptr) {
+    return false;
+  }
+  for (const auto& entry : frame->layers) {
+    if (!LayerHasDirectBackdropStyle(entry.source)) {
+      continue;
+    }
+    if (DocumentCompositeLayerRendered(entry.runtimeLayer.get())) {
+      return true;
+    }
+    if (animation != nullptr &&
+        animation->BindingsFor(entry.instancePath, entry.source) != nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static SVGBudget DocumentCompositeBudgetLimits(const std::shared_ptr<SVGExportBudget>& shared) {
   SVGBudget limits = shared->limits;
   limits.maxGeneratedElements = shared->remaining(SVGBudgetKind::GeneratedElements);
   limits.maxGeometryPoints = shared->remaining(SVGBudgetKind::GeometryPoints);
@@ -3425,8 +3019,8 @@ static SVGBudget CompositePlanBudgetLimits(const std::shared_ptr<SVGExportBudget
   return limits;
 }
 
-static bool CommitCompositePlanBudget(const std::shared_ptr<SVGExportBudget>& shared,
-                                      const SVGExportBudget& local) {
+static bool CommitDocumentCompositeBudget(const std::shared_ptr<SVGExportBudget>& shared,
+                                          const SVGExportBudget& local) {
   return shared->consume(SVGBudgetKind::GeneratedElements,
                          local.used(SVGBudgetKind::GeneratedElements)) &&
          shared->consume(SVGBudgetKind::GeometryPoints,
@@ -3436,70 +3030,30 @@ static bool CommitCompositePlanBudget(const std::shared_ptr<SVGExportBudget>& sh
          shared->consume(SVGBudgetKind::EncodedBytes, local.used(SVGBudgetKind::EncodedBytes));
 }
 
-// A scope that starts inside the range but closes after it stays half-vector. Its own group effects
-// would then apply to the unconsumed remainder a second time, so only plain containers are legal.
-static bool CompositeConsumptionHasOpenAncestorEffects(const SVGCompositePlan& plan,
-                                                       const SVGCompositeConsumption& consumption) {
-  for (const auto& scope : plan.scopes) {
-    if (scope.firstEvent < consumption.firstEvent || scope.firstEvent >= consumption.endEvent ||
-        scope.endEvent <= consumption.endEvent) {
-      continue;
-    }
-    if (!scope.runtimeLayer->layerStyles().empty() || !scope.runtimeLayer->filters().empty()) {
-      return true;
-    }
+void SVGWriter::reportClosedCompositeFailure(const std::string& reason, const char* reasonCode) {
+  const bool budgetFailure =
+      (reasonCode != nullptr && std::string(reasonCode) == "budget-exceeded") ||
+      reason.find("budget") != std::string::npos;
+  const char* code = budgetFailure ? "budget-exceeded" : reasonCode;
+  if (budgetFailure && _context != nullptr && _context->budget != nullptr &&
+      !_context->budget->failed()) {
+    _context->budget->reject(reason);
   }
-  return false;
-}
-
-void SVGWriter::reportClosedCompositeFailure(const std::string& reason) {
   if (_bakeUnsupported || _rejectUnsupported) {
     addWarning("closed composite bake failed: " + reason +
                    " The static policy rejects the document instead of freezing it.",
-               "backdrop-composite", SVGDiagnosticAction::Rejected);
+               code, SVGDiagnosticAction::Rejected);
     _rejected = true;
     return;
   }
   addWarning("closed composite bake was not produced: " + reason +
                  " The backdrop effect is dropped instead of baking the whole document.",
-             "backdrop-composite", SVGDiagnosticAction::Dropped);
-}
-
-bool SVGWriter::writeCompositeImage(SVGBuilder& out, const std::string& href,
-                                    const tgfx::Rect& region, const tgfx::Layer* coordinateSpace,
-                                    const tgfx::Layer* targetSpace) {
-  if (href.empty() || region.isEmpty()) {
-    return true;
-  }
-  tgfx::Matrix matrix = tgfx::Matrix::I();
-  if (coordinateSpace != nullptr && targetSpace != nullptr && coordinateSpace != targetSpace) {
-    matrix = coordinateSpace->getRelativeMatrix(targetSpace);
-  }
-  if (!matrix.isFinite()) {
-    addWarning("closed composite patch has a non-finite placement transform.", "backdrop-composite",
-               SVGDiagnosticAction::Rejected);
-    _rejected = true;
-    return false;
-  }
-  out.openElement("g");
-  auto transform = MatrixToSVGTransform(FromTGFX(matrix));
-  if (!transform.empty()) {
-    out.addAttribute("transform", transform);
-  }
-  out.closeElementStart();
-  out.openElement("image");
-  out.addAttribute("href", href);
-  out.addRequiredAttribute("x", region.left);
-  out.addRequiredAttribute("y", region.top);
-  out.addRequiredAttribute("width", region.width());
-  out.addRequiredAttribute("height", region.height());
-  out.closeElementSelfClosing();
-  out.closeElement();
-  return true;
+             code, SVGDiagnosticAction::Dropped);
 }
 
 void SVGWriter::writeCompositePatch(SVGBuilder& out, size_t patchIndex,
-                                    const std::string& layerPath) {
+                                    const std::string& layerPath, const Layer* anchorLayer,
+                                    bool fullyConsumed) {
   if (patchIndex >= _compositePatches.size()) {
     return;
   }
@@ -3508,64 +3062,99 @@ void SVGWriter::writeCompositePatch(SVGBuilder& out, size_t patchIndex,
     return;
   }
   patch.emitted = true;
+  if (patch.href.empty() || patch.region.isEmpty()) {
+    return;
+  }
   const tgfx::Layer* targetSpace = nullptr;
-  if (_context->initialFrame != nullptr) {
-    const auto* snapshot = _context->initialFrame->LookupLayer(layerPath);
-    if (snapshot != nullptr && snapshot->runtimeLayer != nullptr) {
-      targetSpace = snapshot->runtimeLayer->parent();
+  if (_context->sceneFrame != nullptr) {
+    const auto* sceneLayer = _context->sceneFrame->LookupLayer(layerPath);
+    if (sceneLayer != nullptr && sceneLayer->runtimeLayer != nullptr) {
+      targetSpace = sceneLayer->runtimeLayer->parent();
     }
     if (targetSpace == nullptr) {
-      targetSpace = _context->initialFrame->root.get();
+      targetSpace = _context->sceneFrame->root.get();
     }
   }
-  writeCompositeImage(out, patch.href, patch.region, patch.coordinateSpace, targetSpace);
+  tgfx::Matrix matrix = tgfx::Matrix::I();
+  if (patch.coordinateSpace != nullptr && targetSpace != nullptr &&
+      patch.coordinateSpace != targetSpace) {
+    matrix = patch.coordinateSpace->getRelativeMatrix(targetSpace);
+  }
+  if (!matrix.isFinite()) {
+    addWarning("closed composite patch has a non-finite placement transform.", "backdrop-composite",
+               SVGDiagnosticAction::Rejected);
+    _rejected = true;
+    return;
+  }
+  out.openElement("image");
+  if (fullyConsumed && !_definitionBody && !_clipPathContent && anchorLayer != nullptr &&
+      !anchorLayer->id.empty()) {
+    out.addAttribute("id", _context->uniqueId(anchorLayer->id));
+  }
+  out.addAttribute("href", patch.href);
+  if (!patch.blendStyle.empty()) {
+    out.addAttribute("style", patch.blendStyle);
+  }
+  out.addRequiredAttribute("x", patch.region.left);
+  out.addRequiredAttribute("y", patch.region.top);
+  out.addRequiredAttribute("width", patch.region.width());
+  out.addRequiredAttribute("height", patch.region.height());
+  auto transform = MatrixToSVGTransform(FromTGFX(matrix));
+  if (!transform.empty()) {
+    out.addAttribute("transform", transform);
+  }
+  out.closeElementSelfClosing();
 }
 
 bool SVGWriter::prepareClosedCompositeBakes() {
-  // BestEffort and VectorOnly never add effect bitmaps; only PreserveAppearance may bake a
-  // complete closed region, and it must reject instead of silently degrading.
-  if (!_bakeUnsupported) {
+  if (!_bakeUnsupported || _context == nullptr || _context->sceneRuntime == nullptr ||
+      _context->sceneFrame == nullptr || _context->budget == nullptr) {
     return true;
   }
-  auto frame = _context->initialFrame;
-  if (frame == nullptr || _context->session == nullptr || _context->budget == nullptr) {
-    reportClosedCompositeFailure("the export session owns no source frame.");
-    return false;
-  }
-  std::vector<SVGCompositeRequest> requests = {};
-  for (const auto& layer : frame->layers) {
-    for (const auto& style : layer.styleSnapshots) {
-      if (style.type != NodeType::BackgroundBlurStyle && style.type != NodeType::GlassStyle) {
+  const auto* animation = _context->sceneRuntime->animationPlan();
+  std::vector<SVGDocumentCompositeRequest> requests = {};
+  for (const auto& entry : _context->sceneFrame->layers) {
+    if (entry.layerPath.empty() || !LayerHasDirectBackdropStyle(entry.source)) {
+      continue;
+    }
+    const bool rendered = DocumentCompositeLayerRendered(entry.runtimeLayer.get());
+    if (!rendered) {
+      const auto* layerBindings =
+          animation == nullptr ? nullptr : animation->BindingsFor(entry.instancePath, entry.source);
+      const bool animated =
+          layerBindings != nullptr ||
+          HasNodeAnimationInScope(_animWriter, animation, entry.instancePath, entry.source);
+      if (!animated) {
         continue;
       }
-      SVGCompositeRequest request = {};
-      request.layerPath = layer.layerPath;
-      request.requiresBackdrop = true;
-      request.allowExternalTransformAlpha = false;
-      request.purpose = SVGCompositePurpose::StaticReplacement;
-      requests.push_back(std::move(request));
-      break;
     }
+    SVGDocumentCompositeRequest request = {};
+    request.layerPath = entry.layerPath;
+    request.requiresBackdrop = true;
+    requests.push_back(std::move(request));
   }
   if (requests.empty()) {
     return true;
   }
-  auto budget = std::make_shared<SVGExportBudget>(CompositePlanBudgetLimits(_context->budget));
-  SVGCompositePlan plan = {};
+  auto budget = std::make_shared<SVGExportBudget>(DocumentCompositeBudgetLimits(_context->budget));
+  SVGDocumentCompositePlan plan = {};
   std::vector<std::string> planWarnings = {};
-  if (!BuildSVGCompositePlan(frame, requests, _context->session->animationPlan(), _exportOptions,
-                             budget, &plan, &planWarnings)) {
-    reportClosedCompositeFailure(planWarnings.empty() ? budget->failureReason()
-                                                      : planWarnings.front());
+  if (!BuildSVGDocumentCompositePlan(_context->sceneFrame, requests, animation, _exportOptions,
+                                     budget, &plan, &planWarnings)) {
+    const std::string reason =
+        budget->failed() && !budget->failureReason().empty()
+            ? budget->failureReason()
+            : (planWarnings.empty() ? budget->failureReason() : planWarnings.front());
+    reportClosedCompositeFailure(reason,
+                                 budget->failed() ? "budget-exceeded" : "backdrop-composite");
     return false;
   }
   for (const auto& consumption : plan.consumptions) {
     if (consumption.needsAnimationCompilation || consumption.needsExternalAnimationCompilation) {
-      reportClosedCompositeFailure("the closed range owns unproved dynamic dependencies.");
-      return false;
-    }
-    if (CompositeConsumptionHasOpenAncestorEffects(plan, consumption)) {
-      reportClosedCompositeFailure("an open ancestor would apply its group effects twice.");
+      reportClosedCompositeFailure(
+          "animated content in the closed composite range cannot be baked without freezing "
+          "the animation.",
+          "animation-rejected");
       return false;
     }
   }
@@ -3574,18 +3163,33 @@ bool SVGWriter::prepareClosedCompositeBakes() {
   for (size_t index = 0; index < plan.consumptions.size(); index++) {
     const auto& consumption = plan.consumptions[index];
     auto raster =
-        RenderSVGCompositeConsumption(&_gpu, _context->session.get(), plan, index, 0, _rasterScale);
+        RenderSVGDocumentComposite(_context->sceneRuntime.get(), &_gpu, plan, index, _rasterScale);
     auto state = raster.resource.state;
     if (state != ResourceState::Ready && state != ResourceState::ValidEmpty) {
-      reportClosedCompositeFailure(raster.resource.reason.empty()
-                                       ? "the closed raster produced no replacement patch."
-                                       : raster.resource.reason);
+      const std::string reason =
+          budget->failed() && !budget->failureReason().empty()
+              ? budget->failureReason()
+              : (raster.resource.reason.empty() ? "the closed raster produced no replacement patch."
+                                                : raster.resource.reason);
+      reportClosedCompositeFailure(reason,
+                                   budget->failed() ? "budget-exceeded" : "backdrop-composite");
       return false;
     }
     CompositePatch patch = {};
     patch.region = raster.replacementRegion;
     patch.coordinateSpace = plan.scopes[consumption.coordinateScope].runtimeLayer.get();
-    if (state == ResourceState::Ready && raster.resource.encodedData != nullptr) {
+    if (consumption.externalBlend) {
+      const auto* closedLayer = plan.scopes[consumption.closedScope].runtimeLayer.get();
+      auto blend = closedLayer == nullptr ? BlendMode::Normal : FromTGFX(closedLayer->blendMode());
+      const char* blendName = BlendModeToSVGString(blend);
+      if (blendName == nullptr) {
+        reportClosedCompositeFailure("the closed composite scope uses an unsupported blend mode.");
+        return false;
+      }
+      patch.blendStyle = std::string("mix-blend-mode:") + blendName;
+    }
+    if (state == ResourceState::Ready && raster.resource.encodedData != nullptr &&
+        raster.resource.encodedData->size() > 0) {
       patch.href = "data:image/png;base64," + Base64Encode(raster.resource.encodedData->bytes(),
                                                            raster.resource.encodedData->size());
     }
@@ -3596,15 +3200,14 @@ bool SVGWriter::prepareClosedCompositeBakes() {
           scope.firstEvent >= consumption.endEvent || scope.firstEvent < consumption.firstEvent) {
         continue;
       }
-      const bool fullyConsumed = scope.endEvent <= consumption.endEvent;
       CompositeLayerUse use = {};
       use.patch = index;
-      use.fullyConsumed = fullyConsumed;
-      uses[plan.ownedFrame->layers[scope.frameLayer].layerPath] = use;
+      use.fullyConsumed = scope.endEvent <= consumption.endEvent;
+      uses[scope.layerPath] = use;
     }
   }
-  if (!CommitCompositePlanBudget(_context->budget, *budget)) {
-    reportClosedCompositeFailure(_context->budget->failureReason());
+  if (!CommitDocumentCompositeBudget(_context->budget, *budget)) {
+    reportClosedCompositeFailure(_context->budget->failureReason(), "budget-exceeded");
     return false;
   }
   _compositePatches = std::move(patches);
@@ -3616,2451 +3219,95 @@ bool SVGWriter::prepareClosedCompositeBakes() {
   return true;
 }
 
-bool SVGWriter::tryClosedLayerConsumption(SVGBuilder& out, const Layer* layer) {
-  const auto* snapshot = scopedSnapshot(layer);
-  if (snapshot == nullptr || snapshot->layerPath.empty() || _context->session == nullptr ||
-      _context->initialFrame == nullptr || _context->budget == nullptr ||
-      _context->budget->failed()) {
-    return false;
-  }
-  SVGCompositeRequest request = {};
-  request.layerPath = snapshot->layerPath;
-  request.requiresBackdrop = false;
-  request.allowExternalTransformAlpha = false;
-  request.purpose = SVGCompositePurpose::StaticReplacement;
-  auto budget = std::make_shared<SVGExportBudget>(CompositePlanBudgetLimits(_context->budget));
-  SVGCompositePlan plan = {};
-  if (!BuildSVGCompositePlan(_context->initialFrame, {request}, _context->session->animationPlan(),
-                             _exportOptions, budget, &plan, nullptr) ||
-      plan.consumptions.size() != 1) {
-    return false;
-  }
-  const auto& consumption = plan.consumptions.front();
-  if (consumption.prefix || consumption.needsAnimationCompilation ||
-      consumption.needsExternalAnimationCompilation ||
-      CompositeConsumptionHasOpenAncestorEffects(plan, consumption)) {
-    return false;
-  }
-  auto raster =
-      RenderSVGCompositeConsumption(&_gpu, _context->session.get(), plan, 0, 0, _rasterScale);
-  if (raster.resource.state == ResourceState::ValidEmpty) {
-    return true;
-  }
-  if (raster.resource.state != ResourceState::Ready || raster.resource.encodedData == nullptr) {
-    return false;
-  }
-  if (!CommitCompositePlanBudget(_context->budget, *budget)) {
-    _rejected = true;
-    return false;
-  }
-  auto href = "data:image/png;base64," + Base64Encode(raster.resource.encodedData->bytes(),
-                                                      raster.resource.encodedData->size());
-  const tgfx::Layer* targetSpace =
-      snapshot->runtimeLayer == nullptr ? nullptr : snapshot->runtimeLayer->parent();
-  return writeCompositeImage(out, href, raster.replacementRegion,
-                             plan.scopes[consumption.coordinateScope].runtimeLayer.get(),
-                             targetSpace);
-}
-
 //==============================================================================
 // SVGWriter – element list and layer writing
 //==============================================================================
 
-// A pattern must resolve to bytes the prepared chain can measure and emit: it consumes the runtime
-// image and cannot embed an authored payload it cannot size. Mirror and Clamp also need a rendered
-// tile, which the authored bake path already owns, so both cases fall back to keep their semantics.
-static bool PreparedPatternImageUsable(const ImagePattern* pattern) {
-  if (pattern == nullptr || pattern->image == nullptr) {
-    return false;
-  }
-  if (pattern->tileModeX == TileMode::Mirror || pattern->tileModeY == TileMode::Mirror ||
-      pattern->tileModeX == TileMode::Clamp || pattern->tileModeY == TileMode::Clamp) {
-    return false;
-  }
-  if (pattern->image->getRuntimeImage() != nullptr) {
-    return true;
-  }
-  int width = 0;
-  int height = 0;
-  return GetImageDimensions(pattern->image, &width, &height);
+bool SVGWriter::layerUsesDocumentEmitter(const Layer* layer) const {
+  return layer != nullptr;
 }
 
-static bool PreparedColorSourceUsable(const ColorSource* source) {
-  if (source == nullptr || source->nodeType() != NodeType::ImagePattern) {
-    return true;
-  }
-  return PreparedPatternImageUsable(static_cast<const ImagePattern*>(source));
-}
-
-// True when an animated content node can keep the prepared host: the emitted primitive carries both
-// its frozen attributes and the native tracks compiled for the authored source. Geometry channels of
-// a Rectangle or Ellipse and any Fill / Stroke paint channel qualify; unsupported nodes make the
-// whole layer unavailable rather than falling back to a second interpreter.
-// A layer keeps the prepared draw chain unless one of its own content nodes hosts an animation.
-// Layer-level channels (transform, alpha, visibility, filters, styles, mask, scroll, blend) live on
-// the wrapping groups and stay orthogonal to the prepared leaves.
-static bool HasContentAnimation(const SVGAnimationWriter& writer, const Layer* layer) {
-  for (const auto* element : layer->contents) {
-    if (HasNodeAnimation(writer, element)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-static bool IsPreparedHostAnimation(const SVGAnimationWriter& writer, const Element* element) {
-  auto* bindings = writer.BindingsFor(element);
-  if (bindings == nullptr) {
-    return true;
-  }
-  switch (element->nodeType()) {
-    case NodeType::Rectangle:
-    case NodeType::Ellipse:
-      return writer.HasShapeGeometryAnimates(element);
-    case NodeType::Path:
-      return writer.HasPathPointAnimates(element);
-    case NodeType::Polystar:
-      return writer.HasPolystarDataAnimates(element);
-    case NodeType::Fill:
-      return writer.HasPainterAnimates(static_cast<const Fill*>(element), nullptr);
-    case NodeType::Stroke:
-      return writer.HasPainterAnimates(nullptr, static_cast<const Stroke*>(element));
-    case NodeType::Group:
-      return true;
-    case NodeType::TextBox:
-      return writer.HasGroupAnimates(static_cast<const TextBox*>(element));
-    case NodeType::Text:
-      return writer.HasTextPositionAnimates(element);
-    case NodeType::Repeater:
-      return writer.HasRepeaterCopiesAnimates(static_cast<const Repeater*>(element));
-    default:
-      return false;
-  }
-}
-
-static bool HasHostedColorAnimation(const SVGAnimationWriter& writer,
-                                    const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::Group) {
-      if (HasHostedColorAnimation(writer, static_cast<const Group*>(element)->elements)) {
-        return true;
-      }
-      continue;
-    }
-    if (element->nodeType() == NodeType::TextBox) {
-      if (HasHostedColorAnimation(writer, static_cast<const TextBox*>(element)->elements)) {
-        return true;
-      }
-      continue;
-    }
-    const ColorSource* source = nullptr;
-    if (element->nodeType() == NodeType::Fill) {
-      source = static_cast<const Fill*>(element)->color;
-    } else if (element->nodeType() == NodeType::Stroke) {
-      source = static_cast<const Stroke*>(element)->color;
-    }
-    if (source == nullptr) {
-      continue;
-    }
-    if (source->nodeType() == NodeType::SolidColor) {
-      if (writer.BindingsFor(source) != nullptr) {
-        return true;
-      }
-      continue;
-    }
-    auto type = source->nodeType();
-    if (type != NodeType::LinearGradient && type != NodeType::RadialGradient &&
-        type != NodeType::ConicGradient && type != NodeType::DiamondGradient) {
-      continue;
-    }
-    if (writer.BindingsFor(source) != nullptr) {
-      return true;
-    }
-    for (const auto* stop : static_cast<const Gradient*>(source)->colorStops) {
-      if (stop != nullptr && writer.BindingsFor(stop) != nullptr) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-static bool CanHostPreparedAnimation(const SVGAnimationWriter& writer,
-                                     const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      return false;
-    }
-    if (!IsPreparedHostAnimation(writer, element)) {
-      return false;
-    }
-    if (element->nodeType() == NodeType::Group &&
-        !CanHostPreparedAnimation(writer, static_cast<const Group*>(element)->elements)) {
-      return false;
-    }
-    if (element->nodeType() == NodeType::TextBox &&
-        !CanHostPreparedAnimation(writer, static_cast<const TextBox*>(element)->elements)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// A structure modifier recomputes the contour, so it cannot be reduced to a primitive channel.
-// Trim / RoundCorner / MergePath own those events and must be re-baked per probe.
-static bool HasStructureModifier(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    auto type = element->nodeType();
-    if (type == NodeType::TrimPath || type == NodeType::RoundCorner ||
-        type == NodeType::MergePath) {
-      return true;
-    }
-    if (type == NodeType::Group &&
-        HasStructureModifier(static_cast<const Group*>(element)->elements)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-struct ShapeGeometryFastPathRoute {
-  bool hasFastPath = false;
-  bool hasOtherContentAnimation = false;
-  bool hasInsetStroke = false;
-};
-
-// A single animated Rectangle/Ellipse can keep its native primitive keyframes, but any sibling
-// content animation, inset stroke or structure modifier keeps the compiled route.
-static void InspectShapeGeometryFastPathRoute(const SVGAnimationWriter& writer,
-                                              const std::vector<Element*>& elements,
-                                              ShapeGeometryFastPathRoute* route) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    switch (element->nodeType()) {
-      case NodeType::Rectangle:
-      case NodeType::Ellipse:
-        if (writer.HasNativeShapeGeometryFastPath(element)) {
-          route->hasFastPath = true;
-        } else if (writer.BindingsFor(element) != nullptr) {
-          route->hasOtherContentAnimation = true;
-        }
-        break;
-      case NodeType::Stroke:
-        if (StrokeAlignInset(static_cast<const Stroke*>(element)) != 0.0f) {
-          route->hasInsetStroke = true;
-        }
-        if (writer.BindingsFor(element) != nullptr) {
-          route->hasOtherContentAnimation = true;
-        }
-        break;
-      case NodeType::Group:
-      case NodeType::TextBox:
-        if (writer.BindingsFor(element) != nullptr) {
-          route->hasOtherContentAnimation = true;
-        }
-        if (element->nodeType() == NodeType::Group) {
-          InspectShapeGeometryFastPathRoute(writer, static_cast<const Group*>(element)->elements,
-                                            route);
-        } else {
-          InspectShapeGeometryFastPathRoute(writer, static_cast<const TextBox*>(element)->elements,
-                                            route);
-        }
-        break;
-      default:
-        if (HasNodeAnimation(writer, element)) {
-          route->hasOtherContentAnimation = true;
-        }
-        break;
-    }
-  }
-}
-
-static bool CanEmitPreparedPathElements(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      return false;
-    }
-    switch (element->nodeType()) {
-      case NodeType::Rectangle:
-      case NodeType::Ellipse:
-      case NodeType::Polystar:
-      case NodeType::TrimPath:
-      case NodeType::RoundCorner:
-      case NodeType::MergePath:
-      case NodeType::Repeater:
-      case NodeType::Path:
-        break;
-      case NodeType::Text:
-        break;
-      case NodeType::Group:
-        if (!CanEmitPreparedPathElements(static_cast<const Group*>(element)->elements)) {
-          return false;
-        }
-        break;
-      case NodeType::TextBox:
-        if (!static_cast<const TextBox*>(element)->elements.empty() &&
-            !CanEmitPreparedPathElements(static_cast<const TextBox*>(element)->elements)) {
-          return false;
-        }
-        break;
-      case NodeType::Fill:
-        if (!PreparedColorSourceUsable(static_cast<const Fill*>(element)->color)) {
-          return false;
-        }
-        break;
-      case NodeType::Stroke:
-        if (!PreparedColorSourceUsable(static_cast<const Stroke*>(element)->color)) {
-          return false;
-        }
-        break;
-      default:
-        return false;
-    }
-  }
-  return true;
-}
-
-// Geometry must be authored directly on the layer: a Group owns its own transform, alpha and
-// painter scoping, which the prepared leaves do not reproduce once the group is flattened.
-static bool HasTopLevelPreparedGeometry(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    switch (element->nodeType()) {
-      case NodeType::Rectangle:
-      case NodeType::Ellipse:
-      case NodeType::Path:
-      case NodeType::Polystar:
-      case NodeType::Text:
-        return true;
-      case NodeType::Group:
-        if (HasTopLevelPreparedGeometry(static_cast<const Group*>(element)->elements)) {
-          return true;
-        }
-        break;
-      case NodeType::TextBox:
-        if (HasTopLevelPreparedGeometry(static_cast<const TextBox*>(element)->elements)) {
-          return true;
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return false;
-}
-
-// A vertical box without justify keeps the prepared glyph placement; justified vertical columns
-
-// A modifier-only TextBox contributes padding and writing-mode that the layout pass applies to the
-// authored string; prepared glyphs do not carry them, so the prepared text emission applies both.
-static void CollectModifierTextScopes(
-    const std::vector<Element*>& elements, tgfx::Point offset, bool vertical,
-    std::unordered_map<const Text*, SVGPreparedTextScope>* scopes) {
-  const TextBox* modifier = FindModifierTextBox(elements);
-  if (modifier != nullptr) {
-    offset.x += modifier->padding.left;
-    offset.y += modifier->padding.top;
-    vertical = vertical || modifier->writingMode == WritingMode::Vertical;
-  }
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    switch (element->nodeType()) {
-      case NodeType::Text:
-        (*scopes)[static_cast<const Text*>(element)] = {offset, vertical};
-        break;
-      case NodeType::TextBox: {
-        const auto* box = static_cast<const TextBox*>(element);
-        if (!box->elements.empty()) {
-          CollectModifierTextScopes(box->elements, offset,
-                                    vertical || box->writingMode == WritingMode::Vertical, scopes);
-        }
-        break;
-      }
-      case NodeType::Group:
-        CollectModifierTextScopes(static_cast<const Group*>(element)->elements, offset, vertical,
-                                  scopes);
-        break;
-      default:
-        break;
-    }
-  }
-}
-
-// Fidelity must consume the final shaped glyphs; only Native keeps the readable string, and only
-// when the viewer can reproduce the layout. A Text without authored glyphRuns still has runtime
-
-// Native text keeps the readable string and the run's enclosing transforms; prepared draws bake
-
-// The compiled prepared pipeline covers only element types whose descriptor certifies prepared
-// geometry or painter channels. Groups are containers, so their children are checked recursively.
-static bool CanUseCompiledTracks(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      return false;
-    }
-    if (element->nodeType() == NodeType::Group) {
-      if (!CanUseCompiledTracks(static_cast<const Group*>(element)->elements)) {
-        return false;
-      }
-      continue;
-    }
-    if (!IsSVGPreparedTrackNode(element->nodeType())) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool SVGWriter::canEmitPreparedContents(const Layer* layer) const {
-  if (layer == nullptr || layer->composition != nullptr || _doc == nullptr) {
-    return false;
-  }
-  bool contentAnimated = HasContentAnimation(_animWriter, layer);
-  if (!contentAnimated) {
-    return preparedSnapshot(layer) != nullptr;
-  }
-  if (!CanEmitPreparedPathElements(layer->contents) ||
-      !HasTopLevelPreparedGeometry(layer->contents)) {
-    return false;
-  }
-  if (HasStructureModifier(layer->contents)) {
-    // Trim / RoundCorner / Merge can rebake from the final prepared scope even when the compiled
-    // numeric plan cannot enclose the contour.
-    return true;
-  }
-  return CanHostPreparedAnimation(_animWriter, layer->contents);
-}
-
-// A fill and a stroke paint the same geometry as two elements, and text splits per line or run, so
-// only a single non-text paint is guaranteed to become exactly one element.
 bool SVGWriter::layerEmitsSingleElement(const Layer* layer) const {
-  if (layer == nullptr || layer->composition != nullptr || !layer->children.empty() ||
-      !canEmitPreparedContents(layer)) {
+  if (layer == nullptr || layer->composition != nullptr || !layer->children.empty()) {
     return false;
   }
-  const auto* snapshot = preparedSnapshot(layer);
-  if (snapshot == nullptr || snapshot->draws.size() != 1) {
-    return false;
-  }
-  const auto& op = snapshot->draws.front();
-  return op.shape != nullptr && op.textBlob == nullptr && op.paints.size() == 1 &&
-         op.copyProvenance.empty();
+  return layerUsesDocumentEmitter(layer) &&
+         SVGDocumentEmitter::CanEmitSingleElement(layer->contents);
 }
 
-SVGPreparedEmitter& SVGWriter::ensurePreparedEmitter() {
-  if (_preparedEmitter == nullptr) {
-    _authoredSources.clear();
-    if (_doc != nullptr) {
-      for (const auto& node : _doc->nodes) {
-        if (node != nullptr) {
-          _authoredSources.insert(node.get());
-        }
-      }
-    }
-    _preparedEmitter = std::make_unique<SVGPreparedEmitter>(_defs, _exportOptions, _context->budget,
-                                                            _context->initialFrame.get(), &_gpu,
-                                                            _context->session.get(), _warnings);
-    _preparedEmitter->setAuthoredSources(&_authoredSources);
-    _preparedEmitter->setShapeAnimations(&_animWriter);
-    _preparedEmitter->setModifierResolver(&_resolver);
-    _preparedEmitter->setWoff2Fonts(&_context->woff2Fonts);
-    _preparedEmitter->setIdPools(&_context->reservedIds, &_context->usedIds);
+const SVGDocumentSceneLayer* SVGWriter::scopedLayer(const Layer* layer) const {
+  if (layer == nullptr || _context->sceneFrame == nullptr) {
+    return nullptr;
   }
-  return *_preparedEmitter;
+  const SVGDocumentSceneLayer* found = nullptr;
+  for (const auto& candidate : _context->sceneFrame->layers) {
+    if (candidate.source != layer || candidate.instancePath != currentScopePath()) {
+      continue;
+    }
+    if (found != nullptr) {
+      return nullptr;
+    }
+    found = &candidate;
+  }
+  return found;
+}
+
+SVGDocumentEmitter& SVGWriter::ensureDocumentEmitter() {
+  if (_documentEmitter == nullptr) {
+    _documentEmitter = std::make_unique<SVGDocumentEmitter>(
+        _defs, static_cast<SVGDocumentEmitterHost*>(this), _doc, _exportOptions, _rejectUnsupported,
+        _bakeUnsupported, _context->budget, _budget.maxGeneratedElements, _indentSpaces);
+    _documentEmitter->setAnimationWriter(&_animWriter);
+    _documentEmitter->setBaseTransform(_foldedBodyMatrix);
+    _documentEmitter->setFoldedLayerId(_foldedBodyLayerId);
+  }
+  return *_documentEmitter;
+}
+
+SVGDocumentEmitter& SVGWriter::documentEmitterForScope() {
+  auto& emitter = ensureDocumentEmitter();
+  emitter.setAnimationWriter(&_animWriter);
+  emitter.setInstancePath(currentScopePath());
+  emitter.setLayerPath(_currentLayerPath);
+  emitter.setClipPathContent(_clipPathContent);
+  emitter.setDefinitionBody(_definitionBody);
+  emitter.setBaseTransform(_foldedBodyMatrix);
+  emitter.setFoldedLayerId(_foldedBodyLayerId);
+  return emitter;
+}
+
+void SVGWriter::writeDocumentLayerContents(SVGBuilder& out, const Layer* layer, float alpha,
+                                           LayerPlacement placement, bool acceptAnyPlacement) {
+  if (layer == nullptr) {
+    return;
+  }
+  auto& emitter = documentEmitterForScope();
+  _animWriter.SetTransformExtent(layerTransformExtent(layer));
+  emitter.writeLayerContents(out, layer, Matrix{}, alpha, placement, acceptAnyPlacement);
+  if (emitter.failed() || _animWriter.failed()) {
+    _rejected = true;
+  }
 }
 
 void SVGWriter::beginFoldedBodyTransform(const Matrix& matrix, const std::string& layerId) {
-  auto& emitter = ensurePreparedEmitter();
-  emitter.setBaseTransform(matrix);
-  if (!layerId.empty()) {
-    emitter.setFoldedLayerId(layerId);
+  _foldedBodyMatrix = matrix;
+  _foldedBodyLayerId = layerId;
+  if (_documentEmitter != nullptr) {
+    _documentEmitter->setBaseTransform(matrix);
+    _documentEmitter->setFoldedLayerId(layerId);
   }
 }
 
 void SVGWriter::endFoldedBodyTransform() {
-  auto& emitter = ensurePreparedEmitter();
-  emitter.setBaseTransform(Matrix{});
-  emitter.setFoldedLayerId({});
-}
-
-void SVGWriter::collectAnimatedTextModifiers(const std::vector<Element*>& elements,
-                                             std::vector<const TextModifier*>* modifiers) const {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::TextModifier) {
-      static const char* names[] = {
-          "alpha",   "anchor.x", "anchor.y", "position.x", "position.y",  "rotation",   "scale.x",
-          "scale.y", "skew",     "skewAxis", "fillColor",  "strokeColor", "strokeWidth"};
-      for (const auto* name : names) {
-        if (_animWriter.FindBinding(element, name) != nullptr) {
-          modifiers->push_back(static_cast<const TextModifier*>(element));
-          break;
-        }
-      }
-      continue;
-    }
-    if (element->nodeType() == NodeType::Group) {
-      collectAnimatedTextModifiers(static_cast<const Group*>(element)->elements, modifiers);
-    } else if (element->nodeType() == NodeType::TextBox) {
-      const auto* box = static_cast<const TextBox*>(element);
-      if (!box->elements.empty()) {
-        collectAnimatedTextModifiers(box->elements, modifiers);
-      }
-    }
-  }
-}
-
-void SVGWriter::collectAnimatedTextNodes(const std::vector<Element*>& elements,
-                                         std::vector<const Text*>* texts) const {
-  static const char* names[] = {"fontSize",  "letterSpacing", "text",      "fontFamily",
-                                "fontStyle", "fauxBold",      "fauxItalic"};
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::Text) {
-      for (const auto* name : names) {
-        if (_animWriter.FindBinding(element, name) != nullptr) {
-          texts->push_back(static_cast<const Text*>(element));
-          break;
-        }
-      }
-      continue;
-    }
-    if (element->nodeType() == NodeType::Group) {
-      collectAnimatedTextNodes(static_cast<const Group*>(element)->elements, texts);
-    } else if (element->nodeType() == NodeType::TextBox) {
-      const auto* box = static_cast<const TextBox*>(element);
-      if (!box->elements.empty()) {
-        collectAnimatedTextNodes(box->elements, texts);
-      }
-    }
-  }
-}
-
-void SVGWriter::collectTextModifiers(const std::vector<Element*>& elements,
-                                     std::vector<const TextModifier*>* modifiers) const {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::TextModifier) {
-      modifiers->push_back(static_cast<const TextModifier*>(element));
-      continue;
-    }
-    if (element->nodeType() == NodeType::Group) {
-      collectTextModifiers(static_cast<const Group*>(element)->elements, modifiers);
-    } else if (element->nodeType() == NodeType::TextBox) {
-      const auto* box = static_cast<const TextBox*>(element);
-      if (!box->elements.empty()) {
-        collectTextModifiers(box->elements, modifiers);
-      }
-    }
+  _foldedBodyMatrix = Matrix{};
+  _foldedBodyLayerId.clear();
+  if (_documentEmitter != nullptr) {
+    _documentEmitter->setBaseTransform(Matrix{});
+    _documentEmitter->setFoldedLayerId({});
   }
 }
 
 // The RangeSelector channels that can drive the per-glyph selection factor over time.
-static const char* TextSelectorChannelNames[] = {"start",  "end",     "offset",
-                                                 "easeIn", "easeOut", "weight"};
-
-void SVGWriter::collectAnimatedTextSelectors(const std::vector<Element*>& elements,
-                                             std::vector<const RangeSelector*>* selectors) const {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::TextModifier) {
-      for (const auto* selector : static_cast<const TextModifier*>(element)->selectors) {
-        if (selector == nullptr || selector->nodeType() != NodeType::RangeSelector) {
-          continue;
-        }
-        for (const auto* name : TextSelectorChannelNames) {
-          if (_animWriter.FindBinding(selector, name) != nullptr) {
-            selectors->push_back(static_cast<const RangeSelector*>(selector));
-            break;
-          }
-        }
-      }
-      continue;
-    }
-    if (element->nodeType() == NodeType::Group) {
-      collectAnimatedTextSelectors(static_cast<const Group*>(element)->elements, selectors);
-    } else if (element->nodeType() == NodeType::TextBox) {
-      const auto* box = static_cast<const TextBox*>(element);
-      if (!box->elements.empty()) {
-        collectAnimatedTextSelectors(box->elements, selectors);
-      }
-    }
-  }
-}
-
-// One animated RangeSelector channel that drives the per-glyph selection factor.
-struct TextSelectorChannel {
-  const Channel* channel = nullptr;
-  double fallback = 0;
-};
-
-// One authored RangeSelector plus the tgfx copy the certificate mutates while probing.
-struct TextSelectorDriver {
-  std::shared_ptr<tgfx::RangeSelector> runtime = {};
-  TextSelectorChannel start = {};
-  TextSelectorChannel end = {};
-  TextSelectorChannel offset = {};
-  TextSelectorChannel easeIn = {};
-  TextSelectorChannel easeOut = {};
-  TextSelectorChannel weight = {};
-};
-
-struct TextFactorInterval {
-  double low = 0;
-  double high = 0;
-};
-
-static double EvaluateFloatChannelAt(const Channel* channel, double frame) {
-  auto value = SVGTrackCompiler::Evaluate(channel, frame);
-  auto* result = std::get_if<float>(&value);
-  return result != nullptr ? static_cast<double>(*result) : 0.0;
-}
-
-// Maps a frame of the merged sampled window into one source animation's own content frames, the
-// same mapping the runtime applies for offsets, looping and ping-pong.
-static double SourceContentFrame(const SVGAnimationBinding* binding, double frameRate, double frame,
-                                 bool leftLimit = true) {
-  if (binding == nullptr || binding->animation == nullptr || !(frameRate > 0) ||
-      !std::isfinite(frame)) {
-    return frame;
-  }
-  auto clock = SVGTrackCompiler::Clock(*binding);
-  double microseconds = frame / frameRate * 1000000.0;
-  double content = 0;
-  int64_t durationUs = 0;
-  int64_t offsetUs = 0;
-  if (!std::isfinite(microseconds) || microseconds < 0 || microseconds >= 0x1p63 ||
-      !clock.resolve(&durationUs, &offsetUs)) {
-    return frame;
-  }
-  // A frame on the period end belongs to the left limit of the final microsecond; rounding it up to
-  // the exact duration would wrap it to the next period.
-  int64_t us = static_cast<int64_t>(std::llround(microseconds));
-  if (leftLimit && clock.loop != LoopMode::PingPong && durationUs > 0 && us >= durationUs) {
-    // Loop wraps at the period end and Once holds its last value; both need the left limit of the
-    // final microsecond. Ping-pong reaches its peak exactly at the period end, so it keeps it.
-    us = durationUs - 1;
-  }
-  if (!clock.contentFrameAtUs(us, &content)) {
-    return frame;
-  }
-  return content;
-}
-
-// Adds every source wrap inside the merged window as a certificate boundary, so no interval spans a
-// loop or ping-pong seam where the content frame jumps.
-static void AppendWrapFrames(const std::vector<const SVGAnimationBinding*>& bindings,
-                             double duration, double frameRate, std::vector<double>* frames) {
-  if (frames == nullptr || !(duration > 0) || !(frameRate > 0)) {
-    return;
-  }
-  for (const auto* binding : bindings) {
-    if (binding == nullptr || binding->animation == nullptr || !binding->playing ||
-        binding->animation->loop == LoopMode::Once || binding->animation->frameRate <= 0) {
-      continue;
-    }
-    double periodSeconds =
-        static_cast<double>(binding->animation->duration) / binding->animation->frameRate;
-    if (!(periodSeconds > 0)) {
-      continue;
-    }
-    double offsetSeconds = static_cast<double>(binding->offsetUs) / 1000000.0;
-    double phase = std::fmod(offsetSeconds, periodSeconds);
-    if (phase < 0) {
-      phase += periodSeconds;
-    }
-    double first = phase > 0 ? periodSeconds - phase : periodSeconds;
-    for (double seconds = first; seconds * frameRate < duration; seconds += periodSeconds) {
-      frames->push_back(seconds * frameRate);
-    }
-  }
-}
-
-// Encloses a scalar channel over [start, end] from its endpoint values plus the track compiler's
-// linear residual. The residual covers Bezier easing without inheriting the full keyframe segment.
-static bool TextChannelEnclosure(const Channel* channel, double fallback, double start, double end,
-                                 TextFactorInterval* range) {
-  if (channel == nullptr) {
-    *range = {fallback, fallback};
-    return true;
-  }
-  auto residual = SVGTrackCompiler::LinearResidual(channel, start, end, 0);
-  if (!std::isfinite(residual)) {
-    return false;
-  }
-  auto startValue = EvaluateFloatChannelAt(channel, start);
-  auto endValue = EvaluateFloatChannelAt(channel, end);
-  if (!std::isfinite(startValue) || !std::isfinite(endValue)) {
-    return false;
-  }
-  auto margin = 2 * std::fabs(residual);
-  *range = {std::min(startValue, endValue) - margin, std::max(startValue, endValue) + margin};
-  return true;
-}
-
-static TextFactorInterval AddFactorInterval(const TextFactorInterval& first,
-                                            const TextFactorInterval& second) {
-  return {first.low + second.low, first.high + second.high};
-}
-
-static TextFactorInterval MultiplyFactorInterval(const TextFactorInterval& first,
-                                                 const TextFactorInterval& second) {
-  std::array<double, 4> products = {first.low * second.low, first.low * second.high,
-                                    first.high * second.low, first.high * second.high};
-  return {*std::min_element(products.begin(), products.end()),
-          *std::max_element(products.begin(), products.end())};
-}
-
-// Interval form of tgfx's OverlayFactor: every selector mode is monotone in both operands except
-// Subtract, which branches on the sign of the incoming factor.
-static TextFactorInterval OverlayFactorInterval(const TextFactorInterval& base,
-                                                const TextFactorInterval& factor,
-                                                tgfx::SelectorMode mode) {
-  switch (mode) {
-    case tgfx::SelectorMode::Add:
-      return AddFactorInterval(base, factor);
-    case tgfx::SelectorMode::Subtract: {
-      TextFactorInterval positive =
-          MultiplyFactorInterval(base, {1.0 - factor.high, 1.0 - factor.low});
-      TextFactorInterval negative =
-          MultiplyFactorInterval(base, {-1.0 - factor.high, -1.0 - factor.low});
-      return {std::min(positive.low, negative.low), std::max(positive.high, negative.high)};
-    }
-    case tgfx::SelectorMode::Intersect:
-      return MultiplyFactorInterval(base, factor);
-    case tgfx::SelectorMode::Min:
-      return {std::min(base.low, factor.low), std::min(base.high, factor.high)};
-    case tgfx::SelectorMode::Max:
-      return {std::max(base.low, factor.low), std::max(base.high, factor.high)};
-    case tgfx::SelectorMode::Difference: {
-      auto maximum = std::max(std::fabs(base.low - factor.high), std::fabs(base.high - factor.low));
-      auto overlaps = base.low <= factor.high && factor.low <= base.high;
-      auto minimum =
-          overlaps ? 0.0
-                   : std::min(std::fabs(base.low - factor.high), std::fabs(factor.low - base.high));
-      return {minimum, maximum};
-    }
-    default:
-      return factor;
-  }
-}
-
-/**
- * Exact per-glyph selection factors of one TextModifier, plus an interval enclosure over a frame
- * range. Values reuse tgfx's own range shaping and mode combination; the enclosure probes the
- * extremal range placements a shape can reach, so it never replaces the source math with a copy.
- */
-class TextSelectorFactors {
- public:
-  TextSelectorFactors() = default;
-
-  TextSelectorFactors(const std::vector<TextSelector*>& selectors, size_t count,
-                      const SVGAnimationWriter& writer)
-      : _count(count) {
-    for (auto* selector : selectors) {
-      if (selector == nullptr || selector->nodeType() != NodeType::RangeSelector) {
-        continue;
-      }
-      auto* range = static_cast<const RangeSelector*>(selector);
-      auto converted = ToTGFXTextSelector(range);
-      if (converted == nullptr) {
-        continue;
-      }
-      TextSelectorDriver driver = {};
-      driver.runtime = std::static_pointer_cast<tgfx::RangeSelector>(converted);
-      driver.start = MakeChannel(writer, range, "start", range->start);
-      driver.end = MakeChannel(writer, range, "end", range->end);
-      driver.offset = MakeChannel(writer, range, "offset", range->offset);
-      driver.easeIn = MakeChannel(writer, range, "easeIn", range->easeIn);
-      driver.easeOut = MakeChannel(writer, range, "easeOut", range->easeOut);
-      driver.weight = MakeChannel(writer, range, "weight", range->weight);
-      _animated = _animated || driver.start.channel != nullptr || driver.end.channel != nullptr ||
-                  driver.offset.channel != nullptr || driver.easeIn.channel != nullptr ||
-                  driver.easeOut.channel != nullptr || driver.weight.channel != nullptr;
-      _runtime.push_back(std::move(converted));
-      _drivers.push_back(std::move(driver));
-    }
-  }
-
-  /** Returns true when at least one selector channel is driven by an animation. */
-  bool animated() const {
-    return _animated;
-  }
-
-  /** Returns the exact combined factor of `glyph` at `frame`. */
-  double value(size_t glyph, double frame) const {
-    if (_runtime.empty()) {
-      return 1.0;
-    }
-    for (const auto& driver : _drivers) {
-      ApplyChannels(driver, frame);
-    }
-    return tgfx::TextSelector::CalculateCombinedFactor(_runtime, glyph, _count);
-  }
-
-  /**
-   * Encloses the combined factor of `glyph` over [start, end]. Returns false when the selector
-   * cannot be bounded: animated easing on the triangle shape and shuffled order both break the
-   * placement envelope, so those keep the sampled path.
-   */
-  bool range(size_t glyph, double start, double end, TextFactorInterval* result) const {
-    if (_runtime.empty()) {
-      *result = {1.0, 1.0};
-      return true;
-    }
-    TextFactorInterval total = {};
-    bool first = true;
-    for (const auto& driver : _drivers) {
-      TextFactorInterval factor = {};
-      if (!SelectorRange(driver, glyph, start, end, &factor)) {
-        return false;
-      }
-      if (first && driver.runtime->mode() != tgfx::SelectorMode::Subtract) {
-        total = factor;
-      } else {
-        total = OverlayFactorInterval(total, factor, driver.runtime->mode());
-      }
-      first = false;
-    }
-    *result = {std::clamp(total.low, -1.0, 1.0), std::clamp(total.high, -1.0, 1.0)};
-    return true;
-  }
-
- private:
-  static TextSelectorChannel MakeChannel(const SVGAnimationWriter& writer,
-                                         const RangeSelector* node, const char* name,
-                                         float fallback) {
-    TextSelectorChannel channel = {};
-    channel.fallback = fallback;
-    auto* binding = writer.FindBinding(node, name);
-    if (binding != nullptr) {
-      channel.channel = binding->channel;
-    }
-    return channel;
-  }
-
-  // Writes the channel values of `frame` into the tgfx copy. The copy is private to this object,
-  // which is what lets the const probes above work without touching the exported document.
-  void ApplyChannels(const TextSelectorDriver& driver, double frame) const {
-    auto* runtime = driver.runtime.get();
-    runtime->setStart(static_cast<float>(TextSelectorChannelValue(driver.start, frame)));
-    runtime->setEnd(static_cast<float>(TextSelectorChannelValue(driver.end, frame)));
-    runtime->setOffset(static_cast<float>(TextSelectorChannelValue(driver.offset, frame)));
-    runtime->setEaseIn(static_cast<float>(TextSelectorChannelValue(driver.easeIn, frame)));
-    runtime->setEaseOut(static_cast<float>(TextSelectorChannelValue(driver.easeOut, frame)));
-    runtime->setWeight(static_cast<float>(TextSelectorChannelValue(driver.weight, frame)));
-  }
-
-  static double TextSelectorChannelValue(const TextSelectorChannel& source, double frame) {
-    if (source.channel == nullptr) {
-      return source.fallback;
-    }
-    return EvaluateFloatChannelAt(source.channel, frame);
-  }
-
-  bool SelectorRange(const TextSelectorDriver& driver, size_t glyph, double start, double end,
-                     TextFactorInterval* result) const {
-    auto* runtime = driver.runtime.get();
-    if (runtime->randomOrder()) {
-      return false;
-    }
-    if (runtime->shape() == tgfx::SelectorShape::Triangle &&
-        (driver.easeIn.channel != nullptr || driver.easeOut.channel != nullptr)) {
-      return false;
-    }
-    TextFactorInterval startRange, endRange, offsetRange, easeInRange, easeOutRange, weightRange;
-    if (!TextChannelEnclosure(driver.start.channel, driver.start.fallback, start, end,
-                              &startRange) ||
-        !TextChannelEnclosure(driver.end.channel, driver.end.fallback, start, end, &endRange) ||
-        !TextChannelEnclosure(driver.offset.channel, driver.offset.fallback, start, end,
-                              &offsetRange) ||
-        !TextChannelEnclosure(driver.easeIn.channel, driver.easeIn.fallback, start, end,
-                              &easeInRange) ||
-        !TextChannelEnclosure(driver.easeOut.channel, driver.easeOut.fallback, start, end,
-                              &easeOutRange) ||
-        !TextChannelEnclosure(driver.weight.channel, driver.weight.fallback, start, end,
-                              &weightRange)) {
-      return false;
-    }
-    auto scale = runtime->unit() == tgfx::SelectorUnit::Index ? static_cast<double>(_count) : 1.0;
-    if (scale <= 0) {
-      return false;
-    }
-    auto lowLow = std::min(startRange.low, startRange.high) / scale + offsetRange.low;
-    auto lowHigh = std::max(startRange.low, startRange.high) / scale + offsetRange.high;
-    auto highLow = std::min(endRange.low, endRange.high) / scale + offsetRange.low;
-    auto highHigh = std::max(endRange.low, endRange.high) / scale + offsetRange.high;
-    auto center = (static_cast<double>(glyph) + 0.5) / static_cast<double>(_count);
-    // Every probe is an endpoint pair the range can actually reach, so the enclosure tightens as
-    // the frame interval shrinks instead of inheriting the whole keyframe span.
-    const double placements[4][2] = {{lowLow, highHigh},
-                                     {lowHigh, highLow},
-                                     {lowLow, highLow},
-                                     {lowHigh, highHigh}};
-    double lowest = std::numeric_limits<double>::infinity();
-    double highest = -std::numeric_limits<double>::infinity();
-    for (const auto& placement : placements) {
-      auto* range = driver.runtime.get();
-      range->setStart(static_cast<float>(std::min(placement[0], placement[1]) * scale));
-      range->setEnd(static_cast<float>(std::max(placement[0], placement[1]) * scale));
-      range->setOffset(0);
-      range->setEaseIn(static_cast<float>(easeInRange.low));
-      range->setEaseOut(static_cast<float>(easeOutRange.low));
-      range->setWeight(1);
-      auto factor = static_cast<double>(range->calculateFactor(glyph, _count));
-      lowest = std::min(lowest, factor);
-      highest = std::max(highest, factor);
-    }
-    // The centred shapes peak at 1 when the glyph centre lies inside the reachable range centre,
-    // and every shape drops to 0 when the range can miss the glyph span entirely.
-    auto centerLow = (lowLow + highLow) * 0.5;
-    auto centerHigh = (lowHigh + highHigh) * 0.5;
-    auto glyphStart = static_cast<double>(glyph) / static_cast<double>(_count);
-    auto glyphEnd = static_cast<double>(glyph + 1) / static_cast<double>(_count);
-    if (centerLow <= center && center <= centerHigh) {
-      highest = std::max(highest, 1.0);
-    }
-    if (highLow <= glyphStart || lowLow >= glyphEnd) {
-      lowest = std::min(lowest, 0.0);
-    }
-    *result = MultiplyFactorInterval({lowest, highest}, weightRange);
-    return std::isfinite(result->low) && std::isfinite(result->high);
-  }
-
-  std::vector<TextSelectorDriver> _drivers = {};
-  std::vector<std::shared_ptr<tgfx::TextSelector>> _runtime = {};
-  size_t _count = 0;
-  bool _animated = false;
-};
-
-// One animated TextModifier alpha channel and the selector factors of every glyph. The runtime
-// multiplies max(0, (alpha - 1) * abs(factor) + 1) into every glyph the modifier reaches.
-struct TextAlphaFactor {
-  const Channel* channel = nullptr;
-  double fallback = 1.0;
-  const SVGAnimationBinding* binding = nullptr;
-  double mergedFrameRate = 0;
-  TextSelectorFactors factors = {};
-};
-
-static double TextAlphaFactorValue(const TextAlphaFactor& source, double frame) {
-  if (source.channel == nullptr) {
-    return source.fallback;
-  }
-  return EvaluateFloatChannelAt(source.channel,
-                                SourceContentFrame(source.binding, source.mergedFrameRate, frame));
-}
-
-// Per-glyph alpha model: a t=0 base alpha times the product of the animated modifier factors.
-struct TextAlphaLeafModel {
-  std::vector<const TextAlphaFactor*> sources = {};
-  size_t glyph = 0;
-  double baseAlpha = 0;
-};
-
-struct TextAlphaSegment {
-  double startFrame = 0;
-  double endFrame = 0;
-  double startValue = 0;
-  double endValue = 0;
-};
-
-static double TextAlphaProductValue(const TextAlphaLeafModel& model, double frame) {
-  double product = 1.0;
-  for (const auto* source : model.sources) {
-    auto factor = std::fabs(source->factors.value(model.glyph, frame));
-    product *= std::max(0.0, (TextAlphaFactorValue(*source, frame) - 1.0) * factor + 1.0);
-  }
-  return product;
-}
-
-static bool TextAlphaChannelEnclosure(const TextAlphaFactor& source, double start, double end,
-                                      TextFactorInterval* range) {
-  double contentStart = SourceContentFrame(source.binding, source.mergedFrameRate, start);
-  double contentEnd =
-      SourceContentFrame(source.binding, source.mergedFrameRate, std::nextafter(end, start));
-  if (contentEnd < contentStart && source.binding != nullptr &&
-      source.binding->animation != nullptr) {
-    contentStart = 0;
-    contentEnd = static_cast<double>(source.binding->animation->duration);
-  }
-  return TextChannelEnclosure(source.channel, source.fallback, contentStart, contentEnd, range);
-}
-
-static bool TextAlphaProductRange(const TextAlphaLeafModel& model, double start, double end,
-                                  double* low, double* high) {
-  double lowProduct = 1.0;
-  double highProduct = 1.0;
-  for (const auto* source : model.sources) {
-    TextFactorInterval channel = {};
-    if (!TextAlphaChannelEnclosure(*source, start, end, &channel)) {
-      return false;
-    }
-    TextFactorInterval factor = {};
-    if (!source->factors.range(model.glyph, start, end, &factor)) {
-      return false;
-    }
-    auto lowFactor = std::numeric_limits<double>::infinity();
-    auto highFactor = -std::numeric_limits<double>::infinity();
-    const double alphas[2] = {channel.low, channel.high};
-    const double factors[2] = {std::fabs(factor.low), std::fabs(factor.high)};
-    for (double alpha : alphas) {
-      for (double value : factors) {
-        auto contribution = std::max(0.0, (alpha - 1.0) * value + 1.0);
-        lowFactor = std::min(lowFactor, contribution);
-        highFactor = std::max(highFactor, contribution);
-      }
-    }
-    lowProduct *= lowFactor;
-    highProduct *= highFactor;
-  }
-  *low = lowProduct;
-  *high = highProduct;
-  return std::isfinite(lowProduct) && std::isfinite(highProduct);
-}
-
-static bool CompileTextAlphaInterval(const TextAlphaLeafModel& model, double start, double end,
-                                     size_t depth, SVGTrackBudget* budget,
-                                     std::vector<TextAlphaSegment>* segments);
-
-static bool CompileTextAlphaLeaf(const TextAlphaLeafModel& model, const std::vector<double>& frames,
-                                 SVGTrackBudget* budget, std::vector<TextAlphaSegment>* segments) {
-  segments->clear();
-  for (size_t i = 0; i + 1 < frames.size(); ++i) {
-    if (!CompileTextAlphaInterval(model, frames[i], frames[i + 1], 0, budget, segments)) {
-      return false;
-    }
-  }
-  return !segments->empty();
-}
-
-static bool CompileTextAlphaInterval(const TextAlphaLeafModel& model, double start, double end,
-                                     size_t depth, SVGTrackBudget* budget,
-                                     std::vector<TextAlphaSegment>* segments) {
-  constexpr double Infinity = std::numeric_limits<double>::infinity();
-  // The channels are floats, so probe past the float-resolution edge like other track compilers.
-  constexpr double EndpointMargin = 1e-4;
-  double startProbe = start;
-  double endProbe = end;
-  if (end - start > EndpointMargin * 3) {
-    startProbe += EndpointMargin;
-    endProbe -= EndpointMargin;
-  } else {
-    startProbe = endProbe = start + (end - start) / 2;
-  }
-  TextAlphaSegment segment = {};
-  segment.startFrame = start;
-  segment.endFrame = end;
-  segment.startValue = model.baseAlpha * TextAlphaProductValue(model, startProbe);
-  segment.endValue = model.baseAlpha * TextAlphaProductValue(model, endProbe);
-  if (!std::isfinite(segment.startValue) || !std::isfinite(segment.endValue)) {
-    budget->reject("text alpha track must stay finite");
-    return false;
-  }
-  auto openStart = std::nextafter(start, end);
-  auto openEnd = std::nextafter(end, start);
-  double low = 1.0;
-  double high = 1.0;
-  auto bound = Infinity;
-  if (openEnd > openStart && TextAlphaProductRange(model, openStart, openEnd, &low, &high)) {
-    low *= model.baseAlpha;
-    high *= model.baseAlpha;
-    auto chordLow = std::min(segment.startValue, segment.endValue);
-    auto chordHigh = std::max(segment.startValue, segment.endValue);
-    auto residual = std::max({0.0, low - chordHigh, chordLow - high});
-    // A selector sweep can bow inside an enclosure whose endpoints already match the chord, so the
-    // midpoint is compared against the value the animation actually interpolates.
-    auto middle = model.baseAlpha * TextAlphaProductValue(model, start + (end - start) / 2);
-    residual =
-        std::max(residual, std::fabs(middle - (segment.startValue + segment.endValue) * 0.5));
-    bound = std::nextafter(residual + 8 * std::numeric_limits<float>::epsilon() *
-                                          std::max({std::fabs(low), std::fabs(high)}),
-                           Infinity);
-  }
-  if (bound <= budget->alphaTolerance) {
-    size_t existing = segments->empty() ? 0 : segments->size() + 1;
-    if (!budget->reserve(segments->empty() ? 2 : 1, existing)) {
-      return false;
-    }
-    segments->push_back(segment);
-    return true;
-  }
-  double middle = start + (end - start) / 2;
-  if (depth >= budget->maxDepth || middle <= start || middle >= end) {
-    budget->reject("text alpha certificate exceeded its subdivision budget");
-    return false;
-  }
-  return CompileTextAlphaInterval(model, start, middle, depth + 1, budget, segments) &&
-         CompileTextAlphaInterval(model, middle, end, depth + 1, budget, segments);
-}
-
-bool SVGWriter::hasTextAnimation(const Layer* layer) const {
-  if (layer == nullptr || _animWriter.plan() == nullptr) {
-    return false;
-  }
-  std::vector<const TextModifier*> modifiers = {};
-  collectAnimatedTextModifiers(layer->contents, &modifiers);
-  std::vector<const RangeSelector*> selectors = {};
-  collectAnimatedTextSelectors(layer->contents, &selectors);
-  std::vector<const Text*> texts = {};
-  collectAnimatedTextNodes(layer->contents, &texts);
-  return !modifiers.empty() || !selectors.empty() || !texts.empty();
-}
-
-// Exact per-glyph text modifier transform: the runtime applies
-// T(position*f) * T(pivot) * R(rotation*f) * R(-axis) * K(-skew*f) * R(axis) * S(scale) * T(-pivot)
-// before the layout matrix, with pivot = glyph anchor + modifier anchor * f.
-struct TextTransformChannel {
-  const Channel* channel = nullptr;
-  double fallback = 0;
-  const SVGAnimationBinding* binding = nullptr;
-  double mergedFrameRate = 0;
-};
-
-struct TextTransformModifier {
-  const TextModifier* modifier = nullptr;
-  TextSelectorFactors factors = {};
-  TextTransformChannel anchorX = {};
-  TextTransformChannel anchorY = {};
-  TextTransformChannel positionX = {};
-  TextTransformChannel positionY = {};
-  TextTransformChannel rotation = {};
-  TextTransformChannel scaleX = {};
-  TextTransformChannel scaleY = {};
-  TextTransformChannel skew = {};
-  TextTransformChannel skewAxis = {};
-};
-
-struct TextInterval {
-  double low = 0;
-  double high = 0;
-};
-
-struct TextAffineInterval {
-  TextInterval a = {1, 1};
-  TextInterval b = {0, 0};
-  TextInterval c = {0, 0};
-  TextInterval d = {1, 1};
-  TextInterval tx = {0, 0};
-  TextInterval ty = {0, 0};
-};
-
-static TextInterval AddTextInterval(const TextInterval& first, const TextInterval& second) {
-  return {first.low + second.low, first.high + second.high};
-}
-
-static TextInterval MultiplyTextInterval(const TextInterval& first, const TextInterval& second) {
-  std::array<double, 4> products = {first.low * second.low, first.low * second.high,
-                                    first.high * second.low, first.high * second.high};
-  return {*std::min_element(products.begin(), products.end()),
-          *std::max_element(products.begin(), products.end())};
-}
-
-static TextInterval ScaleTextInterval(const TextInterval& value, double factor) {
-  return MultiplyTextInterval(value, {factor, factor});
-}
-
-static double TextTransformChannelValue(const TextTransformChannel& source, double frame,
-                                        bool leftLimit = true) {
-  if (source.channel == nullptr) {
-    return source.fallback;
-  }
-  return EvaluateFloatChannelAt(
-      source.channel, SourceContentFrame(source.binding, source.mergedFrameRate, frame, leftLimit));
-}
-
-static bool TextTransformChannelRange(const TextTransformChannel& source, double start, double end,
-                                      TextInterval* range) {
-  double contentStart = SourceContentFrame(source.binding, source.mergedFrameRate, start);
-  // The right endpoint uses its left limit: an interval that ends exactly on a seam still belongs
-  // to the current period, while a seam strictly inside the interval is a real wrap.
-  double contentEnd =
-      SourceContentFrame(source.binding, source.mergedFrameRate, std::nextafter(end, start));
-  if (contentEnd < contentStart && source.binding != nullptr &&
-      source.binding->animation != nullptr) {
-    contentStart = 0;
-    contentEnd = static_cast<double>(source.binding->animation->duration);
-  }
-  TextFactorInterval enclosure = {};
-  if (!TextChannelEnclosure(source.channel, source.fallback, contentStart, contentEnd,
-                            &enclosure)) {
-    return false;
-  }
-  *range = {enclosure.low, enclosure.high};
-  return true;
-}
-
-static void IncludeTextAngle(TextInterval* range, double value) {
-  range->low = std::min(range->low, value);
-  range->high = std::max(range->high, value);
-}
-
-static bool TextSinCosRange(double start, double end, TextInterval* sine, TextInterval* cosine) {
-  constexpr double TwoPi = 6.28318530717958647692;
-  if (!std::isfinite(start) || !std::isfinite(end) || end < start) {
-    return false;
-  }
-  if (end - start >= TwoPi) {
-    *sine = {-1, 1};
-    *cosine = {-1, 1};
-    return true;
-  }
-  *sine = {std::min(std::sin(start), std::sin(end)), std::max(std::sin(start), std::sin(end))};
-  *cosine = {std::min(std::cos(start), std::cos(end)), std::max(std::cos(start), std::cos(end))};
-  constexpr double HalfPi = 1.57079632679489661923;
-  auto first = static_cast<long long>(std::ceil((start - HalfPi) / HalfPi));
-  auto last = static_cast<long long>(std::floor((end - HalfPi) / HalfPi));
-  for (auto index = first; index <= last; ++index) {
-    auto angle = HalfPi + static_cast<double>(index) * HalfPi;
-    if (angle <= start || angle >= end) {
-      continue;
-    }
-    auto quadrant = ((index % 4) + 4) % 4;
-    if (quadrant == 0) {
-      IncludeTextAngle(sine, 1);
-    } else if (quadrant == 1) {
-      IncludeTextAngle(cosine, -1);
-    } else if (quadrant == 2) {
-      IncludeTextAngle(sine, -1);
-    } else {
-      IncludeTextAngle(cosine, 1);
-    }
-  }
-  return true;
-}
-
-static bool TextTanRange(double start, double end, TextInterval* tangent) {
-  constexpr double Pi = 3.14159265358979323846;
-  constexpr double HalfPi = 1.57079632679489661923;
-  if (!std::isfinite(start) || !std::isfinite(end) || end < start || end - start >= Pi) {
-    return false;
-  }
-  auto first = static_cast<long long>(std::ceil((start - HalfPi) / Pi));
-  auto last = static_cast<long long>(std::floor((end - HalfPi) / Pi));
-  for (auto index = first; index <= last; ++index) {
-    auto pole = HalfPi + static_cast<double>(index) * Pi;
-    if (pole >= start && pole <= end) {
-      return false;
-    }
-  }
-  *tangent = {std::min(std::tan(start), std::tan(end)), std::max(std::tan(start), std::tan(end))};
-  return true;
-}
-
-static TextAffineInterval MultiplyTextAffine(const TextAffineInterval& left,
-                                             const TextAffineInterval& right) {
-  TextAffineInterval result = {};
-  result.a =
-      AddTextInterval(MultiplyTextInterval(left.a, right.a), MultiplyTextInterval(left.c, right.b));
-  result.b =
-      AddTextInterval(MultiplyTextInterval(left.b, right.a), MultiplyTextInterval(left.d, right.b));
-  result.c =
-      AddTextInterval(MultiplyTextInterval(left.a, right.c), MultiplyTextInterval(left.c, right.d));
-  result.d =
-      AddTextInterval(MultiplyTextInterval(left.b, right.c), MultiplyTextInterval(left.d, right.d));
-  result.tx = AddTextInterval(AddTextInterval(MultiplyTextInterval(left.a, right.tx),
-                                              MultiplyTextInterval(left.c, right.ty)),
-                              left.tx);
-  result.ty = AddTextInterval(AddTextInterval(MultiplyTextInterval(left.b, right.tx),
-                                              MultiplyTextInterval(left.d, right.ty)),
-                              left.ty);
-  return result;
-}
-
-static void ApplyTextSkew(tgfx::Matrix* matrix, double skew, double skewAxis) {
-  if (skew == 0.0 && skewAxis == 0.0) {
-    return;
-  }
-  auto u = std::cos(skewAxis);
-  auto v = std::sin(skewAxis);
-  tgfx::Matrix temp = {};
-  temp.setAll(u, -v, 0, v, u, 0);
-  matrix->postConcat(temp);
-  auto w = std::tan(skew);
-  temp.setAll(1, w, 0, 0, 1, 0);
-  matrix->postConcat(temp);
-  temp.setAll(u, v, 0, -v, u, 0);
-  matrix->postConcat(temp);
-}
-
-static tgfx::Matrix TextModifierMatrixAt(const TextTransformModifier& source, size_t glyph,
-                                         const tgfx::Point& glyphAnchor, double frame,
-                                         bool leftLimit = true) {
-  auto factor = source.factors.value(glyph, frame);
-  auto anchorX = TextTransformChannelValue(source.anchorX, frame, leftLimit);
-  auto anchorY = TextTransformChannelValue(source.anchorY, frame, leftLimit);
-  auto positionX = TextTransformChannelValue(source.positionX, frame, leftLimit);
-  auto positionY = TextTransformChannelValue(source.positionY, frame, leftLimit);
-  auto rotation = TextTransformChannelValue(source.rotation, frame, leftLimit);
-  auto scaleX = TextTransformChannelValue(source.scaleX, frame, leftLimit);
-  auto scaleY = TextTransformChannelValue(source.scaleY, frame, leftLimit);
-  auto skew = TextTransformChannelValue(source.skew, frame, leftLimit);
-  auto skewAxis = TextTransformChannelValue(source.skewAxis, frame, leftLimit);
-  auto pivotX = static_cast<double>(glyphAnchor.x) + anchorX * factor;
-  auto pivotY = static_cast<double>(glyphAnchor.y) + anchorY * factor;
-  tgfx::Matrix transform = tgfx::Matrix::I();
-  transform.postTranslate(static_cast<float>(-pivotX), static_cast<float>(-pivotY));
-  transform.postScale(static_cast<float>((scaleX - 1.0) * factor + 1.0),
-                      static_cast<float>((scaleY - 1.0) * factor + 1.0));
-  ApplyTextSkew(&transform, -skew * factor * 3.14159265358979323846 / 180.0,
-                skewAxis * 3.14159265358979323846 / 180.0);
-  transform.postRotate(static_cast<float>(rotation * factor));
-  transform.postTranslate(static_cast<float>(pivotX), static_cast<float>(pivotY));
-  transform.postTranslate(static_cast<float>(positionX * factor),
-                          static_cast<float>(positionY * factor));
-  return transform;
-}
-
-static bool TextModifierRangeAt(const TextTransformModifier& source, size_t glyph,
-                                const tgfx::Point& glyphAnchor, double start, double end,
-                                TextAffineInterval* range) {
-  TextInterval anchorX, anchorY, positionX, positionY, rotation, scaleX, scaleY, skew, skewAxis;
-  if (!TextTransformChannelRange(source.anchorX, start, end, &anchorX) ||
-      !TextTransformChannelRange(source.anchorY, start, end, &anchorY) ||
-      !TextTransformChannelRange(source.positionX, start, end, &positionX) ||
-      !TextTransformChannelRange(source.positionY, start, end, &positionY) ||
-      !TextTransformChannelRange(source.rotation, start, end, &rotation) ||
-      !TextTransformChannelRange(source.scaleX, start, end, &scaleX) ||
-      !TextTransformChannelRange(source.scaleY, start, end, &scaleY) ||
-      !TextTransformChannelRange(source.skew, start, end, &skew) ||
-      !TextTransformChannelRange(source.skewAxis, start, end, &skewAxis)) {
-    return false;
-  }
-  TextFactorInterval factorRange = {};
-  if (!source.factors.range(glyph, start, end, &factorRange)) {
-    return false;
-  }
-  TextInterval factor = {factorRange.low, factorRange.high};
-  auto pivotX =
-      AddTextInterval({glyphAnchor.x, glyphAnchor.x}, MultiplyTextInterval(anchorX, factor));
-  auto pivotY =
-      AddTextInterval({glyphAnchor.y, glyphAnchor.y}, MultiplyTextInterval(anchorY, factor));
-  auto radians = 3.14159265358979323846 / 180.0;
-  auto rotationRadians = MultiplyTextInterval(rotation, ScaleTextInterval(factor, radians));
-  TextInterval sine, cosine;
-  if (!TextSinCosRange(rotationRadians.low, rotationRadians.high, &sine, &cosine)) {
-    return false;
-  }
-  auto axisRadians = ScaleTextInterval(skewAxis, radians);
-  TextInterval axisSine, axisCosine;
-  if (!TextSinCosRange(axisRadians.low, axisRadians.high, &axisSine, &axisCosine)) {
-    return false;
-  }
-  auto skewRadians =
-      MultiplyTextInterval(skew, ScaleTextInterval({-factor.high, -factor.low}, radians));
-  TextInterval tangent;
-  if (!TextTanRange(skewRadians.low, skewRadians.high, &tangent)) {
-    return false;
-  }
-  TextAffineInterval result = {};
-  result.tx = {-pivotX.high, -pivotX.low};
-  result.ty = {-pivotY.high, -pivotY.low};
-  TextAffineInterval scale = {};
-  // Written as 1 + (scale - 1) * factor so an unanimated scale of 1 cannot widen through the
-  // correlated factor terms.
-  TextInterval scaleDeltaX = {scaleX.low - 1.0, scaleX.high - 1.0};
-  TextInterval scaleDeltaY = {scaleY.low - 1.0, scaleY.high - 1.0};
-  scale.a = AddTextInterval(MultiplyTextInterval(scaleDeltaX, factor), {1.0, 1.0});
-  scale.d = AddTextInterval(MultiplyTextInterval(scaleDeltaY, factor), {1.0, 1.0});
-  result = MultiplyTextAffine(scale, result);
-  TextAffineInterval rotateAxis = {};
-  rotateAxis.a = axisCosine;
-  rotateAxis.b = axisSine;
-  rotateAxis.c = {-axisSine.high, -axisSine.low};
-  rotateAxis.d = axisCosine;
-  result = MultiplyTextAffine(rotateAxis, result);
-  TextAffineInterval shear = {};
-  shear.c = tangent;
-  result = MultiplyTextAffine(shear, result);
-  TextAffineInterval inverseAxis = {};
-  inverseAxis.a = axisCosine;
-  inverseAxis.b = {-axisSine.high, -axisSine.low};
-  inverseAxis.c = axisSine;
-  inverseAxis.d = axisCosine;
-  result = MultiplyTextAffine(inverseAxis, result);
-  TextAffineInterval rotate = {};
-  rotate.a = cosine;
-  rotate.b = sine;
-  rotate.c = {-sine.high, -sine.low};
-  rotate.d = cosine;
-  result = MultiplyTextAffine(rotate, result);
-  TextAffineInterval pivot = {};
-  pivot.tx = pivotX;
-  pivot.ty = pivotY;
-  result = MultiplyTextAffine(pivot, result);
-  TextAffineInterval position = {};
-  position.tx = MultiplyTextInterval(positionX, factor);
-  position.ty = MultiplyTextInterval(positionY, factor);
-  result = MultiplyTextAffine(position, result);
-  *range = result;
-  return true;
-}
-
-struct TextTransformSegment {
-  double startFrame = 0;
-  double endFrame = 0;
-  tgfx::Matrix matrix = tgfx::Matrix::I();
-};
-
-static TextAffineInterval PointTextAffine(const tgfx::Matrix& matrix) {
-  TextAffineInterval result = {};
-  result.a = {matrix.getScaleX(), matrix.getScaleX()};
-  result.b = {matrix.getSkewY(), matrix.getSkewY()};
-  result.c = {matrix.getSkewX(), matrix.getSkewX()};
-  result.d = {matrix.getScaleY(), matrix.getScaleY()};
-  result.tx = {matrix.getTranslateX(), matrix.getTranslateX()};
-  result.ty = {matrix.getTranslateY(), matrix.getTranslateY()};
-  return result;
-}
-
-static tgfx::Matrix TextTransformValueAt(const std::vector<TextTransformModifier>& modifiers,
-                                         size_t glyph, const tgfx::Point& anchor,
-                                         const tgfx::Matrix& left, double frame,
-                                         bool leftLimit = true) {
-  tgfx::Matrix result = left;
-  for (const auto& modifier : modifiers) {
-    result.preConcat(TextModifierMatrixAt(modifier, glyph, anchor, frame, leftLimit));
-  }
-  return result;
-}
-
-static bool TextTransformRangeAt(const std::vector<TextTransformModifier>& modifiers, size_t glyph,
-                                 const tgfx::Point& anchor, const tgfx::Matrix& left, double start,
-                                 double end, TextAffineInterval* range) {
-  TextAffineInterval result = PointTextAffine(left);
-  for (const auto& modifier : modifiers) {
-    TextAffineInterval local = {};
-    if (!TextModifierRangeAt(modifier, glyph, anchor, start, end, &local)) {
-      return false;
-    }
-    result = MultiplyTextAffine(result, local);
-  }
-  *range = result;
-  return true;
-}
-
-// SMIL interpolates the six matrix components independently, so the deviation that matters is the
-// gap between the enclosed component range and the straight line through the two endpoint values.
-static double TextIntervalChordGap(const TextInterval& range, double startValue, double endValue) {
-  auto chordLow = std::min(startValue, endValue);
-  auto chordHigh = std::max(startValue, endValue);
-  return std::max({0.0, chordLow - range.low, range.high - chordHigh});
-}
-
-static void TextMatrixMidpointGap(const tgfx::Matrix& start, const tgfx::Matrix& end,
-                                  const tgfx::Matrix& middle, double* linearGap,
-                                  double* translateGap) {
-  auto gapX = std::fabs(middle.getScaleX() - (start.getScaleX() + end.getScaleX()) * 0.5f);
-  auto gapY = std::fabs(middle.getSkewY() - (start.getSkewY() + end.getSkewY()) * 0.5f);
-  auto gapU = std::fabs(middle.getSkewX() - (start.getSkewX() + end.getSkewX()) * 0.5f);
-  auto gapV = std::fabs(middle.getScaleY() - (start.getScaleY() + end.getScaleY()) * 0.5f);
-  auto gapTx =
-      std::fabs(middle.getTranslateX() - (start.getTranslateX() + end.getTranslateX()) * 0.5f);
-  auto gapTy =
-      std::fabs(middle.getTranslateY() - (start.getTranslateY() + end.getTranslateY()) * 0.5f);
-  *linearGap = std::max({gapX, gapY, gapU, gapV});
-  *translateGap = std::max(gapTx, gapTy);
-}
-
-static bool CompileTextTransformInterval(const std::vector<TextTransformModifier>& modifiers,
-                                         size_t glyph, const tgfx::Point& anchor,
-                                         const tgfx::Matrix& left, double start, double end,
-                                         size_t depth, double linearTolerance,
-                                         double translateTolerance, SVGTrackBudget* budget,
-                                         std::vector<TextTransformSegment>* segments) {
-  TextTransformSegment segment = {};
-  segment.startFrame = start;
-  segment.endFrame = end;
-  segment.matrix = TextTransformValueAt(modifiers, glyph, anchor, left, std::nextafter(start, end));
-  auto endMatrix = TextTransformValueAt(modifiers, glyph, anchor, left, std::nextafter(end, start));
-  TextAffineInterval range = {};
-  auto openStart = std::nextafter(start, end);
-  auto openEnd = std::nextafter(end, start);
-  bool certified = false;
-  double linearGap = 0;
-  double translateGap = 0;
-  double middleLinear = 0;
-  double middleTranslate = 0;
-  if (openEnd > openStart &&
-      TextTransformRangeAt(modifiers, glyph, anchor, left, openStart, openEnd, &range)) {
-    linearGap = std::max(
-        {TextIntervalChordGap(range.a, segment.matrix.getScaleX(), endMatrix.getScaleX()),
-         TextIntervalChordGap(range.b, segment.matrix.getSkewY(), endMatrix.getSkewY()),
-         TextIntervalChordGap(range.c, segment.matrix.getSkewX(), endMatrix.getSkewX()),
-         TextIntervalChordGap(range.d, segment.matrix.getScaleY(), endMatrix.getScaleY())});
-    translateGap = std::max(
-        {TextIntervalChordGap(range.tx, segment.matrix.getTranslateX(), endMatrix.getTranslateX()),
-         TextIntervalChordGap(range.ty, segment.matrix.getTranslateY(),
-                              endMatrix.getTranslateY())});
-    // The enclosure alone cannot see a bow that stays inside a wide component range, so the
-    // midpoint is also compared against the chord the animation actually interpolates.
-    auto middle = TextTransformValueAt(modifiers, glyph, anchor, left, start + (end - start) / 2);
-    TextMatrixMidpointGap(segment.matrix, endMatrix, middle, &middleLinear, &middleTranslate);
-    certified = linearGap <= linearTolerance && translateGap <= translateTolerance &&
-                middleLinear <= linearTolerance && middleTranslate <= translateTolerance;
-  }
-  if (certified) {
-    size_t existing = segments->empty() ? 0 : segments->size() + 1;
-    if (!budget->reserve(segments->empty() ? 2 : 1, existing)) {
-      return false;
-    }
-    segments->push_back(segment);
-    return true;
-  }
-  double middle = start + (end - start) / 2;
-  if (depth >= budget->maxDepth || middle <= start || middle >= end) {
-    return false;
-  }
-  return CompileTextTransformInterval(modifiers, glyph, anchor, left, start, middle, depth + 1,
-                                      linearTolerance, translateTolerance, budget, segments) &&
-         CompileTextTransformInterval(modifiers, glyph, anchor, left, middle, end, depth + 1,
-                                      linearTolerance, translateTolerance, budget, segments);
-}
-
-TextCertificateResult SVGWriter::buildTextAlphaCertificate(
-    const Layer* layer, const Text* text, const std::vector<const TextModifier*>& modifiers,
-    const std::vector<double>& frames, const TextOpacitySamples& opacitySamples,
-    const TextLeafGlyphMap& leafGlyphs, double duration, double frameRate, bool periodic) {
-  if (layer == nullptr || text == nullptr || opacitySamples.empty() || frames.size() < 2 ||
-      duration <= 0 || frameRate <= 0) {
-    return TextCertificateResult::NotApplicable;
-  }
-  auto glyphCount = TextGlyphCount(*text);
-  if (glyphCount == 0) {
-    return TextCertificateResult::NotApplicable;
-  }
-  std::vector<TextAlphaFactor> sources = {};
-  for (const auto* modifier : modifiers) {
-    auto* binding = _animWriter.FindBinding(modifier, "alpha");
-    TextSelectorFactors factors(modifier->selectors, glyphCount, _animWriter);
-    if (binding == nullptr && !factors.animated()) {
-      continue;
-    }
-    TextAlphaFactor source = {};
-    source.channel = binding != nullptr ? binding->channel : nullptr;
-    source.fallback = modifier->alpha;
-    source.binding = binding;
-    source.mergedFrameRate = frameRate;
-    source.factors = std::move(factors);
-    sources.push_back(std::move(source));
-  }
-  if (sources.empty()) {
-    return TextCertificateResult::NotApplicable;
-  }
-  std::vector<double> certificateFrames = {0, duration};
-  for (const auto* modifier : modifiers) {
-    auto* alpha = _animWriter.FindBinding(modifier, "alpha");
-    std::vector<double> keys = {};
-    if (alpha != nullptr && SVGTrackCompiler::CollectFrames(alpha->channel, duration, &keys)) {
-      certificateFrames.insert(certificateFrames.end(), keys.begin(), keys.end());
-    }
-    for (const auto* selector : modifier->selectors) {
-      for (const auto* name : TextSelectorChannelNames) {
-        auto* binding = _animWriter.FindBinding(selector, name);
-        if (binding == nullptr ||
-            !SVGTrackCompiler::CollectFrames(binding->channel, duration, &keys)) {
-          continue;
-        }
-        certificateFrames.insert(certificateFrames.end(), keys.begin(), keys.end());
-      }
-    }
-  }
-  {
-    std::vector<const SVGAnimationBinding*> clocks = {};
-    for (const auto& source : sources) {
-      clocks.push_back(source.binding);
-    }
-    AppendWrapFrames(clocks, duration, frameRate, &certificateFrames);
-  }
-  std::sort(certificateFrames.begin(), certificateFrames.end());
-  certificateFrames.erase(std::unique(certificateFrames.begin(), certificateFrames.end()),
-                          certificateFrames.end());
-  for (auto& frame : certificateFrames) {
-    frame = std::clamp(frame, 0.0, duration);
-  }
-  SVGTrackBudget budget = {};
-  budget.maxSamplesPerTrack = std::max<size_t>(2, _budget.maxSamplesPerTrack);
-  budget.maxTotalSamples = _budget.maxTotalSamples;
-  budget.maxDepth = _budget.maxSubdivisionDepth;
-  budget.alphaTolerance =
-      std::clamp(static_cast<double>(_exportOptions.animation.maxAlphaError), 1e-6, 1.0);
-  // A certificate failure falls back to the sampled tracks, so it must not latch the export budget.
-  std::unordered_map<size_t, std::vector<TextAlphaSegment>> compiled = {};
-  for (const auto& entry : opacitySamples.front()) {
-    auto glyphIter = leafGlyphs.find(entry.first);
-    if (glyphIter == leafGlyphs.end() || glyphIter->second >= glyphCount) {
-      return TextCertificateResult::Failed;
-    }
-    auto glyph = glyphIter->second;
-    if (compiled.count(glyph) != 0) {
-      continue;
-    }
-    TextAlphaLeafModel model = {};
-    for (const auto& source : sources) {
-      model.sources.push_back(&source);
-    }
-    model.glyph = glyph;
-    bool resolved = false;
-    for (size_t index = 0; index < frames.size(); index++) {
-      auto product = TextAlphaProductValue(model, frames[index]);
-      if (product <= 1e-6) {
-        continue;
-      }
-      auto sample = opacitySamples[index].find(entry.first);
-      if (sample == opacitySamples[index].end()) {
-        continue;
-      }
-      model.baseAlpha = sample->second / product;
-      resolved = true;
-      break;
-    }
-    if (!resolved) {
-      continue;
-    }
-    std::vector<TextAlphaSegment> segments = {};
-    if (!CompileTextAlphaLeaf(model, certificateFrames, &budget, &segments)) {
-      addWarning("text alpha track could not be certified; sampled keys are kept.",
-                 "text-alpha-certificate", SVGDiagnosticAction::Approximated, layer);
-      return TextCertificateResult::Failed;
-    }
-    bool valid = true;
-    for (size_t index = 0; index < frames.size() && valid; index++) {
-      // At a looping seam the runtime has already wrapped to the next period, so that sample is
-      // not comparable with the unwrapped left limit the interval certificate produces.
-      if (periodic && frames[index] >= duration) {
-        break;
-      }
-      auto sample = opacitySamples[index].find(entry.first);
-      if (sample == opacitySamples[index].end()) {
-        valid = false;
-        break;
-      }
-      auto expected = model.baseAlpha * TextAlphaProductValue(model, frames[index]);
-      valid = std::fabs(expected - sample->second) <= budget.alphaTolerance;
-    }
-    if (!valid) {
-      return TextCertificateResult::Failed;
-    }
-    compiled[glyph] = std::move(segments);
-  }
-  if (compiled.empty()) {
-    return TextCertificateResult::Failed;
-  }
-  for (const auto& entry : opacitySamples.front()) {
-    auto glyphIter = leafGlyphs.find(entry.first);
-    if (glyphIter == leafGlyphs.end()) {
-      continue;
-    }
-    auto segmentIter = compiled.find(glyphIter->second);
-    if (segmentIter == compiled.end()) {
-      continue;
-    }
-    const auto& segments = segmentIter->second;
-    SVGPreparedLeafOpacityTrack track = {};
-    track.timing.durationSeconds = duration / frameRate;
-    for (const auto& segment : segments) {
-      track.keyTimes.push_back(std::clamp(segment.startFrame / duration, 0.0, 1.0));
-      track.values.push_back(segment.startValue);
-    }
-    track.keyTimes.push_back(1.0);
-    track.values.push_back(segments.back().endValue);
-    bool changed = false;
-    for (auto value : track.values) {
-      changed = changed || std::fabs(value - track.values.front()) > budget.alphaTolerance;
-    }
-    if (!changed) {
-      _leafOpacityTracks.erase(entry.first);
-      continue;
-    }
-    _leafOpacityTracks[entry.first] = std::move(track);
-  }
-  return TextCertificateResult::Certified;
-}
-
-static TextTransformChannel TextTransformChannelOf(const SVGAnimationWriter& writer,
-                                                   const Node* node, const char* name,
-                                                   double fallback) {
-  auto* binding = writer.FindBinding(node, name);
-  return {binding != nullptr ? binding->channel : nullptr, fallback, binding, 0};
-}
-
-TextCertificateResult SVGWriter::buildTextTransformCertificate(
-    const Layer* layer, const Text* text, const std::vector<const TextModifier*>& modifiers,
-    const std::vector<double>& frames, const TextMatrixSamples& matrixSamples,
-    const TextTransformBaseMap& bases, double duration, double frameRate, bool periodic) {
-  if (layer == nullptr || text == nullptr || matrixSamples.empty() || bases.empty() ||
-      frames.size() < 2 || duration <= 0 || frameRate <= 0) {
-    return TextCertificateResult::NotApplicable;
-  }
-  auto glyphCount = TextGlyphCount(*text);
-  if (glyphCount == 0) {
-    return TextCertificateResult::NotApplicable;
-  }
-  std::vector<TextTransformModifier> sources = {};
-  bool animated = false;
-  for (const auto* modifier : modifiers) {
-    TextTransformModifier source = {};
-    source.modifier = modifier;
-    source.factors = TextSelectorFactors(modifier->selectors, glyphCount, _animWriter);
-    source.anchorX = TextTransformChannelOf(_animWriter, modifier, "anchor.x", modifier->anchor.x);
-    source.anchorY = TextTransformChannelOf(_animWriter, modifier, "anchor.y", modifier->anchor.y);
-    source.positionX =
-        TextTransformChannelOf(_animWriter, modifier, "position.x", modifier->position.x);
-    source.positionY =
-        TextTransformChannelOf(_animWriter, modifier, "position.y", modifier->position.y);
-    source.rotation = TextTransformChannelOf(_animWriter, modifier, "rotation", modifier->rotation);
-    source.scaleX = TextTransformChannelOf(_animWriter, modifier, "scale.x", modifier->scale.x);
-    source.scaleY = TextTransformChannelOf(_animWriter, modifier, "scale.y", modifier->scale.y);
-    source.skew = TextTransformChannelOf(_animWriter, modifier, "skew", modifier->skew);
-    source.skewAxis = TextTransformChannelOf(_animWriter, modifier, "skewAxis", modifier->skewAxis);
-    source.anchorX.mergedFrameRate = frameRate;
-    source.anchorY.mergedFrameRate = frameRate;
-    source.positionX.mergedFrameRate = frameRate;
-    source.positionY.mergedFrameRate = frameRate;
-    source.rotation.mergedFrameRate = frameRate;
-    source.scaleX.mergedFrameRate = frameRate;
-    source.scaleY.mergedFrameRate = frameRate;
-    source.skew.mergedFrameRate = frameRate;
-    source.skewAxis.mergedFrameRate = frameRate;
-    animated = animated || source.anchorX.channel != nullptr || source.anchorY.channel != nullptr ||
-               source.positionX.channel != nullptr || source.positionY.channel != nullptr ||
-               source.rotation.channel != nullptr || source.scaleX.channel != nullptr ||
-               source.scaleY.channel != nullptr || source.skew.channel != nullptr ||
-               source.skewAxis.channel != nullptr || source.factors.animated();
-    sources.push_back(std::move(source));
-  }
-  if (!animated) {
-    return TextCertificateResult::NotApplicable;
-  }
-  std::vector<double> certificateFrames = {0, duration};
-  for (const auto& source : sources) {
-    const TextTransformChannel* channels[] = {
-        &source.anchorX, &source.anchorY, &source.positionX, &source.positionY, &source.rotation,
-        &source.scaleX,  &source.scaleY,  &source.skew,      &source.skewAxis};
-    for (const auto* channel : channels) {
-      if (channel->channel == nullptr) {
-        continue;
-      }
-      std::vector<double> keys = {};
-      if (SVGTrackCompiler::CollectFrames(channel->channel, duration, &keys)) {
-        certificateFrames.insert(certificateFrames.end(), keys.begin(), keys.end());
-      }
-    }
-    for (const auto* selector : source.modifier->selectors) {
-      for (const auto* name : TextSelectorChannelNames) {
-        auto* binding = _animWriter.FindBinding(selector, name);
-        if (binding == nullptr) {
-          continue;
-        }
-        std::vector<double> keys = {};
-        if (SVGTrackCompiler::CollectFrames(binding->channel, duration, &keys)) {
-          certificateFrames.insert(certificateFrames.end(), keys.begin(), keys.end());
-        }
-      }
-    }
-  }
-  {
-    std::vector<const SVGAnimationBinding*> clocks = {};
-    for (const auto& source : sources) {
-      clocks.push_back(source.anchorX.binding);
-      clocks.push_back(source.anchorY.binding);
-      clocks.push_back(source.positionX.binding);
-      clocks.push_back(source.positionY.binding);
-      clocks.push_back(source.rotation.binding);
-      clocks.push_back(source.scaleX.binding);
-      clocks.push_back(source.scaleY.binding);
-      clocks.push_back(source.skew.binding);
-      clocks.push_back(source.skewAxis.binding);
-    }
-    AppendWrapFrames(clocks, duration, frameRate, &certificateFrames);
-  }
-  std::sort(certificateFrames.begin(), certificateFrames.end());
-  certificateFrames.erase(std::unique(certificateFrames.begin(), certificateFrames.end()),
-                          certificateFrames.end());
-  for (auto& frame : certificateFrames) {
-    frame = std::clamp(frame, 0.0, duration);
-  }
-  SVGTrackBudget budget = {};
-  budget.maxSamplesPerTrack = std::max<size_t>(2, _budget.maxSamplesPerTrack);
-  budget.maxTotalSamples = _budget.maxTotalSamples;
-  budget.maxDepth = _budget.maxSubdivisionDepth;
-  auto positionTolerance =
-      std::clamp(static_cast<double>(_exportOptions.animation.maxPositionError), 1e-4, 1000.0);
-  auto linearTolerance = std::min(0.01, positionTolerance);
-  bool compiledAny = false;
-  for (const auto& entry : bases) {
-    const auto& baseEntry = entry.second;
-    if (baseEntry.glyphIndex >= glyphCount) {
-      return TextCertificateResult::Failed;
-    }
-    auto firstSample = matrixSamples.front().find(entry.first);
-    if (firstSample == matrixSamples.front().end()) {
-      return TextCertificateResult::Failed;
-    }
-    tgfx::Matrix modifiersAtStart = tgfx::Matrix::I();
-    for (const auto& source : sources) {
-      modifiersAtStart.preConcat(
-          TextModifierMatrixAt(source, baseEntry.glyphIndex, baseEntry.anchor, 0));
-    }
-    tgfx::Matrix inverse = tgfx::Matrix::I();
-    if (!modifiersAtStart.invert(&inverse)) {
-      return TextCertificateResult::Failed;
-    }
-    // The prepared glyph matrix folds the modifier into the run matrix and pushes a residual
-    // translation back into the blob, so only the product is stable. Solve the static factor that
-    // maps the authored glyph outline into the sampled leaf space at frame zero.
-    tgfx::Matrix left = firstSample->second;
-    left.preConcat(inverse);
-    bool valid = true;
-    for (size_t index = 0; index < frames.size() && valid; index++) {
-      if (periodic && frames[index] >= duration) {
-        break;
-      }
-      auto iter = matrixSamples[index].find(entry.first);
-      if (iter == matrixSamples[index].end()) {
-        return TextCertificateResult::Failed;
-      }
-      // Samples come from a real prepared frame, so they use the runtime mapping rather than the
-      // left limit of the certificate interval.
-      auto expected = TextTransformValueAt(sources, baseEntry.glyphIndex, baseEntry.anchor, left,
-                                           frames[index], false);
-      const auto& actual = iter->second;
-      bool frameValid =
-          std::fabs(expected.getScaleX() - actual.getScaleX()) <= linearTolerance &&
-          std::fabs(expected.getSkewY() - actual.getSkewY()) <= linearTolerance &&
-          std::fabs(expected.getSkewX() - actual.getSkewX()) <= linearTolerance &&
-          std::fabs(expected.getScaleY() - actual.getScaleY()) <= linearTolerance &&
-          std::fabs(expected.getTranslateX() - actual.getTranslateX()) <= positionTolerance &&
-          std::fabs(expected.getTranslateY() - actual.getTranslateY()) <= positionTolerance;
-      valid = frameValid;
-    }
-    if (!valid) {
-      return TextCertificateResult::Failed;
-    }
-    std::vector<TextTransformSegment> segments = {};
-    bool certified = true;
-    for (size_t index = 0; index + 1 < certificateFrames.size() && certified; index++) {
-      certified = CompileTextTransformInterval(
-          sources, baseEntry.glyphIndex, baseEntry.anchor, left, certificateFrames[index],
-          certificateFrames[index + 1], 0, linearTolerance, positionTolerance, &budget, &segments);
-    }
-    if (!certified || segments.empty()) {
-      addWarning("text transform track could not be certified; sampled keys are kept.",
-                 "text-transform-certificate", SVGDiagnosticAction::Approximated, layer);
-      return TextCertificateResult::Failed;
-    }
-    SVGPreparedLeafTransformTrack track = {};
-    track.timing.durationSeconds = duration / frameRate;
-    track.matrixValues = true;
-    for (const auto& segment : segments) {
-      track.keyTimes.push_back(std::clamp(segment.startFrame / duration, 0.0, 1.0));
-      track.matrices.push_back(segment.matrix);
-    }
-    track.keyTimes.push_back(1.0);
-    track.matrices.push_back(TextTransformValueAt(sources, baseEntry.glyphIndex, baseEntry.anchor,
-                                                  left, std::nextafter(duration, 0.0)));
-    bool changed = false;
-    const auto& firstMatrix = track.matrices.front();
-    for (const auto& matrix : track.matrices) {
-      changed = changed || std::fabs(matrix.getScaleX() - firstMatrix.getScaleX()) > 1e-6f ||
-                std::fabs(matrix.getSkewY() - firstMatrix.getSkewY()) > 1e-6f ||
-                std::fabs(matrix.getSkewX() - firstMatrix.getSkewX()) > 1e-6f ||
-                std::fabs(matrix.getScaleY() - firstMatrix.getScaleY()) > 1e-6f ||
-                std::fabs(matrix.getTranslateX() - firstMatrix.getTranslateX()) > 1e-4f ||
-                std::fabs(matrix.getTranslateY() - firstMatrix.getTranslateY()) > 1e-4f;
-    }
-    if (!changed) {
-      _leafTransformTracks.erase(entry.first);
-      continue;
-    }
-    _leafTransformTracks[entry.first] = std::move(track);
-    compiledAny = true;
-  }
-  return compiledAny ? TextCertificateResult::Certified : TextCertificateResult::NotApplicable;
-}
-
-// Adds the authored anchor of the text-global glyph `glyphIndex` to `anchor`, so a modifier pivot
-// stays correct even when the source prepare splits the text into different glyph runs per frame.
-static void TextAuthoredAnchorAt(const Text* text, size_t glyphIndex, tgfx::Point* anchor) {
-  if (text == nullptr || anchor == nullptr) {
-    return;
-  }
-  size_t base = 0;
-  for (const auto* run : text->glyphRuns) {
-    if (run == nullptr) {
-      continue;
-    }
-    auto count = run->glyphs.size();
-    if (glyphIndex < base + count) {
-      auto index = glyphIndex - base;
-      if (index < run->anchors.size()) {
-        anchor->x += run->anchors[index].x;
-        anchor->y += run->anchors[index].y;
-      }
-      return;
-    }
-    base += count;
-  }
-}
-
-// Extends a sampled forward track into one full ping-pong period: the forward half followed by its
-// mirror. Mirrors ApplyPingPong so a repeated sampled track reverses instead of restarting.
-template <typename T>
-static void MirrorSampledTrack(std::vector<double>* keyTimes, std::vector<T>* values) {
-  if (keyTimes == nullptr || values == nullptr || keyTimes->size() != values->size() ||
-      values->size() < 2) {
-    return;
-  }
-  auto forwardTimes = *keyTimes;
-  auto forwardValues = *values;
-  size_t count = forwardValues.size();
-  for (size_t i = count - 1; i-- > 0;) {
-    values->push_back(forwardValues[i]);
-    keyTimes->push_back(2.0 - forwardTimes[i]);
-  }
-  for (auto& time : *keyTimes) {
-    time *= 0.5;
-  }
-}
-
-// Applies the source clock to a sampled opacity track. Ping-pong doubles the sampled period; loop
-// and delay are carried by the SMIL timing attributes, and a paused driver emits no track at all.
-static void ApplyLeafTiming(const SVGLeafTiming& clock, SVGPreparedLeafOpacityTrack* track) {
-  track->timing = clock;
-  if (!clock.mirror) {
-    return;
-  }
-  MirrorSampledTrack(&track->keyTimes, &track->values);
-  track->timing.mirror = false;
-  track->timing.durationSeconds *= 2.0;
-}
-
-static void ApplyLeafTiming(const SVGLeafTiming& clock, SVGPreparedLeafTransformTrack* track) {
-  track->timing = clock;
-  if (!clock.mirror) {
-    return;
-  }
-  MirrorSampledTrack(&track->keyTimes, &track->matrices);
-  track->timing.mirror = false;
-  track->timing.durationSeconds *= 2.0;
-}
-
-static void ApplyLeafTiming(const SVGLeafTiming& clock, SVGPreparedLeafPaintTrack* track) {
-  track->timing = clock;
-  if (!clock.mirror) {
-    return;
-  }
-  auto times = track->keyTimes;
-  auto colors = track->colors;
-  auto alphas = track->alphas;
-  auto widths = track->strokeWidths;
-  size_t count = times.size();
-  if (count < 2) {
-    return;
-  }
-  for (size_t i = count - 1; i-- > 0;) {
-    track->keyTimes.push_back(2.0 - times[i]);
-    track->colors.push_back(colors[i]);
-    track->alphas.push_back(alphas[i]);
-    track->strokeWidths.push_back(widths[i]);
-  }
-  for (auto& time : track->keyTimes) {
-    time *= 0.5;
-  }
-  track->timing.mirror = false;
-  track->timing.durationSeconds *= 2.0;
-}
-
-bool SVGWriter::buildTextTracks(const Layer* layer) {
-  _leafOpacityTracks.clear();
-  _leafTransformTracks.clear();
-  std::vector<const TextModifier*> modifiers = {};
-  collectAnimatedTextModifiers(layer->contents, &modifiers);
-  std::vector<const RangeSelector*> selectors = {};
-  collectAnimatedTextSelectors(layer->contents, &selectors);
-  std::vector<const Text*> texts = {};
-  collectAnimatedTextNodes(layer->contents, &texts);
-  if ((modifiers.empty() && selectors.empty() && texts.empty()) || _context->session == nullptr) {
-    return false;
-  }
-  const Text* certifiedText = nullptr;
-  bool singleText = texts.empty();
-  if (singleText) {
-    for (const auto* element : layer->contents) {
-      if (element == nullptr) {
-        singleText = false;
-        break;
-      }
-      auto type = element->nodeType();
-      if (type == NodeType::Text) {
-        if (certifiedText != nullptr) {
-          singleText = false;
-          break;
-        }
-        certifiedText = static_cast<const Text*>(element);
-      } else if (type == NodeType::Group || type == NodeType::TextBox) {
-        singleText = false;
-        break;
-      }
-    }
-    if (certifiedText == nullptr) {
-      singleText = false;
-    }
-  }
-  std::vector<const TextModifier*> allModifiers = {};
-  collectTextModifiers(layer->contents, &allModifiers);
-  bool transformCertifiable = singleText && !allModifiers.empty();
-  if (transformCertifiable) {
-    static const char* transformNames[] = {"anchor.x",   "anchor.y", "position.x",
-                                           "position.y", "rotation", "scale.x",
-                                           "scale.y",    "skew",     "skewAxis"};
-    bool animatedTransform = false;
-    for (const auto* modifier : allModifiers) {
-      for (const auto* name : transformNames) {
-        animatedTransform = animatedTransform || _animWriter.FindBinding(modifier, name) != nullptr;
-      }
-      for (const auto* selector : modifier->selectors) {
-        for (const auto* name : TextSelectorChannelNames) {
-          animatedTransform =
-              animatedTransform || _animWriter.FindBinding(selector, name) != nullptr;
-        }
-      }
-    }
-    transformCertifiable = animatedTransform;
-  }
-  TextTransformBaseMap transformBases = {};
-  static const char* names[] = {
-      "alpha",   "anchor.x", "anchor.y", "position.x", "position.y",  "rotation",   "scale.x",
-      "scale.y", "skew",     "skewAxis", "fillColor",  "strokeColor", "strokeWidth"};
-  const SVGAnimationBinding* primary = nullptr;
-  std::vector<const SVGAnimationBinding*> clockBindings = {};
-  bool hasOpacity = false;
-  bool hasTransform = false;
-  bool hasPaint = false;
-  for (const auto* modifier : modifiers) {
-    for (const auto* name : names) {
-      auto* binding = _animWriter.FindBinding(modifier, name);
-      if (binding == nullptr) {
-        continue;
-      }
-      primary = binding;
-      clockBindings.push_back(binding);
-      std::string channelName = name;
-      hasOpacity = hasOpacity || channelName == "alpha";
-      hasPaint = hasPaint || channelName == "fillColor" || channelName == "strokeColor" ||
-                 channelName == "strokeWidth";
-      hasTransform = hasTransform || (channelName != "alpha" && channelName != "fillColor" &&
-                                      channelName != "strokeColor" && channelName != "strokeWidth");
-    }
-  }
-  static const char* selectorNames[] = {"start", "end", "offset", "easeIn", "easeOut", "weight"};
-  bool hasSelectorAnimation = false;
-  for (const auto* selector : selectors) {
-    for (const auto* name : selectorNames) {
-      auto* binding = _animWriter.FindBinding(selector, name);
-      if (binding == nullptr) {
-        continue;
-      }
-      primary = binding;
-      clockBindings.push_back(binding);
-      hasSelectorAnimation = true;
-    }
-  }
-  static const char* textNames[] = {"fontSize", "letterSpacing"};
-  for (const auto* text : texts) {
-    for (const auto* name : textNames) {
-      auto* binding = _animWriter.FindBinding(text, name);
-      if (binding == nullptr) {
-        continue;
-      }
-      primary = binding;
-      clockBindings.push_back(binding);
-      hasTransform = true;
-    }
-  }
-  if (hasSelectorAnimation) {
-    std::vector<const TextModifier*> allModifiers = {};
-    collectTextModifiers(layer->contents, &allModifiers);
-    for (const auto* modifier : allModifiers) {
-      if (std::fabs(modifier->alpha - 1.0f) > 1e-6f) {
-        hasOpacity = true;
-      }
-      if (modifier->anchor.x != 0 || modifier->anchor.y != 0 || modifier->position.x != 0 ||
-          modifier->position.y != 0 || modifier->rotation != 0 || modifier->scale.x != 1 ||
-          modifier->scale.y != 1 || modifier->skew != 0 || modifier->skewAxis != 0) {
-        hasTransform = true;
-      }
-      if ((modifier->fillColor.has_value() && modifier->fillColor->alpha > 0) ||
-          (modifier->strokeColor.has_value() && modifier->strokeColor->alpha > 0) ||
-          (modifier->strokeWidth.has_value() && modifier->strokeWidth.value() != 0)) {
-        hasPaint = true;
-      }
-    }
-  }
-  if (!hasOpacity && !hasTransform && !hasPaint) {
-    return true;
-  }
-  if (primary == nullptr || clockBindings.empty()) {
-    return false;
-  }
-  // Every driven channel shares one SMIL timeline. The merged period is an exact common multiple of
-  // the source periods, so sampling that window keeps each animation's own phase and loop seam.
-  double totalSeconds = 0;
-  double mergedFrameRate = 0;
-  bool repeatIndefinite = false;
-  bool paused = false;
-  if (!MergeSampledClock(clockBindings, &totalSeconds, &mergedFrameRate, &repeatIndefinite,
-                         &paused)) {
-    addWarning("text animation requires a bounded common source clock.", "text-animation-clock",
-               SVGDiagnosticAction::Rejected, layer);
-    return false;
-  }
-  if (paused) {
-    return true;
-  }
-  SVGLeafTiming leafTiming = {};
-  leafTiming.durationSeconds = totalSeconds;
-  leafTiming.repeatIndefinite = repeatIndefinite;
-  double duration = totalSeconds * mergedFrameRate;
-  if (!(duration > 0)) {
-    return false;
-  }
-  double frameRate = mergedFrameRate > 0 ? mergedFrameRate : 60.0;
-  size_t maxSamples = std::max<size_t>(2, _budget.maxSamplesPerTrack);
-  // The merged window expands one segment per sampled frame, so it consumes the shared
-  // common-period quota before any of those samples are built.
-  if (_context->budget != nullptr &&
-      !_context->budget->consume(SVGBudgetKind::CommonPeriodSegments,
-                                 static_cast<size_t>(duration) + 1)) {
-    addWarning("text animation exceeds the shared common-period segment budget.", "budget-exceeded",
-               SVGDiagnosticAction::Rejected, layer);
-    return false;
-  }
-  size_t frameCount = static_cast<size_t>(leafTiming.durationSeconds * frameRate) + 1;
-  if (frameCount > maxSamples) {
-    addWarning("text animation exceeds the per-track sample budget.", "text-animation-budget",
-               SVGDiagnosticAction::Rejected, layer);
-    return false;
-  }
-  std::vector<double> frames = {};
-  for (size_t frame = 0; frame < frameCount; ++frame) {
-    frames.push_back(static_cast<double>(frame));
-  }
-  if (frames.back() != duration) {
-    frames.push_back(duration);
-  }
-  using OpacityMap = std::unordered_map<SVGPreparedLeafKey, double, SVGPreparedLeafKeyHash>;
-  struct TransformSample {
-    tgfx::Matrix matrix = {};
-    float fontScale = 1;
-  };
-  using TransformMap =
-      std::unordered_map<SVGPreparedLeafKey, TransformSample, SVGPreparedLeafKeyHash>;
-  struct PaintSample {
-    std::string color = {};
-    double alpha = 1;
-    double width = 0;
-    bool stroke = false;
-  };
-  using PaintMap = std::unordered_map<SVGPreparedLeafKey, PaintSample, SVGPreparedLeafKeyHash>;
-  struct FrameSample {
-    OpacityMap opacity = {};
-    TransformMap transform = {};
-    PaintMap paint = {};
-  };
-  std::vector<FrameSample> samples = {};
-  samples.reserve(frames.size());
-  TextLeafGlyphMap leafGlyphs = {};
-  for (auto frame : frames) {
-    auto timeUs = static_cast<int64_t>(std::llround(frame / frameRate * 1000000.0));
-    auto snapshot = _context->session->PrepareFrame(timeUs);
-    if (snapshot == nullptr) {
-      addWarning("text animation frame evaluation failed.", "text-animation-frame",
-                 SVGDiagnosticAction::Rejected, layer);
-      return false;
-    }
-    const SVGInstanceLayerSnapshot* layerSnapshot = nullptr;
-    for (const auto& candidate : snapshot->layers) {
-      if (candidate.source == layer && candidate.instancePath == currentScopePath()) {
-        layerSnapshot = &candidate;
-        break;
-      }
-    }
-    if (layerSnapshot == nullptr) {
-      return false;
-    }
-    FrameSample sample = {};
-    SVGPreparedGlyphCursors glyphCursors = {};
-    for (const auto& op : layerSnapshot->draws) {
-      if (op.textBlob == nullptr || op.paintSnapshots.size() != op.paints.size()) {
-        continue;
-      }
-      size_t glyphIndex = SVGPreparedEmitter::TakeGlyphOrdinal(op, &glyphCursors);
-      for (const auto& run : *op.textBlob) {
-        for (size_t index = 0; index < run.glyphCount; ++index, ++glyphIndex) {
-          auto transformKey = SVGPreparedEmitter::LeafKey(
-              op, glyphIndex, tgfx::VectorPaintSnapshot::Role::Base, layerSnapshot);
-          auto glyphMatrix = SVGPreparedEmitter::GlyphMatrix(run, index);
-          auto matrix = glyphMatrix;
-          matrix.postConcat(op.matrix);
-          sample.transform[transformKey] = {matrix, run.font.getSize()};
-          if (transformCertifiable) {
-            tgfx::Point anchor = {run.font.getAdvance(run.glyphs[index]) * 0.5f, 0};
-            TextAuthoredAnchorAt(certifiedText, glyphIndex, &anchor);
-            transformBases.emplace(transformKey, TextTransformBase{anchor, glyphIndex});
-          }
-          for (size_t paintIndex = 0; paintIndex < op.paintSnapshots.size(); ++paintIndex) {
-            auto key = SVGPreparedEmitter::LeafKey(
-                op, glyphIndex, op.paintSnapshots[paintIndex].role, layerSnapshot);
-            leafGlyphs[key] = glyphIndex;
-            const auto& paintSnapshot = op.paintSnapshots[paintIndex];
-            // The leaf opacity track replaces the whole scope / Painter / glyph alpha product, not
-            // only the glyph factor, so an animated Fill.alpha stays part of the same expression.
-            sample.opacity[key] = paintSnapshot.scopePainterAlpha * paintSnapshot.glyphAlpha;
-            if (paintSnapshot.shaderIsSolid) {
-              PaintSample paint = {};
-              paint.color = SVGPreparedEmitter::ColorString(paintSnapshot.shaderSolidColor);
-              paint.alpha = paintSnapshot.shaderSolidColor.alpha;
-              paint.width = op.paints[paintIndex].stroke.width;
-              paint.stroke = op.paints[paintIndex].style == tgfx::PaintStyle::Stroke;
-              sample.paint[key] = std::move(paint);
-            }
-          }
-        }
-      }
-    }
-    samples.push_back(std::move(sample));
-  }
-  if (samples.empty()) {
-    return false;
-  }
-  // Every leaf is checked, not only the leaves a TextModifier alpha channel reaches: a Painter
-  // alpha animation changes the same product and must land in the same expression.
-  {
-    for (const auto& entry : samples.front().opacity) {
-      bool present = true;
-      bool changed = false;
-      double baseline = entry.second;
-      std::vector<double> values = {};
-      for (const auto& sample : samples) {
-        auto iter = sample.opacity.find(entry.first);
-        if (iter == sample.opacity.end() || !std::isfinite(iter->second)) {
-          present = false;
-          break;
-        }
-        changed = changed || std::fabs(iter->second - baseline) > 1e-4;
-        values.push_back(iter->second);
-      }
-      if (!present || !changed) {
-        continue;
-      }
-      SVGPreparedLeafOpacityTrack track = {};
-      track.timing.durationSeconds = duration / frameRate;
-      for (size_t i = 0; i < frames.size(); ++i) {
-        track.keyTimes.push_back(std::clamp(frames[i] / duration, 0.0, 1.0));
-        track.values.push_back(values[i]);
-      }
-      _leafOpacityTracks[entry.first] = std::move(track);
-    }
-  }
-  // Certificate scope: one top-level Text and per-glyph selector factors. The sampled frames above
-  // act as the verification oracle for the per-leaf models.
-  bool alphaCertifiable = singleText && !allModifiers.empty();
-  if (alphaCertifiable) {
-    bool alphaAnimated = false;
-    for (const auto* modifier : allModifiers) {
-      for (const auto* name : names) {
-        auto* binding = _animWriter.FindBinding(modifier, name);
-        if (binding == nullptr) {
-          continue;
-        }
-        if (std::string(name) != "alpha") {
-          alphaCertifiable = false;
-          break;
-        }
-        alphaAnimated = true;
-      }
-      if (!alphaCertifiable) {
-        break;
-      }
-      for (const auto* selector : modifier->selectors) {
-        for (const auto* name : TextSelectorChannelNames) {
-          alphaAnimated = alphaAnimated || _animWriter.FindBinding(selector, name) != nullptr;
-        }
-      }
-    }
-    alphaCertifiable = alphaCertifiable && alphaAnimated;
-  }
-  if (alphaCertifiable) {
-    TextOpacitySamples opacitySamples = {};
-    opacitySamples.reserve(samples.size());
-    for (const auto& sample : samples) {
-      opacitySamples.push_back(sample.opacity);
-    }
-    auto alphaCertificate =
-        buildTextAlphaCertificate(layer, certifiedText, allModifiers, frames, opacitySamples,
-                                  leafGlyphs, duration, frameRate, repeatIndefinite);
-    if (alphaCertificate == TextCertificateResult::Failed && _animationStrict) {
-      _rejected = true;
-      return false;
-    }
-  }
-  TextMatrixSamples matrixSamples = {};
-  if (transformCertifiable) {
-    matrixSamples.reserve(samples.size());
-    for (const auto& sample : samples) {
-      std::unordered_map<SVGPreparedLeafKey, tgfx::Matrix, SVGPreparedLeafKeyHash> frame = {};
-      for (const auto& entry : sample.transform) {
-        frame[entry.first] = entry.second.matrix;
-      }
-      matrixSamples.push_back(std::move(frame));
-    }
-  }
-  if (hasTransform) {
-    for (const auto& entry : samples.front().transform) {
-      bool present = true;
-      bool changed = false;
-      const auto& baseline = entry.second;
-      std::vector<tgfx::Matrix> matrices = {};
-      for (const auto& sample : samples) {
-        auto iter = sample.transform.find(entry.first);
-        if (iter == sample.transform.end()) {
-          present = false;
-          break;
-        }
-        auto matrix = iter->second.matrix;
-        if (baseline.fontScale > 0 && iter->second.fontScale > 0) {
-          auto ratio = iter->second.fontScale / baseline.fontScale;
-          if (std::fabs(ratio - 1.0f) > 1e-6f) {
-            auto scale = tgfx::Matrix::MakeScale(ratio, ratio);
-            scale.postConcat(matrix);
-            matrix = scale;
-          }
-        }
-        float epsilon = 1e-4f;
-        changed = changed ||
-                  std::fabs(matrix.getScaleX() - baseline.matrix.getScaleX()) > epsilon ||
-                  std::fabs(matrix.getScaleY() - baseline.matrix.getScaleY()) > epsilon ||
-                  std::fabs(matrix.getSkewX() - baseline.matrix.getSkewX()) > epsilon ||
-                  std::fabs(matrix.getSkewY() - baseline.matrix.getSkewY()) > epsilon ||
-                  std::fabs(matrix.getTranslateX() - baseline.matrix.getTranslateX()) > epsilon ||
-                  std::fabs(matrix.getTranslateY() - baseline.matrix.getTranslateY()) > epsilon;
-        matrices.push_back(matrix);
-      }
-      if (!present || !changed) {
-        continue;
-      }
-      SVGPreparedLeafTransformTrack track = {};
-      track.timing.durationSeconds = duration / frameRate;
-      for (size_t i = 0; i < frames.size(); ++i) {
-        track.keyTimes.push_back(std::clamp(frames[i] / duration, 0.0, 1.0));
-        track.matrices.push_back(matrices[i]);
-      }
-      _leafTransformTracks[entry.first] = std::move(track);
-    }
-  }
-  if (transformCertifiable) {
-    auto transformCertificate =
-        buildTextTransformCertificate(layer, certifiedText, allModifiers, frames, matrixSamples,
-                                      transformBases, duration, frameRate, repeatIndefinite);
-    if (transformCertificate == TextCertificateResult::Failed && _animationStrict) {
-      _rejected = true;
-      return false;
-    }
-  }
-  if (hasPaint) {
-    for (size_t i = 1; i < samples.size(); ++i) {
-      if (samples[i].paint.size() != samples.front().paint.size()) {
-        addWarning("TextModifier paint animation changes the paint topology across frames.",
-                   "text-paint-topology", SVGDiagnosticAction::Rejected, layer);
-        return false;
-      }
-      for (const auto& entry : samples[i].paint) {
-        if (samples.front().paint.find(entry.first) == samples.front().paint.end()) {
-          addWarning("TextModifier paint animation changes the paint topology across frames.",
-                     "text-paint-topology", SVGDiagnosticAction::Rejected, layer);
-          return false;
-        }
-      }
-    }
-    for (const auto& entry : samples.front().paint) {
-      bool present = true;
-      bool colorChanged = false;
-      bool alphaChanged = false;
-      bool widthChanged = false;
-      const auto& baseline = entry.second;
-      std::vector<std::string> colors = {};
-      std::vector<double> alphas = {};
-      std::vector<double> widths = {};
-      for (const auto& sample : samples) {
-        auto iter = sample.paint.find(entry.first);
-        if (iter == sample.paint.end()) {
-          present = false;
-          break;
-        }
-        colorChanged = colorChanged || iter->second.color != baseline.color;
-        widthChanged = widthChanged || std::fabs(iter->second.width - baseline.width) > 1e-4;
-        // fill-opacity / stroke-opacity are absolute multipliers, not a ratio to the first sample.
-        if (std::isfinite(iter->second.alpha) && std::isfinite(baseline.alpha) &&
-            std::fabs(iter->second.alpha - baseline.alpha) > 1e-4) {
-          alphaChanged = true;
-        }
-        alphas.push_back(std::isfinite(iter->second.alpha) ? iter->second.alpha : baseline.alpha);
-        colors.push_back(iter->second.color);
-        widths.push_back(iter->second.width);
-      }
-      if (!present || (!colorChanged && !alphaChanged && !widthChanged)) {
-        continue;
-      }
-      SVGPreparedLeafPaintTrack track = {};
-      track.timing.durationSeconds = duration / frameRate;
-      track.stroke = baseline.stroke;
-      track.hasColor = colorChanged;
-      track.hasAlpha = alphaChanged;
-      track.hasWidth = widthChanged;
-      track.colors = std::move(colors);
-      track.alphas = std::move(alphas);
-      track.strokeWidths = std::move(widths);
-      for (size_t i = 0; i < frames.size(); ++i) {
-        track.keyTimes.push_back(std::clamp(frames[i] / duration, 0.0, 1.0));
-      }
-      _leafPaintTracks[entry.first] = std::move(track);
-    }
-  }
-  // Every sampled and certified track inherits the same source clock. Ping-pong mirroring doubles
-  // the period exactly once here, and the SMIL timing attributes carry loop / delay / paused.
-  for (auto& entry : _leafOpacityTracks) {
-    ApplyLeafTiming(leafTiming, &entry.second);
-  }
-  for (auto& entry : _leafTransformTracks) {
-    ApplyLeafTiming(leafTiming, &entry.second);
-  }
-  for (auto& entry : _leafPaintTracks) {
-    ApplyLeafTiming(leafTiming, &entry.second);
-  }
-  return !_leafOpacityTracks.empty() || !_leafTransformTracks.empty() || !_leafPaintTracks.empty();
-}
-
 static bool CompatibleSampledClock(const SVGAnimationBinding* primary,
                                    const SVGAnimationBinding* binding) {
   if (primary == nullptr || binding == nullptr) {
@@ -6082,533 +3329,6 @@ static bool CompatibleSampledClock(const SVGAnimationBinding* primary,
 // Several source animations can share one SMIL timeline when their periods have a bounded common
 // multiple. The sampled tracks then cover that whole period, so every animation keeps its own phase
 // without the writer inventing per-animation begin offsets.
-static bool MergeSampledClock(const std::vector<const SVGAnimationBinding*>& bindings,
-                              double* totalSeconds, double* frameRate, bool* repeatIndefinite,
-                              bool* paused) {
-  if (bindings.empty() || totalSeconds == nullptr || frameRate == nullptr ||
-      repeatIndefinite == nullptr || paused == nullptr) {
-    return false;
-  }
-  constexpr int64_t MicrosecondsPerSecond = 1000000;
-  constexpr int64_t MaxPeriodSeconds = 10000;
-  auto gcd = [](int64_t left, int64_t right) {
-    int64_t a = std::abs(left);
-    int64_t b = std::abs(right);
-    while (b != 0) {
-      auto next = a % b;
-      a = b;
-      b = next;
-    }
-    return a;
-  };
-  int64_t ticks = 1;
-  double rate = 0;
-  bool anyRepeat = false;
-  bool anyPaused = false;
-  bool anyPlaying = false;
-  for (const auto* binding : bindings) {
-    if (binding == nullptr || binding->animation == nullptr) {
-      return false;
-    }
-    const auto* animation = binding->animation;
-    if (animation->duration <= 0 || animation->frameRate <= 0) {
-      return false;
-    }
-    // Ping-pong is one 2D period; sampling it forward covers the mirrored half exactly once.
-    auto period =
-        static_cast<double>(animation->duration) / static_cast<double>(animation->frameRate);
-    if (animation->loop == LoopMode::PingPong) {
-      period *= 2.0;
-    }
-    auto periodTicks = std::llround(period * static_cast<double>(MicrosecondsPerSecond));
-    if (periodTicks <= 0) {
-      return false;
-    }
-    auto divisor = gcd(ticks, periodTicks);
-    if (divisor == 0) {
-      return false;
-    }
-    auto reduced = ticks / divisor;
-    if ((MaxPeriodSeconds * MicrosecondsPerSecond) / periodTicks < reduced) {
-      return false;
-    }
-    ticks = reduced * periodTicks;
-    rate = std::max(rate, static_cast<double>(animation->frameRate));
-    anyRepeat = anyRepeat || !binding->playing || animation->loop != LoopMode::Once;
-    anyPaused = anyPaused || !binding->playing;
-    anyPlaying = anyPlaying || binding->playing;
-  }
-  if (anyPaused && anyPlaying) {
-    return false;
-  }
-  *totalSeconds = static_cast<double>(ticks) / static_cast<double>(MicrosecondsPerSecond);
-  *frameRate = rate;
-  *repeatIndefinite = anyRepeat;
-  *paused = anyPaused;
-  return true;
-}
-
-static std::string TextDiscreteValue(const KeyValue& value) {
-  if (auto* text = std::get_if<std::string>(&value)) {
-    return "s" + std::to_string(text->size()) + ":" + *text;
-  }
-  if (auto* boolean = std::get_if<bool>(&value)) {
-    return *boolean ? "b1" : "b0";
-  }
-  if (auto* number = std::get_if<int>(&value)) {
-    return "i" + std::to_string(*number);
-  }
-  return "?";
-}
-
-bool SVGWriter::hasDiscreteTextAnimation(const Layer* layer) const {
-  if (layer == nullptr || _animWriter.plan() == nullptr) {
-    return false;
-  }
-  std::vector<const Text*> texts = {};
-  collectAnimatedTextNodes(layer->contents, &texts);
-  static const char* names[] = {"text", "fontFamily", "fontStyle", "fauxBold", "fauxItalic"};
-  for (const auto* text : texts) {
-    for (const auto* name : names) {
-      if (_animWriter.FindBinding(text, name) != nullptr) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-bool SVGWriter::buildTextVariants(const Layer* layer) {
-  _textVariants.clear();
-  _textVariantSegments.clear();
-  if (layer == nullptr || _context->session == nullptr) {
-    return false;
-  }
-  std::vector<const Text*> texts = {};
-  collectAnimatedTextNodes(layer->contents, &texts);
-  static const char* names[] = {"text", "fontFamily", "fontStyle", "fauxBold", "fauxItalic"};
-  std::vector<std::pair<const Text*, const char*>> channels = {};
-  const SVGAnimationBinding* primary = nullptr;
-  for (const auto* text : texts) {
-    for (const auto* name : names) {
-      auto* binding = _animWriter.FindBinding(text, name);
-      if (binding == nullptr) {
-        continue;
-      }
-      if (primary != nullptr && !CompatibleSampledClock(primary, binding)) {
-        addWarning("text variants require a compatible source animation clock.",
-                   "text-variant-clock", SVGDiagnosticAction::Rejected, text);
-        return false;
-      }
-      primary = binding;
-      channels.emplace_back(text, name);
-    }
-  }
-  if (primary == nullptr || primary->animation->duration <= 0 || channels.empty()) {
-    return false;
-  }
-  std::vector<const TextModifier*> animatedModifiers = {};
-  collectAnimatedTextModifiers(layer->contents, &animatedModifiers);
-  std::vector<const RangeSelector*> animatedSelectors = {};
-  collectAnimatedTextSelectors(layer->contents, &animatedSelectors);
-  bool hasContinuous = !animatedModifiers.empty() || !animatedSelectors.empty();
-  static const char* modifierNames[] = {
-      "anchor.x", "anchor.y", "position.x", "position.y", "rotation",    "scale.x",    "scale.y",
-      "skew",     "skewAxis", "alpha",      "fillColor",  "strokeColor", "strokeWidth"};
-  for (const auto* modifier : animatedModifiers) {
-    for (const auto* name : modifierNames) {
-      auto* binding = _animWriter.FindBinding(modifier, name);
-      if (binding != nullptr && !CompatibleSampledClock(primary, binding)) {
-        addWarning("text variants require a compatible source animation clock.",
-                   "text-variant-clock", SVGDiagnosticAction::Rejected, modifier);
-        return false;
-      }
-    }
-  }
-  static const char* selectorNames2[] = {"start", "end", "offset", "easeIn", "easeOut", "weight"};
-  for (const auto* selector : animatedSelectors) {
-    for (const auto* name : selectorNames2) {
-      auto* binding = _animWriter.FindBinding(selector, name);
-      if (binding != nullptr && !CompatibleSampledClock(primary, binding)) {
-        addWarning("text variants require a compatible source animation clock.",
-                   "text-variant-clock", SVGDiagnosticAction::Rejected, selector);
-        return false;
-      }
-    }
-  }
-  for (const auto* text : texts) {
-    for (const auto* name : {"fontSize", "letterSpacing"}) {
-      auto* binding = _animWriter.FindBinding(text, name);
-      if (binding == nullptr) {
-        continue;
-      }
-      if (!CompatibleSampledClock(primary, binding)) {
-        addWarning("text variants require a compatible source animation clock.",
-                   "text-variant-clock", SVGDiagnosticAction::Rejected, text);
-        return false;
-      }
-      hasContinuous = true;
-    }
-  }
-  double duration = static_cast<double>(primary->animation->duration);
-  double frameRate = primary->animation->frameRate > 0 ? primary->animation->frameRate : 60.0;
-  std::vector<double> frames = {0.0, duration};
-  for (const auto& entry : channels) {
-    auto* binding = _animWriter.FindBinding(entry.first, entry.second);
-    if (binding == nullptr) {
-      continue;
-    }
-    std::vector<double> channelFrames = {};
-    if (SVGTrackCompiler::CollectFrames(binding->channel, duration, &channelFrames)) {
-      frames.insert(frames.end(), channelFrames.begin(), channelFrames.end());
-    }
-  }
-  std::sort(frames.begin(), frames.end());
-  frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
-  std::vector<std::string> states = {};
-  states.reserve(frames.size());
-  for (auto frame : frames) {
-    std::string state;
-    for (const auto& entry : channels) {
-      auto* binding = _animWriter.FindBinding(entry.first, entry.second);
-      if (binding == nullptr) {
-        continue;
-      }
-      state += std::to_string(reinterpret_cast<uintptr_t>(entry.first));
-      state += ':';
-      state += entry.second;
-      state += '=';
-      state += TextDiscreteValue(SVGTrackCompiler::Evaluate(binding->channel, frame));
-      state += ';';
-    }
-    states.push_back(std::move(state));
-  }
-  std::vector<TextVariantSegment> segments = {};
-  for (size_t i = 0; i + 1 < frames.size(); ++i) {
-    if (frames[i] >= frames[i + 1]) {
-      continue;
-    }
-    if (!segments.empty() && states[i] == states[segments.back().variant]) {
-      segments.back().end = frames[i + 1];
-      continue;
-    }
-    size_t variant = _textVariants.size();
-    for (size_t candidate = 0; candidate < _textVariants.size(); ++candidate) {
-      if (_textVariants[candidate].key == states[i]) {
-        variant = candidate;
-        break;
-      }
-    }
-    if (variant == _textVariants.size()) {
-      auto timeUs = static_cast<int64_t>(std::llround(frames[i] / frameRate * 1000000.0));
-      auto snapshot = _context->session->PrepareFrame(timeUs);
-      if (snapshot == nullptr) {
-        return false;
-      }
-      TextVariant entry = {};
-      entry.key = states[i];
-      entry.frame = std::move(snapshot);
-      _textVariants.push_back(std::move(entry));
-    }
-    TextVariantSegment segment = {};
-    segment.start = frames[i] / duration;
-    segment.end = frames[i + 1] / duration;
-    segment.variant = variant;
-    segments.push_back(segment);
-  }
-  if (segments.empty() || _textVariants.empty()) {
-    return false;
-  }
-  _textVariantSegments = std::move(segments);
-  _textVariantDurationSeconds = duration / frameRate;
-  _textVariantLoop = primary->animation->loop;
-  _textVariantPaused = !primary->playing;
-  if (hasContinuous) {
-    for (size_t index = 0; index < _textVariants.size(); ++index) {
-      if (!buildVariantTracks(layer, &_textVariants[index], _textVariantSegments, index, duration,
-                              frameRate)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-bool SVGWriter::buildVariantTracks(const Layer* layer, TextVariant* variant,
-                                   const std::vector<TextVariantSegment>& segments,
-                                   size_t variantIndex, double duration, double frameRate) {
-  if (variant == nullptr || duration <= 0) {
-    return false;
-  }
-  std::vector<double> frames = {};
-  for (const auto& segment : segments) {
-    if (segment.variant != variantIndex) {
-      continue;
-    }
-    const auto first = std::llround(segment.start * duration);
-    const auto last = std::llround(segment.end * duration);
-    for (auto frame = first; frame <= last; ++frame) {
-      frames.push_back(static_cast<double>(frame));
-    }
-  }
-  std::sort(frames.begin(), frames.end());
-  frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
-  if (frames.empty()) {
-    // A discrete state that only exists between two whole frames still needs its visibility gate,
-    // but it carries no continuous track; the captured variant frame is emitted as is.
-    variant->opacity.clear();
-    variant->transform.clear();
-    variant->paint.clear();
-    return true;
-  }
-  size_t maxSamples = std::max<size_t>(2, _budget.maxSamplesPerTrack);
-  if (frames.size() > maxSamples) {
-    addWarning("text variant exceeds the per-track sample budget.", "text-variant-budget",
-               SVGDiagnosticAction::Rejected, layer);
-    return false;
-  }
-  using OpacityMap = std::unordered_map<SVGPreparedLeafKey, double, SVGPreparedLeafKeyHash>;
-  struct TransformSample {
-    tgfx::Matrix matrix = {};
-    float fontScale = 1;
-  };
-  using TransformMap =
-      std::unordered_map<SVGPreparedLeafKey, TransformSample, SVGPreparedLeafKeyHash>;
-  struct PaintSample {
-    std::string color = {};
-    double alpha = 1;
-    double width = 0;
-    bool stroke = false;
-  };
-  using PaintMap = std::unordered_map<SVGPreparedLeafKey, PaintSample, SVGPreparedLeafKeyHash>;
-  struct FrameSample {
-    OpacityMap opacity = {};
-    TransformMap transform = {};
-    PaintMap paint = {};
-  };
-  std::vector<FrameSample> samples = {};
-  for (auto frame : frames) {
-    auto timeUs = static_cast<int64_t>(std::llround(frame / frameRate * 1000000.0));
-    auto snapshot = _context->session->PrepareFrame(timeUs);
-    if (snapshot == nullptr) {
-      return false;
-    }
-    const SVGInstanceLayerSnapshot* layerSnapshot = nullptr;
-    for (const auto& candidate : snapshot->layers) {
-      if (candidate.source == layer && candidate.instancePath == currentScopePath()) {
-        layerSnapshot = &candidate;
-        break;
-      }
-    }
-    if (layerSnapshot == nullptr) {
-      return false;
-    }
-    FrameSample sample = {};
-    SVGPreparedGlyphCursors glyphCursors = {};
-    for (const auto& op : layerSnapshot->draws) {
-      if (op.textBlob == nullptr || op.paintSnapshots.size() != op.paints.size()) {
-        continue;
-      }
-      size_t glyphIndex = SVGPreparedEmitter::TakeGlyphOrdinal(op, &glyphCursors);
-      for (const auto& run : *op.textBlob) {
-        for (size_t index = 0; index < run.glyphCount; ++index, ++glyphIndex) {
-          auto transformKey = SVGPreparedEmitter::LeafKey(
-              op, glyphIndex, tgfx::VectorPaintSnapshot::Role::Base, layerSnapshot);
-          auto matrix = SVGPreparedEmitter::GlyphMatrix(run, index);
-          matrix.postConcat(op.matrix);
-          sample.transform[transformKey] = {matrix, run.font.getSize()};
-          for (size_t paintIndex = 0; paintIndex < op.paintSnapshots.size(); ++paintIndex) {
-            const auto& paintSnapshot = op.paintSnapshots[paintIndex];
-            auto key =
-                SVGPreparedEmitter::LeafKey(op, glyphIndex, paintSnapshot.role, layerSnapshot);
-            sample.opacity[key] = paintSnapshot.scopePainterAlpha * paintSnapshot.glyphAlpha;
-            if (paintSnapshot.shaderIsSolid) {
-              PaintSample paint = {};
-              paint.color = SVGPreparedEmitter::ColorString(paintSnapshot.shaderSolidColor);
-              paint.alpha = paintSnapshot.shaderSolidColor.alpha;
-              paint.width = op.paints[paintIndex].stroke.width;
-              paint.stroke = op.paints[paintIndex].style == tgfx::PaintStyle::Stroke;
-              sample.paint[key] = std::move(paint);
-            }
-          }
-        }
-      }
-    }
-    samples.push_back(std::move(sample));
-  }
-  if (samples.empty()) {
-    return false;
-  }
-  for (const auto& entry : samples.front().opacity) {
-    double baseline = entry.second;
-    bool changed = false;
-    std::vector<double> values = {};
-    for (const auto& sample : samples) {
-      auto iter = sample.opacity.find(entry.first);
-      if (iter == sample.opacity.end() || !std::isfinite(iter->second)) {
-        return false;
-      }
-      changed = changed || std::fabs(iter->second - baseline) > 1e-4;
-      values.push_back(iter->second);
-    }
-    if (!changed) {
-      continue;
-    }
-    SVGPreparedLeafOpacityTrack track = {};
-    track.timing.durationSeconds = duration / frameRate;
-    for (size_t i = 0; i < frames.size(); ++i) {
-      track.keyTimes.push_back(std::clamp(frames[i] / duration, 0.0, 1.0));
-      track.values.push_back(values[i]);
-    }
-    variant->opacity[entry.first] = std::move(track);
-  }
-  for (const auto& entry : samples.front().transform) {
-    const auto& baseline = entry.second;
-    bool changed = false;
-    std::vector<tgfx::Matrix> matrices = {};
-    for (const auto& sample : samples) {
-      auto iter = sample.transform.find(entry.first);
-      if (iter == sample.transform.end()) {
-        return false;
-      }
-      auto matrix = iter->second.matrix;
-      if (baseline.fontScale > 0 && iter->second.fontScale > 0) {
-        auto ratio = iter->second.fontScale / baseline.fontScale;
-        if (std::fabs(ratio - 1.0f) > 1e-6f) {
-          auto scale = tgfx::Matrix::MakeScale(ratio, ratio);
-          scale.postConcat(matrix);
-          matrix = scale;
-        }
-      }
-      changed = changed || matrix != baseline.matrix;
-      matrices.push_back(matrix);
-    }
-    if (!changed) {
-      continue;
-    }
-    SVGPreparedLeafTransformTrack track = {};
-    track.timing.durationSeconds = duration / frameRate;
-    for (size_t i = 0; i < frames.size(); ++i) {
-      track.keyTimes.push_back(std::clamp(frames[i] / duration, 0.0, 1.0));
-      track.matrices.push_back(matrices[i]);
-    }
-    variant->transform[entry.first] = std::move(track);
-  }
-  for (const auto& entry : samples.front().paint) {
-    const auto& baseline = entry.second;
-    bool colorChanged = false;
-    bool alphaChanged = false;
-    bool widthChanged = false;
-    std::vector<std::string> colors = {};
-    std::vector<double> alphas = {};
-    std::vector<double> widths = {};
-    for (const auto& sample : samples) {
-      auto iter = sample.paint.find(entry.first);
-      if (iter == sample.paint.end()) {
-        return false;
-      }
-      colorChanged = colorChanged || iter->second.color != baseline.color;
-      widthChanged = widthChanged || std::fabs(iter->second.width - baseline.width) > 1e-4;
-      if (std::isfinite(iter->second.alpha) && std::isfinite(baseline.alpha) &&
-          std::fabs(iter->second.alpha - baseline.alpha) > 1e-4) {
-        alphaChanged = true;
-      }
-      colors.push_back(iter->second.color);
-      alphas.push_back(std::isfinite(iter->second.alpha) ? iter->second.alpha : baseline.alpha);
-      widths.push_back(iter->second.width);
-    }
-    if (!colorChanged && !alphaChanged && !widthChanged) {
-      continue;
-    }
-    SVGPreparedLeafPaintTrack track = {};
-    track.timing.durationSeconds = duration / frameRate;
-    track.stroke = baseline.stroke;
-    track.hasColor = colorChanged;
-    track.hasAlpha = alphaChanged;
-    track.hasWidth = widthChanged;
-    track.colors = std::move(colors);
-    track.alphas = std::move(alphas);
-    track.strokeWidths = std::move(widths);
-    for (size_t i = 0; i < frames.size(); ++i) {
-      track.keyTimes.push_back(std::clamp(frames[i] / duration, 0.0, 1.0));
-    }
-    variant->paint[entry.first] = std::move(track);
-  }
-  return true;
-}
-
-void SVGWriter::writeTextVariants(SVGBuilder& out, const Layer* layer, float alpha) {
-  if (_textVariantSegments.empty() || _textVariants.empty()) {
-    return;
-  }
-  const bool bestEffort = !_rejectUnsupported && !_bakeUnsupported;
-  for (size_t variantIndex = 0; variantIndex < _textVariants.size(); ++variantIndex) {
-    bool visibleAtStart = _textVariantSegments.front().variant == variantIndex;
-    out.openElement("g");
-    out.addAttribute("visibility", visibleAtStart ? "visible" : "hidden");
-    out.closeElementStart();
-    if (_textVariantSegments.size() > 1 && !_textVariantPaused) {
-      std::vector<std::pair<double, bool>> points = {};
-      if (_textVariantLoop == LoopMode::PingPong) {
-        for (size_t i = 0; i < _textVariantSegments.size(); ++i) {
-          bool visible = _textVariantSegments[i].variant == variantIndex;
-          points.push_back({_textVariantSegments[i].start * 0.5, visible});
-          points.push_back({1.0 - _textVariantSegments[i].end * 0.5, visible});
-        }
-        std::sort(points.begin(), points.end());
-      } else {
-        for (size_t i = 0; i < _textVariantSegments.size(); ++i) {
-          points.push_back(
-              {_textVariantSegments[i].start, _textVariantSegments[i].variant == variantIndex});
-        }
-      }
-      std::string values;
-      std::string keyTimes;
-      for (size_t i = 0; i < points.size(); ++i) {
-        if (i > 0) {
-          values += ';';
-          keyTimes += ';';
-        }
-        values += points[i].second ? "visible" : "hidden";
-        keyTimes += FloatToString(static_cast<float>(points[i].first));
-      }
-      out.openElement("animate");
-      out.addAttribute("attributeName", "visibility");
-      out.addAttribute("values", values);
-      out.addAttribute("keyTimes", keyTimes);
-      out.addAttribute("calcMode", "discrete");
-      double durationSeconds = _textVariantDurationSeconds;
-      if (_textVariantLoop == LoopMode::PingPong) {
-        durationSeconds *= 2;
-      }
-      out.addAttribute("dur", FloatToString(static_cast<float>(durationSeconds)) + "s");
-      if (_textVariantLoop != LoopMode::Once) {
-        out.addAttribute("repeatCount", "indefinite");
-      }
-      out.addAttribute("fill", "freeze");
-      out.closeElementSelfClosing();
-    }
-    auto* variantFrame = _textVariants[variantIndex].frame.get();
-    auto* variant = &_textVariants[variantIndex];
-    auto variantResult =
-        writePreparedSnapshot(out, layer, alpha, variantFrame, &variant->opacity,
-                              &variant->transform, &variant->paint, LayerPlacement::Background);
-    if (variantResult == PreparedWriteResult::Failed ||
-        (variantResult == PreparedWriteResult::Unavailable && !bestEffort)) {
-      _rejected = true;
-      out.closeElement();
-      return;
-    }
-    if (variantResult == PreparedWriteResult::Unavailable) {
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' dropped a text variant whose prepared resources are unavailable.",
-                 "text-variant", SVGDiagnosticAction::Dropped, layer);
-      out.closeElement();
-      return;
-    }
-    out.closeElement();
-  }
-}
 
 bool SVGWriter::hasStructuralFilterAnimation(const Layer* layer) const {
   if (layer == nullptr || _animWriter.plan() == nullptr) {
@@ -6722,7 +3442,7 @@ bool SVGWriter::buildFilterVariants(const Layer* layer) {
     }
     states.push_back(std::move(state));
   }
-  std::vector<TextVariantSegment> segments = {};
+  std::vector<FilterVariantSegment> segments = {};
   for (size_t i = 0; i + 1 < frames.size(); ++i) {
     if (frames[i] >= frames[i + 1]) {
       continue;
@@ -6756,7 +3476,7 @@ bool SVGWriter::buildFilterVariants(const Layer* layer) {
       entry.state = states[i].key;
       _filterVariants.push_back(std::move(entry));
     }
-    TextVariantSegment segment = {};
+    FilterVariantSegment segment = {};
     segment.start = frames[i] / duration;
     segment.end = frames[i + 1] / duration;
     segment.variant = variant;
@@ -6818,59 +3538,15 @@ void SVGWriter::writeFilterStructureAnimates(SVGBuilder& out) {
   out.closeElementSelfClosing();
 }
 
-const SVGInstanceLayerSnapshot* SVGWriter::scopedSnapshot(const Layer* layer) const {
-  if (const auto* snapshot = preparedSnapshot(layer); snapshot != nullptr) {
-    return snapshot;
-  }
-  if (layer == nullptr || _context->initialFrame == nullptr) {
-    return nullptr;
-  }
-  const SVGInstanceLayerSnapshot* found = nullptr;
-  for (const auto& candidate : _context->initialFrame->layers) {
-    if (candidate.source != layer || candidate.instancePath != currentScopePath()) {
-      continue;
-    }
-    if (found != nullptr) {
-      return nullptr;
-    }
-    found = &candidate;
-  }
-  return found;
-}
-
-const SVGInstanceLayerSnapshot* SVGWriter::preparedSnapshot(const Layer* layer) const {
-  if (layer == nullptr || _context->initialFrame == nullptr) {
-    return nullptr;
-  }
-  const auto& frame =
-      _context->preparedFrame != nullptr ? _context->preparedFrame : _context->initialFrame;
-  if (!_currentLayerPath.empty()) {
-    const auto* snapshot = frame->LookupLayer(_currentLayerPath);
-    return snapshot != nullptr && snapshot->source == layer &&
-                   snapshot->instancePath == currentScopePath()
-               ? snapshot
-               : nullptr;
-  }
-  return frame->LookupLayer(currentScopePath(), layer);
-}
-
 double SVGWriter::layerTransformExtent(const Layer* layer) const {
   tgfx::Rect bounds = tgfx::Rect::MakeEmpty();
-  auto* snapshot = preparedSnapshot(layer);
-  if (snapshot != nullptr) {
-    for (const auto& op : snapshot->draws) {
-      if (op.shape == nullptr) {
-        continue;
-      }
-      auto shapeBounds = op.shape->getBounds();
-      if (shapeBounds.isEmpty()) {
-        continue;
-      }
-      bounds.join(op.matrix.mapRect(shapeBounds));
-    }
-  }
-  if (bounds.isEmpty() && layer != nullptr) {
+  if (layer != nullptr) {
     bounds = ToTGFX(layer->layoutBounds());
+    if (bounds.isEmpty()) {
+      auto width = layer->width > 0.0f ? layer->width : 0.0f;
+      auto height = layer->height > 0.0f ? layer->height : 0.0f;
+      bounds = tgfx::Rect::MakeWH(width, height);
+    }
   }
   if (bounds.isEmpty()) {
     auto width = _doc == nullptr ? 0.0 : static_cast<double>(_doc->width);
@@ -6887,455 +3563,6 @@ size_t SVGWriter::writeLayerTransformTracks(SVGBuilder& out, const Layer* layer)
   size_t hostCount = 0;
   _animWriter.WriteLayerTransformHosts(out, layer, &hostCount);
   return hostCount;
-}
-
-SVGWriter::PreparedWriteResult SVGWriter::writePreparedContents(
-    SVGBuilder& out, const Layer* layer, float alpha, LayerPlacement placement,
-    const std::vector<SVGGroupTransformStep>* groupSteps) {
-  auto* snapshot = preparedSnapshot(layer);
-  if (snapshot == nullptr) {
-    return PreparedWriteResult::Unavailable;
-  }
-  std::unordered_map<const Text*, SVGPreparedTextScope> textOffsets = {};
-  CollectModifierTextScopes(layer->contents, tgfx::Point::Make(0, 0), false, &textOffsets);
-  auto& emitter = ensurePreparedEmitter();
-  emitter.setTextOffsets(textOffsets.empty() ? nullptr : &textOffsets);
-  emitter.setClipPathContent(_clipPathContent);
-  const auto* previousSteps = _preparedGroupSteps;
-  _preparedGroupSteps = groupSteps;
-  emitter.setGroupTransformSteps(groupSteps);
-  const auto& preparedFrame =
-      _context->preparedFrame != nullptr ? _context->preparedFrame : _context->initialFrame;
-  auto result = writePreparedSnapshot(out, layer, alpha, preparedFrame.get(), &_leafOpacityTracks,
-                                      &_leafTransformTracks, &_leafPaintTracks, placement);
-  emitter.setGroupTransformSteps(nullptr);
-  _preparedGroupSteps = previousSteps;
-  emitter.setClipPathContent(false);
-  emitter.setTextOffsets(nullptr);
-  return result;
-}
-
-static bool PreparedDrawHasFiniteSolidPaint(const tgfx::VectorDrawOp& op) {
-  if (op.paintSnapshots.size() != 1) {
-    return false;
-  }
-  const auto& snapshot = op.paintSnapshots[0];
-  if (!snapshot.shaderIsSolid &&
-      snapshot.colorSource.kind != tgfx::VectorColorSnapshot::Kind::Solid) {
-    return false;
-  }
-  const auto color =
-      snapshot.shaderIsSolid ? snapshot.shaderSolidColor : snapshot.colorSource.color;
-  return std::isfinite(color.red) && std::isfinite(color.green) && std::isfinite(color.blue) &&
-         std::isfinite(color.alpha) && std::isfinite(snapshot.colorSource.color.red) &&
-         std::isfinite(snapshot.colorSource.color.green) &&
-         std::isfinite(snapshot.colorSource.color.blue) &&
-         std::isfinite(snapshot.colorSource.color.alpha) &&
-         std::isfinite(snapshot.scopePainterAlpha) && std::isfinite(snapshot.glyphAlpha) &&
-         std::isfinite(snapshot.overrideWeight);
-}
-
-SVGWriter::PreparedWriteResult SVGWriter::writePreparedSnapshot(
-    SVGBuilder& out, const Layer* layer, float alpha, const SVGFrameSnapshot* frame,
-    const LeafOpacityTracks* opacity, const LeafTransformTracks* transform,
-    const LeafPaintTracks* paint, LayerPlacement placement) {
-  if (frame == nullptr) {
-    return PreparedWriteResult::Unavailable;
-  }
-  const auto* snapshot = _currentLayerPath.empty() ? frame->LookupLayer(currentScopePath(), layer)
-                                                   : frame->LookupLayer(_currentLayerPath);
-  if (snapshot == nullptr || snapshot->source != layer ||
-      snapshot->instancePath != currentScopePath()) {
-    return PreparedWriteResult::Unavailable;
-  }
-  const auto target = placement == LayerPlacement::Foreground ? tgfx::LayerPlacement::Foreground
-                                                              : tgfx::LayerPlacement::Background;
-  for (const auto& op : snapshot->draws) {
-    for (size_t index = 0; index < op.paintSnapshots.size(); index++) {
-      const auto& paintSnapshot = op.paintSnapshots[index];
-      if (paintSnapshot.shaderIsSolid ||
-          paintSnapshot.colorSource.kind != tgfx::VectorColorSnapshot::Kind::ImagePattern) {
-        continue;
-      }
-      if (index < op.paints.size() && op.paints[index].placement != target) {
-        continue;
-      }
-      const auto& image = paintSnapshot.colorSource.image;
-      if (image == nullptr || image->width() <= 0 || image->height() <= 0) {
-        // A missing decoded image is a resource loss, not a broken draw contract: the caller applies
-        // the static policy, rejecting under PreserveAppearance and dropping this layer's prepared
-        // body under BestEffort while the rest of the document keeps exporting.
-        addWarning("An effective prepared image pattern has no valid decoded resource.",
-                   "image-resource-failed", SVGDiagnosticAction::Dropped, layer);
-        return PreparedWriteResult::Unavailable;
-      }
-    }
-  }
-  auto& emitter = ensurePreparedEmitter();
-  emitter.setAlignmentPrimitiveHost(HasContentAnimation(_animWriter, layer));
-  emitter.setFrame(frame);
-  emitter.setInstancePath(currentScopePath());
-  emitter.setLayerPath(snapshot->layerPath);
-  emitter.resetGlyphCursors();
-  emitter.setLeafOpacityTracks(opacity != nullptr && !opacity->empty() ? opacity : nullptr);
-  emitter.setLeafTransformTracks(transform != nullptr && !transform->empty() ? transform : nullptr);
-  emitter.setLeafPaintTracks(paint != nullptr && !paint->empty() ? paint : nullptr);
-  _primitiveExclusions.clear();
-  std::map<std::pair<const void*, size_t>, size_t> geometryDrawCounts = {};
-  for (const auto& op : snapshot->draws) {
-    if (!op.paints.empty()) {
-      geometryDrawCounts[{op.sourceTag, op.geometryOrdinal}]++;
-    }
-    bool animatedCopies = false;
-    for (const auto& copy : op.copyProvenance) {
-      if (copy.sourceTag == nullptr ||
-          _authoredSources.count(static_cast<const Node*>(copy.sourceTag)) == 0) {
-        continue;
-      }
-      const auto* node = static_cast<const Node*>(copy.sourceTag);
-      if (node->nodeType() == NodeType::Repeater &&
-          _animWriter.HasRepeaterCopyAnimates(static_cast<const Repeater*>(node))) {
-        animatedCopies = true;
-      }
-    }
-    if (!op.copyProvenance.empty() && !animatedCopies) {
-      _primitiveExclusions.insert(op.sourceTag);
-    }
-  }
-  for (const auto& entry : geometryDrawCounts) {
-    if (entry.second > 2) {
-      _primitiveExclusions.insert(entry.first.first);
-    }
-  }
-  emitter.setPrimitiveExclusions(&_primitiveExclusions);
-  bool emitted = false;
-  const bool compiledTrackCandidate =
-      _preparedGroupSteps == nullptr && HasContentAnimation(_animWriter, layer) &&
-      CanUseCompiledTracks(layer->contents) &&
-      !HasHostedColorAnimation(_animWriter, layer->contents) && _context->session != nullptr;
-  bool useNativeShapeGeometryFastPath = false;
-  if (compiledTrackCandidate) {
-    ShapeGeometryFastPathRoute route = {};
-    InspectShapeGeometryFastPathRoute(_animWriter, layer->contents, &route);
-    useNativeShapeGeometryFastPath =
-        route.hasFastPath && !route.hasOtherContentAnimation && !route.hasInsetStroke &&
-        !HasStructureModifier(layer->contents) && canEmitPreparedContents(layer);
-  }
-  if (compiledTrackCandidate && !useNativeShapeGeometryFastPath) {
-    auto probe = std::make_shared<SVGExportBudget>(_exportOptions.budget);
-    std::vector<std::string> trialWarnings = {};
-    SVGPreparedTrackPlan plan = {};
-    if (CompileSVGPreparedTracks(_context->session.get(), snapshot->layerPath, _exportOptions,
-                                 probe, &plan, &trialWarnings)) {
-      if (_context->budget != nullptr) {
-        for (size_t index = 0; index < static_cast<size_t>(SVGBudgetKind::Count); index++) {
-          auto kind = static_cast<SVGBudgetKind>(index);
-          if (probe->used(kind) > 0 &&
-              !_context->budget->consume(kind, probe->used(kind), snapshot->layerPath, layer)) {
-            return PreparedWriteResult::Failed;
-          }
-        }
-      }
-      for (const auto& record : plan.records) {
-        auto result = emitter.emitCompiledDraw(out, record, alpha, placement);
-        if (result == SVGPreparedEmitResult::Failed) {
-          return PreparedWriteResult::Failed;
-        }
-        if (result == SVGPreparedEmitResult::Output) {
-          emitted = true;
-        }
-      }
-      if (emitter.failed()) {
-        return PreparedWriteResult::Failed;
-      }
-      return emitted ? PreparedWriteResult::Output : PreparedWriteResult::ValidEmpty;
-    }
-  }
-  if (snapshot->draws.empty() && _context->session != nullptr &&
-      HasStructureModifier(layer->contents) && HasContentAnimation(_animWriter, layer)) {
-    const int64_t probeTimes[] = {1000000, 500000, 100000, 16667};
-    for (auto probeTime : probeTimes) {
-      auto probeFrame = _context->session->PrepareProbeFrame(probeTime);
-      auto* probeLayer =
-          probeFrame == nullptr ? nullptr : probeFrame->LookupLayer(snapshot->layerPath);
-      if (probeLayer == nullptr || probeLayer->draws.empty()) {
-        continue;
-      }
-      emitter.setFrame(probeFrame.get());
-      emitter.setInstancePath(probeLayer->instancePath);
-      emitter.setLayerPath(probeLayer->layerPath);
-      _animWriter.SetLayerContext(probeLayer);
-      for (const auto& op : probeLayer->draws) {
-        if (op.paints.empty() && op.paintSnapshots.empty()) {
-          continue;
-        }
-        auto result = emitter.EmitDraw(out, op, alpha, placement);
-        if (result == SVGPreparedEmitResult::Failed) {
-          emitter.setFrame(frame);
-          emitter.setInstancePath(currentScopePath());
-          emitter.setLayerPath(snapshot->layerPath);
-          _animWriter.SetLayerContext(snapshot);
-          return PreparedWriteResult::Failed;
-        }
-        if (result == SVGPreparedEmitResult::Output) {
-          emitted = true;
-        }
-      }
-      emitter.setFrame(frame);
-      emitter.setInstancePath(currentScopePath());
-      emitter.setLayerPath(snapshot->layerPath);
-      _animWriter.SetLayerContext(snapshot);
-      break;
-    }
-  }
-  const bool aggregateTextOutlines =
-      _exportOptions.outlineTextAsLayer && _exportOptions.textMode == SVGTextExportMode::Fidelity;
-  std::vector<bool> consumedDraws(snapshot->draws.size(), false);
-  for (size_t drawIndex = 0; drawIndex < snapshot->draws.size();) {
-    if (consumedDraws[drawIndex]) {
-      ++drawIndex;
-      continue;
-    }
-    const auto& op = snapshot->draws[drawIndex];
-    // An own-geometry draw legitimately carries neither paints nor snapshots. Every painted draw
-    // must reach EmitDraw so a missing snapshot fails the 1:1 contract instead of being silently
-    // skipped as an empty contribution.
-    if (op.paints.empty() && op.paintSnapshots.empty()) {
-      ++drawIndex;
-      continue;
-    }
-    if (_exportOptions.textMode == SVGTextExportMode::Native && op.sourceTag != nullptr) {
-      const bool fillText = op.textBlob != nullptr && op.shape == nullptr &&
-                            op.paints.size() == 1 && op.paintSnapshots.size() == 1 &&
-                            op.paints[0].style == tgfx::PaintStyle::Fill;
-      const bool stroke = (op.shape != nullptr || op.textBlob != nullptr) &&
-                          op.paints.size() == 1 && op.paintSnapshots.size() == 1 &&
-                          op.paints[0].style == tgfx::PaintStyle::Stroke &&
-                          op.paints[0].pathEffect == nullptr;
-      if (fillText || stroke) {
-        size_t partnerIndex = snapshot->draws.size();
-        for (size_t index = drawIndex + 1; index < snapshot->draws.size(); index++) {
-          if (consumedDraws[index]) {
-            continue;
-          }
-          const auto& candidate = snapshot->draws[index];
-          if (candidate.sourceTag != op.sourceTag || candidate.runOrdinal != op.runOrdinal ||
-              candidate.geometryOrdinal != op.geometryOrdinal) {
-            continue;
-          }
-          if (fillText) {
-            if (candidate.paints.size() == 1 && candidate.paintSnapshots.size() == 1 &&
-                candidate.paints[0].style == tgfx::PaintStyle::Stroke &&
-                candidate.paints[0].pathEffect == nullptr &&
-                (candidate.shape != nullptr || candidate.textBlob != nullptr) &&
-                (candidate.shape == nullptr || candidate.textBlob == nullptr) &&
-                PreparedDrawHasFiniteSolidPaint(op) && PreparedDrawHasFiniteSolidPaint(candidate)) {
-              partnerIndex = index;
-              break;
-            }
-          } else if (candidate.textBlob != nullptr && candidate.shape == nullptr &&
-                     candidate.paints.size() == 1 && candidate.paintSnapshots.size() == 1 &&
-                     candidate.paints[0].style == tgfx::PaintStyle::Fill &&
-                     PreparedDrawHasFiniteSolidPaint(op) &&
-                     PreparedDrawHasFiniteSolidPaint(candidate)) {
-            partnerIndex = index;
-            break;
-          }
-        }
-        if (partnerIndex < snapshot->draws.size()) {
-          bool handled = false;
-          const auto& fillOp = fillText ? op : snapshot->draws[partnerIndex];
-          const auto& strokeOp = fillText ? snapshot->draws[partnerIndex] : op;
-          auto result =
-              emitter.EmitCombinedNativeText(out, fillOp, strokeOp, alpha, placement, &handled);
-          if (result == SVGPreparedEmitResult::Failed) {
-            return PreparedWriteResult::Failed;
-          }
-          if (handled) {
-            if (result == SVGPreparedEmitResult::Output) {
-              emitted = true;
-            }
-            consumedDraws[partnerIndex] = true;
-            ++drawIndex;
-            continue;
-          }
-        }
-      }
-    }
-    if (_exportOptions.textMode == SVGTextExportMode::Native && op.shape != nullptr &&
-        op.textBlob == nullptr && op.sourceTag != nullptr && op.paints.size() == 1 &&
-        op.paintSnapshots.size() == 1 && op.paints[0].style == tgfx::PaintStyle::Stroke &&
-        op.paints[0].strokeAlign != tgfx::StrokeAlign::Center &&
-        op.paints[0].pathEffect == nullptr) {
-      // SVG strokes are centered, so a non-center glyph stroke reuses the sibling text run to stay
-      // aligned with its re-typeset text instead of baking a separate band path.
-      const tgfx::VectorDrawOp* siblingText = nullptr;
-      for (const auto& candidate : snapshot->draws) {
-        if (candidate.textBlob == nullptr || candidate.sourceTag != op.sourceTag ||
-            candidate.runOrdinal != op.runOrdinal ||
-            candidate.geometryOrdinal != op.geometryOrdinal) {
-          continue;
-        }
-        siblingText = &candidate;
-        break;
-      }
-      if (siblingText != nullptr) {
-        tgfx::VectorDrawOp nativeOp = op;
-        nativeOp.shape = nullptr;
-        nativeOp.textBlob = siblingText->textBlob;
-        nativeOp.matrix = siblingText->matrix;
-        auto result = emitter.EmitDraw(out, nativeOp, alpha, placement);
-        if (result == SVGPreparedEmitResult::Failed) {
-          return PreparedWriteResult::Failed;
-        }
-        if (result == SVGPreparedEmitResult::Output) {
-          emitted = true;
-        }
-        ++drawIndex;
-        continue;
-      }
-    }
-    if (aggregateTextOutlines && op.textBlob != nullptr) {
-      std::vector<const tgfx::VectorDrawOp*> batch = {};
-      batch.push_back(&op);
-      size_t batchEnd = drawIndex + 1;
-      while (batchEnd < snapshot->draws.size()) {
-        const auto& next = snapshot->draws[batchEnd];
-        if ((next.paints.empty() && next.paintSnapshots.empty()) || next.textBlob == nullptr) {
-          break;
-        }
-        if (!emitter.sameAggregatedTextOutlinePaint(*batch.front(), next)) {
-          break;
-        }
-        batch.push_back(&next);
-        ++batchEnd;
-      }
-      bool handled = false;
-      auto batchResult = emitter.emitAggregatedTextOutlines(out, batch, alpha, placement, &handled);
-      if (batchResult == SVGPreparedEmitResult::Failed) {
-        return PreparedWriteResult::Failed;
-      }
-      if (handled) {
-        if (batchResult == SVGPreparedEmitResult::Output) {
-          emitted = true;
-        }
-        drawIndex = batchEnd;
-        continue;
-      }
-      for (const auto* fallbackOp : batch) {
-        auto result = emitter.EmitDraw(out, *fallbackOp, alpha, placement);
-        if (result == SVGPreparedEmitResult::Failed) {
-          return PreparedWriteResult::Failed;
-        }
-        if (result == SVGPreparedEmitResult::Output) {
-          emitted = true;
-        }
-      }
-      drawIndex = batchEnd;
-      continue;
-    }
-    auto result = emitter.EmitDraw(out, op, alpha, placement);
-    if (result == SVGPreparedEmitResult::Failed) {
-      return PreparedWriteResult::Failed;
-    }
-    if (result == SVGPreparedEmitResult::Output) {
-      emitted = true;
-    }
-    ++drawIndex;
-  }
-  if (emitter.failed()) {
-    return PreparedWriteResult::Failed;
-  }
-  return emitted ? PreparedWriteResult::Output : PreparedWriteResult::ValidEmpty;
-}
-
-const Node* SVGWriter::preparedWrapperNode(const Layer* layer) const {
-  if (layer == nullptr) {
-    return nullptr;
-  }
-  const Element* container = nullptr;
-  for (const auto* element : layer->contents) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::Fill || element->nodeType() == NodeType::Stroke) {
-      continue;
-    }
-    if (container != nullptr) {
-      return nullptr;
-    }
-    container = element;
-  }
-  if (container == nullptr) {
-    return nullptr;
-  }
-  if (container->nodeType() == NodeType::Text) {
-    return _animWriter.HasTextPositionAnimates(container) ? container : nullptr;
-  }
-  if (container->nodeType() != NodeType::TextBox) {
-    return nullptr;
-  }
-  if (!_animWriter.HasGroupAnimates(static_cast<const Group*>(container))) {
-    return nullptr;
-  }
-  // The prepared draw already carries the static group alpha; only a transform wrapper can
-  // normalize that static factor without multiplying it twice.
-  return _animWriter.FindBinding(container, "alpha") == nullptr ? container : nullptr;
-}
-
-const Group* SVGWriter::preparedGroupTransform(const Layer* layer) const {
-  if (layer == nullptr) {
-    return nullptr;
-  }
-  const Group* group = nullptr;
-  for (const auto* element : layer->contents) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::Fill || element->nodeType() == NodeType::Stroke) {
-      continue;
-    }
-    if (element->nodeType() != NodeType::Group || group != nullptr) {
-      return nullptr;
-    }
-    group = static_cast<const Group*>(element);
-  }
-  if (group == nullptr || !_animWriter.HasGroupAnimates(group)) {
-    return nullptr;
-  }
-  // Only transform channels are hosted per leaf; alpha keeps the compiled leaf track.
-  return _animWriter.FindBinding(group, "alpha") == nullptr ? group : nullptr;
-}
-
-SVGWriter::PreparedWriteResult SVGWriter::writeWrappedPreparedContents(SVGBuilder& out,
-                                                                       const Layer* layer,
-                                                                       float alpha,
-                                                                       LayerPlacement placement) {
-  if (const auto* group = preparedGroupTransform(layer)) {
-    _animWriter.SetTransformExtent(layerTransformExtent(layer));
-    std::vector<SVGGroupTransformStep> steps = {{group, Matrix{}}};
-    return writePreparedContents(out, layer, alpha, placement, &steps);
-  }
-  const auto* wrapper = preparedWrapperNode(layer);
-  if (wrapper == nullptr) {
-    return writePreparedContents(out, layer, alpha, placement);
-  }
-  out.openElement("g");
-  out.closeElementStart();
-  size_t hostCount = 0;
-  if (wrapper->nodeType() == NodeType::Text) {
-    _animWriter.WriteTextPositionAnimates(out, wrapper);
-  } else {
-    _animWriter.SetTransformExtent(layerTransformExtent(layer));
-    Matrix staticMatrix = BuildGroupMatrix(static_cast<const Group*>(wrapper));
-    _animWriter.WriteWrapTransformHosts(out, wrapper, Matrix{}, staticMatrix, &hostCount);
-  }
-  auto result = writePreparedContents(out, layer, alpha, placement);
-  for (size_t i = 0; i < hostCount; ++i) {
-    out.closeElement();
-  }
-  out.closeElement();
-  return result;
 }
 
 static bool ContainsTextDeep(const std::vector<Element*>& elements) {
@@ -7766,12 +3993,13 @@ static bool LayerHasBackdropStyle(const Layer* layer) {
   return false;
 }
 
-static bool DocumentHasBackdropStyle(const PAGXDocument* document) {
-  if (document == nullptr) {
+static bool LayerHasDirectBackdropStyle(const Layer* layer) {
+  if (layer == nullptr) {
     return false;
   }
-  for (const auto* layer : document->layers) {
-    if (LayerHasBackdropStyle(layer)) {
+  for (const auto* style : layer->styles) {
+    if (style != nullptr && (style->nodeType() == NodeType::BackgroundBlurStyle ||
+                             style->nodeType() == NodeType::GlassStyle)) {
       return true;
     }
   }
@@ -7813,35 +4041,7 @@ bool SVGWriter::isSoftLightInnerShadowLayer(const Layer* layer) const {
       return false;
     }
   }
-  if (HasForegroundPainter(layer->contents) || !canEmitPreparedContents(layer)) {
-    return false;
-  }
-  const auto* snapshot = preparedSnapshot(layer);
-  if (snapshot == nullptr || snapshot->draws.empty()) {
-    return false;
-  }
-  bool drawsContent = false;
-  for (const auto& op : snapshot->draws) {
-    if (op.shape == nullptr || op.textBlob != nullptr || !op.matrix.isFinite() ||
-        op.matrix.hasPerspective()) {
-      return false;
-    }
-    if (op.paints.empty() && op.paintSnapshots.empty()) {
-      continue;
-    }
-    if (op.paints.empty() || op.paints.size() != op.paintSnapshots.size()) {
-      return false;
-    }
-    for (size_t index = 0; index < op.paints.size(); ++index) {
-      if (op.paints[index].blendMode != tgfx::BlendMode::SrcOver ||
-          op.paintSnapshots[index].colorSource.kind ==
-              tgfx::VectorColorSnapshot::Kind::ImagePattern) {
-        return false;
-      }
-    }
-    drawsContent = true;
-  }
-  return drawsContent;
+  return HasForegroundPainter(layer->contents) == false && !layer->contents.empty();
 }
 
 void SVGWriter::writeSoftLightInnerShadowLayer(SVGBuilder& out, const Layer* layer) {
@@ -7865,7 +4065,6 @@ void SVGWriter::writeSoftLightInnerShadowLayer(SVGBuilder& out, const Layer* lay
     _defs->closeElement();
     filterIds.push_back(std::move(filterId));
   }
-
   openLayerContainer(out, layer);
   if (!layerId.empty()) {
     out.addAttribute("id", layerId);
@@ -7875,13 +4074,11 @@ void SVGWriter::writeSoftLightInnerShadowLayer(SVGBuilder& out, const Layer* lay
     out.addAttribute("transform", transform);
   }
   out.closeElementStart();
-
   out.openElement("g");
   out.addAttribute("id", sourceId);
   out.closeElementStart();
-  auto result = writeWrappedPreparedContents(out, layer, 1.0f, LayerPlacement::Background);
+  writeDocumentLayerContents(out, layer, 1.0f, LayerPlacement::Background, false);
   out.closeElement();
-
   for (size_t index = 0; index < layer->styles.size(); ++index) {
     const auto* shadow = static_cast<const InnerShadowStyle*>(layer->styles[index]);
     const char* blendMode = BlendModeToFEBlendString(shadow->blendMode);
@@ -7892,29 +4089,29 @@ void SVGWriter::writeSoftLightInnerShadowLayer(SVGBuilder& out, const Layer* lay
     out.closeElementSelfClosing();
   }
   out.closeElement();
-
-  if (result == PreparedWriteResult::Failed) {
-    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                   "' failed its prepared draw contract.",
-               "prepared-draw-failed", SVGDiagnosticAction::Rejected, layer);
-    _rejected = true;
-  } else if (result == PreparedWriteResult::Unavailable) {
-    const bool bestEffort = !_rejectUnsupported && !_bakeUnsupported;
-    if (bestEffort) {
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' has no prepared content and its own content is dropped.",
-                 "prepared-draw-dropped", SVGDiagnosticAction::Dropped, layer);
-    } else {
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' has no prepared content under the selected policy.",
-                 "prepared-draw-unavailable", SVGDiagnosticAction::Rejected, layer);
-      _rejected = true;
-    }
-  }
 }
 
 bool SVGWriter::layerUsesViewport(const Layer* layer) const {
-  return !_definitionBody && HasExplicitLayerSize(layer);
+  if (_definitionBody || !HasExplicitLayerSize(layer)) {
+    return false;
+  }
+  if (LayerOwnChannelNeedsRootClock(_animWriter, layer) ||
+      LayerContentHasAnimation(_animWriter, layer)) {
+    return false;
+  }
+  if (layer->composition != nullptr && _context != nullptr && _context->sceneRuntime != nullptr) {
+    const auto* plan = _context->sceneRuntime->animationPlan();
+    if (plan != nullptr) {
+      auto scope =
+          _currentLayerPath.empty() ? std::string("root") : _currentLayerPath + "/composition";
+      for (const auto* compLayer : layer->composition->layers) {
+        if (HasNodeAnimationInScope(_animWriter, plan, scope, compLayer)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 bool SVGWriter::layerNeedsContainer(const Layer* layer, bool scrollRectClip, bool hasScrollOffset,
@@ -7922,12 +4119,16 @@ bool SVGWriter::layerNeedsContainer(const Layer* layer, bool scrollRectClip, boo
   if (layer == nullptr) {
     return false;
   }
+  // A layer with no own content and one child is a pass-through wrapper: the child carries its own
+  // identity and structure, so the wrapper element and its id are elided.
+  const bool singleChildWrapper = layer->contents.empty() && layer->children.size() == 1;
   return !BuildLayerMatrix(layer).isIdentity() || !std::isfinite(layer->alpha) ||
          layer->alpha < 1.0f || !layer->filters.empty() || !layer->styles.empty() ||
          hasValidMask(layer) || layer->blendMode != BlendMode::Normal || scrollRectClip ||
          hasScrollOffset || animated || !layer->antiAlias || !layer->passThroughBackground ||
          layer->composition != nullptr || layerUsesViewport(layer) ||
-         (!layer->id.empty() && HasContentAnimation(_animWriter, layer));
+         (!layer->id.empty() && HasNodeAnimation(_animWriter, layer)) ||
+         (!layer->id.empty() && !layerEmitsSingleElement(layer) && !singleChildWrapper);
 }
 
 bool SVGWriter::layerCanFoldTransform(const Layer* layer, bool scrollRectClip, bool hasScrollOffset,
@@ -7967,29 +4168,37 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     return;
   }
   std::string resolvedPath = layerPath;
-  if (resolvedPath.empty() && _context->initialFrame != nullptr) {
-    const auto* snapshot = _context->initialFrame->LookupLayer(currentScopePath(), layer);
-    if (snapshot != nullptr) {
-      resolvedPath = snapshot->layerPath;
+  const SVGDocumentSceneLayer* layerInstance = nullptr;
+  if (_context->sceneFrame != nullptr) {
+    layerInstance = resolvedPath.empty()
+                        ? _context->sceneFrame->LookupLayer(currentScopePath(), layer)
+                        : _context->sceneFrame->LookupLayer(resolvedPath);
+    if (layerInstance == nullptr) {
+      layerInstance = scopedLayer(layer);
+    }
+    if (resolvedPath.empty() && layerInstance != nullptr) {
+      resolvedPath = layerInstance->layerPath;
     }
   }
   SVGLayerPathScope activePath(&_currentLayerPath, resolvedPath);
-  if (_context->initialFrame != nullptr) {
-    // Resolve the exact actual copy. Looking up by scope and source pointer would collapse
-    // repeated instances of the same authored layer onto one binding.
-    const auto* snapshot = resolvedPath.empty()
-                               ? _context->initialFrame->LookupLayer(currentScopePath(), layer)
-                               : _context->initialFrame->LookupLayer(resolvedPath);
-    _animWriter.SetLayerContext(snapshot);
-  }
-  // A closed composite patch replaces the source prefix at this exact document position, so the
-  // anchor layer and every fully consumed layer must not emit their source content again.
+  SVGDocumentLayerContext layerContext = {};
+  layerContext.source = layer;
+  layerContext.instancePath = currentScopePath();
+  layerContext.layerPath = resolvedPath;
+  layerContext.isBindingTarget = layerInstance == nullptr || layerInstance->isBindingTarget;
+  _animWriter.SetLayerContext(&layerContext);
   bool compositePartial = false;
-  if (!resolvedPath.empty()) {
+  if (!resolvedPath.empty() && !_definitionBody && !_clipPathContent) {
     auto use = _compositeLayerUses.find(resolvedPath);
-    if (use != _compositeLayerUses.end()) {
-      writeCompositePatch(out, use->second.patch, resolvedPath);
-      if (use->second.fullyConsumed) {
+    if (use != _compositeLayerUses.end() && use->second.patch < _compositePatches.size()) {
+      const auto& entry = use->second;
+      if (!_compositePatches[entry.patch].emitted) {
+        writeCompositePatch(out, entry.patch, resolvedPath, layer, entry.fullyConsumed);
+        if (_rejected) {
+          return;
+        }
+      }
+      if (entry.fullyConsumed) {
         return;
       }
       compositePartial = true;
@@ -8010,6 +4219,15 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                    "' has an animated shadow structure that cannot be represented.",
                "shadow-structure", SVGDiagnosticAction::Rejected, layer);
+    _rejected = true;
+    return;
+  }
+
+  if (_bakeUnsupported && !_definitionBody && !_clipPathContent && !compositePartial &&
+      LayerHasDirectBackdropStyle(layer)) {
+    addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                   "' has a backdrop-dependent style without a closed composite replacement.",
+               "backdrop-composite", SVGDiagnosticAction::Rejected, layer);
     _rejected = true;
     return;
   }
@@ -8035,9 +4253,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   }
   // excludeChildEffects selects a style input that excludes the children's own effects. Building
   // that independent input in SVG would require re-recording a partial subtree, so the layer is
-  // baked with the renderer tree, which already applies the flag exactly. Backdrop-consuming
-  // styles (glass, background blur) have no vector form at all, so they keep the bake even when
-  // no descendant owns an effect.
+  // baked with the renderer tree, which already applies the flag exactly.
   bool exactStyleBake = !compositePartial && LayerHasExcludeChildEffectsStyle(layer) &&
                         (LayerHasBackdropStyle(layer) || LayerContentsHaveEffects(layer));
   if (exactStyleBake) {
@@ -8115,33 +4331,8 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     }
   }
 
-  // BestEffort may freeze a layer whose prepared chain is unavailable, but an authored animation
-  // must never be frozen into a single frame and text tracks keep their own prepared sampling.
-  const bool bestEffort = !_rejectUnsupported && !_bakeUnsupported;
-  const bool hasForeground = layer->composition == nullptr && HasForegroundPainter(layer->contents);
-  const bool textTrackHandled =
-      !hasForeground && (hasDiscreteTextAnimation(layer) || hasTextAnimation(layer));
-  if (bestEffort && !compositePartial && !subtreeAnimated && !textTrackHandled &&
-      layer->composition == nullptr && !canEmitPreparedContents(layer)) {
-    auto result = rasterizeLayerAsImage(out, layer);
-    if (result == RasterizeResult::Failed) {
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' has no prepared content and cannot be frozen; the layer is dropped.",
-                 "prepared-draw-dropped", SVGDiagnosticAction::Dropped, layer);
-      return;
-    }
-    if (result == RasterizeResult::Baked) {
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' has no prepared content and was frozen into a bitmap.",
-                 "prepared-draw-frozen", SVGDiagnosticAction::Frozen, layer);
-    }
-    return;
-  }
-
-  // A scrollRect only needs a clip when the prepared content actually extends past it. An
-  // in-bounds envelope is a no-op clip and is omitted, matching the appearance-only output of
-  // design tools. The offset still needs a wrapper when the scroll origin is not zero.
-  if (!compositePartial && isSoftLightInnerShadowLayer(layer)) {
+  // BestEffort keeps authored vector output; unsupported content is diagnosed by the emitter.
+  if (isSoftLightInnerShadowLayer(layer)) {
     writeSoftLightInnerShadowLayer(out, layer);
     return;
   }
@@ -8232,9 +4423,14 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
         std::any_of(layer->filters.begin(), layer->filters.end(), IsTextureFilterNode);
     // TextureFilter uses the legacy primitive emitter, whose feTurbulence approximation is a
     // vector output and must not be rejected by the native effect planner.
-    if (hasTextureFilter ||
-        writeNativeEffectDefs(layer, &filterId) == EffectDefsResult::Unavailable) {
+    if (hasTextureFilter) {
       filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
+    } else {
+      auto& emitter = documentEmitterForScope();
+      filterId = emitter.writeLayerEffectDefs(layer, false);
+      if (emitter.failed()) {
+        _rejected = true;
+      }
     }
   }
 
@@ -8331,90 +4527,16 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
 
 void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::string& layerPath,
                                float perChildAlpha, bool suppressOwnBackground) {
-  const bool bestEffort = !_rejectUnsupported && !_bakeUnsupported;
-  // PAGX placement: Fill/Stroke with placement="foreground" paint AFTER child layers and
-  // composition layers, so they overlay child content. Mirror HTMLWriter::writeLayerInner's
-  // two-pass dispatch (Background → children → Foreground) so the SVG output matches the
-  // PAGX renderer and the HTML preview. The check recurses through Group / TextBox containers
-  // so a foreground painter buried inside a nested Group still triggers the second pass — the
-  // shallow flat-list scan would otherwise leave it suppressed by both passes' filters.
-  // The renderer draws a layer's composition INSTEAD of its vector contents (LayerBuilder picks
-  // one or the other), so emitting both would paint the authored content on top of the composition.
   bool hasComposition = layer->composition != nullptr;
   bool hasForeground = !hasComposition && HasForegroundPainter(layer->contents);
-
-  bool preparedContent = false;
-  bool contentWritten = false;
+  bool documentContents = !hasComposition;
   if (!hasComposition && !suppressOwnBackground) {
-    if (!hasForeground && hasDiscreteTextAnimation(layer)) {
-      if (!buildTextVariants(layer)) {
-        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                       "' has a discrete text animation that cannot be represented.",
-                   "text-variant", SVGDiagnosticAction::Rejected, layer);
-        _rejected = true;
-        return;
-      }
-      writeTextVariants(out, layer, perChildAlpha);
-      if (_rejected) {
-        return;
-      }
-      contentWritten = true;
-    } else if (!hasForeground && hasTextAnimation(layer)) {
-      if (!buildTextTracks(layer)) {
-        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                       "' has an animated text property that cannot be sampled.",
-                   "text-animation-track", SVGDiagnosticAction::Rejected, layer);
-        _rejected = true;
-        return;
-      }
-      auto textResult =
-          writePreparedContents(out, layer, perChildAlpha, LayerPlacement::Background);
-      if (textResult == PreparedWriteResult::Failed ||
-          (textResult == PreparedWriteResult::Unavailable && !bestEffort)) {
-        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                       "' failed prepared text emission.",
-                   "text-animation-track", SVGDiagnosticAction::Rejected, layer);
-        _rejected = true;
-        return;
-      }
-      if (textResult == PreparedWriteResult::Unavailable) {
-        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                       "' dropped its animated text whose prepared resources are unavailable.",
-                   "text-animation-track", SVGDiagnosticAction::Dropped, layer);
-      }
-      contentWritten = true;
-    } else if (canEmitPreparedContents(layer)) {
-      auto preparedResult =
-          writeWrappedPreparedContents(out, layer, perChildAlpha, LayerPlacement::Background);
-      if (preparedResult == PreparedWriteResult::Failed) {
-        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                       "' failed its prepared draw contract.",
-                   "prepared-draw-failed", SVGDiagnosticAction::Rejected, layer);
-        _rejected = true;
-        return;
-      }
-      preparedContent = preparedResult != PreparedWriteResult::Unavailable;
-      contentWritten = preparedContent;
-    }
-    if (!contentWritten) {
-      if (!bestEffort) {
-        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                       "' has no prepared content under the selected policy.",
-                   "prepared-draw-unavailable", SVGDiagnosticAction::Rejected, layer);
-        _rejected = true;
-        return;
-      }
-      // BestEffort never reinterprets authored nodes: content the prepared chain cannot serve is
-      // dropped with the loss reported.
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' has no prepared content and its own content is dropped.",
-                 "prepared-draw-dropped", SVGDiagnosticAction::Dropped, layer);
+    writeDocumentLayerContents(out, layer, perChildAlpha, LayerPlacement::Background, false);
+    if (_rejected) {
+      return;
     }
   }
   if (hasComposition) {
-    // A Composition instance owns its own animation scope; the scope key must match the path the
-    // session generated so per-instance bindings and prepared draws resolve to the copy being
-    // written. The scope is pushed even without timelines so instance lookups stay correct.
     std::string scopePath = layerPath.empty() ? std::string() : layerPath + "/composition";
     bool hasScope = !scopePath.empty();
     if (hasScope) {
@@ -8427,7 +4549,7 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
           scopePath.empty() ? std::string() : scopePath + "/layer[" + std::to_string(index) + "]";
       if (perChildAlpha < 1.0f) {
         out.openElement("g");
-        out.addAttribute("opacity", FloatToString(perChildAlpha));
+        out.addAttribute("opacity", CssFloatToString(perChildAlpha));
         out.closeElementStart();
         writeLayer(out, compLayer, compPath);
         out.closeElement();
@@ -8441,12 +4563,6 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
   }
   for (size_t index = 0; index < layer->children.size(); index++) {
     const auto* child = layer->children[index];
-    // The mask layer is authored as an invisible child of the layer it masks (the PAGX / HTML
-    // importer attaches the rebuilt mask this way). It defines the clip shape, not visible content:
-    // its geometry is already emitted into the <mask> / <clipPath> def via writeLayerOuterAttributes
-    // and referenced by the wrapping <g>. Emitting it again here as a normal child would paint the
-    // mask's own fill (e.g. a solid rounded rect) on top of the masked content as an opaque patch.
-    // The node stays in `children` because the mask-def writers and the tgfx bake path both need it.
     if (isMaskOwner(child)) {
       continue;
     }
@@ -8454,7 +4570,7 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
         layerPath.empty() ? std::string() : layerPath + "/layer[" + std::to_string(index) + "]";
     if (perChildAlpha < 1.0f) {
       out.openElement("g");
-      out.addAttribute("opacity", FloatToString(perChildAlpha));
+      out.addAttribute("opacity", CssFloatToString(perChildAlpha));
       out.closeElementStart();
       writeLayer(out, child, childPath);
       out.closeElement();
@@ -8462,31 +4578,10 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
       writeLayer(out, child, childPath);
     }
   }
-  if (hasForeground) {
-    bool foregroundWritten = false;
-    if (preparedContent) {
-      auto foregroundResult =
-          writeWrappedPreparedContents(out, layer, perChildAlpha, LayerPlacement::Foreground);
-      if (foregroundResult == PreparedWriteResult::Failed) {
-        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                       "' failed its prepared foreground draw contract.",
-                   "prepared-draw-failed", SVGDiagnosticAction::Rejected, layer);
-        _rejected = true;
-        return;
-      }
-      foregroundWritten = foregroundResult != PreparedWriteResult::Unavailable;
-    }
-    if (!foregroundWritten) {
-      if (!bestEffort) {
-        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                       "' has no prepared foreground under the selected policy.",
-                   "prepared-draw-unavailable", SVGDiagnosticAction::Rejected, layer);
-        _rejected = true;
-        return;
-      }
-      addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
-                     "' has no prepared foreground and its foreground is dropped.",
-                 "prepared-draw-dropped", SVGDiagnosticAction::Dropped, layer);
+  if (hasForeground && documentContents) {
+    writeDocumentLayerContents(out, layer, perChildAlpha, LayerPlacement::Foreground, false);
+    if (_rejected) {
+      return;
     }
   }
 }
@@ -8499,10 +4594,10 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
   }
 
   if (layer->alpha < 1.0f && (layer->groupOpacity || needsLayerIsolation(layer))) {
-    out.addAttribute("opacity", FloatToString(layer->alpha));
+    out.addAttribute("opacity", CssFloatToString(layer->alpha));
   } else if (_animWriter.HasAlphaAnimation(layer)) {
     // Animated alpha always takes the group form, so the static value becomes the SMIL baseline.
-    out.addAttribute("opacity", FloatToString(layer->alpha));
+    out.addAttribute("opacity", CssFloatToString(layer->alpha));
   }
 
   if (!layer->visible && _animWriter.plan() != nullptr &&
@@ -8562,8 +4657,7 @@ void SVGWriter::writeLayerInnerAttributes(SVGBuilder& out, const Layer* layer,
   // the content by the scroll origin. SVG natively supports <clipPath> so we
   // emit a vector clip rooted in the layer's own (post-transform) coordinate
   // space — same as the renderer, where ClipScrollRect runs after concat'ing
-  // the layer matrix. The clip is omitted when the prepared content is already
-  // inside the viewport, because a no-op clip cannot change any pixel.
+  // the layer matrix. Layers without a scrollRect need no clip.
   if (scrollRectClip) {
     auto scrollClipId = writeScrollRectClipDef(layer);
     if (hostedTransform && deferredScrollClipId != nullptr) {
@@ -8713,19 +4807,66 @@ static std::string NativeTrimProvenanceDrawId(const PAGXDocument& doc) {
   }
   // Ready requires one root layer with [Rectangle, TrimPath, Stroke] contents: the rectangle is
   // element[0], the stroke is element[2], and the rectangle is the draw's origin.
-  SVGPreparedDrawIdentityParts parts = {};
+  SVGDocumentDrawIdentityParts parts = {};
   parts.layerPath = "root/layer[" + std::to_string(layerIndex) + "]";
   parts.sourcePath = "/element[0]";
   parts.painterPath = "/element[2]";
-  SVGProvenanceOriginRef origin = {};
+  SVGDocumentProvenanceOriginRef origin = {};
   origin.path = "/element[0]";
   parts.origins.push_back(origin);
-  return FormatSVGPreparedDrawIdentity(parts);
+  return FormatSVGDocumentDrawIdentity(parts);
+}
+
+// Formats closeAtUs / durationUs as a plain decimal keyTime in (0, 1). Terminating quotients emit
+// their exact digits; repeating quotients round after 17 significant fractional digits and drop
+// trailing zeros so readers always see a readable decimal without an exponent.
+static std::string FormatNativeTrimCloseRatio(int64_t closeAtUs, int64_t durationUs) {
+  if (closeAtUs <= 0 || durationUs <= 0 || closeAtUs >= durationUs) {
+    return "0";
+  }
+  constexpr int MAX_SIGNIFICANT_DIGITS = 17;
+  const auto denominator = static_cast<uint64_t>(durationUs);
+  uint64_t remainder = static_cast<uint64_t>(closeAtUs);
+  std::string digits = {};
+  int significantDigits = 0;
+  bool sawNonZeroDigit = false;
+  while (significantDigits < MAX_SIGNIFICANT_DIGITS) {
+    remainder *= 10;
+    const auto digit = static_cast<int>(remainder / denominator);
+    remainder %= denominator;
+    digits.push_back(static_cast<char>('0' + digit));
+    if (digit != 0) {
+      sawNonZeroDigit = true;
+    }
+    if (sawNonZeroDigit) {
+      significantDigits++;
+    }
+    if (remainder == 0) {
+      break;
+    }
+  }
+  if (remainder != 0 && remainder * 2 >= denominator) {
+    size_t index = digits.size();
+    while (index > 0 && digits[index - 1] == '9') {
+      digits[index - 1] = '0';
+      index--;
+    }
+    if (index == 0) {
+      return "1";
+    }
+    digits[index - 1]++;
+  }
+  while (!digits.empty() && digits.back() == '0') {
+    digits.pop_back();
+  }
+  if (digits.empty()) {
+    return "0";
+  }
+  return "0." + digits;
 }
 
 static void WriteNativeTrimReveal(SVGBuilder& body, const PAGXDocument& doc,
                                   const SVGExportOptions& options, SVGNativeTrimPlan* plan) {
-  const std::string length = FloatToString(plan->measuredLength);
   body.openElement("path");
   body.addRequiredAttribute("d", plan->pathData);
   body.addAttribute("fill", "none");
@@ -8733,27 +4874,27 @@ static void WriteNativeTrimReveal(SVGBuilder& body, const PAGXDocument& doc,
   body.addRequiredAttribute("stroke-width", plan->strokeWidth);
   body.addAttribute("stroke-linecap", "butt");
   body.addAttribute("stroke-linejoin", "miter");
-  body.addAttribute("stroke-dasharray", length + " " + length);
-  body.addAttribute("stroke-dashoffset", length);
+  body.addAttribute("pathLength", "1");
+  body.addAttribute("stroke-dasharray", "0 1");
   if (options.includeProvenance) {
     plan->provenanceDrawId = NativeTrimProvenanceDrawId(doc);
     body.addRequiredAttribute("data-pagx-draw-id", plan->provenanceDrawId);
   }
   body.closeElementStart();
   body.openElement("animate");
-  body.addAttribute("attributeName", "stroke-dashoffset");
-  body.addAttribute("values", length + ";0");
-  body.addAttribute("keyTimes", "0;1");
+  body.addAttribute("attributeName", "stroke-dasharray");
+  // Reaching "1 1" paints the full path; an early closure holds that value through the end.
+  if (plan->closeAtUs < plan->durationUs) {
+    body.addAttribute("values", "0 1;1 1;1 1");
+    body.addAttribute("keyTimes",
+                      "0;" + FormatNativeTrimCloseRatio(plan->closeAtUs, plan->durationUs) + ";1");
+  } else {
+    body.addAttribute("values", "0 1;1 1");
+    body.addAttribute("keyTimes", "0;1");
+  }
   body.addAttribute("begin", "0s");
   body.addAttribute("dur", FormatMicroseconds(plan->durationUs));
   body.addAttribute("calcMode", "linear");
-  body.addAttribute("fill", "freeze");
-  body.closeElementSelfClosing();
-  body.openElement("set");
-  body.addAttribute("attributeName", "stroke-dasharray");
-  body.addAttribute("to", "none");
-  body.addAttribute("begin", FormatMicroseconds(plan->closeAtUs));
-  body.addAttribute("dur", "indefinite");
   body.addAttribute("fill", "freeze");
   body.closeElementSelfClosing();
   body.closeElement();
@@ -8895,33 +5036,15 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // Pre-pass: resolve every active AnimationTimeline into per-node channel bindings. The writer
   // consults the plan at each emission point to inject SMIL children, so a document without
   // animations produces exactly the same output as before.
-  context.session = SVGExportSession::Make(&doc, normalized, warnings, sharedBudget);
-  if (context.session == nullptr) {
+  context.sceneRuntime = SVGDocumentSceneRuntime::Make(&doc, normalized, warnings, sharedBudget);
+  if (context.sceneRuntime == nullptr) {
     return {};
   }
-  context.initialFrame = context.session->PrepareFrame(0);
-  if (context.initialFrame == nullptr) {
+  context.sceneFrame = context.sceneRuntime->PrepareFrame(0);
+  if (context.sceneFrame == nullptr) {
     return {};
   }
-  const auto* animationPlan = context.session->animationPlan();
-  context.preparedFrame = context.initialFrame;
-  if (animationPlan != nullptr) {
-    bool animatedCopies = false;
-    for (const auto& node : doc.nodes) {
-      if (node == nullptr || node->nodeType() != NodeType::Repeater) {
-        continue;
-      }
-      const auto* repeater = static_cast<const Repeater*>(node.get());
-      animatedCopies =
-          animatedCopies || animationPlan->MaxRepeaterCopies("root", repeater) > repeater->copies;
-    }
-    if (animatedCopies) {
-      auto structure = context.session->PrepareFrame(0, 1, true);
-      if (structure != nullptr) {
-        context.preparedFrame = structure;
-      }
-    }
-  }
+  const auto* animationPlan = context.sceneRuntime->animationPlan();
   if (normalized.exportAnimation) {
     if (animationPlan != nullptr && animationPlan->rejected()) {
       if (normalized.diagnostics != nullptr) {
@@ -8942,7 +5065,8 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // Backdrop-dependent styles (BackgroundBlurStyle / GlassStyle) sample pixels drawn before the
   // layer. VectorOnly cannot add a replacement bitmap; PreserveAppearance plans closed composite
   // ranges instead of freezing the whole document, while BestEffort keeps the reported vector drop.
-  const bool hasBackdropStyles = DocumentHasBackdropStyle(&doc);
+  const bool hasBackdropStyles =
+      FrameHasActiveBackdropStyle(context.sceneFrame.get(), animationPlan);
   if (hasBackdropStyles && normalized.staticPolicy == SVGStaticExportPolicy::VectorOnly) {
     if (normalized.diagnostics != nullptr) {
       SVGDiagnostic diagnostic = {};
@@ -8956,6 +5080,10 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
       diagnostic.action = SVGDiagnosticAction::Rejected;
       normalized.diagnostics->push_back(std::move(diagnostic));
     }
+    if (warnings != nullptr) {
+      warnings->push_back(
+          "root: backdrop-dependent layer styles need a closed replacement bitmap.");
+    }
     return {};
   }
 
@@ -8968,8 +5096,9 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // with verified Unicode mappings when all reachable texts agree; texts whose mapping is missing
   // or conflicting bake glyph outlines instead of falling back to placeholder characters.
   if (normalized.embedFontsAsWoff2 && !convertTextToPath && !nativeText) {
-    // The font encoder consumes image resources through the same session cache as body emission.
-    ScopedImageResourceCache woff2Resources(context.session->imageResourceCache(), nullptr, &doc);
+    // The font encoder consumes image resources through the same image cache as body emission.
+    ScopedImageResourceCache woff2Resources(context.sceneRuntime->imageResourceCache(), nullptr,
+                                            &doc);
     std::vector<Font*> fonts = {};
     std::vector<const Text*> reachableTexts = {};
     std::unordered_set<const PAGXDocument*> visitedDocs = {};
@@ -9017,9 +5146,9 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
       normalized.exportAnimation && normalized.animation.policy == SVGAnimationPolicy::Strict,
       normalized.diagnostics, budget, nativeText, normalized);
 
-  // Every replacement is rendered before body output, so a failed plan never leaves a
-  // half-consumed layer in the emitted document.
-  if (hasBackdropStyles && normalized.staticPolicy == SVGStaticExportPolicy::PreserveAppearance &&
+  // Replacements are rendered before body output, so a failed plan never leaves a half-consumed
+  // layer in the emitted document.
+  if (normalized.staticPolicy == SVGStaticExportPolicy::PreserveAppearance &&
       !writer.prepareClosedCompositeBakes() && writer.rejected()) {
     return {};
   }
@@ -9048,14 +5177,19 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   if (writer.rejected()) {
     // A rejected track or budget must name its cause; an empty document without a reason leaves
     // the caller unable to distinguish invalid input from an unsupported output.
-    const auto failureReason = writer.rejectionReason();
+    auto failureReason = writer.rejectionReason();
+    bool xmlBudgetFailure =
+        xmlBudget->failed || sharedBudget->failed() || writer.hasXmlBudgetFailure();
+    if (failureReason.empty() && xmlBudgetFailure) {
+      failureReason = "SVG output exceeded maxOutputBytes; nothing is emitted.";
+    }
     if (warnings != nullptr && !failureReason.empty()) {
       warnings->push_back("root: " + failureReason);
     }
     if (normalized.diagnostics != nullptr && !failureReason.empty()) {
       SVGDiagnostic diagnostic = {};
-      diagnostic.reasonCode = "animation-rejected";
-      diagnostic.channelOrOutput = "animation";
+      diagnostic.reasonCode = xmlBudgetFailure ? "budget-exceeded" : "animation-rejected";
+      diagnostic.channelOrOutput = xmlBudgetFailure ? "totalOutputBytes" : "animation";
       diagnostic.outputClass = "none";
       diagnostic.stateSource = "template-static";
       diagnostic.message = failureReason;

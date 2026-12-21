@@ -557,17 +557,15 @@ function dashLeaf(values = {}) {
     fill: 'none', stroke: 'rgb(204, 34, 0)', strokeWidth: '6',
     fillOpacity: '1', strokeOpacity: '1', opacity: '1', fillRule: 'nonzero',
     strokeLinecap: 'butt', strokeLinejoin: 'miter', strokeMiterlimit: '4',
-    strokeDasharray: '320px, 320px', strokeDashoffset: '160px',
+    strokeDasharray: '0.5px, 1px', strokeDashoffset: '0px',
     vectorEffect: 'none', markerStart: 'none', markerMid: 'none', markerEnd: 'none',
-    pathLength: null, children: nativeRevealSmil(), ...values };
+    pathLength: '1', children: nativeRevealSmil(), ...values };
 }
 
-function nativeRevealSmil() {
+function nativeRevealSmil(values = {}) {
   return [
-    { localName: 'animate', attributes: { attributeName: 'stroke-dashoffset', values: '320;0',
-      keyTimes: '0;1', begin: '0s', dur: '2s', calcMode: 'linear', fill: 'freeze' } },
-    { localName: 'set', attributes: { attributeName: 'stroke-dasharray', to: 'none',
-      begin: '1.999999s', dur: 'indefinite', fill: 'freeze' } }
+    { localName: 'animate', attributes: { attributeName: 'stroke-dasharray', values: '0 1;1 1',
+      keyTimes: '0;1', begin: '0s', dur: '1s', calcMode: 'linear', fill: 'freeze', ...values } }
   ];
 }
 
@@ -604,8 +602,8 @@ function withDashSourceDOM(sourceDraws, leafValues, run, options = {}) {
         strokeOpacity: read('strokeOpacity', '1'), fillRule: read('fillRule', 'nonzero'),
         strokeLinecap: read('strokeLinecap', 'butt'), strokeLinejoin: read('strokeLinejoin', 'miter'),
         strokeMiterlimit: read('strokeMiterlimit', '4'),
-        strokeDasharray: read('strokeDasharray', '320px, 320px'),
-        strokeDashoffset: read('strokeDashoffset', '160px'),
+        strokeDasharray: read('strokeDasharray', '0.5px, 1px'),
+        strokeDashoffset: read('strokeDashoffset', '0px'),
         vectorEffect: read('vectorEffect', 'none'), markerStart: read('markerStart', 'none'),
         markerMid: read('markerMid', 'none'), markerEnd: read('markerEnd', 'none'),
         filter: read('filter', 'none'), maskImage: read('maskImage', 'none'),
@@ -649,18 +647,27 @@ test('narrow dashed closed polyline rebuilds the visible prefix for the source d
     function implicitClosure(result) {
       assert.equal(result.sourceComplete, true);
     });
-  withDashSourceDOM([halfDraw], [dashLeaf({ strokeDasharray: '320px 320px' })],
+  withDashSourceDOM([halfDraw], [dashLeaf({ strokeDasharray: '1px 1px', strokeDashoffset: '0.5px' })],
     function spaceSeparatedDash(result) {
       assert.equal(result.sourceComplete, true);
     });
+  withDashSourceDOM([halfDraw], [dashLeaf({ strokeDashoffset: '' })], function emptyOffsetDefault(result) {
+    assert.equal(result.sourceComplete, true);
+  });
   const fullDraw = trimmedDraw({ pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
     inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z' });
-  withDashSourceDOM([fullDraw], [dashLeaf({ strokeDashoffset: '0px' })], function fullOffsetZero(result) {
-    // offset=0 with a non-none dash pattern is complete but still dashed, not the closed state.
-    assert.equal(result.sourceComplete, false);
-    assert.equal(result.sourceDraws[0].passed, false);
-    assert.match(result.errors.join(' '), /correspondence failed/);
-  });
+  withDashSourceDOM([fullDraw], [dashLeaf({ strokeDasharray: '0.5px, 1px', strokeDashoffset: '0px' })],
+    function partialDashIsNotClosed(result) {
+      // A mid-reveal dash pattern still paints a dashed contour even when closed in the source.
+      assert.equal(result.sourceComplete, false);
+      assert.equal(result.sourceDraws[0].passed, false);
+      assert.match(result.errors.join(' '), /correspondence failed/);
+    });
+  withDashSourceDOM([fullDraw], [dashLeaf({ strokeDasharray: '1px, 1px', strokeDashoffset: '0px' })],
+    function fullCoverageIsClosed(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+    });
   withDashSourceDOM([fullDraw], [dashLeaf({ strokeDasharray: 'none', strokeDashoffset: '0px' })],
     function fullNoDash(result) {
       assert.equal(result.sourceComplete, true);
@@ -669,7 +676,7 @@ test('narrow dashed closed polyline rebuilds the visible prefix for the source d
 });
 
 test('narrow zero-length dash leaf is excluded only when the source has no draw', function narrowDashEmpty() {
-  const emptyLeaf = dashLeaf({ strokeDashoffset: '320px' });
+  const emptyLeaf = dashLeaf({ strokeDasharray: '0px, 1px', strokeDashoffset: '0px' });
   withDashSourceDOM([], [emptyLeaf], function emptyFrame(result) {
     assert.equal(result.sourceComplete, true);
     assert.equal(result.errors.length, 0);
@@ -690,21 +697,46 @@ test('narrow dash reconstruction rejects a shifted first corner or wrong offset'
       assert.equal(result.sourceDraws[0].passed, false);
       assert.match(result.errors.join(' '), /correspondence failed/);
     });
-  withDashSourceDOM([expected], [dashLeaf({ strokeDashoffset: '120px' })], function shiftedOffset(result) {
-    assert.equal(result.sourceComplete, false);
-    assert.equal(result.sourceDraws[0].passed, false);
-    assert.match(result.errors.join(' '), /correspondence failed/);
-  });
+  withDashSourceDOM([expected], [dashLeaf({
+    strokeDasharray: '1px, 1px', strokeDashoffset: '0.375px' })], function shiftedOffset(result) {
+      assert.equal(result.sourceComplete, false);
+      assert.equal(result.sourceDraws[0].passed, false);
+      assert.match(result.errors.join(' '), /correspondence failed/);
+    });
 });
 
 test('dash reconstruction stays disabled unless the DOM proves the narrow polyline form', function narrowDashRejected() {
   const expected = trimmedDraw();
+  const legacyChildren = [
+    { localName: 'animate', attributes: { attributeName: 'stroke-dashoffset', values: '320;0',
+      keyTimes: '0;1', begin: '0s', dur: '2s', calcMode: 'linear', fill: 'freeze' } },
+    { localName: 'set', attributes: { attributeName: 'stroke-dasharray', to: 'none',
+      begin: '1.999999s', dur: 'indefinite', fill: 'freeze' } }
+  ];
   const variants = [
-    { name: 'unequal dash pair', leaf: dashLeaf({ strokeDasharray: '40px, 20px' }) },
+    { name: 'missing pathLength', leaf: dashLeaf({ pathLength: null }) },
+    { name: 'zero pathLength', leaf: dashLeaf({ pathLength: '0' }) },
+    { name: 'non-numeric pathLength', leaf: dashLeaf({ pathLength: '100px' }) },
+    { name: 'legacy dashoffset animation and set', leaf: dashLeaf({ children: legacyChildren }) },
+    { name: 'values not starting at 0 1', leaf: dashLeaf({
+      children: nativeRevealSmil({ values: '0.1 1;1 1' }) }) },
+    { name: 'values not ending at 1 1', leaf: dashLeaf({
+      children: nativeRevealSmil({ values: '0 1;0.5 1' }) }) },
+    { name: 'three keyframes without hold', leaf: dashLeaf({
+      children: nativeRevealSmil({ values: '0 1;0.5 1;1 1', keyTimes: '0;0.5;1', dur: '2s' }) }) },
+    { name: 'keyTimes count mismatch', leaf: dashLeaf({
+      children: nativeRevealSmil({ keyTimes: '0;0.5;1' }) }) },
+    { name: 'keyTimes not increasing', leaf: dashLeaf({
+      children: nativeRevealSmil({ values: '0 1;1 1;1 1', keyTimes: '0;1;1', dur: '2s' }) }) },
+    { name: 'extra set child', leaf: dashLeaf({
+      children: nativeRevealSmil().concat([{ localName: 'set', attributes: {
+        attributeName: 'stroke-dasharray', to: 'none', begin: '1s', dur: 'indefinite', fill: 'freeze' } }]) }) },
+    { name: 'multiple dashes over outline', leaf: dashLeaf({ strokeDasharray: '0.1px, 0.1px' }) },
+    { name: 'zero period dash pair', leaf: dashLeaf({ strokeDasharray: '0px, 0px' }) },
+    { name: 'negative dash component', leaf: dashLeaf({ strokeDasharray: '-0.5px, 1px' }) },
     { name: 'percentage dash', leaf: dashLeaf({ strokeDasharray: '50%' }) },
-    { name: 'negative offset', leaf: dashLeaf({ strokeDashoffset: '-10px' }) },
-    { name: 'offset past perimeter', leaf: dashLeaf({ strokeDashoffset: '400px' }) },
-    { name: 'pathLength normalisation', leaf: dashLeaf({ pathLength: '100' }) },
+    { name: 'offset lands inside second dash', leaf: dashLeaf({ strokeDashoffset: '1.25px' }) },
+    { name: 'pathLength shrinks dash period', leaf: dashLeaf({ pathLength: '100' }) },
     { name: 'curve path', leaf: dashLeaf({ pathData: 'M140 60C140 140 60 140 60 60Z' }) },
     { name: 'multiple subpaths', leaf: dashLeaf({
       pathData: 'M140 60L140 140L60 140L60 60L140 60ZM0 0L10 0L10 10L0 10Z' }) },
@@ -726,6 +758,7 @@ test('dash reconstruction stays disabled unless the DOM proves the narrow polyli
   for (const variant of variants) {
     withDashSourceDOM([expected], [variant.leaf], function rejected(result) {
       assert.equal(result.sourceComplete, false, variant.name);
+      assert.equal(result.sourceDraws[0].passed, false, variant.name);
       assert.ok(result.errors.length > 0, variant.name);
     });
   }
@@ -756,8 +789,8 @@ test('narrow dash frames keep identity paint stroke width and fill rule checks',
 });
 
 test('narrow dash prefix keeps exact vertices across a short edge and sharp corner', function narrowDashExactCorners() {
-  const leaf = dashLeaf({ pathData: 'M0 0L0.8 0L0.8 80L0 80L0 0Z',
-    strokeDasharray: '161.6px, 161.6px', strokeDashoffset: '80.4px' });
+  const leaf = dashLeaf({ pathData: 'M0 0L0.8 0L0.8 80L0 80L0 0Z', pathLength: '1',
+    strokeDasharray: '1px, 1px', strokeDashoffset: '0.4975247524752475px' });
   const expected = trimmedDraw({ pathData: 'M0 0L0.8 0L0.8 80L0.4 80',
     inkPathData: 'M0 0L0.8 0L0.8 80L0.4 80' });
   withDashSourceDOM([expected], [leaf], function exact(result) {
@@ -771,8 +804,9 @@ test('narrow dash prefix keeps exact vertices across a short edge and sharp corn
 test('narrow dash reconstruction proves the computed on gap interval instead of clamping', function narrowDashApproximationProof() {
   const leaf = dashLeaf({
     pathData: 'M0 0L800 0L800 800L0 800Z',
-    strokeDasharray: '3200.3125px, 3200.3125px',
-    strokeDashoffset: '2000px'
+    pathLength: '1',
+    strokeDasharray: '1.00009765625px, 1.00009765625px',
+    strokeDashoffset: '0.625px'
   });
   const actualVisible = trimmedDraw({
     pathData: 'M0 0L800 0L800 400.3125',
@@ -799,7 +833,11 @@ test('narrow dash reconstruction proves the computed on gap interval instead of 
 });
 
 test('narrow dash excludes zero ink only by proof and preserves a 0.01 visible prefix', function narrowDashShortVisible() {
-  const leaf = dashLeaf({ strokeDasharray: '320.01px, 320.01px', strokeDashoffset: '320px' });
+  const leaf = dashLeaf({
+    pathLength: '1',
+    strokeDasharray: '1.00003125px, 1.00003125px',
+    strokeDashoffset: '1px'
+  });
   const shortPrefix = trimmedDraw({ pathData: 'M140 60L140 60.01',
     inkPathData: 'M140 60L140 60.01' });
   withDashSourceDOM([shortPrefix], [leaf], function visibleShortPrefix(result) {
@@ -812,7 +850,7 @@ test('narrow dash excludes zero ink only by proof and preserves a 0.01 visible p
     assert.equal(result.sourceComplete, false);
     assert.match(result.errors.join(' '), /visible SVG leaf has no actual source draw/);
   });
-  const emptyLeaf = dashLeaf({ strokeDashoffset: '320px' });
+  const emptyLeaf = dashLeaf({ pathLength: '1', strokeDasharray: '1px, 1px', strokeDashoffset: '1px' });
   withDashSourceDOM([], [emptyLeaf], function exactEmpty(result) {
     assert.equal(result.sourceComplete, true);
     assert.equal(result.errors.length, 0);
@@ -823,8 +861,8 @@ test('narrow dash excludes zero ink only by proof and preserves a 0.01 visible p
 test('narrow dash rejects a separated second dash instead of reusing the full d', function narrowDashSeparatedRejected() {
   const expected = trimmedDraw({ pathData: 'M140 60L140 60.01',
     inkPathData: 'M140 60L140 60.01' });
-  withDashSourceDOM([expected], [dashLeaf({
-    strokeDasharray: '319.99px, 319.99px', strokeDashoffset: '319.99px' })],
+  withDashSourceDOM([expected], [dashLeaf({ pathLength: '1',
+    strokeDasharray: '0.99996875px, 0.99996875px', strokeDashoffset: '0.99996875px' })],
     function separated(result) {
       assert.equal(result.sourceComplete, false);
       assert.equal(result.sourceDraws[0].passed, false);
@@ -841,18 +879,31 @@ test('near closure requires the computed dash state to match the source path clo
     pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
     inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z'
   });
-  withDashSourceDOM([openPrefix], [dashLeaf({ strokeDashoffset: '0.00032px',
-    children: nativeRevealSmil() })], function openDash(result) {
+  withDashSourceDOM([openPrefix], [dashLeaf({
+    strokeDasharray: '1px, 1px', strokeDashoffset: '0.000001px' })], function openDash(result) {
     assert.equal(result.sourceComplete, true);
     assert.equal(result.sourceDraws[0].certificate.passed, true);
     assert.ok(result.sourceDraws[0].certificate.bound < 1e-6);
   });
-  withDashSourceDOM([closedFull], [dashLeaf({ strokeDashoffset: '0.00016px',
-    children: nativeRevealSmil() })], function closedSourceOpenDash(result) {
-    assert.equal(result.sourceComplete, false);
-    assert.equal(result.sourceDraws[0].passed, false);
-    assert.match(result.errors.join(' '), /correspondence failed/);
-  });
+  withDashSourceDOM([closedFull], [dashLeaf({
+    strokeDasharray: '1px, 1px', strokeDashoffset: '0.0000005px' })],
+    function closedSourceOpenDash(result) {
+      assert.equal(result.sourceComplete, false);
+      assert.equal(result.sourceDraws[0].passed, false);
+      assert.match(result.errors.join(' '), /correspondence failed/);
+    });
+  withDashSourceDOM([closedFull], [dashLeaf({ strokeDasharray: '0.5px, 1px', strokeDashoffset: '0px' })],
+    function closedSourceMidDash(result) {
+      assert.equal(result.sourceComplete, false);
+      assert.equal(result.sourceDraws[0].passed, false);
+      assert.match(result.errors.join(' '), /correspondence failed/);
+    });
+  withDashSourceDOM([closedFull], [dashLeaf({
+    strokeDasharray: '1px, 1px', strokeDashoffset: '0px' })],
+    function completeDashCoversClosed(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+    });
   withDashSourceDOM([openPrefix], [dashLeaf({ strokeDasharray: 'none', strokeDashoffset: '0px',
     children: nativeRevealSmil() })], function openSourceClosedDom(result) {
       assert.equal(result.sourceComplete, false);
@@ -863,12 +914,6 @@ test('near closure requires the computed dash state to match the source path clo
     children: nativeRevealSmil() })], function closedSourceClosedDom(result) {
       assert.equal(result.sourceComplete, true);
       assert.equal(result.sourceDraws[0].passed, true);
-    });
-  withDashSourceDOM([closedFull], [dashLeaf({ strokeDashoffset: '0px',
-    children: nativeRevealSmil() })], function completeDashIsNotClosed(result) {
-      assert.equal(result.sourceComplete, false);
-      assert.equal(result.sourceDraws[0].passed, false);
-      assert.match(result.errors.join(' '), /correspondence failed/);
     });
 });
 
@@ -881,19 +926,19 @@ test('traditional closed four-edge paths keep the original certificate path', fu
     pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
     inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z',
     fillRGBA: [0, 0, 0, 255], strokeRGBA: null, strokeWidth: null };
-  withDashSourceDOM([filledFull], [dashLeaf({ fill: 'rgb(0, 0, 0)', stroke: 'none',
+  withDashSourceDOM([filledFull], [dashLeaf({ pathLength: null, fill: 'rgb(0, 0, 0)', stroke: 'none',
     strokeDasharray: 'none', strokeDashoffset: '0px', children: [] })], function filledClosed(result) {
       assert.equal(result.sourceComplete, true);
       assert.equal(result.sourceDraws[0].passed, true);
       assert.ok(result.sourceDraws[0].certificate.bound < 0.01);
     });
-  withDashSourceDOM([openNear], [dashLeaf({ strokeLinecap: 'round',
+  withDashSourceDOM([openNear], [dashLeaf({ pathLength: null, strokeLinecap: 'round',
     strokeDashoffset: '0.00032px', children: [] })], function roundClosed(result) {
       assert.equal(result.sourceComplete, true);
       assert.equal(result.sourceDraws[0].passed, true);
       assert.ok(result.sourceDraws[0].certificate.bound < 0.01);
     });
-  withDashSourceDOM([openNear], [dashLeaf({ strokeDasharray: 'none',
+  withDashSourceDOM([openNear], [dashLeaf({ pathLength: null, strokeDasharray: 'none',
     strokeDashoffset: '0px', children: [] })], function strokeOnlyClosed(result) {
       assert.equal(result.sourceComplete, true);
       assert.equal(result.sourceDraws[0].passed, true);
@@ -903,7 +948,7 @@ test('traditional closed four-edge paths keep the original certificate path', fu
     pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
     inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z'
   });
-  withDashSourceDOM([staticClosedFull], [dashLeaf({ strokeDashoffset: '0px', children: [] })],
+  withDashSourceDOM([staticClosedFull], [dashLeaf({ pathLength: null, strokeDashoffset: '0px', children: [] })],
     function staticDashedClosed(result) {
       assert.equal(result.sourceComplete, true);
       assert.equal(result.sourceDraws[0].passed, true);
@@ -917,6 +962,7 @@ test('traditional closed four-edge paths keep the original certificate path', fu
     inkPathData: `M0 0L60 0L100 80L${slantedX} 80`
   });
   withDashSourceDOM([slantedPrefix], [dashLeaf({
+    pathLength: null,
     pathData: 'M0 0L60 0L100 80L0 80Z',
     strokeDasharray: `${perimeter}px, ${perimeter}px`,
     strokeDashoffset: `${perimeter / 2}px`,
@@ -933,7 +979,7 @@ test('native runner with an unprovable non-none dash never certifies closed and 
     inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z'
   });
   const badDashLeaf = dashLeaf({
-    strokeDasharray: '319.99px, 319.99px', strokeDashoffset: '319.99px'
+    strokeDasharray: '0.99996875px, 0.99996875px', strokeDashoffset: '0.99996875px'
   });
   withDashSourceDOM([closedFull], [badDashLeaf], function closedFullRejected(result) {
     assert.equal(result.sourceDraws.length, 1);
@@ -945,6 +991,148 @@ test('native runner with an unprovable non-none dash never certifies closed and 
     assert.equal(result.sourceComplete, false);
     assert.match(result.errors.join(' '), /visible SVG leaf has no actual source draw/);
   });
+});
+
+test('narrow dash reconstructs zero mid and full reveal with pathLength normalization', function narrowDashNormalizedStates() {
+  const halfDraw = trimmedDraw();
+  const prefix240 = trimmedDraw({
+    pathData: 'M140 60L140 140L60 140L60 60',
+    inkPathData: 'M140 60L140 140L60 140L60 60'
+  });
+  const fullDraw = trimmedDraw({
+    pathData: 'M140 60L140 140L60 140L60 60L140 60Z',
+    inkPathData: 'M140 60L140 140L60 140L60 60L140 60Z'
+  });
+  const undefinedOffsetLeaf = dashLeaf();
+  delete undefinedOffsetLeaf.strokeDashoffset;
+  withDashSourceDOM([], [dashLeaf({ strokeDasharray: '0px, 1px', strokeDashoffset: '0px' })],
+    function zeroReveal(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.errors.length, 0);
+      assert.equal(result.sourceDraws.length, 0);
+    });
+  withDashSourceDOM([halfDraw], [undefinedOffsetLeaf], function defaultOffset(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws[0].passed, true);
+  });
+  withDashSourceDOM([prefix240], [dashLeaf({
+    strokeDasharray: '1px, 1px', strokeDashoffset: '0.25px' })], function phaseOffset(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws[0].passed, true);
+  });
+  const negativeOffsetDraw = trimmedDraw({
+    pathData: 'M140 60L140 140L60 140L60 108',
+    inkPathData: 'M140 60L140 140L60 140L60 108'
+  });
+  withDashSourceDOM([negativeOffsetDraw], [dashLeaf({
+    strokeDasharray: '0.5px, 1px', strokeDashoffset: '-0.1px' })], function negativeOffset(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws[0].passed, true);
+  });
+  withDashSourceDOM([fullDraw], [dashLeaf({
+    strokeDasharray: '1px, 1px', strokeDashoffset: '0px' })], function fullReveal(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws[0].passed, true);
+    assert.equal(result.sourceDraws[0].certificate.passed, true);
+  });
+  withDashSourceDOM([fullDraw], [dashLeaf({
+    strokeDasharray: '2px, 0.5px', strokeDashoffset: '0px' })], function overlongOn(result) {
+    assert.equal(result.sourceComplete, true);
+    assert.equal(result.sourceDraws[0].passed, true);
+  });
+  withDashSourceDOM([halfDraw], [dashLeaf({
+    pathLength: '100', strokeDasharray: '50px, 100px', strokeDashoffset: '0px' })],
+    function pathLengthNormalizedMid(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+    });
+  withDashSourceDOM([fullDraw], [dashLeaf({
+    pathLength: '100', strokeDasharray: '100px, 100px', strokeDashoffset: '0px' })],
+    function pathLengthNormalizedClosed(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+    });
+  withDashSourceDOM([halfDraw], [dashLeaf({
+    pathLength: '0.5', strokeDasharray: '0.25px, 0.5px', strokeDashoffset: '0px' })],
+    function fractionalPathLength(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+    });
+});
+
+test('native reveal SMIL accepts only the normalized single animate dasharray format', function nativeRevealSmilFormat() {
+  function accepted(children, label, pathLength = '1', dasharray = '0px, 1px') {
+    withDashSourceDOM([], [dashLeaf({ pathLength, strokeDasharray: dasharray,
+      strokeDashoffset: '0px', children })], function checkAccepted(result) {
+      assert.equal(result.sourceComplete, true, label);
+      assert.equal(result.errors.length, 0, label);
+      assert.equal(result.sourceDraws.length, 0, label);
+    });
+  }
+  function rejected(children, label, pathLength = '1') {
+    withDashSourceDOM([], [dashLeaf({ pathLength, strokeDasharray: '0px, 1px',
+      strokeDashoffset: '0px', children })], function checkRejected(result) {
+      assert.equal(result.sourceComplete, false, label);
+      assert.ok(result.errors.length > 0, label);
+    });
+  }
+  accepted(nativeRevealSmil(), 'two keyframes');
+  accepted(nativeRevealSmil({ values: '0 1;1 1;1 1', keyTimes: '0;0.9999995;1', dur: '2s' }),
+    'three keyframes with hold');
+  accepted(nativeRevealSmil({ dur: '0.5s' }), 'fractional positive duration');
+  accepted(nativeRevealSmil(), 'custom pathLength', '100', '0px, 100px');
+  accepted(nativeRevealSmil(), 'fractional pathLength', '0.5', '0px, 0.5px');
+  rejected(nativeRevealSmil(), 'missing pathLength', null);
+  rejected(nativeRevealSmil(), 'empty pathLength', '');
+  rejected(nativeRevealSmil(), 'zero pathLength', '0');
+  rejected(nativeRevealSmil(), 'negative pathLength', '-1');
+  rejected(nativeRevealSmil(), 'non-numeric pathLength', 'abc');
+  rejected(nativeRevealSmil(), 'unit suffix pathLength', '1px');
+  rejected(nativeRevealSmil({ values: '1 1;0 1' }), 'values reversed');
+  rejected(nativeRevealSmil({ values: '0 1;0 1' }), 'values end not 1 1');
+  rejected(nativeRevealSmil({ values: '0 1;1 0' }), 'values end off not 1');
+  rejected(nativeRevealSmil({ values: '0 1;0.5 1;1 1', keyTimes: '0;0.5;1', dur: '2s' }),
+    'three pairs middle not hold');
+  rejected(nativeRevealSmil({ values: '0 1;1 1;1 1;1 1', keyTimes: '0;0.3;0.7;1', dur: '2s' }),
+    'four pairs');
+  rejected(nativeRevealSmil({ values: '0 1' }), 'single pair');
+  rejected(nativeRevealSmil({ values: '0 1;' }), 'trailing semicolon');
+  rejected(nativeRevealSmil({ values: '-0.1 1;1 1' }), 'negative on');
+  rejected(nativeRevealSmil({ values: '0 1;1 -1' }), 'negative off');
+  rejected(nativeRevealSmil({ values: '0 1;1 Infinity' }), 'non-finite off');
+  rejected(nativeRevealSmil({ values: '0 1;1' }), 'pair missing off');
+  rejected(nativeRevealSmil({ values: '0 1 1;1 1' }), 'pair with three numbers');
+  rejected(nativeRevealSmil({ keyTimes: '0;0.5' }), 'keyTimes ending before 1');
+  rejected(nativeRevealSmil({ keyTimes: '0.5;1' }), 'keyTimes starting after 0');
+  rejected(nativeRevealSmil({ keyTimes: '0;1;1' }), 'keyTimes count mismatch');
+  rejected(nativeRevealSmil({ values: '0 1;1 1;1 1', keyTimes: '0;1;1', dur: '2s' }),
+    'keyTimes not strictly increasing');
+  rejected(nativeRevealSmil({ keyTimes: '0;1.1' }), 'keyTimes above 1');
+  rejected(nativeRevealSmil({ keyTimes: '-0.1;1' }), 'keyTimes below 0');
+  rejected(nativeRevealSmil({ keyTimes: '0;abc' }), 'non-numeric keyTimes');
+  rejected(nativeRevealSmil({ keyTimes: '' }), 'empty keyTimes');
+  rejected(nativeRevealSmil({ attributeName: 'stroke-dashoffset' }), 'dashoffset animation');
+  rejected(nativeRevealSmil({ begin: '0.1s' }), 'delayed begin');
+  rejected(nativeRevealSmil({ dur: '0s' }), 'zero duration');
+  rejected(nativeRevealSmil({ dur: '-1s' }), 'negative duration');
+  rejected(nativeRevealSmil({ dur: '1' }), 'duration without seconds unit');
+  rejected(nativeRevealSmil({ dur: 'abc' }), 'non-numeric duration');
+  rejected(nativeRevealSmil({ calcMode: 'discrete' }), 'non-linear calcMode');
+  rejected(nativeRevealSmil({ fill: 'remove' }), 'non-freeze fill');
+  rejected([
+    { localName: 'animate', attributes: { attributeName: 'stroke-dashoffset', values: '320;0',
+      keyTimes: '0;1', begin: '0s', dur: '2s', calcMode: 'linear', fill: 'freeze' } },
+    { localName: 'set', attributes: { attributeName: 'stroke-dasharray', to: 'none',
+      begin: '1.999999s', dur: 'indefinite', fill: 'freeze' } }
+  ], 'legacy animate and set');
+  rejected(nativeRevealSmil().concat(nativeRevealSmil()), 'duplicate animate');
+  rejected(nativeRevealSmil().concat([{ localName: 'set', attributes: {
+    attributeName: 'stroke-dasharray', to: 'none', begin: '1s', dur: 'indefinite', fill: 'freeze' } }]),
+    'extra set child');
+  rejected(nativeRevealSmil().concat([{ localName: 'desc', attributes: {} }]), 'extra element child');
+  rejected([{ localName: 'set', attributes: { attributeName: 'stroke-dasharray', to: 'none',
+    begin: '1s', dur: 'indefinite', fill: 'freeze' } }], 'only set child');
+  rejected([], 'no children');
 });
 
 test('reveal sample seconds hit the intended runtime microseconds and keep manifest cases split', function revealSampleClock() {

@@ -4722,6 +4722,14 @@ Color SVGParserContext::parseColor(const std::string& value) {
     size_t end = value.find(')');
     if (start != std::string::npos && end != std::string::npos) {
       std::string inner = value.substr(start + 1, end - start - 1);
+      bool percent = inner.find('%') != std::string::npos;
+      if (percent) {
+        for (char& character : inner) {
+          if (character == '%') {
+            character = ' ';
+          }
+        }
+      }
       auto components = ParseFloatList(inner);
       float r = 0, g = 0, b = 0, a = 1.0f;
       if (components.size() >= 3) {
@@ -4731,6 +4739,9 @@ Color SVGParserContext::parseColor(const std::string& value) {
         if (components.size() >= 4) {
           a = components[3];
         }
+      }
+      if (percent) {
+        return {r / 100.0f, g / 100.0f, b / 100.0f, a, ColorSpace::SRGB};
       }
       return {r / 255.0f, g / 255.0f, b / 255.0f, a, ColorSpace::SRGB};
     }

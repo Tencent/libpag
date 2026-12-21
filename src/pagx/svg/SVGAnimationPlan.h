@@ -75,7 +75,7 @@ class SVGAnimationPlan {
                                 std::vector<SVGAnimationDriver>* drivers,
                                 std::vector<SVGDiagnostic>* diagnostics = nullptr);
 
-  /** Builds selected root bindings; Session supplies actual nested drivers to the vector overload. */
+  /** Builds selected root bindings; callers supply actual nested drivers to the vector overload. */
   static std::unique_ptr<SVGAnimationPlan> Build(PAGXDocument* document,
                                                  std::vector<std::string>* warnings,
                                                  const SVGAnimationOptions& options = {},

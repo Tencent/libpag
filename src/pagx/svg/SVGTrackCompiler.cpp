@@ -486,7 +486,9 @@ bool CompileScalarCurve(const ParameterCurve& curve, double sourceStart, double 
   certificate.endFrame = segment.endFrame;
   certificate.depth = depth;
   certificate.quantizationError = Quantization(curve, values);
-  bool native = allowNative && range.low >= minValue && range.high <= maxValue &&
+  double controlLow = *std::min_element(values.begin(), values.end());
+  double controlHigh = *std::max_element(values.begin(), values.end());
+  bool native = allowNative && controlLow >= minValue && controlHigh <= maxValue &&
                 NativeSpline(curve, &segment.spline);
   certificate.approximationError = native ? 0 : Residual(curve, values, minValue, maxValue);
   if (certificate.approximationError + certificate.quantizationError <= budget->tolerance) {

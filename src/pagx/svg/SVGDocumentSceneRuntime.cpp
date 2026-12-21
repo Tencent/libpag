@@ -16,7 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "pagx/svg/SVGExportSession.h"
+#include "pagx/svg/SVGDocumentSceneRuntime.h"
 #include <algorithm>
 #include <cmath>
 #include <unordered_set>
@@ -34,12 +34,8 @@
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/runtime/AnimationEvaluator.h"
-#include "pagx/svg/SVGEffectEmitter.h"
 #include "pagx/utils/ImageFormatUtils.h"
 #include "renderer/TextHolder.h"
-#include "tgfx/core/Path.h"
-#include "tgfx/layers/VectorLayer.h"
-#include "tgfx/layers/vectors/VectorGroup.h"
 
 namespace pagx {
 
@@ -47,112 +43,11 @@ namespace {
 
 constexpr size_t NoIndex = std::numeric_limits<size_t>::max();
 
-void AppendRuntimeElementPaths(const std::vector<std::shared_ptr<tgfx::VectorElement>>& elements,
-                               const std::vector<Element*>& authored, const std::string& parentPath,
-                               std::unordered_map<const void*, std::string>* paths) {
-  std::unordered_map<const void*, std::vector<size_t>> ordinals = {};
-  std::unordered_map<const void*, size_t> occurrences = {};
-  for (size_t index = 0; index < authored.size(); index++) {
-    if (authored[index] != nullptr) {
-      ordinals[authored[index]].push_back(index);
-    }
-  }
-  for (size_t index = 0; index < elements.size(); index++) {
-    const auto& element = elements[index];
-    if (element == nullptr) {
-      continue;
-    }
-    const auto* source = element->sourceTag();
-    auto found = ordinals.find(source);
-    size_t occurrence = occurrences[source]++;
-    size_t ordinal = found != ordinals.end() && occurrence < found->second.size()
-                         ? found->second[occurrence]
-                         : NoIndex;
-    auto path = parentPath +
-                (ordinal == NoIndex ? "/generated[" + std::to_string(index)
-                                    : "/element[" + std::to_string(ordinal)) +
-                "]";
-    paths->emplace(element.get(), path);
-    if (source != nullptr) {
-      paths->emplace(source, path);
-    }
-    if (element->type() == tgfx::VectorElement::Type::VectorGroup) {
-      const auto* group = static_cast<const tgfx::VectorGroup*>(element.get());
-      const std::vector<Element*> empty = {};
-      const Group* authoredGroup = nullptr;
-      if (ordinal != NoIndex && (authored[ordinal]->nodeType() == NodeType::Group ||
-                                 authored[ordinal]->nodeType() == NodeType::TextBox)) {
-        authoredGroup = static_cast<const Group*>(authored[ordinal]);
-      }
-      AppendRuntimeElementPaths(group->elements(),
-                                authoredGroup == nullptr ? empty : authoredGroup->elements, path,
-                                paths);
-    }
-  }
-}
-
-std::string RuntimeElementPath(const SVGInstanceLayerSnapshot& layer, const void* endpoint,
-                               const void* source, size_t fallback) {
-  auto found = layer.elementPaths.find(endpoint);
-  if (found == layer.elementPaths.end()) {
-    found = layer.elementPaths.find(source);
-  }
-  return found == layer.elementPaths.end() ? "/geometry[" + std::to_string(fallback) + "]"
-                                           : found->second;
-}
-
-bool ContourNeedsPixels(const SVGFrameSnapshot& frame, const std::shared_ptr<tgfx::Layer>& root,
-                        size_t depth, size_t maximumDepth) {
-  if (root == nullptr || depth > maximumDepth) {
-    return root != nullptr;
-  }
-  for (const auto& layer : frame.layers) {
-    if (layer.runtimeLayer != root) {
-      continue;
-    }
-    for (const auto& draw : layer.draws) {
-      for (const auto& paint : draw.paintSnapshots) {
-        if (paint.colorSource.kind == tgfx::VectorColorSnapshot::Kind::ImagePattern) {
-          return true;
-        }
-      }
-      if (draw.textBlob != nullptr) {
-        for (const auto& run : *draw.textBlob) {
-          if (run.font.hasColor()) {
-            return true;
-          }
-        }
-      }
-    }
-    break;
-  }
-  auto mask = root->mask();
-  if (mask != nullptr && mask->visible() && frame.root->contains(mask)) {
-    if (root->maskType() != tgfx::LayerMaskType::Contour ||
-        ContourNeedsPixels(frame, mask, depth + 1, maximumDepth)) {
-      return true;
-    }
-  }
-  for (const auto& child : root->children()) {
-    if (!child->visible() || child->alpha() <= 0) {
-      continue;
-    }
-    bool maskOwned = false;
-    for (const auto& owner : frame.layers) {
-      maskOwned = maskOwned || owner.runtimeLayer->mask() == child;
-    }
-    if (!maskOwned && ContourNeedsPixels(frame, child, depth + 1, maximumDepth)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 size_t ResolveLimit(size_t value, size_t defaultValue) {
   return value == 0 ? defaultValue : value;
 }
 
-SVGBudget ResolveSessionBudget(const SVGBudget& input) {
+SVGBudget ResolveDocumentSceneBudget(const SVGBudget& input) {
   SVGBudget result = input;
   SVGBudget defaults = {};
   result.maxReferenceDepth = ResolveLimit(input.maxReferenceDepth, defaults.maxReferenceDepth);
@@ -164,127 +59,6 @@ SVGBudget ResolveSessionBudget(const SVGBudget& input) {
   result.maxTotalSamples = ResolveLimit(input.maxTotalSamples, defaults.maxTotalSamples);
   return result;
 }
-
-void RecordBindingEndpoint(const void* sourceTag, SVGExportInstance* instance) {
-  if (sourceTag == nullptr) {
-    return;
-  }
-  auto* source = static_cast<const Node*>(sourceTag);
-  auto* target = instance->actors.binding.getTarget(source);
-  if (target != nullptr && target->rawObject() != nullptr) {
-    instance->normalEndpoints[source] = target->rawObject();
-  }
-}
-
-// A filter/style is not part of any draw op, so its runtime object must be paired with the authored
-// node through the instance's actual effect-source map or its channel bindings never resolve.
-void RecordEffectEndpoint(const void* effect, SVGExportInstance* instance) {
-  if (effect == nullptr) {
-    return;
-  }
-  const auto& sources = instance->actors.effectSources;
-  auto found = sources.find(effect);
-  if (found != sources.end() && found->second != nullptr) {
-    instance->normalEndpoints[found->second] = effect;
-  }
-}
-
-void RecordDrawEndpoints(const tgfx::VectorDrawOp& op, SVGExportInstance* instance) {
-  RecordBindingEndpoint(op.sourceTag, instance);
-  RecordBindingEndpoint(op.painterTag, instance);
-  for (const auto& paint : op.paintSnapshots) {
-    for (const auto& factor : paint.alphaFactors) {
-      RecordBindingEndpoint(factor.sourceTag, instance);
-    }
-  }
-  for (const auto& dependency : op.dependencies) {
-    RecordBindingEndpoint(dependency.sourceTag, instance);
-  }
-  for (const auto& copy : op.copyProvenance) {
-    RecordBindingEndpoint(copy.sourceTag, instance);
-  }
-  for (const auto& origin : op.sourceProvenance) {
-    RecordBindingEndpoint(origin.sourceTag, instance);
-    for (const auto& copy : origin.copyProvenance) {
-      RecordBindingEndpoint(copy.sourceTag, instance);
-    }
-  }
-}
-
-const char* PreparedLimitName(tgfx::VectorPrepareUsage::Limit limit) {
-  switch (limit) {
-    case tgfx::VectorPrepareUsage::Limit::Draws:
-    case tgfx::VectorPrepareUsage::Limit::Copies:
-      return "maxGeneratedElements";
-    case tgfx::VectorPrepareUsage::Limit::GeometryPoints:
-      return "maxGeometryPoints";
-    case tgfx::VectorPrepareUsage::Limit::Glyphs:
-      return "maxGlyphs";
-    case tgfx::VectorPrepareUsage::Limit::Depth:
-      return "maxReferenceDepth";
-    case tgfx::VectorPrepareUsage::Limit::None:
-      return nullptr;
-  }
-  return nullptr;
-}
-
-class SnapshotDrawCollector : public tgfx::VectorDrawSink {
- public:
-  SnapshotDrawCollector(std::vector<tgfx::VectorDrawOp>* draws,
-                        const std::shared_ptr<SVGExportBudget>& budget, const std::string& path,
-                        const Layer* source)
-      : draws(draws), budget(budget), path(path), source(source) {
-  }
-
-  void drawShape(const tgfx::VectorDrawOp& op) override {
-    append(op);
-  }
-
-  void drawGlyphRun(const tgfx::VectorDrawOp& op) override {
-    append(op);
-  }
-
-  void drawOwnGeometry(const tgfx::VectorDrawOp& op) override {
-    append(op);
-  }
-
- private:
-  void append(const tgfx::VectorDrawOp& op) {
-    if (!budget->consume(SVGBudgetKind::GeneratedElements, 1)) {
-      return;
-    }
-    if (op.shape != nullptr) {
-      auto geometry = op.shape->getPath();
-      if (!budget->consume(SVGBudgetKind::GeometryPoints, geometry.countPoints())) {
-        return;
-      }
-    }
-    if (op.textBlob != nullptr) {
-      for (const auto& run : *op.textBlob) {
-        if (!budget->consume(SVGBudgetKind::Glyphs, run.glyphCount)) {
-          return;
-        }
-      }
-    }
-    if (op.paints.size() != op.paintSnapshots.size()) {
-      budget->reject("prepared paint snapshot count does not match paint count", path, source);
-      return;
-    }
-    for (const auto& paint : op.paintSnapshots) {
-      size_t stops = std::max(paint.colorSource.colors.size(), paint.colorSource.positions.size());
-      if (!budget->consume(SVGBudgetKind::GeometryPoints, stops)) {
-        return;
-      }
-    }
-    draws->push_back(op);
-    draws->back().geometry = nullptr;
-  }
-
-  std::vector<tgfx::VectorDrawOp>* draws = nullptr;
-  std::shared_ptr<SVGExportBudget> budget = nullptr;
-  std::string path = {};
-  const Layer* source = nullptr;
-};
 
 void CollectElementOwners(const Layer* owner, const std::vector<Element*>& elements,
                           std::unordered_map<const Node*, const Layer*>* owners) {
@@ -315,124 +89,34 @@ void CollectRootLayerOwners(const std::vector<Layer*>& layers,
 
 }  // namespace
 
-std::string FormatSVGPreparedDrawIdentity(const SVGPreparedDrawIdentityParts& parts) {
-  std::string identity =
-      parts.layerPath + "/source" + parts.sourcePath + "/painter" + parts.painterPath;
-  for (const auto& origin : parts.origins) {
-    identity += "/origin" + origin.path;
-    for (const auto& copy : origin.copies) {
-      identity += "/from" + copy.path + "/copy[" + std::to_string(copy.copyIndex) + "]";
-    }
-  }
-  for (const auto& copy : parts.repeats) {
-    identity += "/repeat" + copy.path + "/copy[" + std::to_string(copy.copyIndex) + "]";
-  }
-  identity += "/glyph[" + std::to_string(parts.glyphOrdinal) + "]";
-  identity += parts.overlay ? "/overlay" : "/base";
-  return identity;
-}
-
-std::string SVGPreparedDrawIdentity(const SVGInstanceLayerSnapshot& layer,
-                                    const tgfx::VectorDrawOp& draw, size_t glyphOrdinal,
-                                    tgfx::VectorPaintSnapshot::Role role) {
-  SVGPreparedDrawIdentityParts parts = {};
-  parts.layerPath = layer.layerPath;
-  parts.sourcePath =
-      RuntimeElementPath(layer, draw.sourceEndpoint, draw.sourceTag, draw.geometryOrdinal);
-  parts.painterPath =
-      RuntimeElementPath(layer, draw.painterEndpoint, draw.painterTag, draw.geometryOrdinal);
-  for (const auto& origin : draw.sourceProvenance) {
-    SVGProvenanceOriginRef originRef = {};
-    originRef.path =
-        RuntimeElementPath(layer, origin.runtimeEndpoint, origin.sourceTag, draw.geometryOrdinal);
-    for (const auto& copy : origin.copyProvenance) {
-      SVGProvenanceCopyRef copyRef = {};
-      copyRef.path = RuntimeElementPath(layer, copy.runtimeEndpoint, copy.sourceTag, 0);
-      copyRef.copyIndex = copy.copyIndex;
-      originRef.copies.push_back(copyRef);
-    }
-    parts.origins.push_back(originRef);
-  }
-  for (const auto& copy : draw.copyProvenance) {
-    SVGProvenanceCopyRef copyRef = {};
-    copyRef.path = RuntimeElementPath(layer, copy.runtimeEndpoint, copy.sourceTag, 0);
-    copyRef.copyIndex = copy.copyIndex;
-    parts.repeats.push_back(copyRef);
-  }
-  parts.glyphOrdinal = glyphOrdinal;
-  parts.overlay = role != tgfx::VectorPaintSnapshot::Role::Base;
-  return FormatSVGPreparedDrawIdentity(parts);
-}
-
-const SVGInstanceLayerSnapshot* SVGFrameSnapshot::LookupLayer(const std::string& path,
-                                                              const Layer* layer) const {
-  for (const auto& snapshot : layers) {
-    if (snapshot.instancePath == path && snapshot.source == layer && snapshot.isBindingTarget) {
-      return &snapshot;
+const SVGDocumentSceneLayer* SVGDocumentSceneFrame::LookupLayer(const std::string& path,
+                                                                const Layer* layer) const {
+  for (const auto& instance : layers) {
+    if (instance.instancePath == path && instance.source == layer && instance.isBindingTarget) {
+      return &instance;
     }
   }
   return nullptr;
 }
 
-const SVGInstanceLayerSnapshot* SVGFrameSnapshot::LookupLayer(const std::string& path) const {
-  for (const auto& snapshot : layers) {
-    if (snapshot.layerPath == path) {
-      return &snapshot;
+const SVGDocumentSceneLayer* SVGDocumentSceneFrame::LookupLayer(const std::string& path) const {
+  for (const auto& instance : layers) {
+    if (instance.layerPath == path) {
+      return &instance;
     }
   }
   return nullptr;
 }
 
-bool SVGFrameSnapshot::IsBindingEndpoint(const std::string& path, const Node* source,
-                                         const void* endpoint) const {
-  if (source == nullptr || endpoint == nullptr) {
-    return false;
-  }
-  for (const auto& instance : instances) {
-    if (instance->instancePath == path) {
-      auto target = instance->normalEndpoints.find(source);
-      return target != instance->normalEndpoints.end() && target->second == endpoint;
-    }
-  }
-  return false;
-}
-
-bool SVGFrameSnapshot::IsResourceEndpoint(const std::string& path, const Node* source,
-                                          const void* identity, size_t index) const {
-  if (source == nullptr || identity == nullptr) {
-    return false;
-  }
-  for (const auto& instance : instances) {
-    if (instance->instancePath != path) {
-      continue;
-    }
-    for (const auto& endpoint : instance->resourceEndpoints) {
-      if (endpoint.node == source && endpoint.identity == identity && endpoint.index == index) {
-        return true;
-      }
-    }
-    return false;
-  }
-  return false;
-}
-
-const RuntimeBinding* SVGFrameSnapshot::Bindings(const std::string& path) const {
-  for (const auto& instance : instances) {
-    if (instance->instancePath == path) {
-      return &instance->actors.binding;
-    }
-  }
-  return nullptr;
-}
-
-SVGExportSession::SVGExportSession(PAGXDocument* document, const SVGExportOptions& options,
-                                   std::vector<std::string>* warnings,
-                                   std::shared_ptr<SVGExportBudget> budget)
+SVGDocumentSceneRuntime::SVGDocumentSceneRuntime(PAGXDocument* document,
+                                                 const SVGExportOptions& options,
+                                                 std::vector<std::string>* warnings,
+                                                 std::shared_ptr<SVGExportBudget> budget)
     : document(document), options(options), warnings(warnings), budget(std::move(budget)) {
   imageResources = std::make_shared<ImageResourceCache>(this->budget);
 }
 
-std::shared_ptr<const ResourceResult> SVGExportSession::resolveImage(
+std::shared_ptr<const ResourceResult> SVGDocumentSceneRuntime::resolveImage(
     const Image* image, ImageConsumer consumer, const ImageResourceLimits& limits,
     tgfx::Context* context, const std::string& instancePath) {
   auto result = imageResources->resolve(image, consumer, limits, context, document);
@@ -458,21 +142,20 @@ std::shared_ptr<const ResourceResult> SVGExportSession::resolveImage(
   return result;
 }
 
-std::unique_ptr<SVGExportSession> SVGExportSession::Make(PAGXDocument* document,
-                                                         const SVGExportOptions& options,
-                                                         std::vector<std::string>* warnings,
-                                                         std::shared_ptr<SVGExportBudget> budget) {
+std::unique_ptr<SVGDocumentSceneRuntime> SVGDocumentSceneRuntime::Make(
+    PAGXDocument* document, const SVGExportOptions& options, std::vector<std::string>* warnings,
+    std::shared_ptr<SVGExportBudget> budget) {
   if (budget == nullptr) {
-    budget = std::make_shared<SVGExportBudget>(ResolveSessionBudget(options.budget));
+    budget = std::make_shared<SVGExportBudget>(ResolveDocumentSceneBudget(options.budget));
   }
   ScopedAllocationBudget sourceBudget(budget);
-  auto session = std::unique_ptr<SVGExportSession>(
-      new SVGExportSession(document, options, warnings, std::move(budget)));
-  return session->initialize() ? std::move(session) : nullptr;
+  auto runtime = std::unique_ptr<SVGDocumentSceneRuntime>(
+      new SVGDocumentSceneRuntime(document, options, warnings, std::move(budget)));
+  return runtime->initialize() ? std::move(runtime) : nullptr;
 }
 
-bool SVGExportSession::report(const std::string& code, const std::string& path, const Node* source,
-                              const std::string& message, bool fatal) {
+bool SVGDocumentSceneRuntime::report(const std::string& code, const std::string& path,
+                                     const Node* source, const std::string& message, bool fatal) {
   if (warnings != nullptr) {
     warnings->push_back(path + ": " + message);
   }
@@ -483,7 +166,7 @@ bool SVGExportSession::report(const std::string& code, const std::string& path, 
     diagnostic.nodeId = source == nullptr ? "" : source->id;
     diagnostic.sourceLine = source == nullptr ? -1 : source->sourceLine;
     diagnostic.outputClass = "none";
-    diagnostic.stateSource = "export-session";
+    diagnostic.stateSource = "template-static";
     diagnostic.message = message;
     diagnostic.action = fatal ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen;
     if (!fatal) {
@@ -497,8 +180,8 @@ bool SVGExportSession::report(const std::string& code, const std::string& path, 
   return !fatal;
 }
 
-void SVGExportSession::reportDropped(const std::string& code, const std::string& path,
-                                     const Node* source, const std::string& message) {
+void SVGDocumentSceneRuntime::reportDropped(const std::string& code, const std::string& path,
+                                            const Node* source, const std::string& message) {
   if (warnings != nullptr) {
     warnings->push_back(path + ": " + message);
   }
@@ -511,15 +194,15 @@ void SVGExportSession::reportDropped(const std::string& code, const std::string&
   diagnostic.nodeId = source == nullptr ? "" : source->id;
   diagnostic.sourceLine = source == nullptr ? -1 : source->sourceLine;
   diagnostic.outputClass = "native";
-  diagnostic.stateSource = "export-session";
+  diagnostic.stateSource = "template-static";
   diagnostic.message = message;
   diagnostic.action = SVGDiagnosticAction::Dropped;
   options.diagnostics->push_back(std::move(diagnostic));
 }
 
-bool SVGExportSession::initialize() {
+bool SVGDocumentSceneRuntime::initialize() {
   if (document == nullptr || !document->isLayoutApplied()) {
-    return report("session-template-invalid", "root", document,
+    return report("document-template-invalid", "root", document,
                   "SVG export requires an already laid-out template document.");
   }
   if (!budget->consume(SVGBudgetKind::Instances, 1)) {
@@ -547,9 +230,9 @@ bool SVGExportSession::initialize() {
   return true;
 }
 
-bool SVGExportSession::collectLayers(const std::vector<Layer*>& layers, size_t instanceIndex,
-                                     size_t parentLayer, const std::string& parentPath,
-                                     size_t depth, std::vector<const Node*>* ancestors) {
+bool SVGDocumentSceneRuntime::collectLayers(const std::vector<Layer*>& layers, size_t instanceIndex,
+                                            size_t parentLayer, const std::string& parentPath,
+                                            size_t depth, std::vector<const Node*>* ancestors) {
   if (depth > budget->limits.maxReferenceDepth) {
     return report("budget-exceeded", parentPath, nullptr, "Reference depth exceeds export budget.");
   }
@@ -621,9 +304,9 @@ bool SVGExportSession::collectLayers(const std::vector<Layer*>& layers, size_t i
   return true;
 }
 
-bool SVGExportSession::collectElements(const std::vector<Element*>& elements,
-                                       const std::string& path, size_t depth,
-                                       std::vector<const Node*>* ancestors) {
+bool SVGDocumentSceneRuntime::collectElements(const std::vector<Element*>& elements,
+                                              const std::string& path, size_t depth,
+                                              std::vector<const Node*>* ancestors) {
   if (depth > budget->limits.maxReferenceDepth) {
     return report("budget-exceeded", path, nullptr, "Element depth exceeds export budget.");
   }
@@ -700,8 +383,8 @@ bool SVGExportSession::collectElements(const std::vector<Element*>& elements,
   return true;
 }
 
-bool SVGExportSession::checkTemplateQuota(SVGBudgetKind kind, size_t amount, size_t* total,
-                                          const std::string& path, const Node* source) {
+bool SVGDocumentSceneRuntime::checkTemplateQuota(SVGBudgetKind kind, size_t amount, size_t* total,
+                                                 const std::string& path, const Node* source) {
   size_t available = budget->remaining(kind);
   if (*total > available || amount > available - *total) {
     return report("budget-exceeded", path, source,
@@ -711,16 +394,17 @@ bool SVGExportSession::checkTemplateQuota(SVGBudgetKind kind, size_t amount, siz
   return true;
 }
 
-std::shared_ptr<SVGFrameSnapshot> SVGExportSession::buildActors(bool pinRepeaterCopies) {
+std::shared_ptr<SVGDocumentSceneFrame> SVGDocumentSceneRuntime::buildActors(
+    bool pinRepeaterCopies) {
   if (templateGeometryPoints > budget->remaining(SVGBudgetKind::GeometryPoints) ||
       templateGlyphs > budget->remaining(SVGBudgetKind::Glyphs)) {
     report("budget-exceeded", "root", document,
            "The remaining export quota cannot allocate another template actor graph.");
     return nullptr;
   }
-  auto frame = std::make_shared<SVGFrameSnapshot>();
+  auto frame = std::make_shared<SVGDocumentSceneFrame>();
   for (const auto& scope : scopes) {
-    auto instance = std::make_unique<SVGExportInstance>();
+    auto instance = std::make_unique<SVGDocumentSceneInstance>();
     instance->instancePath = scope.instancePath;
     instance->contextDoc = scope.contextDoc;
     instance->composition = scope.composition;
@@ -807,7 +491,7 @@ std::shared_ptr<SVGFrameSnapshot> SVGExportSession::buildActors(bool pinRepeater
              "An actual layer has no runtime binding in its instance.");
       return nullptr;
     }
-    SVGInstanceLayerSnapshot snapshot = {};
+    SVGDocumentSceneLayer snapshot = {};
     snapshot.instancePath = instance->instancePath;
     snapshot.layerPath = definition.layerPath;
     snapshot.contextDoc = instance->contextDoc;
@@ -832,14 +516,14 @@ std::shared_ptr<SVGFrameSnapshot> SVGExportSession::buildActors(bool pinRepeater
   return resolveMasks(frame.get()) ? frame : nullptr;
 }
 
-bool SVGExportSession::resolveMasks(SVGFrameSnapshot* frame) {
+bool SVGDocumentSceneRuntime::resolveMasks(SVGDocumentSceneFrame* frame) {
   for (size_t i = 0; i < frame->layers.size(); i++) {
     auto& layer = frame->layers[i];
     if (layer.source->mask == nullptr) {
       continue;
     }
     size_t scopeIndex = layer.instanceIndex;
-    const SVGInstanceLayerSnapshot* mask = nullptr;
+    const SVGDocumentSceneLayer* mask = nullptr;
     while (scopeIndex != NoIndex && mask == nullptr) {
       auto* scope = frame->instances[scopeIndex].get();
       mask = frame->LookupLayer(scope->instancePath, layer.source->mask);
@@ -894,8 +578,8 @@ bool SVGExportSession::resolveMasks(SVGFrameSnapshot* frame) {
   return true;
 }
 
-bool SVGExportSession::appendDriver(SVGExportInstance* instance, Animation* animation,
-                                    const AnimationTimeline* timeline, size_t ordinal) {
+bool SVGDocumentSceneRuntime::appendDriver(SVGDocumentSceneInstance* instance, Animation* animation,
+                                           const AnimationTimeline* timeline, size_t ordinal) {
   int64_t durationUs = 0;
   int64_t offsetUs = 0;
   if (!AnimationDurationUs(animation, &durationUs) ||
@@ -919,7 +603,7 @@ bool SVGExportSession::appendDriver(SVGExportInstance* instance, Animation* anim
   return true;
 }
 
-bool SVGExportSession::selectDrivers(SVGFrameSnapshot* frame) {
+bool SVGDocumentSceneRuntime::selectDrivers(SVGDocumentSceneFrame* frame) {
   drivers.clear();
   if (!options.exportAnimation) {
     return true;
@@ -1034,91 +718,8 @@ bool SVGExportSession::selectDrivers(SVGFrameSnapshot* frame) {
   return true;
 }
 
-bool SVGExportSession::captureLayers(SVGFrameSnapshot* frame) {
-  for (const auto& instance : frame->instances) {
-    instance->actors.binding.collectResourceEndpoints(instance->resourceEndpoints);
-  }
-  for (auto& layer : frame->layers) {
-    auto* runtime = layer.runtimeLayer.get();
-    auto* instance = frame->instances[layer.instanceIndex].get();
-    RecordBindingEndpoint(layer.source, instance);
-    layer.runtimeParent = runtime->parent();
-    layer.filters = runtime->filters();
-    layer.styles = runtime->layerStyles();
-    for (const auto& filter : layer.filters) {
-      RecordEffectEndpoint(filter.get(), instance);
-    }
-    for (const auto& style : layer.styles) {
-      RecordEffectEndpoint(style.get(), instance);
-    }
-    layer.matrix = runtime->matrix();
-    layer.matrix3D = runtime->matrix3D();
-    layer.alpha = runtime->alpha();
-    layer.visible = runtime->visible();
-    layer.blendMode = runtime->blendMode();
-    layer.scrollRect = runtime->scrollRect();
-    layer.maskType = runtime->maskType();
-    layer.preserve3D = runtime->preserve3D();
-    layer.groupOpacity = runtime->allowsGroupOpacity();
-    layer.passThroughBackground = runtime->passThroughBackground();
-    layer.antiAlias = runtime->allowsEdgeAntialiasing();
-    if (runtime->type() == tgfx::LayerType::Vector) {
-      const auto* vector = static_cast<const tgfx::VectorLayer*>(runtime);
-      AppendRuntimeElementPaths(vector->contents(), layer.source->contents, "",
-                                &layer.elementPaths);
-      SnapshotDrawCollector collector(&layer.draws, budget, layer.layerPath, layer.source);
-      tgfx::VectorPrepareLimits limits = {};
-      limits.maxDraws = budget->remaining(SVGBudgetKind::GeneratedElements);
-      limits.maxGeometryPoints = budget->remaining(SVGBudgetKind::GeometryPoints);
-      limits.maxGlyphs = budget->remaining(SVGBudgetKind::Glyphs);
-      limits.maxCopies = budget->remaining(SVGBudgetKind::GeneratedElements);
-      limits.maxDepth = budget->limits.maxReferenceDepth;
-      tgfx::VectorPrepareUsage usage = {};
-      bool prepared =
-          static_cast<tgfx::VectorLayer*>(runtime)->prepareDraws(&collector, limits, &usage);
-      layer.prepareUsage = usage;
-      if (!prepared || budget->failed()) {
-        if (budget->failed() && budget->failureReason().find("budget") != std::string::npos) {
-          return report("budget-exceeded", layer.layerPath, layer.source, budget->failureReason());
-        }
-        auto* limitName = PreparedLimitName(usage.limit);
-        if (limitName != nullptr) {
-          return report("budget-exceeded", layer.layerPath, layer.source,
-                        std::string("budget exceeded: ") + limitName);
-        }
-        if (budget->failed()) {
-          // A non-quota failure already latched the shared budget; name the actual draw failure
-          // instead of relabelling it as a quota rejection.
-          return report("prepared-draw-failed", layer.layerPath, layer.source,
-                        budget->failureReason());
-        }
-        return report("prepared-draw-failed", layer.layerPath, layer.source,
-                      "An actual vector layer failed to prepare its final draws.");
-      }
-      for (const auto& draw : layer.draws) {
-        RecordDrawEndpoints(draw, instance);
-      }
-    }
-  }
-  for (auto& layer : frame->layers) {
-    auto mask = layer.runtimeLayer->mask();
-    bool validMask = mask != nullptr && mask->visible() && frame->root->contains(mask);
-    bool pixelMask =
-        validMask && (layer.maskType != tgfx::LayerMaskType::Contour ||
-                      ContourNeedsPixels(*frame, mask, 0, budget->limits.maxReferenceDepth));
-    layer.preserves3DContext = layer.preserve3D && layer.filters.empty() && layer.styles.empty() &&
-                               !validMask && layer.scrollRect.isEmpty();
-    bool isolation = layer.blendMode != tgfx::BlendMode::SrcOver || !layer.passThroughBackground ||
-                     !layer.filters.empty() || pixelMask;
-    layer.compositesAlpha = !layer.preserves3DContext && (isolation || layer.groupOpacity);
-    layer.needsOffscreen =
-        !layer.preserves3DContext && (isolation || (layer.alpha < 1 && layer.groupOpacity));
-  }
-  return true;
-}
-
-std::shared_ptr<const SVGFrameSnapshot> SVGExportSession::PrepareFrame(int64_t elapsedUs, float mix,
-                                                                       bool pinRepeaterCopies) {
+std::shared_ptr<const SVGDocumentSceneFrame> SVGDocumentSceneRuntime::PrepareFrame(
+    int64_t elapsedUs, float mix, bool pinRepeaterCopies) {
   if (budget->failed() || !std::isfinite(mix)) {
     return nullptr;
   }
@@ -1154,36 +755,17 @@ std::shared_ptr<const SVGFrameSnapshot> SVGExportSession::PrepareFrame(int64_t e
       }
     }
   }
-  if (!captureLayers(frame.get())) {
-    return nullptr;
-  }
   latest = frame;
-  if (!CaptureSVGEffectSnapshots(frame.get(), budget, warnings)) {
-    return nullptr;
-  }
   return frame;
 }
 
-std::shared_ptr<const SVGFrameSnapshot> SVGExportSession::PrepareProbeFrame(
-    int64_t elapsedUs, bool pinRepeaterCopies) {
-  auto mainBudget = budget;
-  budget = std::make_shared<SVGExportBudget>(mainBudget->limits);
-  auto frame = PrepareFrame(elapsedUs, 1, pinRepeaterCopies);
-  budget = mainBudget;
-  return frame;
-}
-
-const SVGInstanceLayerSnapshot* SVGExportSession::LookupLayer(const std::string& path,
-                                                              const Layer* layer) const {
+const SVGDocumentSceneLayer* SVGDocumentSceneRuntime::LookupLayer(const std::string& path,
+                                                                  const Layer* layer) const {
   return latest == nullptr ? nullptr : latest->LookupLayer(path, layer);
 }
 
-const SVGInstanceLayerSnapshot* SVGExportSession::LookupLayer(const std::string& path) const {
+const SVGDocumentSceneLayer* SVGDocumentSceneRuntime::LookupLayer(const std::string& path) const {
   return latest == nullptr ? nullptr : latest->LookupLayer(path);
-}
-
-const RuntimeBinding* SVGExportSession::Bindings(const std::string& path) const {
-  return latest == nullptr ? nullptr : latest->Bindings(path);
 }
 
 }  // namespace pagx

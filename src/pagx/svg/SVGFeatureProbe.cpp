@@ -137,10 +137,17 @@ class SVGInputValidator {
       return false;
     }
     documents.insert(document);
-    if (!document->errors.empty() || !std::isfinite(document->width) ||
+    std::string blockingError = {};
+    for (const auto& error : document->errors) {
+      if (error.rfind("Duplicate node id ", 0) == 0) {
+        continue;
+      }
+      blockingError = error;
+      break;
+    }
+    if (!blockingError.empty() || !std::isfinite(document->width) ||
         !std::isfinite(document->height) || document->width < 0 || document->height < 0) {
-      budget->reject(document->errors.empty() ? "invalid document dimensions"
-                                              : document->errors.front());
+      budget->reject(blockingError.empty() ? "invalid document dimensions" : blockingError);
       return false;
     }
     return true;
@@ -568,6 +575,15 @@ static void Merge(SVGFeatureFlags* dst, const SVGFeatureFlags& src) {
   dst->hasConicGradient |= src.hasConicGradient;
   dst->hasDiamondGradient |= src.hasDiamondGradient;
   dst->hasTextureFilterUnsupportedChain |= src.hasTextureFilterUnsupportedChain;
+  dst->hasBakedImagePattern |= src.hasBakedImagePattern;
+}
+
+static bool PatternNeedsRenderedTile(const ImagePattern* pattern) {
+  if (pattern == nullptr || pattern->image == nullptr) {
+    return false;
+  }
+  return pattern->tileModeX == TileMode::Mirror || pattern->tileModeY == TileMode::Mirror ||
+         pattern->tileModeX == TileMode::Clamp || pattern->tileModeY == TileMode::Clamp;
 }
 
 static void ProbeColorSource(const ColorSource* source, SVGFeatureFlags* out) {
@@ -580,6 +596,11 @@ static void ProbeColorSource(const ColorSource* source, SVGFeatureFlags* out) {
       break;
     case NodeType::DiamondGradient:
       out->hasDiamondGradient = true;
+      break;
+    case NodeType::ImagePattern:
+      if (PatternNeedsRenderedTile(static_cast<const ImagePattern*>(source))) {
+        out->hasBakedImagePattern = true;
+      }
       break;
     default:
       break;

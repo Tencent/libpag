@@ -34,9 +34,13 @@
 #include "pagx/nodes/StateMachine.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/runtime/AnimationEvaluator.h"
-#include "pagx/svg/SVGExportSession.h"
+#include "pagx/svg/SVGDocumentSceneRuntime.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "tgfx/layers/VectorLayer.h"
+#include "tgfx/layers/vectors/FillStyle.h"
 #include "tgfx/layers/vectors/Rectangle.h"
+#include "tgfx/layers/vectors/SolidColor.h"
+#include "tgfx/layers/vectors/VectorGroup.h"
 #include "utils/TestUtils.h"
 
 namespace pag {
@@ -101,7 +105,7 @@ PAGX_TEST(PAGXSVGSessionTest, ReusedCompositionHasIndependentActorsAndOffsets) {
     document->layers.push_back(slot);
   }
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(500000);
   ASSERT_NE(frame, nullptr);
@@ -124,7 +128,7 @@ PAGX_TEST(PAGXSVGSessionTest, AnonymousRepeatedLayerRetainsEachActualSlot) {
   document->applyLayout();
   pagx::SVGExportOptions options = {};
   options.exportAnimation = false;
-  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(0);
   ASSERT_NE(frame, nullptr);
@@ -153,7 +157,7 @@ PAGX_TEST(PAGXSVGSessionTest, RootAnimationIgnoresUnrelatedLayerTimeline) {
   document->animations = {animation};
   AddSessionTimeline(other, "move", 5, true);
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(500000);
   ASSERT_NE(frame, nullptr);
@@ -175,7 +179,7 @@ PAGX_TEST(PAGXSVGSessionTest, RepeatedLayerAnimationOnlyDrivesSourceLastBinding)
   ASSERT_TRUE(pagx::ApplyAnimationToBinding(animation, &sourceActors.binding, document.get(),
                                             500000, 0, 1));
   ASSERT_EQ(sourceActors.root->children().size(), 2u);
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(500000);
   ASSERT_NE(frame, nullptr);
@@ -206,7 +210,7 @@ PAGX_TEST(PAGXSVGSessionTest, RepeatedLayerGroupOnlyDrivesTheActualLastEndpoint)
   auto* animation = MakeSessionAnimation(document.get(), "fade", "group", "alpha", 0, 1);
   document->animations = {animation};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(500000);
   ASSERT_NE(frame, nullptr);
@@ -214,32 +218,30 @@ PAGX_TEST(PAGXSVGSessionTest, RepeatedLayerGroupOnlyDrivesTheActualLastEndpoint)
   auto* second = frame->LookupLayer("root/layer[1]");
   ASSERT_NE(first, nullptr);
   ASSERT_NE(second, nullptr);
-  ASSERT_FALSE(first->draws.empty());
-  ASSERT_FALSE(second->draws.empty());
-  ASSERT_FALSE(first->draws[0].paintSnapshots.empty());
-  ASSERT_FALSE(second->draws[0].paintSnapshots.empty());
-  EXPECT_FLOAT_EQ(first->draws[0].paintSnapshots[0].scopePainterAlpha, 1);
-  EXPECT_FLOAT_EQ(second->draws[0].paintSnapshots[0].scopePainterAlpha, 0.5f);
-  const void* firstEndpoint = nullptr;
-  const void* secondEndpoint = nullptr;
-  for (const auto& factor : first->draws[0].paintSnapshots[0].alphaFactors) {
-    if (factor.sourceTag == group) {
-      firstEndpoint = factor.runtimeEndpoint;
-    }
-  }
-  for (const auto& factor : second->draws[0].paintSnapshots[0].alphaFactors) {
-    if (factor.sourceTag == group) {
-      secondEndpoint = factor.runtimeEndpoint;
-    }
-  }
-  ASSERT_NE(firstEndpoint, nullptr);
-  ASSERT_NE(secondEndpoint, nullptr);
-  EXPECT_FALSE(frame->IsBindingEndpoint("root", group, firstEndpoint));
-  EXPECT_TRUE(frame->IsBindingEndpoint("root", group, secondEndpoint));
+  auto firstVector = std::dynamic_pointer_cast<tgfx::VectorLayer>(first->runtimeLayer);
+  auto secondVector = std::dynamic_pointer_cast<tgfx::VectorLayer>(second->runtimeLayer);
+  ASSERT_NE(firstVector, nullptr);
+  ASSERT_NE(secondVector, nullptr);
+  ASSERT_FALSE(firstVector->contents().empty());
+  ASSERT_FALSE(secondVector->contents().empty());
+  auto firstGroup = std::dynamic_pointer_cast<tgfx::VectorGroup>(firstVector->contents().front());
+  auto secondGroup = std::dynamic_pointer_cast<tgfx::VectorGroup>(secondVector->contents().front());
+  ASSERT_NE(firstGroup, nullptr);
+  ASSERT_NE(secondGroup, nullptr);
+  EXPECT_FLOAT_EQ(firstGroup->alpha(), 1.0f);
+  EXPECT_FLOAT_EQ(secondGroup->alpha(), 0.5f);
+  auto* binding = &frame->instances.front()->actors.binding;
+  auto boundGroup = binding->get<tgfx::VectorGroup>(group);
+  ASSERT_NE(boundGroup, nullptr);
+  EXPECT_EQ(boundGroup, secondGroup);
+  EXPECT_NE(boundGroup, firstGroup);
   auto later = session->PrepareFrame(900000);
   ASSERT_NE(later, nullptr);
-  EXPECT_NE(later->Bindings("root")->getTarget(group)->rawObject(), secondEndpoint);
-  EXPECT_TRUE(frame->IsBindingEndpoint("root", group, secondEndpoint));
+  auto laterGroup = later->instances.front()->actors.binding.get<tgfx::VectorGroup>(group);
+  ASSERT_NE(laterGroup, nullptr);
+  EXPECT_NE(laterGroup, boundGroup);
+  EXPECT_FLOAT_EQ(firstGroup->alpha(), 1.0f);
+  EXPECT_FLOAT_EQ(secondGroup->alpha(), 0.5f);
   EXPECT_EQ(group->alpha, 1);
 }
 
@@ -262,7 +264,7 @@ PAGX_TEST(PAGXSVGSessionTest, DuplicateClocksRemainOrderedAndPausedBySlotId) {
   // Two timelines write the same channel, so only BestEffort keeps both ordered drivers.
   pagx::SVGExportOptions options = {};
   options.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
-  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   auto* bindings = session->animationPlan()->BindingsFor(SessionSlotPath(0), content);
   ASSERT_NE(bindings, nullptr);
@@ -289,7 +291,7 @@ PAGX_TEST(PAGXSVGSessionTest, MultipleRootClocksUseActualWriteOrder) {
   options.animation.selection = pagx::SVGAnimationSelection::All;
   // Both animations write the same channel; BestEffort keeps the actual ordered writes.
   options.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
-  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   auto* bindings = session->animationPlan()->BindingsFor("root", layer);
   ASSERT_NE(bindings, nullptr);
@@ -324,14 +326,21 @@ PAGX_TEST(PAGXSVGSessionTest, RootSelectionDoesNotReplaceExternalSameIdDriver) {
   pagx::SVGExportOptions options = {};
   options.animation.selection = pagx::SVGAnimationSelection::Named;
   options.animation.animationId = "move";
-  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(500000);
   ASSERT_NE(frame, nullptr);
   EXPECT_FLOAT_EQ(frame->LookupLayer("root", rootLayer)->runtimeLayer->position().x, 50);
   EXPECT_FLOAT_EQ(frame->LookupLayer(SessionSlotPath(1), externalLayer)->runtimeLayer->position().x,
                   60);
-  EXPECT_EQ(frame->Bindings(SessionSlotPath(1))->get<tgfx::Layer>(rootLayer), nullptr);
+  const pagx::SVGDocumentSceneInstance* externalInstance = nullptr;
+  for (const auto& instance : frame->instances) {
+    if (instance->instancePath == SessionSlotPath(1)) {
+      externalInstance = instance.get();
+    }
+  }
+  ASSERT_NE(externalInstance, nullptr);
+  EXPECT_EQ(externalInstance->actors.binding.get<tgfx::Layer>(rootLayer), nullptr);
 }
 
 PAGX_TEST(PAGXSVGSessionTest, RootAnimationDoesNotCrossCompositionScope) {
@@ -345,7 +354,7 @@ PAGX_TEST(PAGXSVGSessionTest, RootAnimationDoesNotCrossCompositionScope) {
   auto* animation = MakeSessionAnimation(document.get(), "root", "content", "x", 0, 100);
   document->animations = {animation};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   EXPECT_TRUE(session->animationPlan()->empty());
   auto frame = session->PrepareFrame(500000);
@@ -360,7 +369,7 @@ PAGX_TEST(PAGXSVGSessionTest, OrdinaryLayerDoesNotSpawnTimeline) {
   auto* animation = MakeSessionAnimation(document.get(), "unused", "layer", "x", 0, 100);
   AddSessionTimeline(layer, animation->id);
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   EXPECT_TRUE(session->Drivers().empty());
   auto frame = session->PrepareFrame(500000);
@@ -378,7 +387,7 @@ PAGX_TEST_PRIVATE(PAGXSVGSessionTest, RandomAccessFramesResetMixAndRetainOwnedEn
   auto* animation = MakeSessionAnimation(document.get(), "fade", "layer", "alpha", 0, 1);
   document->animations = {animation};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto last = session->PrepareFrame(1000000, 0.5f);
   auto first = session->PrepareFrame(0, 0.5f);
@@ -388,10 +397,10 @@ PAGX_TEST_PRIVATE(PAGXSVGSessionTest, RandomAccessFramesResetMixAndRetainOwnedEn
   ASSERT_NE(first, nullptr);
   ASSERT_NE(middle, nullptr);
   ASSERT_NE(repeatedFirst, nullptr);
-  EXPECT_FLOAT_EQ(last->LookupLayer("root", layer)->alpha, 1);
-  EXPECT_FLOAT_EQ(first->LookupLayer("root", layer)->alpha, 0.5f);
-  EXPECT_FLOAT_EQ(middle->LookupLayer("root", layer)->alpha, 0.75f);
-  EXPECT_FLOAT_EQ(repeatedFirst->LookupLayer("root", layer)->alpha, 0.5f);
+  EXPECT_FLOAT_EQ(last->LookupLayer("root", layer)->runtimeLayer->alpha(), 1);
+  EXPECT_FLOAT_EQ(first->LookupLayer("root", layer)->runtimeLayer->alpha(), 0.5f);
+  EXPECT_FLOAT_EQ(middle->LookupLayer("root", layer)->runtimeLayer->alpha(), 0.75f);
+  EXPECT_FLOAT_EQ(repeatedFirst->LookupLayer("root", layer)->runtimeLayer->alpha(), 0.5f);
   EXPECT_NE(first->root, repeatedFirst->root);
   EXPECT_FLOAT_EQ(first->LookupLayer("root", layer)->runtimeLayer->alpha(), 0.5f);
   EXPECT_EQ(layer->alpha, 1);
@@ -409,21 +418,25 @@ PAGX_TEST(PAGXSVGSessionTest, PreparedGeometryAtZeroUsesRuntimeAnimation) {
       MakeSessionAnimation(document.get(), "grow", "layerShape", "size.width", 40, 80);
   document->animations = {animation};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto zero = session->PrepareFrame(0);
   auto end = session->PrepareFrame(1000000);
   ASSERT_NE(zero, nullptr);
   ASSERT_NE(end, nullptr);
-  auto* zeroLayer = zero->LookupLayer("root", layer);
-  auto* endLayer = end->LookupLayer("root", layer);
-  ASSERT_FALSE(zeroLayer->draws.empty());
-  ASSERT_FALSE(endLayer->draws.empty());
-  EXPECT_FLOAT_EQ(zeroLayer->draws[0].shape->getPath().getBounds().width(), 40);
-  EXPECT_FLOAT_EQ(endLayer->draws[0].shape->getPath().getBounds().width(), 80);
-  EXPECT_FLOAT_EQ(zeroLayer->draws[0].shape->getPath().getBounds().width(), 40);
-  EXPECT_EQ(zeroLayer->draws[0].geometry, nullptr);
-  EXPECT_EQ(zeroLayer->draws[0].paints.size(), zeroLayer->draws[0].paintSnapshots.size());
+  auto zeroVector = zero->instances.front()->actors.binding.get<tgfx::VectorLayer>(layer);
+  auto endVector = end->instances.front()->actors.binding.get<tgfx::VectorLayer>(layer);
+  ASSERT_NE(zeroVector, nullptr);
+  ASSERT_NE(endVector, nullptr);
+  ASSERT_FALSE(zeroVector->contents().empty());
+  ASSERT_FALSE(endVector->contents().empty());
+  auto zeroRect = std::dynamic_pointer_cast<tgfx::Rectangle>(zeroVector->contents().front());
+  auto endRect = std::dynamic_pointer_cast<tgfx::Rectangle>(endVector->contents().front());
+  ASSERT_NE(zeroRect, nullptr);
+  ASSERT_NE(endRect, nullptr);
+  EXPECT_FLOAT_EQ(zeroRect->size().width, 40);
+  EXPECT_FLOAT_EQ(endRect->size().width, 80);
+  EXPECT_FLOAT_EQ(zeroRect->size().width, 40);
   EXPECT_EQ(rectangle->size.width, 20);
 }
 
@@ -445,20 +458,26 @@ PAGX_TEST(PAGXSVGSessionTest, PaintSnapshotsDoNotReadLaterColorEndpoints) {
   animation->objects = {object};
   document->animations = {animation};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto first = session->PrepareFrame(0);
   auto last = session->PrepareFrame(1000000);
   ASSERT_NE(first, nullptr);
   ASSERT_NE(last, nullptr);
-  const auto& firstDraw = first->LookupLayer("root", layer)->draws.front();
-  const auto& lastDraw = last->LookupLayer("root", layer)->draws.front();
-  ASSERT_EQ(firstDraw.paintSnapshots.size(), 1u);
-  ASSERT_EQ(lastDraw.paintSnapshots.size(), 1u);
-  EXPECT_FLOAT_EQ(firstDraw.paintSnapshots[0].colorSource.color.red, 1);
-  EXPECT_FLOAT_EQ(firstDraw.paintSnapshots[0].colorSource.color.blue, 0);
-  EXPECT_FLOAT_EQ(lastDraw.paintSnapshots[0].colorSource.color.red, 0);
-  EXPECT_FLOAT_EQ(lastDraw.paintSnapshots[0].colorSource.color.blue, 1);
+  auto* fill = document->findNode<pagx::Fill>("layerFill");
+  ASSERT_NE(fill, nullptr);
+  auto firstFill = first->instances.front()->actors.binding.get<tgfx::FillStyle>(fill);
+  auto lastFill = last->instances.front()->actors.binding.get<tgfx::FillStyle>(fill);
+  ASSERT_NE(firstFill, nullptr);
+  ASSERT_NE(lastFill, nullptr);
+  auto firstSolid = std::dynamic_pointer_cast<tgfx::SolidColor>(firstFill->colorSource());
+  auto lastSolid = std::dynamic_pointer_cast<tgfx::SolidColor>(lastFill->colorSource());
+  ASSERT_NE(firstSolid, nullptr);
+  ASSERT_NE(lastSolid, nullptr);
+  EXPECT_FLOAT_EQ(firstSolid->color().red, 1);
+  EXPECT_FLOAT_EQ(firstSolid->color().blue, 0);
+  EXPECT_FLOAT_EQ(lastSolid->color().red, 0);
+  EXPECT_FLOAT_EQ(lastSolid->color().blue, 1);
   EXPECT_FLOAT_EQ(document->findNode<pagx::SolidColor>("layerColor")->color.red, 1);
 }
 
@@ -470,7 +489,7 @@ PAGX_TEST(PAGXSVGSessionTest, ResourceFanoutMembershipFreezesEveryActualOwner) {
   document->findNode<pagx::Fill>("secondFill")->color = color;
   document->layers = {first, second};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(0);
   ASSERT_NE(frame, nullptr);
@@ -478,23 +497,30 @@ PAGX_TEST(PAGXSVGSessionTest, ResourceFanoutMembershipFreezesEveryActualOwner) {
   auto* secondLayer = frame->LookupLayer("root", second);
   ASSERT_NE(firstLayer, nullptr);
   ASSERT_NE(secondLayer, nullptr);
-  ASSERT_FALSE(firstLayer->draws.empty());
-  ASSERT_FALSE(secondLayer->draws.empty());
-  auto firstIdentity = firstLayer->draws[0].colorSource.get();
-  auto secondIdentity = secondLayer->draws[0].colorSource.get();
-  ASSERT_NE(firstIdentity, nullptr);
-  ASSERT_NE(secondIdentity, nullptr);
-  EXPECT_NE(firstIdentity, secondIdentity);
-  EXPECT_TRUE(frame->IsResourceEndpoint("root", color, firstIdentity));
-  EXPECT_TRUE(frame->IsResourceEndpoint("root", color, secondIdentity));
-  EXPECT_FALSE(frame->IsResourceEndpoint("root", color, secondIdentity, 1));
-  EXPECT_FALSE(frame->IsResourceEndpoint("root", first, firstIdentity));
-  EXPECT_FALSE(frame->IsBindingEndpoint("root", color, firstIdentity));
+  auto* firstFillNode = document->findNode<pagx::Fill>("firstFill");
+  auto* secondFillNode = document->findNode<pagx::Fill>("secondFill");
+  ASSERT_NE(firstFillNode, nullptr);
+  ASSERT_NE(secondFillNode, nullptr);
+  auto* binding = &frame->instances.front()->actors.binding;
+  auto firstStyle = binding->get<tgfx::FillStyle>(firstFillNode);
+  auto secondStyle = binding->get<tgfx::FillStyle>(secondFillNode);
+  ASSERT_NE(firstStyle, nullptr);
+  ASSERT_NE(secondStyle, nullptr);
+  auto firstColor = firstStyle->colorSource();
+  auto secondColor = secondStyle->colorSource();
+  ASSERT_NE(firstColor, nullptr);
+  ASSERT_NE(secondColor, nullptr);
+  EXPECT_NE(firstColor.get(), secondColor.get());
+  EXPECT_TRUE(binding->isResourceEndpoint(color, firstColor.get()));
+  EXPECT_TRUE(binding->isResourceEndpoint(color, secondColor.get()));
+  EXPECT_FALSE(binding->isResourceEndpoint(color, secondColor.get(), 1));
+  EXPECT_FALSE(binding->isResourceEndpoint(first, firstColor.get()));
   auto later = session->PrepareFrame(500000);
   ASSERT_NE(later, nullptr);
-  EXPECT_TRUE(frame->IsResourceEndpoint("root", color, firstIdentity));
-  EXPECT_TRUE(frame->IsResourceEndpoint("root", color, secondIdentity));
-  EXPECT_FALSE(later->IsResourceEndpoint("root", color, firstIdentity));
+  auto* laterBinding = &later->instances.front()->actors.binding;
+  EXPECT_TRUE(binding->isResourceEndpoint(color, firstColor.get()));
+  EXPECT_TRUE(binding->isResourceEndpoint(color, secondColor.get()));
+  EXPECT_FALSE(laterBinding->isResourceEndpoint(color, firstColor.get()));
 }
 
 PAGX_TEST(PAGXSVGSessionTest, MaskReferencesUseTheCorrespondingCompositionCopy) {
@@ -510,7 +536,7 @@ PAGX_TEST(PAGXSVGSessionTest, MaskReferencesUseTheCorrespondingCompositionCopy) 
     document->layers.push_back(slot);
   }
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(0);
   ASSERT_NE(frame, nullptr);
@@ -535,18 +561,18 @@ PAGX_TEST(PAGXSVGSessionTest, SelectedDefaultStateMachineAndUnknownNameReject) {
   document->layers = {layer};
   document->animations = {stateMachine, animation};
   document->applyLayout();
-  EXPECT_EQ(pagx::SVGExportSession::Make(document.get()), nullptr);
+  EXPECT_EQ(pagx::SVGDocumentSceneRuntime::Make(document.get()), nullptr);
   pagx::SVGExportOptions options = {};
   options.animation.selection = pagx::SVGAnimationSelection::Named;
   options.animation.animationId = "missing";
   options.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
-  EXPECT_EQ(pagx::SVGExportSession::Make(document.get(), options), nullptr);
+  EXPECT_EQ(pagx::SVGDocumentSceneRuntime::Make(document.get(), options), nullptr);
   options.animation.animationId = "move";
-  EXPECT_NE(pagx::SVGExportSession::Make(document.get(), options), nullptr);
+  EXPECT_NE(pagx::SVGDocumentSceneRuntime::Make(document.get(), options), nullptr);
   options.animation.selection = pagx::SVGAnimationSelection::Default;
   std::vector<pagx::SVGDiagnostic> diagnostics = {};
   options.diagnostics = &diagnostics;
-  auto frozen = pagx::SVGExportSession::Make(document.get(), options);
+  auto frozen = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(frozen, nullptr);
   ASSERT_FALSE(diagnostics.empty());
   EXPECT_EQ(diagnostics.front().reasonCode, "state-machine-selected");
@@ -567,7 +593,7 @@ PAGX_TEST(PAGXSVGSessionTest, InvalidActualDriverTypeRejectsBeforeEvaluation) {
   AddSessionTimeline(slot, "content");
   document->layers = {slot};
   document->applyLayout();
-  EXPECT_EQ(pagx::SVGExportSession::Make(document.get()), nullptr);
+  EXPECT_EQ(pagx::SVGDocumentSceneRuntime::Make(document.get()), nullptr);
 }
 
 PAGX_TEST(PAGXSVGSessionTest, InvalidTargetPayloadRejectsButUnusedAnimationDoesNot) {
@@ -582,10 +608,10 @@ PAGX_TEST(PAGXSVGSessionTest, InvalidTargetPayloadRejectsButUnusedAnimationDoesN
   invalid->objects[0]->channels = {wrong};
   document->animations = {valid, invalid};
   document->applyLayout();
-  EXPECT_NE(pagx::SVGExportSession::Make(document.get()), nullptr);
+  EXPECT_NE(pagx::SVGDocumentSceneRuntime::Make(document.get()), nullptr);
   pagx::SVGExportOptions options = {};
   options.animation.selection = pagx::SVGAnimationSelection::All;
-  EXPECT_EQ(pagx::SVGExportSession::Make(document.get(), options), nullptr);
+  EXPECT_EQ(pagx::SVGDocumentSceneRuntime::Make(document.get(), options), nullptr);
 }
 
 PAGX_TEST(PAGXSVGSessionTest, EmptyChannelWritesItsSourceTypedDefault) {
@@ -598,14 +624,14 @@ PAGX_TEST(PAGXSVGSessionTest, EmptyChannelWritesItsSourceTypedDefault) {
   animation->objects.push_back(nullptr);
   document->animations = {animation};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto* bindings = session->animationPlan()->BindingsFor("root", layer);
   ASSERT_NE(bindings, nullptr);
   ASSERT_EQ(bindings->size(), 1u);
   auto frame = session->PrepareFrame(500000);
   ASSERT_NE(frame, nullptr);
-  EXPECT_FLOAT_EQ(frame->LookupLayer("root", layer)->alpha, 0);
+  EXPECT_FLOAT_EQ(frame->LookupLayer("root", layer)->runtimeLayer->alpha(), 0);
   EXPECT_EQ(layer->alpha, 1);
 }
 
@@ -619,7 +645,7 @@ PAGX_TEST(PAGXSVGSessionTest, EmptyMatrixParticipatesInSourceTransformPriority) 
   animation->objects[0]->channels.push_back(channel);
   document->animations = {animation};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto* bindings = session->animationPlan()->BindingsFor("root", layer);
   ASSERT_NE(bindings, nullptr);
@@ -639,7 +665,7 @@ PAGX_TEST(PAGXSVGSessionTest, MissingTargetWithEmptyChannelIsStillRejected) {
   channel->keyframes.clear();
   document->animations = {animation};
   document->applyLayout();
-  EXPECT_EQ(pagx::SVGExportSession::Make(document.get()), nullptr);
+  EXPECT_EQ(pagx::SVGDocumentSceneRuntime::Make(document.get()), nullptr);
 }
 
 PAGX_TEST(PAGXSVGSessionTest, StaticMatrixMaskedChannelsDoNotRejectValidActors) {
@@ -650,7 +676,7 @@ PAGX_TEST(PAGXSVGSessionTest, StaticMatrixMaskedChannelsDoNotRejectValidActors) 
   auto* animation = MakeSessionAnimation(document.get(), "masked", "layer", "rotation.x", 0, 90);
   document->animations = {animation};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   EXPECT_TRUE(session->animationPlan()->empty());
   auto frame = session->PrepareFrame(500000);
@@ -670,7 +696,7 @@ PAGX_TEST(PAGXSVGSessionTest, InvalidMaskedPayloadRemainsInvalidInput) {
   document->applyLayout();
   pagx::SVGExportOptions options = {};
   options.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
-  EXPECT_EQ(pagx::SVGExportSession::Make(document.get(), options), nullptr);
+  EXPECT_EQ(pagx::SVGDocumentSceneRuntime::Make(document.get(), options), nullptr);
 }
 
 PAGX_TEST(PAGXSVGSessionTest, NegativeRepeaterCopiesAndPolystarCountFollowSourceNoOp) {
@@ -684,11 +710,13 @@ PAGX_TEST(PAGXSVGSessionTest, NegativeRepeaterCopiesAndPolystarCountFollowSource
   layer->contents.insert(layer->contents.begin() + 2, polystar);
   document->layers = {layer};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(0);
   ASSERT_NE(frame, nullptr);
-  ASSERT_FALSE(frame->LookupLayer("root", layer)->draws.empty());
+  auto* snapshot = frame->LookupLayer("root", layer);
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_NE(snapshot->runtimeLayer, nullptr);
   EXPECT_EQ(repeater->copies, -1);
   EXPECT_EQ(polystar->pointCount, -1);
 }
@@ -704,13 +732,15 @@ PAGX_TEST(PAGXSVGSessionTest, ZeroCopiesClearBeforeARepeaterWithEmptyContext) {
   layer->contents.insert(layer->contents.begin() + 2, empty);
   document->layers = {layer};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(0);
   ASSERT_NE(frame, nullptr);
   auto* captured = frame->LookupLayer("root", layer);
   ASSERT_NE(captured, nullptr);
-  EXPECT_TRUE(captured->draws.empty());
+  auto vectorLayer = std::dynamic_pointer_cast<tgfx::VectorLayer>(captured->runtimeLayer);
+  ASSERT_NE(vectorLayer, nullptr);
+  EXPECT_TRUE(vectorLayer->getBounds().isEmpty());
 }
 
 PAGX_TEST(PAGXSVGSessionTest, CyclesRejectAndSiblingCompositionReuseIsNotACycle) {
@@ -721,7 +751,7 @@ PAGX_TEST(PAGXSVGSessionTest, CyclesRejectAndSiblingCompositionReuseIsNotACycle)
   document->layers = {slot};
   document->applyLayout();
   composition->layers = {slot};
-  EXPECT_EQ(pagx::SVGExportSession::Make(document.get()), nullptr);
+  EXPECT_EQ(pagx::SVGDocumentSceneRuntime::Make(document.get()), nullptr);
 }
 
 PAGX_TEST(PAGXSVGSessionTest, SharedInstanceBudgetRejectsBeforeSlotAllocation) {
@@ -736,7 +766,7 @@ PAGX_TEST(PAGXSVGSessionTest, SharedInstanceBudgetRejectsBeforeSlotAllocation) {
   pagx::SVGBudget limits = {};
   limits.maxInstances = 1;
   auto budget = std::make_shared<pagx::SVGExportBudget>(limits);
-  EXPECT_EQ(pagx::SVGExportSession::Make(document.get(), {}, nullptr, budget), nullptr);
+  EXPECT_EQ(pagx::SVGDocumentSceneRuntime::Make(document.get(), {}, nullptr, budget), nullptr);
   EXPECT_TRUE(budget->failed());
   EXPECT_EQ(budget->remaining(pagx::SVGBudgetKind::Instances), 0u);
 }
@@ -759,7 +789,7 @@ PAGX_TEST(PAGXSVGSessionTest, ExpandedPathInputsRejectBeforeBuildingPrivateActor
   pagx::SVGBudget limits = {};
   limits.maxGeometryPoints = path->data->countPoints();
   auto budget = std::make_shared<pagx::SVGExportBudget>(limits);
-  EXPECT_EQ(pagx::SVGExportSession::Make(document.get(), {}, nullptr, budget), nullptr);
+  EXPECT_EQ(pagx::SVGDocumentSceneRuntime::Make(document.get(), {}, nullptr, budget), nullptr);
   EXPECT_TRUE(budget->failed());
   EXPECT_EQ(budget->failureNode(), path);
   EXPECT_EQ(budget->failureInstancePath(), "root/layer[1]/composition/layer[0]");
@@ -788,7 +818,7 @@ PAGX_TEST(PAGXSVGSessionTest, ExpandedGradientStopsRejectBeforeEndpointAllocatio
   pagx::SVGBudget limits = {};
   limits.maxGeometryPoints = 2;
   auto budget = std::make_shared<pagx::SVGExportBudget>(limits);
-  EXPECT_EQ(pagx::SVGExportSession::Make(document.get(), {}, nullptr, budget), nullptr);
+  EXPECT_EQ(pagx::SVGDocumentSceneRuntime::Make(document.get(), {}, nullptr, budget), nullptr);
   EXPECT_TRUE(budget->failed());
   EXPECT_EQ(budget->failureNode(), fill);
 }
@@ -807,22 +837,18 @@ PAGX_TEST(PAGXSVGSessionTest, OwnedMaterialRecordsConsumeTheSharedSessionQuota) 
   document->layers = {layer};
   document->applyLayout();
   pagx::SVGBudget limits = {};
-  limits.maxGeometryPoints = 100;
+  limits.maxGeneratedElements = 100;
   auto budget = std::make_shared<pagx::SVGExportBudget>(limits);
-  auto session = pagx::SVGExportSession::Make(document.get(), {}, nullptr, budget);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), {}, nullptr, budget);
   ASSERT_NE(session, nullptr);
-  auto before = budget->remaining(pagx::SVGBudgetKind::GeometryPoints);
+  auto before = budget->remaining(pagx::SVGBudgetKind::GeneratedElements);
   auto frame = session->PrepareFrame(0);
   ASSERT_NE(frame, nullptr);
   auto* captured = frame->LookupLayer("root", layer);
   ASSERT_NE(captured, nullptr);
-  ASSERT_FALSE(captured->draws.empty());
-  size_t pathPoints = captured->draws[0].shape->getPath().countPoints();
-  EXPECT_GT(before - budget->remaining(pagx::SVGBudgetKind::GeometryPoints), pathPoints);
-  EXPECT_GT(captured->prepareUsage.draws, 0u);
-  EXPECT_GT(captured->prepareUsage.geometries, 0u);
-  EXPECT_GT(captured->prepareUsage.painters, 0u);
-  EXPECT_GT(captured->prepareUsage.geometryPoints, 0u);
+  EXPECT_GT(before - budget->remaining(pagx::SVGBudgetKind::GeneratedElements), 0u);
+  EXPECT_GE(budget->used(pagx::SVGBudgetKind::GeneratedElements), 2u);
+  EXPECT_GT(budget->used(pagx::SVGBudgetKind::WorkingBytes), 0u);
 }
 
 PAGX_TEST_PRIVATE(PAGXSVGSessionTest, SessionBuildDoesNotPopulateAuthorTextOrFontCaches) {
@@ -856,7 +882,7 @@ PAGX_TEST_PRIVATE(PAGXSVGSessionTest, SessionBuildDoesNotPopulateAuthorTextOrFon
   auto glyphRuns = text->glyphRuns;
   ASSERT_EQ(font->renderCache, nullptr);
   ASSERT_EQ(text->glyphData()->textBlob, nullptr);
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   auto frame = session->PrepareFrame(0);
   ASSERT_NE(frame, nullptr);
@@ -884,7 +910,7 @@ PAGX_TEST(PAGXSVGSessionTest, StrictDuplicateChannelsKeepEveryOrderedWrite) {
   pagx::SVGExportOptions options;
   options.animation.selection = pagx::SVGAnimationSelection::All;
   options.animation.policy = pagx::SVGAnimationPolicy::Strict;
-  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   ASSERT_FALSE(session->animationPlan()->rejected());
   const auto* writes = session->animationPlan()->BindingsFor("root", layer);
@@ -933,11 +959,11 @@ PAGX_TEST(PAGXSVGSessionTest, OrderedMixMatchesSharedActualApplyAndKeepsFrozenFr
   document->applyLayout();
   pagx::SVGExportOptions options;
   options.animation.selection = pagx::SVGAnimationSelection::All;
-  auto session = pagx::SVGExportSession::Make(document.get(), options);
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get(), options);
   ASSERT_NE(session, nullptr);
   auto frozen = session->PrepareFrame(250000, 0.5f);
   ASSERT_NE(frozen, nullptr);
-  auto frozenMatrix = frozen->LookupLayer("root", layer)->matrix3D;
+  auto frozenMatrix = frozen->LookupLayer("root", layer)->runtimeLayer->matrix3D();
   const int64_t times[] = {0, 1, 250000, 499999, 500000, 999999, 1000000};
   for (auto time : times) {
     auto expectedActors = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
@@ -949,13 +975,14 @@ PAGX_TEST(PAGXSVGSessionTest, OrderedMixMatchesSharedActualApplyAndKeepsFrozenFr
     ASSERT_NE(expected, nullptr);
     auto frame = session->PrepareFrame(time, 0.5f);
     ASSERT_NE(frame, nullptr);
-    const auto& actual = frame->LookupLayer("root", layer)->matrix3D;
+    const auto& actual = frame->LookupLayer("root", layer)->runtimeLayer->matrix3D();
     for (int row = 0; row < 4; ++row) {
       for (int column = 0; column < 4; ++column) {
         EXPECT_FLOAT_EQ(actual.getRowColumn(row, column),
                         expected->matrix3D().getRowColumn(row, column));
-        EXPECT_FLOAT_EQ(frozen->LookupLayer("root", layer)->matrix3D.getRowColumn(row, column),
-                        frozenMatrix.getRowColumn(row, column));
+        EXPECT_FLOAT_EQ(
+            frozen->LookupLayer("root", layer)->runtimeLayer->matrix3D().getRowColumn(row, column),
+            frozenMatrix.getRowColumn(row, column));
       }
     }
     EXPECT_EQ(layer->x, 0);
@@ -995,7 +1022,7 @@ PAGX_TEST(PAGXSVGSessionTest, NoiseNoOpRequiresWholeDomainAndActualMode) {
   document->layers = {layer};
   document->animations = {animation};
   document->applyLayout();
-  auto session = pagx::SVGExportSession::Make(document.get());
+  auto session = pagx::SVGDocumentSceneRuntime::Make(document.get());
   ASSERT_NE(session, nullptr);
   EXPECT_TRUE(session->animationPlan()->empty());
   ASSERT_NE(session->PrepareFrame(500000), nullptr);

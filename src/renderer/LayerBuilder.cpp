@@ -1001,6 +1001,21 @@ class LayerBuilderContext {
     _document = document;
   }
 
+  static const std::vector<TextLayoutGlyphRun>* GetLayoutGlyphRuns(const Text* text) {
+    if (text == nullptr || text->glyphData() == nullptr) {
+      return nullptr;
+    }
+    return &text->glyphData()->layoutRuns;
+  }
+
+  static bool IsLayoutTextEmpty(const Text* text) {
+    if (text == nullptr || text->glyphData() == nullptr) {
+      return false;
+    }
+    const auto* data = text->glyphData();
+    return data->layoutStatus == TextLayoutStatus::ValidEmpty && data->layoutRuns.empty();
+  }
+
   static bool GetLayoutGlyphCount(const Text* text, size_t* out) {
     if (text == nullptr || out == nullptr || text->glyphData() == nullptr) {
       return false;
@@ -1797,7 +1812,6 @@ class LayerBuilderContext {
     }
     if (result != nullptr) {
       element.commit();
-      result->setSourceTag(node);
     }
     return result;
   }
@@ -2238,7 +2252,6 @@ class LayerBuilderContext {
     auto* solid = static_cast<tgfx::SolidColor*>(object);
     auto target = ToTGFX(*v);
     solid->setColor(MixTGFXColor(solid->color(), target, mix));
-    solid->setColorSpace(tgfx::VectorColorSpace::SRGB);
   }
 
   static void WriteImagePatternImage(void* object, const KeyValue& value, float) {
@@ -2304,7 +2317,6 @@ class LayerBuilderContext {
         auto solid = static_cast<const SolidColor*>(node);
         auto tgfxSolid = tgfx::SolidColor::Make(ToTGFX(solid->color));
         if (tgfxSolid) {
-          tgfxSolid->setColorSpace(tgfx::VectorColorSpace::SRGB);
           _result.binding.addResourceEndpoint(solid, _resourceOwner, tgfxSolid, tgfxSolid.get());
           _result.binding.setAccessor(solid, "color", WriteSolidColor, ReadSolidColor);
         }
@@ -2354,11 +2366,7 @@ class LayerBuilderContext {
     }
     auto target = ToTGFX(*v);
     colors[stop->index] = MixTGFXColor(colors[stop->index], target, mix);
-    auto colorSpaces = stop->gradient->colorSpaces();
-    colorSpaces.resize(colors.size(), tgfx::VectorColorSpace::SRGB);
-    colorSpaces[stop->index] = tgfx::VectorColorSpace::SRGB;
     stop->gradient->setColors(std::move(colors));
-    stop->gradient->setColorSpaces(std::move(colorSpaces));
   }
 
   static void WriteColorStopOffset(void* object, const KeyValue& value, float mix) {
@@ -2423,8 +2431,6 @@ class LayerBuilderContext {
       std::shared_ptr<tgfx::Gradient> gradient, const Gradient* node,
       const std::vector<ColorStop*>& colorStops) {
     if (gradient) {
-      gradient->setColorSpaces(std::vector<tgfx::VectorColorSpace>(gradient->colors().size(),
-                                                                   tgfx::VectorColorSpace::SRGB));
       _result.binding.addResourceEndpoint(node, _resourceOwner, gradient, gradient.get());
       for (size_t index = 0; index < colorStops.size(); index++) {
         auto stopBinding = std::make_shared<RuntimeColorStop>();
@@ -4379,6 +4385,14 @@ std::shared_ptr<tgfx::Layer> LayerBuilder::BuildLayerInto(const Layer* node,
 
 bool LayerBuilder::GetLayoutGlyphCount(const Text* text, size_t* out) {
   return LayerBuilderContext::GetLayoutGlyphCount(text, out);
+}
+
+const std::vector<TextLayoutGlyphRun>* LayerBuilder::GetLayoutGlyphRuns(const Text* text) {
+  return LayerBuilderContext::GetLayoutGlyphRuns(text);
+}
+
+bool LayerBuilder::IsLayoutTextEmpty(const Text* text) {
+  return LayerBuilderContext::IsLayoutTextEmpty(text);
 }
 
 std::shared_ptr<PAGImage> LayerBuilder::GetNodeRuntimeImage(const Image* node) {

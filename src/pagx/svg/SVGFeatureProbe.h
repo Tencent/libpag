@@ -54,13 +54,16 @@ struct SVGFeatureFlags {
   // Perspective and shared 3D depth compositing require rasterization of the entire layer subtree.
   bool hasPerspectiveTransform = false;
   bool hasPreserve3D = false;
+  // Mirror/Clamp ImagePattern tiling has no faithful SVG pattern equivalent without a rendered tile.
+  bool hasBakedImagePattern = false;
 
   /**
    * Returns true when at least one feature is present.
    */
   bool needsRasterization() const {
     return hasTextPath || hasTextModifier || hasConicGradient || hasDiamondGradient ||
-           hasTextureFilterUnsupportedChain || hasPerspectiveTransform || hasPreserve3D;
+           hasTextureFilterUnsupportedChain || hasPerspectiveTransform || hasPreserve3D ||
+           hasBakedImagePattern;
   }
 };
 

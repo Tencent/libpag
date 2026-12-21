@@ -129,7 +129,6 @@
 #include "tgfx/core/Typeface.h"
 #include "tgfx/layers/DisplayList.h"
 #include "tgfx/layers/Layer.h"
-#include "tgfx/layers/VectorDraw.h"
 #include "tgfx/layers/VectorLayer.h"
 #include "tgfx/layers/filters/BlendFilter.h"
 #include "tgfx/layers/filters/BlurFilter.h"
@@ -1376,32 +1375,11 @@ PAGX_TEST(PAGXTest, StaticBuildDoesNotWriteTextProductsToTemplate) {
   EXPECT_NE(font->renderCache, nullptr);
 }
 
-class SourceTagDrawSink final : public tgfx::VectorDrawSink {
- public:
-  void drawShape(const tgfx::VectorDrawOp& op) override {
-    shapeTags.push_back(op.sourceTag);
-    painterTags.push_back(op.painterTag);
-  }
-
-  void drawGlyphRun(const tgfx::VectorDrawOp& op) override {
-    glyphTags.push_back(op.sourceTag);
-  }
-
-  void drawOwnGeometry(const tgfx::VectorDrawOp& op) override {
-    ownTags.push_back(op.sourceTag);
-  }
-
-  std::vector<const void*> shapeTags = {};
-  std::vector<const void*> glyphTags = {};
-  std::vector<const void*> ownTags = {};
-  std::vector<const void*> painterTags = {};
-};
-
 /**
- * T02: an export build attaches the authored PAGX element to every prepared draw so exporters can
- * recover element identity without re-walking the element tree.
+ * T02: an export build maps the authored geometry and painter to distinct vector elements and keeps
+ * their runtime bindings attached to the same layer build.
  */
-PAGX_TEST(PAGXTest, ExportBuildTagsVectorDrawsWithSourceElements) {
+PAGX_TEST(PAGXTest, ExportBuildMapsAuthoredVectorElements) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
   auto* rectangle = doc->makeNode<pagx::Rectangle>();
@@ -1421,12 +1399,11 @@ PAGX_TEST(PAGXTest, ExportBuildTagsVectorDrawsWithSourceElements) {
   ASSERT_TRUE(it->second != nullptr);
   ASSERT_EQ(it->second->type(), tgfx::LayerType::Vector);
   auto* vectorLayer = static_cast<tgfx::VectorLayer*>(it->second.get());
-  SourceTagDrawSink sink = {};
-  ASSERT_TRUE(vectorLayer->prepareDraws(&sink, tgfx::VectorPrepareLimits{}));
-  ASSERT_EQ(sink.shapeTags.size(), 1u);
-  EXPECT_EQ(sink.shapeTags[0], rectangle);
-  ASSERT_EQ(sink.painterTags.size(), 1u);
-  EXPECT_EQ(sink.painterTags[0], fill);
+  ASSERT_EQ(vectorLayer->contents().size(), 2u);
+  EXPECT_EQ(vectorLayer->contents()[0]->type(), tgfx::VectorElement::Type::Rectangle);
+  EXPECT_EQ(vectorLayer->contents()[1]->type(), tgfx::VectorElement::Type::FillStyle);
+  EXPECT_NE(build.binding.get<tgfx::Rectangle>(rectangle), nullptr);
+  EXPECT_NE(build.binding.get<tgfx::FillStyle>(fill), nullptr);
 }
 
 /**

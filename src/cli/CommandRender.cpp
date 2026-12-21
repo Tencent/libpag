@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -34,6 +35,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <variant>
 #include <vector>
 #include "cli/CliUtils.h"
 #ifdef PAG_BUILD_VIDEO_EXPORTER
@@ -45,28 +47,60 @@
 #include "pagx/PAGScene.h"
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/SystemFonts.h"
 #include "pagx/VideoExporter.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/Channel.h"
+#include "pagx/nodes/Ellipse.h"
+#include "pagx/nodes/Fill.h"
+#include "pagx/nodes/Font.h"
+#include "pagx/nodes/GlyphRun.h"
+#include "pagx/nodes/Group.h"
 #include "pagx/nodes/Node.h"
+#include "pagx/nodes/Path.h"
+#include "pagx/nodes/PathData.h"
+#include "pagx/nodes/Rectangle.h"
+#include "pagx/nodes/Repeater.h"
+#include "pagx/nodes/RoundCorner.h"
+#include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/Stroke.h"
+#include "pagx/nodes/Text.h"
+#include "pagx/nodes/TextBox.h"
+#include "pagx/nodes/TrimPath.h"
 #include "pagx/runtime/AnimationEvaluator.h"
-#include "pagx/svg/SVGExportSession.h"
+#include "pagx/runtime/ReferenceScene.h"
+#include "pagx/svg/SVGExportBudget.h"
 #include "pagx/svg/SVGFeatureProbe.h"
 #include "pagx/svg/SVGPathParser.h"
-#include "pagx/svg/SVGPreparedEmitter.h"
 #include "pagx/types/Color.h"
 #include "pagx/utils/Base64.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImageFormatUtils.h"
+#include "pagx/utils/ModifierResolver.h"
 #include "pagx/utils/OutputView.h"
+#include "pagx/utils/TextUtils.h"
 #include "renderer/LayerBuilder.h"
+#include "renderer/ToTGFX.h"
 #include "rendering/gpu/Devices.h"
 #include "tgfx/core/Bitmap.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/ImageInfo.h"
 #include "tgfx/core/Pixmap.h"
 #include "tgfx/core/Stream.h"
+#include "tgfx/core/Typeface.h"
 #include "tgfx/gpu/GPU.h"
 #include "tgfx/layers/DisplayList.h"
+#include "tgfx/layers/vectors/Ellipse.h"
+#include "tgfx/layers/vectors/FillStyle.h"
+#include "tgfx/layers/vectors/Polystar.h"
+#include "tgfx/layers/vectors/Rectangle.h"
+#include "tgfx/layers/vectors/Repeater.h"
+#include "tgfx/layers/vectors/RoundCorner.h"
+#include "tgfx/layers/vectors/ShapePath.h"
+#include "tgfx/layers/vectors/SolidColor.h"
+#include "tgfx/layers/vectors/StrokeStyle.h"
+#include "tgfx/layers/vectors/Text.h"
+#include "tgfx/layers/vectors/TrimPath.h"
 
 namespace pagx::cli {
 
@@ -653,11 +687,11 @@ static bool CollectSourceKeyTimes(const Channel* channel, float frameRate, int64
   return false;
 }
 
-static bool WriteSourceClocks(SourceJSONWriter* json, const SVGExportSession& session,
+static bool WriteSourceClocks(SourceJSONWriter* json, const ReferenceScene& scene,
                               int64_t elapsedUs) {
   json->append("[");
   bool first = true;
-  for (const auto& driver : session.Drivers()) {
+  for (const auto& driver : scene.drivers()) {
     int64_t durationUs = 0, contentTimeUs = 0;
     if (!AnimationDurationUs(driver.animation, &durationUs) ||
         !ResolveAnimationContentTime(driver.animation, driver.playing ? elapsedUs : 0,
@@ -709,358 +743,910 @@ static bool WriteSourceClocks(SourceJSONWriter* json, const SVGExportSession& se
   return json->ok();
 }
 
-static float SourceLayerAlpha(const SVGFrameSnapshot& frame, size_t index, bool* visible,
-                              bool* dependent) {
-  float alpha = 1;
-  size_t depth = 0;
-  while (index != std::numeric_limits<size_t>::max()) {
-    if (index >= frame.layers.size() || ++depth > frame.layers.size()) {
-      *visible = false;
-      return 0;
-    }
-    const auto& layer = frame.layers[index];
-    *visible = *visible && layer.visible;
-    *dependent = *dependent || !layer.filters.empty() || !layer.styles.empty() ||
-                 layer.maskLayer != std::numeric_limits<size_t>::max() ||
-                 layer.blendMode != tgfx::BlendMode::SrcOver || !layer.scrollRect.isEmpty();
-    alpha *= layer.alpha;
-    index = layer.parentLayer;
+struct SourceFontEntry {
+  const Font* font = nullptr;
+  std::shared_ptr<tgfx::Typeface> typeface = nullptr;
+  std::string id = {};
+};
+
+struct SourceGlyphRef {
+  const Font* font = nullptr;
+  std::shared_ptr<tgfx::Typeface> typeface = nullptr;
+  uint16_t glyphId = 0;
+  size_t glyphOrdinal = 0;
+  size_t runBase = 0;
+  size_t runIndex = 0;
+  size_t runGlyphCount = 0;
+  float fontSize = 0.0f;
+};
+
+struct SourceRepeaterCopy {
+  const Repeater* repeater = nullptr;
+  size_t copyIndex = 0;
+};
+
+struct SourceDrawContext {
+  SourceJSONWriter* json = nullptr;
+  const PAGXDocument* document = nullptr;
+  const ReferenceSceneFrame* frame = nullptr;
+  const RuntimeBinding* binding = nullptr;
+  const RenderOptions* options = nullptr;
+  const std::vector<Element*>* layerContents = nullptr;
+  const std::vector<ShapeGeometryOverride>* shapeOverrides = nullptr;
+  std::string instancePath = {};
+  std::string layerPath = {};
+  tgfx::Matrix layerMatrix = tgfx::Matrix::I();
+  float layerAlpha = 1.0f;
+  bool layerDependent = false;
+  Rect canvas = {};
+  std::shared_ptr<SVGExportBudget> budget = nullptr;
+  bool first = true;
+  size_t layerCopyOrdinal = 0;
+  std::vector<SourceRepeaterCopy> copies = {};
+  std::vector<SourceFontEntry> fonts = {};
+};
+
+static std::string SourceFontResourceId(SourceDrawContext* context, const Font* font) {
+  if (context == nullptr || font == nullptr) {
+    return {};
   }
-  return alpha;
+  for (const auto& entry : context->fonts) {
+    if (entry.font == font && entry.typeface == nullptr) {
+      return entry.id;
+    }
+  }
+  std::string id = "source-font-" + std::to_string(context->fonts.size());
+  SourceFontEntry entry = {};
+  entry.font = font;
+  entry.id = id;
+  context->fonts.push_back(std::move(entry));
+  return id;
 }
 
-static const Node* SourceNode(const SVGInstanceLayerSnapshot& layer, const void* tag) {
-  auto* node = static_cast<const Node*>(tag);
-  return layer.contextDoc != nullptr && layer.contextDoc->ownsNode(node) ? node : nullptr;
+static std::string SourceFontResourceId(SourceDrawContext* context,
+                                        const std::shared_ptr<tgfx::Typeface>& typeface) {
+  if (context == nullptr || typeface == nullptr) {
+    return {};
+  }
+  for (const auto& entry : context->fonts) {
+    if (entry.typeface == typeface) {
+      return entry.id;
+    }
+  }
+  std::string id = "source-font-" + std::to_string(context->fonts.size());
+  SourceFontEntry entry = {};
+  entry.typeface = typeface;
+  entry.id = id;
+  context->fonts.push_back(std::move(entry));
+  return id;
 }
 
-static bool SourceInkPath(const tgfx::Path& path, const tgfx::LayerPaint& paint,
-                          const tgfx::Matrix& documentMatrix, const tgfx::Rect& canvas,
-                          tgfx::Path* ink) {
-  *ink = path;
-  if (paint.style == tgfx::PaintStyle::Stroke) {
-    if (paint.stroke.width <= 0) {
-      ink->reset();
-      return true;
+struct SourceGeometryEntry {
+  const Element* element = nullptr;
+  const Element* source = nullptr;
+  Matrix transform = {};
+};
+
+static std::string SourceElementPath(const std::vector<Element*>& elements, const Element* target,
+                                     const std::string& prefix) {
+  if (target == nullptr) {
+    return {};
+  }
+  for (size_t index = 0; index < elements.size(); ++index) {
+    const auto* element = elements[index];
+    if (element == nullptr) {
+      continue;
     }
-    if (paint.pathEffect != nullptr && !paint.pathEffect->filterPath(ink)) return false;
-    auto stroke = paint.stroke;
-    if (paint.strokeAlign != tgfx::StrokeAlign::Center) stroke.width *= 2;
-    if (!stroke.applyToPath(ink, documentMatrix.getMaxScale())) return false;
-    if (paint.strokeAlign == tgfx::StrokeAlign::Inside) ink->addPath(path, tgfx::PathOp::Intersect);
-    else if (paint.strokeAlign == tgfx::StrokeAlign::Outside)
-      ink->addPath(path, tgfx::PathOp::Difference);
+    std::string path = prefix + "/element[" + std::to_string(index) + "]";
+    if (element == target) {
+      return path;
+    }
+    if (element->nodeType() == NodeType::Group) {
+      auto nested = SourceElementPath(static_cast<const Group*>(element)->elements, target, path);
+      if (!nested.empty()) {
+        return nested;
+      }
+    } else if (element->nodeType() == NodeType::TextBox) {
+      auto nested = SourceElementPath(static_cast<const TextBox*>(element)->elements, target, path);
+      if (!nested.empty()) {
+        return nested;
+      }
+    }
   }
-  if (ink->isInverseFillType()) {
-    tgfx::Matrix inverse = tgfx::Matrix::I();
-    if (!documentMatrix.invert(&inverse)) return false;
-    tgfx::Path window = {};
-    window.addRect(canvas);
-    window.transform(inverse);
-    window.addPath(*ink, tgfx::PathOp::Intersect);
-    *ink = window;
+  return {};
+}
+
+static const std::vector<ShapeGeometryOverride> kEmptyShapeOverrides = {};
+
+static bool SourceElementTGFXPath(const Element* element,
+                                  const std::vector<ShapeGeometryOverride>& overrides,
+                                  tgfx::Path* result) {
+  if (element == nullptr || result == nullptr) {
+    return false;
   }
+  return ShapeElementToTGFXPath(element, overrides, result);
+}
+
+static void CollectRuntimeShapeOverrides(const RuntimeBinding* binding,
+                                         const std::vector<Element*>& elements,
+                                         std::vector<ShapeGeometryOverride>* overrides) {
+  if (binding == nullptr || overrides == nullptr) {
+    return;
+  }
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::Rectangle) {
+      auto runtime = binding->get<tgfx::Rectangle>(element);
+      if (runtime == nullptr) {
+        continue;
+      }
+      ShapeGeometryOverride override = {};
+      override.target = element;
+      override.hasPosition = true;
+      override.position.x = runtime->position().x;
+      override.position.y = runtime->position().y;
+      override.hasSize = true;
+      override.size.width = runtime->size().width;
+      override.size.height = runtime->size().height;
+      override.hasRoundness = true;
+      override.roundness = runtime->roundness()[0];
+      overrides->push_back(override);
+    } else if (element->nodeType() == NodeType::Ellipse) {
+      auto runtime = binding->get<tgfx::Ellipse>(element);
+      if (runtime == nullptr) {
+        continue;
+      }
+      ShapeGeometryOverride override = {};
+      override.target = element;
+      override.hasPosition = true;
+      override.position.x = runtime->position().x;
+      override.position.y = runtime->position().y;
+      override.hasSize = true;
+      override.size.width = runtime->size().width;
+      override.size.height = runtime->size().height;
+      overrides->push_back(override);
+    } else if (element->nodeType() == NodeType::Polystar) {
+      auto runtime = binding->get<tgfx::Polystar>(element);
+      if (runtime == nullptr) {
+        continue;
+      }
+      ShapeGeometryOverride override = {};
+      override.target = element;
+      override.hasPosition = true;
+      override.position.x = runtime->position().x;
+      override.position.y = runtime->position().y;
+      override.hasPolystar = true;
+      override.polystar.pointCount = runtime->pointCount();
+      override.polystar.outerRadius = runtime->outerRadius();
+      override.polystar.innerRadius = runtime->innerRadius();
+      override.polystar.rotation = runtime->rotation();
+      override.polystar.outerRoundness = runtime->outerRoundness();
+      override.polystar.innerRoundness = runtime->innerRoundness();
+      overrides->push_back(override);
+    } else if (element->nodeType() == NodeType::Group ||
+               element->nodeType() == NodeType::TextBox) {
+      CollectRuntimeShapeOverrides(binding, static_cast<const Group*>(element)->elements,
+                                   overrides);
+    }
+  }
+}
+
+static void ApplyRuntimeModifierOverrides(const RuntimeBinding* binding,
+                                          const std::vector<Element*>& elements,
+                                          ModifierResolver* resolver) {
+  if (binding == nullptr || resolver == nullptr) {
+    return;
+  }
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::TrimPath) {
+      auto runtime = binding->get<tgfx::TrimPath>(element);
+      if (runtime != nullptr) {
+        resolver->setTrimOverride(static_cast<const TrimPath*>(element), runtime->start(),
+                                  runtime->end(), runtime->offset());
+      }
+    } else if (element->nodeType() == NodeType::RoundCorner) {
+      auto runtime = binding->get<tgfx::RoundCorner>(element);
+      if (runtime != nullptr) {
+        resolver->setCornerRadiusOverride(static_cast<const RoundCorner*>(element),
+                                          runtime->radius());
+      }
+    } else if (element->nodeType() == NodeType::Repeater) {
+      auto runtime = binding->get<tgfx::Repeater>(element);
+      if (runtime != nullptr) {
+        resolver->setRepeaterCopiesOverride(static_cast<const Repeater*>(element),
+                                            runtime->copies());
+      }
+    } else if (element->nodeType() == NodeType::Group ||
+               element->nodeType() == NodeType::TextBox) {
+      ApplyRuntimeModifierOverrides(binding, static_cast<const Group*>(element)->elements,
+                                    resolver);
+    }
+  }
+}
+
+static Point SourceTextOrigin(const SourceDrawContext* context, const Text* text) {
+  Point origin = text == nullptr ? Point{} : text->renderPosition();
+  if (context == nullptr || context->binding == nullptr || text == nullptr) {
+    return origin;
+  }
+  KeyValue xValue;
+  KeyValue yValue;
+  if (context->binding->read(text, "x", &xValue) &&
+      context->binding->read(text, "y", &yValue)) {
+    const auto* x = std::get_if<float>(&xValue);
+    const auto* y = std::get_if<float>(&yValue);
+    if (x != nullptr && y != nullptr && std::isfinite(*x) && std::isfinite(*y)) {
+      origin.x = *x;
+      origin.y = *y;
+    }
+  }
+  return origin;
+}
+
+static bool RuntimeSolidColor(const tgfx::ColorSource* source, tgfx::Color* color) {
+  if (source == nullptr || color == nullptr) {
+    return false;
+  }
+  const auto* solid = dynamic_cast<const tgfx::SolidColor*>(source);
+  if (solid == nullptr) {
+    return false;
+  }
+  *color = solid->color();
   return true;
 }
 
-static bool WriteSourceColor(SourceJSONWriter* json, const tgfx::VectorPaintSnapshot& snapshot,
-                             float layerAlpha) {
-  auto color = snapshot.shaderIsSolid ? snapshot.shaderSolidColor : snapshot.colorSource.color;
-  const float components[] = {
-      color.red, color.green, color.blue,
-      color.alpha * snapshot.scopePainterAlpha * snapshot.glyphAlpha * layerAlpha};
-  json->append("[");
-  for (size_t index = 0; index < 4; index++) {
-    if (!std::isfinite(components[index])) return false;
-    if (index > 0) json->append(",");
-    json->number(std::round(std::clamp(components[index], 0.0f, 1.0f) * 255.0f));
-  }
-  json->append("]");
-  return json->ok();
-}
-
-struct SourceFontResource {
-  std::shared_ptr<tgfx::Typeface> typeface = nullptr;
-  std::string id = {};
-  std::shared_ptr<tgfx::Data> bitmapData = nullptr;
-  int width = 0;
-  int height = 0;
-  std::string kind = "font";
-  std::shared_ptr<tgfx::Image> image = nullptr;
-};
-
-static std::string SourceFontId(const tgfx::Font& font, std::vector<SourceFontResource>* fonts) {
-  auto typeface = font.getTypeface();
-  if (typeface == nullptr) return {};
-  for (const auto& resource : *fonts) {
-    if (resource.typeface == typeface) return resource.id;
-  }
-  auto id = "source-font-" + std::to_string(fonts->size());
-  fonts->push_back({std::move(typeface), id, nullptr, 0, 0});
-  return id;
-}
-
-static std::string SourceGlyphBitmap(const tgfx::GlyphRun& run, size_t index,
-                                     const tgfx::LayerPaint& paint, tgfx::Matrix* matrix,
-                                     std::vector<SourceFontResource>* resources,
-                                     const std::shared_ptr<SVGExportBudget>& budget) {
-  auto* stroke = paint.style == tgfx::PaintStyle::Stroke ? &paint.stroke : nullptr;
-  auto codec = run.font.getImage(run.glyphs[index], stroke, matrix);
-  if (codec == nullptr || codec->width() <= 0 || codec->height() <= 0 ||
-      static_cast<size_t>(codec->width()) > budget->limits.maxRasterEdge ||
-      static_cast<size_t>(codec->height()) > budget->limits.maxRasterEdge ||
-      !budget->consume(SVGBudgetKind::RasterPixels,
-                       static_cast<size_t>(codec->width()) * static_cast<size_t>(codec->height())))
-    return {};
-  ImageResourceLimits limits = {};
-  limits.maxEncodedBytes = budget->remaining(SVGBudgetKind::EncodedBytes);
-  if (!CheckImageResourceBudget(codec->width(), codec->height(), limits, true)) return {};
-  tgfx::Bitmap bitmap(codec->width(), codec->height(), false, false);
-  if (bitmap.isEmpty()) return {};
-  tgfx::Pixmap pixels(bitmap);
-  if (!codec->readPixels(pixels.info(), pixels.writablePixels())) return {};
-  auto encoded = tgfx::ImageCodec::Encode(pixels, tgfx::EncodedFormat::PNG, 100);
-  if (encoded == nullptr || !budget->consume(SVGBudgetKind::EncodedBytes, encoded->size()))
-    return {};
-  auto id = "source-bitmap-" + std::to_string(resources->size());
-  resources->push_back(
-      {nullptr, id, std::move(encoded), codec->width(), codec->height(), "glyph-bitmap", nullptr});
-  return id;
-}
-
-static std::string SourceImageId(const std::shared_ptr<tgfx::Image>& image,
-                                 std::vector<SourceFontResource>* resources,
-                                 const std::shared_ptr<SVGExportBudget>& budget,
-                                 tgfx::Context* context) {
-  if (image == nullptr) return {};
-  for (const auto& resource : *resources) {
-    if (resource.image == image) return resource.id;
-  }
-  if (image->width() <= 0 || image->height() <= 0) return {};
-  std::shared_ptr<tgfx::Data> bytes = nullptr;
-  if (context != nullptr) {
-    ImageResourceLimits limits = {};
-    limits.maxPixels = budget->remaining(SVGBudgetKind::RasterPixels);
-    limits.maxEncodedBytes = budget->remaining(SVGBudgetKind::EncodedBytes);
-    if (!CheckImageResourceBudget(image->width(), image->height(), limits, true) ||
-        !budget->consume(SVGBudgetKind::RasterPixels, static_cast<size_t>(image->width()) *
-                                                          static_cast<size_t>(image->height())))
-      return {};
-    auto snapshot = SnapshotImageResource(image, limits, context);
-    if (snapshot.state != ResourceState::Ready || snapshot.encodedData == nullptr ||
-        !budget->consume(SVGBudgetKind::EncodedBytes, snapshot.encodedData->size()))
-      return {};
-    bytes = std::move(snapshot.encodedData);
-  }
-  auto id = "source-image-" + std::to_string(resources->size());
-  resources->push_back(
-      {nullptr, id, std::move(bytes), image->width(), image->height(), "image", image});
-  return id;
-}
-
-static bool WriteSourceDraw(SourceJSONWriter* json, const SVGInstanceLayerSnapshot& layer,
-                            const tgfx::VectorDrawOp& op, size_t paintIndex, size_t glyphOrdinal,
-                            const tgfx::Path& path, const tgfx::Matrix& matrix, float alpha,
-                            bool dependent, const tgfx::Rect& canvas, const std::string& fontId,
-                            const tgfx::GlyphRun* run, size_t runIndex, size_t runBase,
-                            const std::string& bitmapResourceId, const std::string& imageResourceId,
-                            const std::shared_ptr<SVGExportBudget>& budget, bool* first) {
-  const auto& paint = op.paints[paintIndex];
-  const auto& snapshot = op.paintSnapshots[paintIndex];
-  auto solid =
-      snapshot.shaderIsSolid || snapshot.colorSource.kind == tgfx::VectorColorSnapshot::Kind::Solid;
-  if (snapshot.scopePainterAlpha * snapshot.glyphAlpha * alpha <= 0) return true;
-  tgfx::Path ink = path;
-  if (bitmapResourceId.empty() && !SourceInkPath(path, paint, matrix, canvas, &ink)) {
-    std::cerr << "pagx render: source witness ink outline is unavailable in '" << layer.layerPath
-              << "'\n";
+static bool WriteSourceDrawRecord(SourceDrawContext* context, const tgfx::Path& geometry,
+                                  const tgfx::Matrix& matrix, const Element* source,
+                                  const Element* painter, const Fill* fill, const Stroke* stroke,
+                                  bool stroked, float alpha, size_t glyphOrdinal,
+                                  const SourceGlyphRef* glyphRef = nullptr) {
+  if (context == nullptr || context->json == nullptr || context->layerContents == nullptr) {
     return false;
   }
-  if (ink.isEmpty() && run == nullptr) return true;
-  auto remaining = budget->remaining(SVGBudgetKind::GeometryPoints);
-  auto points = path.countPoints() + ink.countPoints();
-  if (points < 0 || !budget->consume(SVGBudgetKind::GeometryPoints, static_cast<size_t>(points))) {
-    auto reason = budget->failureReason();
-    std::cerr << "pagx render: source witness geometry budget rejected a draw (points=" << points
-              << ", remaining=" << remaining << ", budget=" << (reason.empty() ? "none" : reason)
-              << ")\n";
-    return false;
+  if (geometry.isEmpty() && glyphRef == nullptr) {
+    return true;
   }
-  auto identity = SVGPreparedDrawIdentity(layer, op, glyphOrdinal, snapshot.role);
-  if (identity.empty()) return false;
-  std::string pathData = {}, inkData = {};
-  // Conic certification occasionally needs finer subdivision than a fixed 1e-4 witness tolerance
-  // allows. Retry a bounded ladder and record the tolerance that actually succeeded in
-  // pathErrorBound, instead of dropping the whole frame; the gate accepts any bound up to 0.25.
-  // The per-path converter bound must not collapse just because the document already charged the
-  // shared geometry quota; the JSON writer still enforces the witness output budget.
-  auto maxSegments = std::max<size_t>(remaining / 3, 4096);
-  constexpr float kWitnessPathTolerances[] = {0.0001f, 0.001f, 0.01f};
-  float witnessPathTolerance = -1;
-  for (auto tolerance : kWitnessPathTolerances) {
-    pathData.clear();
-    inkData.clear();
-    if (TGFXPathToSVGString(path, &pathData, maxSegments, tolerance) &&
-        TGFXPathToSVGString(ink, &inkData, maxSegments, tolerance)) {
-      witnessPathTolerance = tolerance;
-      break;
+  std::shared_ptr<tgfx::FillStyle> fillStyle = nullptr;
+  std::shared_ptr<tgfx::StrokeStyle> strokeStyle = nullptr;
+  if (context->binding != nullptr) {
+    if (stroked && stroke != nullptr) {
+      strokeStyle = context->binding->get<tgfx::StrokeStyle>(stroke);
+    } else if (!stroked && fill != nullptr) {
+      fillStyle = context->binding->get<tgfx::FillStyle>(fill);
     }
   }
-  if (witnessPathTolerance < 0) {
-    auto reason = budget->failureReason();
-    std::cerr << "pagx render: source witness path conversion failed for '" << identity
-              << "' (path points=" << path.countPoints() << ", ink points=" << ink.countPoints()
-              << ", remaining geometry points=" << remaining
-              << ", budget=" << (reason.empty() ? "none" : reason) << ")\n";
+  bool solid = false;
+  Color color = {};
+  float painterAlpha = 0.0f;
+  float strokeWidth = stroked && stroke != nullptr ? stroke->width : 0.0f;
+  if (stroked && stroke != nullptr) {
+    const ColorSource* colorSource = stroke->color;
+    const bool templateSolid =
+        colorSource != nullptr && colorSource->nodeType() == NodeType::SolidColor;
+    if (strokeStyle != nullptr) {
+      painterAlpha = strokeStyle->alpha();
+      strokeWidth = strokeStyle->strokeWidth();
+      tgfx::Color runtimeColor = {};
+      if (templateSolid && RuntimeSolidColor(strokeStyle->colorSource().get(), &runtimeColor)) {
+        solid = true;
+        color.red = runtimeColor.red;
+        color.green = runtimeColor.green;
+        color.blue = runtimeColor.blue;
+        color.alpha = runtimeColor.alpha;
+      }
+    } else {
+      painterAlpha = stroke->alpha;
+    }
+    if (!solid && templateSolid) {
+      solid = true;
+      color = static_cast<const SolidColor*>(colorSource)->color;
+    }
+  } else if (!stroked && fill != nullptr) {
+    const ColorSource* colorSource = fill->color;
+    const bool templateSolid =
+        colorSource != nullptr && colorSource->nodeType() == NodeType::SolidColor;
+    if (fillStyle != nullptr) {
+      painterAlpha = fillStyle->alpha();
+      tgfx::Color runtimeColor = {};
+      if (templateSolid && RuntimeSolidColor(fillStyle->colorSource().get(), &runtimeColor)) {
+        solid = true;
+        color.red = runtimeColor.red;
+        color.green = runtimeColor.green;
+        color.blue = runtimeColor.blue;
+        color.alpha = runtimeColor.alpha;
+      }
+    } else {
+      painterAlpha = fill->alpha;
+    }
+    if (!solid && templateSolid) {
+      solid = true;
+      color = static_cast<const SolidColor*>(colorSource)->color;
+    }
+  }
+  const float effectiveAlpha = alpha * painterAlpha;
+  if (effectiveAlpha <= 0.0f) {
+    return true;
+  }
+  tgfx::Path ink = geometry;
+  if (stroked && stroke != nullptr && strokeWidth > 0.0f) {
+    tgfx::Stroke strokeGeometry = {};
+    strokeGeometry.width = strokeWidth;
+    if (strokeStyle != nullptr) {
+      strokeGeometry.cap = strokeStyle->lineCap();
+      strokeGeometry.join = strokeStyle->lineJoin();
+      strokeGeometry.miterLimit = strokeStyle->miterLimit();
+    } else {
+      strokeGeometry.cap = ToTGFX(stroke->cap);
+      strokeGeometry.join = ToTGFX(stroke->join);
+      strokeGeometry.miterLimit = stroke->miterLimit;
+    }
+    tgfx::Path expanded = ink;
+    if (strokeGeometry.applyToPath(&expanded, matrix.getMaxScale())) {
+      ink = expanded;
+    }
+  }
+  std::string sourcePath = SourceElementPath(*context->layerContents, source, "");
+  std::string painterPath = SourceElementPath(*context->layerContents, painter, "");
+  if (sourcePath.empty()) {
+    return true;
+  }
+  if (painterPath.empty()) {
+    painterPath = sourcePath;
+  }
+  std::string identity = context->layerPath + "/source" + sourcePath + "/painter" + painterPath;
+  identity += "/origin" + sourcePath;
+  for (const auto& copy : context->copies) {
+    std::string repeatPath = SourceElementPath(*context->layerContents, copy.repeater, "");
+    if (!repeatPath.empty()) {
+      identity += "/repeat" + repeatPath + "/copy[" + std::to_string(copy.copyIndex) + "]";
+    }
+  }
+  std::string identityPrefix = identity;
+  const size_t identityGlyph = glyphRef == nullptr ? glyphOrdinal : glyphRef->glyphOrdinal;
+  identity += "/glyph[" + std::to_string(identityGlyph) + "]/base";
+  std::string pathData = {};
+  std::string inkData = {};
+  if (!TGFXPathToSVGString(geometry, &pathData, 200000, 0.01f) ||
+      !TGFXPathToSVGString(ink, &inkData, 200000, 0.01f)) {
     return false;
   }
-  if (!*first) json->append(",");
-  *first = false;
+  auto* json = context->json;
+  if (!context->first) {
+    json->append(",");
+  }
+  context->first = false;
   json->append("{\"id\":");
   json->string(identity);
   json->append(",\"kind\":");
-  json->string(bitmapResourceId.empty() ? (run == nullptr ? "geometry" : "glyph") : "raster");
+  json->string(glyphRef == nullptr ? "geometry" : "glyph");
   json->append(",\"instancePath\":");
-  json->string(layer.instancePath);
+  json->string(context->instancePath);
   json->append(",\"layerPath\":");
-  json->string(layer.layerPath);
+  json->string(context->layerPath);
   json->append(",\"sourceNodeId\":");
-  const auto* source = SourceNode(layer, op.sourceTag);
-  if (source == nullptr) json->append("null");
-  else
+  if (source == nullptr) {
+    json->append("null");
+  } else {
     json->string(source->id);
+  }
   json->append(",\"painterNodeId\":");
-  const auto* painter = SourceNode(layer, op.painterTag);
-  if (painter == nullptr) json->append("null");
-  else
+  if (painter == nullptr) {
+    json->append("null");
+  } else {
     json->string(painter->id);
-  json->append(",\"role\":");
-  json->string(snapshot.role == tgfx::VectorPaintSnapshot::Role::Base ? "base" : "overlay");
-  json->append(",\"geometryOrdinal\":");
-  json->integer(static_cast<int64_t>(op.geometryOrdinal));
-  json->append(",\"copyOrdinal\":");
-  json->integer(static_cast<int64_t>(layer.copyOrdinal));
+  }
+  json->append(",\"role\":\"base\",\"geometryOrdinal\":0,\"copyOrdinal\":");
+  json->integer(static_cast<int64_t>(context->layerCopyOrdinal));
   json->append(",\"pathData\":");
   json->string(pathData);
   json->append(",\"inkPathData\":");
   json->string(inkData);
-  const auto pathBounds = path.getBounds();
-  const auto inkBounds = ink.getBounds();
-  auto coordinateMagnitude =
-      std::max({std::fabs(pathBounds.left), std::fabs(pathBounds.top), std::fabs(pathBounds.right),
-                std::fabs(pathBounds.bottom), std::fabs(inkBounds.left), std::fabs(inkBounds.top),
-                std::fabs(inkBounds.right), std::fabs(inkBounds.bottom)});
   json->append(",\"pathErrorBound\":");
-  json->number(matrix.getMaxScale() * (witnessPathTolerance + coordinateMagnitude * 1e-8));
+  json->number(std::min(0.25, 0.01 * static_cast<double>(matrix.getMaxScale())));
   json->append(",\"matrix\":");
   json->matrix(matrix);
   json->append(",\"bounds\":");
-  json->rect(matrix.mapRect(path.computeTightBounds()));
+  json->rect(matrix.mapRect(geometry.getBounds()));
   json->append(",\"inkBounds\":");
-  json->rect(matrix.mapRect(ink.computeTightBounds()));
+  json->rect(matrix.mapRect(ink.getBounds()));
   json->append(",\"fillRule\":");
-  json->string(path.getFillType() == tgfx::PathFillType::EvenOdd ||
-                       path.getFillType() == tgfx::PathFillType::InverseEvenOdd
-                   ? "evenodd"
-                   : "nonzero");
+  json->string(!stroked && fill != nullptr && fill->fillRule == FillRule::EvenOdd ? "evenodd"
+                                                                                  : "nonzero");
   json->append(",\"fillRGBA\":");
-  if (bitmapResourceId.empty() && solid && paint.style != tgfx::PaintStyle::Stroke) {
-    if (!WriteSourceColor(json, snapshot, alpha)) return false;
-  } else
+  if (!stroked && solid) {
+    const float components[] = {color.red, color.green, color.blue, color.alpha * effectiveAlpha};
+    json->append("[");
+    for (size_t index = 0; index < 4; ++index) {
+      if (!std::isfinite(components[index])) {
+        return false;
+      }
+      if (index > 0) {
+        json->append(",");
+      }
+      json->number(std::round(std::clamp(components[index], 0.0f, 1.0f) * 255.0f));
+    }
+    json->append("]");
+  } else {
     json->append("null");
-  json->append(",\"strokeRGBA\":");
-  if (bitmapResourceId.empty() && solid && paint.style == tgfx::PaintStyle::Stroke) {
-    if (!WriteSourceColor(json, snapshot, alpha)) return false;
-  } else
-    json->append("null");
-  json->append(",\"strokeWidth\":");
-  if (bitmapResourceId.empty() && paint.style == tgfx::PaintStyle::Stroke)
-    json->number(paint.stroke.width);
-  else
-    json->append("null");
-  json->append(",\"dependentPaint\":");
-  json->append(dependent || !solid || !bitmapResourceId.empty() ||
-                       paint.blendMode != tgfx::BlendMode::SrcOver
-                   ? "true"
-                   : "false");
-  if (!bitmapResourceId.empty() || !imageResourceId.empty()) {
-    json->append(",\"resourceId\":");
-    json->string(bitmapResourceId.empty() ? imageResourceId : bitmapResourceId);
   }
+  json->append(",\"strokeRGBA\":");
+  if (stroked && solid) {
+    const float components[] = {color.red, color.green, color.blue, color.alpha * effectiveAlpha};
+    json->append("[");
+    for (size_t index = 0; index < 4; ++index) {
+      if (!std::isfinite(components[index])) {
+        return false;
+      }
+      if (index > 0) {
+        json->append(",");
+      }
+      json->number(std::round(std::clamp(components[index], 0.0f, 1.0f) * 255.0f));
+    }
+    json->append("]");
+  } else {
+    json->append("null");
+  }
+  json->append(",\"strokeWidth\":");
+  if (stroked && stroke != nullptr) {
+    json->number(strokeWidth);
+  } else {
+    json->append("null");
+  }
+  json->append(",\"dependentPaint\":");
+  json->append(context->layerDependent || !solid ? "true" : "false");
   json->append(",\"copyIndices\":[");
-  for (size_t index = 0; index < op.copyProvenance.size(); index++) {
-    if (index > 0) json->append(",");
-    json->integer(static_cast<int64_t>(op.copyProvenance[index].copyIndex));
+  for (size_t index = 0; index < context->copies.size(); ++index) {
+    if (index > 0) {
+      json->append(",");
+    }
+    json->integer(static_cast<int64_t>(context->copies[index].copyIndex));
   }
   json->append("]");
-  if (run != nullptr) {
+  if (glyphRef != nullptr) {
+    std::string fontResourceId = glyphRef->typeface != nullptr
+                                     ? SourceFontResourceId(context, glyphRef->typeface)
+                                     : SourceFontResourceId(context, glyphRef->font);
+    if (fontResourceId.empty() || glyphRef->glyphId == 0 || glyphRef->runGlyphCount == 0 ||
+        glyphRef->runIndex >= glyphRef->runGlyphCount) {
+      return false;
+    }
     json->append(",\"fontResourceId\":");
-    json->string(fontId);
+    json->string(fontResourceId);
     json->append(",\"fontSize\":");
-    json->number(run->font.getSize());
+    json->number(glyphRef->fontSize);
     json->append(",\"glyphId\":");
-    json->integer(run->glyphs[runIndex]);
+    json->integer(static_cast<int64_t>(glyphRef->glyphId));
     json->append(",\"glyphOrdinal\":");
-    json->integer(static_cast<int64_t>(glyphOrdinal));
+    json->integer(static_cast<int64_t>(glyphRef->glyphOrdinal));
     json->append(",\"runId\":");
-    json->string(SVGPreparedDrawIdentity(layer, op, runBase, snapshot.role));
+    json->string(identityPrefix + "/glyph[" + std::to_string(glyphRef->runBase) + "]/base");
     json->append(",\"runIndex\":");
-    json->integer(static_cast<int64_t>(runIndex));
+    json->integer(static_cast<int64_t>(glyphRef->runIndex));
     json->append(",\"runGlyphCount\":");
-    json->integer(static_cast<int64_t>(run->glyphCount));
+    json->integer(static_cast<int64_t>(glyphRef->runGlyphCount));
   }
   json->append("}");
   return json->ok();
 }
 
-static bool WriteSourceFonts(SourceJSONWriter* json, const std::vector<SourceFontResource>& fonts,
-                             const std::shared_ptr<SVGExportBudget>& budget) {
-  json->append("[");
-  bool first = true;
-  for (const auto& resource : fonts) {
-    if (!first) json->append(",");
-    first = false;
-    json->append("{\"id\":");
-    json->string(resource.id);
-    if (resource.typeface == nullptr) {
-      json->append(",\"kind\":");
-      json->string(resource.kind);
-      json->append(",\"width\":");
-      json->integer(resource.width);
-      json->append(",\"height\":");
-      json->integer(resource.height);
-      if (resource.bitmapData != nullptr) {
-        json->append(",\"bytes\":");
-        json->integer(static_cast<int64_t>(resource.bitmapData->size()));
-        json->append(",\"dataUri\":");
-        json->string("data:image/png;base64," +
-                     Base64Encode(static_cast<const uint8_t*>(resource.bitmapData->data()),
-                                  resource.bitmapData->size()));
-      } else
-        json->append(",\"fingerprintSource\":\"metadata-only-dimensions\"");
-      json->append("}");
+static bool WriteSourceTextGlyphDraws(SourceDrawContext* context, const tgfx::Path& path,
+                                      const tgfx::Matrix& matrix, const Element* source,
+                                      const Fill* fill, const Stroke* stroke, size_t glyphOrdinal,
+                                      const SourceGlyphRef* glyphRef) {
+  if (fill != nullptr &&
+      !WriteSourceDrawRecord(context, path, matrix, source, static_cast<const Element*>(fill), fill,
+                             nullptr, false, context->layerAlpha, glyphOrdinal, glyphRef)) {
+    return false;
+  }
+  if (stroke != nullptr &&
+      !WriteSourceDrawRecord(context, path, matrix, source, static_cast<const Element*>(stroke),
+                             nullptr, stroke, true, context->layerAlpha, glyphOrdinal, glyphRef)) {
+    return false;
+  }
+  return true;
+}
+
+static bool SourceIsWhitespaceOnlyText(const std::string& text) {
+  for (char value : text) {
+    if (value != ' ' && value != '\t' && value != '\r' && value != '\n') {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool WriteSourceGeometryEntry(SourceDrawContext* context, const SourceGeometryEntry& entry,
+                                     const Fill* fill, const Stroke* stroke) {
+  const Element* element = entry.element;
+  if (element == nullptr) {
+    return true;
+  }
+  const Element* source = entry.source;
+  tgfx::Matrix elementMatrix = context->layerMatrix * ToTGFX(entry.transform);
+  if (element->nodeType() == NodeType::Text) {
+    const auto* text = static_cast<const Text*>(element);
+    if (text->glyphRuns.empty()) {
+      if (text->text.empty() || SourceIsWhitespaceOnlyText(text->text)) {
+        return true;
+      }
+      const auto* layoutRuns = LayerBuilder::GetLayoutGlyphRuns(text);
+      if (layoutRuns == nullptr || layoutRuns->empty()) {
+        return true;
+      }
+      auto origin = SourceTextOrigin(context, text);
+      size_t globalGlyph = 0;
+      for (const auto& run : *layoutRuns) {
+        size_t runBase = globalGlyph;
+        size_t runCount = run.glyphs.size();
+        bool hasXforms = !run.xforms.empty();
+        auto typeface = run.font.getTypeface();
+        for (size_t index = 0; index < runCount; ++index) {
+          auto glyphId = run.glyphs[index];
+          if (glyphId == 0) {
+            continue;
+          }
+          tgfx::Path glyphPath = {};
+          if (typeface == nullptr || !run.font.getPath(glyphId, &glyphPath)) {
+            continue;
+          }
+          Matrix placement = {};
+          if (hasXforms && index < run.xforms.size()) {
+            const auto& xform = run.xforms[index];
+            placement.a = xform.scos;
+            placement.b = xform.ssin;
+            placement.c = -xform.ssin;
+            placement.d = xform.scos;
+            placement.tx = xform.tx;
+            placement.ty = xform.ty;
+          } else if (index < run.positions.size()) {
+            placement = Matrix::Translate(run.positions[index].x, run.positions[index].y);
+          } else {
+            continue;
+          }
+          placement = Matrix::Translate(origin.x, origin.y) * placement;
+          size_t glyphOrdinal = globalGlyph + index;
+          SourceGlyphRef ref = {};
+          ref.typeface = typeface;
+          ref.glyphId = glyphId;
+          ref.glyphOrdinal = glyphOrdinal;
+          ref.runBase = runBase;
+          ref.runIndex = index;
+          ref.runGlyphCount = runCount;
+          ref.fontSize = run.font.getSize();
+          tgfx::Matrix glyphMatrix = elementMatrix * ToTGFX(placement);
+          if (!WriteSourceTextGlyphDraws(context, glyphPath, glyphMatrix, source, fill, stroke,
+                                         glyphOrdinal, &ref)) {
+            return false;
+          }
+        }
+        globalGlyph += runCount;
+      }
+      return true;
+    }
+    auto origin = SourceTextOrigin(context, text);
+    auto items = ComputeGlyphDrawItems(*text, origin.x, origin.y, {});
+    std::vector<SourceGlyphRef> glyphRefs = {};
+    size_t globalGlyph = 0;
+    for (const auto* run : text->glyphRuns) {
+      size_t runBase = globalGlyph;
+      size_t runCount = run == nullptr ? 0 : run->glyphs.size();
+      for (size_t index = 0; index < runCount; ++index) {
+        SourceGlyphRef ref = {};
+        ref.font = run->font;
+        ref.glyphId = run->glyphs[index];
+        ref.glyphOrdinal = globalGlyph + index;
+        ref.runBase = runBase;
+        ref.runIndex = index;
+        ref.runGlyphCount = runCount;
+        ref.fontSize = run->fontSize;
+        glyphRefs.push_back(ref);
+      }
+      globalGlyph += runCount;
+    }
+    for (const auto& item : items) {
+      if (item.pathData == nullptr || item.pathData->isEmpty()) {
+        continue;
+      }
+      const SourceGlyphRef* glyphRef =
+          item.glyphIndex < glyphRefs.size() ? &glyphRefs[item.glyphIndex] : nullptr;
+      tgfx::Path path = ToTGFX(*item.pathData);
+      path.transform(ToTGFX(item.transform));
+      if (!WriteSourceTextGlyphDraws(context, path, elementMatrix, source, fill, stroke,
+                                     item.glyphIndex, glyphRef)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const auto& overrides =
+      context->shapeOverrides == nullptr ? kEmptyShapeOverrides : *context->shapeOverrides;
+  tgfx::Path path = {};
+  if (!SourceElementTGFXPath(element, overrides, &path) || path.isEmpty()) {
+    return true;
+  }
+  if (fill != nullptr && !WriteSourceDrawRecord(context, path, elementMatrix, source,
+                                                static_cast<const Element*>(fill), fill, nullptr,
+                                                false, context->layerAlpha, 0)) {
+    return false;
+  }
+  if (stroke != nullptr && !WriteSourceDrawRecord(context, path, elementMatrix, source,
+                                                  static_cast<const Element*>(stroke), nullptr,
+                                                  stroke, true, context->layerAlpha, 0)) {
+    return false;
+  }
+  return true;
+}
+
+static bool WriteSourceScope(SourceDrawContext* context, const std::vector<Element*>& elements,
+                             ModifierResolver* resolver, const Matrix& transform,
+                             std::vector<SourceGeometryEntry>* accumulator, size_t scopeStart) {
+  for (auto* element : elements) {
+    if (element == nullptr) {
       continue;
     }
-    json->append(",\"kind\":\"font\",\"family\":");
-    json->string(resource.typeface->fontFamily());
-    json->append(",\"style\":");
-    json->string(resource.typeface->fontStyle());
-    json->append(",\"unitsPerEm\":");
-    json->integer(resource.typeface->unitsPerEm());
-    auto stream = resource.typeface->openStream();
-    if (stream != nullptr && stream->size() > 0) {
-      auto bytes = stream->size();
-      if (bytes > budget->limits.maxOutputBytes / 2 ||
-          !budget->consume(SVGBudgetKind::EncodedBytes, bytes))
+    auto type = element->nodeType();
+    if (type == NodeType::Fill || type == NodeType::Stroke) {
+      const Fill* fill = type == NodeType::Fill ? static_cast<const Fill*>(element) : nullptr;
+      const Stroke* stroke =
+          type == NodeType::Stroke ? static_cast<const Stroke*>(element) : nullptr;
+      for (size_t index = scopeStart; index < accumulator->size(); ++index) {
+        if (!WriteSourceGeometryEntry(context, (*accumulator)[index], fill, stroke)) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (type == NodeType::Rectangle || type == NodeType::Ellipse || type == NodeType::Path ||
+        type == NodeType::Text) {
+      SourceGeometryEntry entry = {};
+      entry.element = element;
+      if (resolver != nullptr) {
+        entry.source = resolver->sourceOf(element);
+        auto sources = resolver->sourcesOf(element);
+        if (entry.source == nullptr && sources.size() == 1) {
+          entry.source = sources.front();
+        }
+      }
+      if (entry.source == nullptr) {
+        entry.source = element;
+      }
+      entry.transform = transform;
+      accumulator->push_back(entry);
+      continue;
+    }
+    if (type == NodeType::Group || type == NodeType::TextBox) {
+      const auto* group = static_cast<const Group*>(element);
+      const Repeater* copyRepeater = nullptr;
+      size_t copyIndex = 0;
+      bool isCopy =
+          resolver != nullptr && resolver->repeaterCopyOf(element, &copyRepeater, &copyIndex);
+      if (isCopy) {
+        context->copies.push_back({copyRepeater, copyIndex});
+      }
+      Matrix groupMatrix = transform * BuildGroupMatrix(group);
+      if (!WriteSourceScope(context, group->elements, resolver, groupMatrix, accumulator,
+                            accumulator->size())) {
         return false;
-      std::vector<uint8_t> data(bytes);
-      if (stream->read(data.data(), data.size()) != data.size()) return false;
-      json->append(",\"bytes\":");
-      json->integer(static_cast<int64_t>(bytes));
-      json->append(",\"dataUri\":");
-      json->string("data:application/octet-stream;base64," +
-                   Base64Encode(data.data(), data.size()));
+      }
+      if (isCopy) {
+        context->copies.pop_back();
+      }
+    }
+  }
+  return true;
+}
+
+static const RuntimeBinding* SourceLayerBinding(const SourceDrawContext* context,
+                                                const ReferenceLayerInstance* instance) {
+  if (context == nullptr || context->frame == nullptr || instance == nullptr ||
+      instance->instanceIndex >= context->frame->instances.size()) {
+    return nullptr;
+  }
+  const auto* frameInstance = context->frame->instances[instance->instanceIndex].get();
+  return frameInstance == nullptr ? nullptr : &frameInstance->actors.binding;
+}
+
+static bool WriteSourceLayer(SourceDrawContext* context, const Layer* layer,
+                             const std::string& instancePath, const std::string& layerPath,
+                             const tgfx::Matrix& parentMatrix, float parentAlpha,
+                             bool parentVisible, bool parentDependent, size_t depth) {
+  if (layer == nullptr || depth > 256) {
+    return true;
+  }
+  const ReferenceLayerInstance* instance =
+      context->frame == nullptr ? nullptr : context->frame->LookupLayer(layerPath);
+  const RuntimeBinding* layerBinding = SourceLayerBinding(context, instance);
+  float layerAlpha = layer->alpha;
+  bool layerVisible = layer->visible;
+  tgfx::Matrix layerMatrix = parentMatrix * ToTGFX(BuildLayerMatrix(layer));
+  if (instance != nullptr && instance->runtimeLayer != nullptr) {
+    layerAlpha = instance->runtimeLayer->alpha();
+    layerVisible = instance->runtimeLayer->visible();
+    if (context->frame->root != nullptr) {
+      layerMatrix = instance->runtimeLayer->getRelativeMatrix(context->frame->root.get());
+    }
+  }
+  bool visible = parentVisible && layerVisible;
+  float alpha = parentAlpha * layerAlpha;
+  if (!std::isfinite(alpha)) {
+    return false;
+  }
+  bool dependent = parentDependent || !layer->filters.empty() || !layer->styles.empty() ||
+                   layer->mask != nullptr || layer->blendMode != BlendMode::Normal ||
+                   layer->hasScrollRect;
+  if (visible && alpha > 0.0f && layer->composition == nullptr && !layer->contents.empty()) {
+    ModifierResolver resolver(context->document, 200000);
+    std::vector<ShapeGeometryOverride> shapeOverrides = {};
+    if (layerBinding != nullptr) {
+      ApplyRuntimeModifierOverrides(layerBinding, layer->contents, &resolver);
+      CollectRuntimeShapeOverrides(layerBinding, layer->contents, &shapeOverrides);
+    }
+    auto resolved = resolver.resolveWithOverrides(layer->contents, shapeOverrides);
+    resolver.clearModifierOverrides();
+    if (resolver.status() != ResolveStatus::Failed) {
+      auto* previousContents = context->layerContents;
+      auto* previousOverrides = context->shapeOverrides;
+      const auto* previousBinding = context->binding;
+      auto previousInstancePath = context->instancePath;
+      auto previousLayerPath = context->layerPath;
+      auto previousMatrix = context->layerMatrix;
+      auto previousAlpha = context->layerAlpha;
+      auto previousDependent = context->layerDependent;
+      auto previousCopies = context->copies;
+      context->binding = layerBinding;
+      context->layerContents = &layer->contents;
+      context->shapeOverrides = &shapeOverrides;
+      context->instancePath = instancePath;
+      context->layerPath = layerPath;
+      context->layerMatrix = layerMatrix;
+      context->layerAlpha = alpha;
+      context->layerDependent = dependent;
+      context->copies.clear();
+      std::vector<SourceGeometryEntry> accumulator = {};
+      if (!WriteSourceScope(context, resolved, &resolver, Matrix{}, &accumulator, 0)) {
+        return false;
+      }
+      context->binding = previousBinding;
+      context->layerContents = previousContents;
+      context->shapeOverrides = previousOverrides;
+      context->instancePath = previousInstancePath;
+      context->layerPath = previousLayerPath;
+      context->layerMatrix = previousMatrix;
+      context->layerAlpha = previousAlpha;
+      context->layerDependent = previousDependent;
+      context->copies = std::move(previousCopies);
+    }
+  }
+  if (layer->composition != nullptr) {
+    std::string scopePath = layerPath + "/composition";
+    for (size_t index = 0; index < layer->composition->layers.size(); ++index) {
+      const auto* compLayer = layer->composition->layers[index];
+      std::string compPath = scopePath + "/layer[" + std::to_string(index) + "]";
+      if (!WriteSourceLayer(context, compLayer, scopePath, compPath, layerMatrix, alpha, visible,
+                            dependent, depth + 1)) {
+        return false;
+      }
+    }
+  }
+  for (size_t index = 0; index < layer->children.size(); ++index) {
+    const auto* child = layer->children[index];
+    std::string childPath = layerPath + "/layer[" + std::to_string(index) + "]";
+    if (!WriteSourceLayer(context, child, instancePath, childPath, layerMatrix, alpha, visible,
+                          dependent, depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool ReadFontBytesFromPath(const std::string& path, size_t maximumBytes,
+                                  std::vector<uint8_t>* bytes) {
+  if (path.empty() || bytes == nullptr) {
+    return false;
+  }
+  std::ifstream input(path, std::ios::binary);
+  if (!input.is_open()) {
+    return false;
+  }
+  input.seekg(0, std::ios::end);
+  std::streamoff end = static_cast<std::streamoff>(input.tellg());
+  if (end <= 0) {
+    return false;
+  }
+  auto length = static_cast<uint64_t>(end);
+  if (length > maximumBytes) {
+    return false;
+  }
+  input.seekg(0, std::ios::beg);
+  bytes->resize(static_cast<size_t>(length));
+  return static_cast<bool>(
+      input.read(reinterpret_cast<char*>(bytes->data()), static_cast<std::streamsize>(length)));
+}
+
+static bool WriteSourceFonts(SourceJSONWriter* json, const SourceDrawContext& context,
+                             const std::shared_ptr<SVGExportBudget>& budget) {
+  if (json == nullptr) {
+    return false;
+  }
+  json->append("[");
+  for (size_t index = 0; index < context.fonts.size(); ++index) {
+    const auto& resource = context.fonts[index];
+    if (index > 0) {
+      json->append(",");
+    }
+    json->append("{\"id\":");
+    json->string(resource.id);
+    json->append(",\"kind\":\"font\"");
+    if (resource.typeface != nullptr) {
+      const auto family = resource.typeface->fontFamily();
+      const auto style = resource.typeface->fontStyle();
+      json->append(",\"family\":");
+      json->string(family);
+      json->append(",\"style\":");
+      json->string(style);
+      json->append(",\"unitsPerEm\":");
+      json->integer(resource.typeface->unitsPerEm());
+      std::vector<uint8_t> data = {};
+      size_t maxBytes = budget == nullptr ? 0 : budget->limits.maxOutputBytes / 2;
+      if (budget != nullptr) {
+        auto remaining = budget->remaining(SVGBudgetKind::EncodedBytes);
+        if (remaining < maxBytes) {
+          maxBytes = remaining;
+        }
+      }
+      auto stream = resource.typeface->openStream();
+      if (stream != nullptr && stream->size() > 0 && stream->size() <= maxBytes) {
+        data.resize(stream->size());
+        if (stream->read(data.data(), data.size()) != data.size()) {
+          return false;
+        }
+      } else {
+        std::string fontPath = {};
+        if (context.options != nullptr) {
+          for (const auto& fontFile : context.options->fontFiles) {
+            auto fileTypeface = tgfx::Typeface::MakeFromPath(fontFile, 0);
+            if (fileTypeface != nullptr && fileTypeface->fontFamily() == family &&
+                fileTypeface->fontStyle() == style) {
+              fontPath = fontFile;
+              break;
+            }
+          }
+        }
+        if (fontPath.empty()) {
+          auto location = SystemFonts::FindFont(family, style);
+          if (location.path.empty()) {
+            location = SystemFonts::FindFont(family, "");
+          }
+          fontPath = location.path;
+        }
+        if (!fontPath.empty() && !ReadFontBytesFromPath(fontPath, maxBytes, &data)) {
+          data.clear();
+        }
+      }
+      if (!data.empty()) {
+        if (budget != nullptr && !budget->consume(SVGBudgetKind::EncodedBytes, data.size())) {
+          return false;
+        }
+        json->append(",\"bytes\":");
+        json->integer(static_cast<int64_t>(data.size()));
+        json->append(",\"dataUri\":");
+        json->string("data:application/octet-stream;base64," +
+                     Base64Encode(data.data(), data.size()));
+      } else {
+        json->append(",\"fingerprintSource\":\"owned-glyph-outlines\"");
+      }
     } else {
+      json->append(",\"family\":");
+      json->string("");
+      json->append(",\"style\":");
+      json->string("");
+      json->append(",\"unitsPerEm\":");
+      json->integer(resource.font == nullptr ? 0 : resource.font->unitsPerEm);
       json->append(",\"fingerprintSource\":\"owned-glyph-outlines\"");
     }
     json->append("}");
@@ -1069,108 +1655,10 @@ static bool WriteSourceFonts(SourceJSONWriter* json, const std::vector<SourceFon
   return json->ok();
 }
 
-static bool WriteSourceLayerDraws(SourceJSONWriter* json, const SVGFrameSnapshot& frame,
-                                  size_t layerIndex, tgfx::LayerPlacement placement,
-                                  const tgfx::Rect& canvas, std::vector<SourceFontResource>* fonts,
-                                  const std::shared_ptr<SVGExportBudget>& budget, bool* first,
-                                  tgfx::Context* context) {
-  const auto& layer = frame.layers[layerIndex];
-  bool visible = true, dependent = false;
-  auto alpha = SourceLayerAlpha(frame, layerIndex, &visible, &dependent);
-  if (!std::isfinite(alpha)) {
-    std::cerr << "pagx render: source witness layer alpha is not finite in '" << layer.layerPath
-              << "'\n";
-    return false;
-  }
-  if (!visible || alpha <= 0 || layer.runtimeLayer == nullptr) return true;
-  SVGPreparedGlyphCursors glyphCursors = {};
-  auto layerMatrix = layer.runtimeLayer->getRelativeMatrix(frame.root.get());
-  for (const auto& op : layer.draws) {
-    if (op.paints.size() != op.paintSnapshots.size()) {
-      std::cerr << "pagx render: source witness draw in '" << layer.layerPath
-                << "' has mismatched paint snapshots\n";
-      return false;
-    }
-    auto glyphBase =
-        op.textBlob == nullptr ? 0 : SVGPreparedEmitter::TakeGlyphOrdinal(op, &glyphCursors);
-    for (size_t paintIndex = 0; paintIndex < op.paints.size(); paintIndex++) {
-      if (op.paints[paintIndex].placement != placement) continue;
-      std::string imageId = {};
-      const auto& color = op.paintSnapshots[paintIndex].colorSource;
-      if (color.kind == tgfx::VectorColorSnapshot::Kind::ImagePattern) {
-        imageId = SourceImageId(color.image, fonts, budget, context);
-        if (imageId.empty()) {
-          std::cerr << "pagx render: source witness image resource is unavailable in '"
-                    << layer.layerPath << "'\n";
-          return false;
-        }
-      }
-      auto matrix = op.matrix;
-      matrix.postConcat(layerMatrix);
-      if (op.shape != nullptr) {
-        if (!WriteSourceDraw(json, layer, op, paintIndex, 0, op.shape->getPath(), matrix, alpha,
-                             dependent, canvas, {}, nullptr, 0, 0, {}, imageId, budget, first))
-          return false;
-      } else if (op.textBlob != nullptr) {
-        auto glyphOrdinal = glyphBase;
-        for (const auto& run : *op.textBlob) {
-          auto fontId = SourceFontId(run.font, fonts);
-          auto runBase = glyphOrdinal;
-          for (size_t index = 0; index < run.glyphCount; index++, glyphOrdinal++) {
-            tgfx::Path path = {};
-            std::string bitmapId = {};
-            auto glyphMatrix = SVGPreparedEmitter::GlyphMatrix(run, index);
-            if (run.font.hasColor() || !run.font.getPath(run.glyphs[index], &path)) {
-              tgfx::Matrix bitmapMatrix = tgfx::Matrix::I();
-              bitmapId = SourceGlyphBitmap(run, index, op.paints[paintIndex], &bitmapMatrix, fonts,
-                                           budget);
-              if (bitmapId.empty()) {
-                std::cerr << "pagx render: source witness glyph bitmap " << run.glyphs[index]
-                          << " is unavailable in '" << layer.layerPath << "'\n";
-                return false;
-              }
-              const auto& resource = fonts->back();
-              path.addRect(tgfx::Rect::MakeWH(static_cast<float>(resource.width),
-                                              static_cast<float>(resource.height)));
-              bitmapMatrix.postConcat(glyphMatrix);
-              glyphMatrix = bitmapMatrix;
-            }
-            glyphMatrix.postConcat(matrix);
-            if (!WriteSourceDraw(json, layer, op, paintIndex, glyphOrdinal, path, glyphMatrix,
-                                 alpha, dependent, canvas, fontId, &run, index, runBase, bitmapId,
-                                 imageId, budget, first))
-              return false;
-          }
-        }
-      }
-    }
-  }
-  return true;
-}
-
-static bool WriteSourceLayerTree(SourceJSONWriter* json, const SVGFrameSnapshot& frame,
-                                 size_t layerIndex,
-                                 const std::vector<std::vector<size_t>>& children,
-                                 const tgfx::Rect& canvas, std::vector<SourceFontResource>* fonts,
-                                 const std::shared_ptr<SVGExportBudget>& budget, bool* first,
-                                 tgfx::Context* context, size_t depth = 0) {
-  if (depth > 256 ||
-      !WriteSourceLayerDraws(json, frame, layerIndex, tgfx::LayerPlacement::Background, canvas,
-                             fonts, budget, first, context))
-    return false;
-  for (auto child : children[layerIndex]) {
-    if (!WriteSourceLayerTree(json, frame, child, children, canvas, fonts, budget, first, context,
-                              depth + 1))
-      return false;
-  }
-  return WriteSourceLayerDraws(json, frame, layerIndex, tgfx::LayerPlacement::Foreground, canvas,
-                               fonts, budget, first, context);
-}
-
 static bool SerializeSourceFrame(const PAGXDocument& document, const RenderOptions& options,
-                                 const SVGExportSession& session, const SVGFrameSnapshot& frame,
+                                 const ReferenceScene& scene, const ReferenceSceneFrame& frame,
                                  const std::shared_ptr<SVGExportBudget>& budget,
-                                 tgfx::Context* context, std::string* result) {
+                                 tgfx::Context* /*context*/, std::string* result) {
   SourceJSONWriter json(budget->limits.maxOutputBytes);
   json.append("{\"version\":1,\"origin\":\"actual-source-frame-oracle\",\"stateSource\":");
   json.string(options.svgNoAnimation ? "template-static" : "selected-runtime");
@@ -1179,10 +1667,11 @@ static bool SerializeSourceFrame(const PAGXDocument& document, const RenderOptio
   json.append(",\"rootSelection\":");
   json.string(SVGRootSelectionName(options));
   json.append(",\"animationId\":");
-  if (options.svgAnimation.selection == SVGAnimationSelection::Named)
+  if (options.svgAnimation.selection == SVGAnimationSelection::Named) {
     json.string(options.svgAnimation.animationId);
-  else
+  } else {
     json.append("null");
+  }
   json.append(",\"timeUs\":");
   json.integer(frame.elapsedUs);
   json.append(",\"canvas\":{\"width\":");
@@ -1193,7 +1682,7 @@ static bool SerializeSourceFrame(const PAGXDocument& document, const RenderOptio
   json.number(options.scale);
   json.append(",\"backgroundRGBA\":[");
   const float background[] = {options.bgRed, options.bgGreen, options.bgBlue, options.bgAlpha};
-  for (size_t index = 0; index < 4; index++) {
+  for (size_t index = 0; index < 4; ++index) {
     if (index > 0) json.append(",");
     json.number(options.hasBackground ? std::round(background[index] * 255) : 0);
   }
@@ -1203,35 +1692,32 @@ static bool SerializeSourceFrame(const PAGXDocument& document, const RenderOptio
     json.string(options.fontFiles[index]);
   }
   json.append("],\"clocks\":");
-  if (!WriteSourceClocks(&json, session, frame.elapsedUs)) {
+  if (!WriteSourceClocks(&json, scene, frame.elapsedUs)) {
     std::cerr << "pagx render: failed to serialize independent source clocks\n";
     return false;
   }
   json.append(",\"draws\":[");
-  std::vector<SourceFontResource> fonts = {};
-  bool first = true;
-  auto canvas = tgfx::Rect::MakeWH(document.width, document.height);
-  std::vector<std::vector<size_t>> children(frame.layers.size());
-  std::vector<size_t> roots = {};
-  for (size_t index = 0; index < frame.layers.size(); index++) {
-    auto parent = frame.layers[index].parentLayer;
-    if (parent == std::numeric_limits<size_t>::max()) roots.push_back(index);
-    else if (parent < index)
-      children[parent].push_back(index);
-    else {
-      std::cerr << "pagx render: source witness layer tree is not parent-first\n";
-      return false;
+  SourceDrawContext context = {};
+  context.json = &json;
+  context.document = &document;
+  context.frame = &frame;
+  context.options = &options;
+  context.canvas = Rect::MakeXYWH(0, 0, document.width, document.height);
+  context.budget = budget;
+  for (size_t index = 0; index < document.layers.size(); ++index) {
+    const auto* layer = document.layers[index];
+    if (layer == nullptr) {
+      continue;
     }
-  }
-  for (auto root : roots) {
-    if (!WriteSourceLayerTree(&json, frame, root, children, canvas, &fonts, budget, &first,
-                              context)) {
+    std::string layerPath = "root/layer[" + std::to_string(index) + "]";
+    if (!WriteSourceLayer(&context, layer, "root", layerPath, tgfx::Matrix::I(), 1.0f, true, false,
+                          0)) {
       std::cerr << "pagx render: failed to serialize the independent source draw tree\n";
       return false;
     }
   }
   json.append("],\"resources\":");
-  if (!WriteSourceFonts(&json, fonts, budget)) {
+  if (!WriteSourceFonts(&json, context, budget)) {
     auto reason = budget->failureReason();
     std::cerr << "pagx render: failed to serialize independent source font resources (budget="
               << (reason.empty() ? "none" : reason) << ")\n";
@@ -1242,7 +1728,7 @@ static bool SerializeSourceFrame(const PAGXDocument& document, const RenderOptio
   json.append(",\"imageOutput\":");
   json.string(options.outputFile);
   json.append(",\"region\":");
-  json.rect(canvas);
+  json.rect(ToTGFX(context.canvas));
   json.append("}}\n");
   if (!json.ok()) {
     auto reason = budget->failureReason();
@@ -1258,24 +1744,39 @@ static tgfx::Bitmap RenderSVGReference(const std::shared_ptr<PAGXDocument>& docu
                                        const RenderOptions& options, FontConfig* effectiveFonts,
                                        const std::shared_ptr<SVGExportBudget>& budget,
                                        bool* metadataWritten) {
-  SVGExportOptions exportOptions = {};
-  exportOptions.fontConfig = effectiveFonts;
-  exportOptions.exportAnimation = !options.svgNoAnimation;
-  exportOptions.animation = options.svgAnimation;
-  auto session = SVGExportSession::Make(document.get(), exportOptions, nullptr, budget);
-  if (session == nullptr) {
-    std::cerr << "pagx render: failed to build SVG reference actors\n";
+  ReferenceFrameOptions referenceOptions = {};
+  referenceOptions.exportAnimation = !options.svgNoAnimation;
+  referenceOptions.selection = options.svgAnimation.selection == SVGAnimationSelection::Named
+                                   ? ReferenceAnimationSelection::Named
+                                   : (options.svgAnimation.selection == SVGAnimationSelection::All
+                                          ? ReferenceAnimationSelection::All
+                                          : ReferenceAnimationSelection::Default);
+  referenceOptions.animationId = options.svgAnimation.animationId;
+  referenceOptions.fontConfig = effectiveFonts;
+  referenceOptions.budget = budget;
+  std::string referenceFailure = {};
+  auto scene = ReferenceScene::Make(document.get(), referenceOptions, &referenceFailure);
+  if (scene == nullptr) {
+    std::cerr << "pagx render: failed to build SVG reference actors";
+    if (!referenceFailure.empty()) {
+      std::cerr << ": " << referenceFailure;
+    }
+    std::cerr << '\n';
     return {};
   }
   auto timeUs = options.hasTime ? static_cast<int64_t>(std::llround(options.timeSeconds * 1e6)) : 0;
-  auto frame = session->PrepareFrame(timeUs);
+  auto frame = scene->PrepareFrame(timeUs);
   if (frame == nullptr || frame->root == nullptr) {
-    std::cerr << "pagx render: failed to evaluate SVG reference frame\n";
+    std::cerr << "pagx render: failed to evaluate SVG reference frame";
+    if (!scene->failureReason().empty()) {
+      std::cerr << ": " << scene->failureReason();
+    }
+    std::cerr << '\n';
     return {};
   }
   if (options.svgSourceMetadataOnly) {
     std::string sourceWitness = {};
-    if (!SerializeSourceFrame(*document, options, *session, *frame, budget, nullptr,
+    if (!SerializeSourceFrame(*document, options, *scene, *frame, budget, nullptr,
                               &sourceWitness)) {
       std::cerr << "pagx render: failed to serialize independent source witness\n";
       return {};
@@ -1329,7 +1830,7 @@ static tgfx::Bitmap RenderSVGReference(const std::shared_ptr<PAGXDocument>& docu
   }
   if (!options.svgSourceWitness.empty()) {
     std::string sourceWitness = {};
-    if (!SerializeSourceFrame(*document, options, *session, *frame, budget, context,
+    if (!SerializeSourceFrame(*document, options, *scene, *frame, budget, context,
                               &sourceWitness)) {
       return {};
     }

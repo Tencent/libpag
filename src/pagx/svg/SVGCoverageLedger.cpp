@@ -671,7 +671,7 @@ bool IsSVGChannelSupported(NodeType type, const std::string& channel) {
          descriptor.consumer != SVGChannelConsumer::None;
 }
 
-bool IsSVGPreparedTrackNode(NodeType type) {
+bool IsSVGDocumentTrackNode(NodeType type) {
   bool hasAnimatableChannel = false;
   for (const auto& channel : ListChannels(type)) {
     if (!IsAnimatableChannel(type, channel)) {

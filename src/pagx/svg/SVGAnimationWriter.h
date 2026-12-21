@@ -30,6 +30,7 @@
 #include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGCoverageLedger.h"
+#include "pagx/svg/SVGDocumentTypes.h"
 #include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/types/Matrix.h"
 #include "pagx/types/PathVerb.h"
@@ -54,14 +55,20 @@ class Repeater;
 class RoundCorner;
 class Stroke;
 class SVGAnimationPlan;
-class SVGExportSession;
-struct SVGInstanceLayerSnapshot;
 class TrimPath;
 class XMLBuilder;
 
 class Animation;
 class AnimationTimeline;
-struct SVGLeafTiming;
+
+/** SMIL timing shared by every sampled leaf track, taken from the source animation clock. */
+struct SVGLeafTiming {
+  double durationSeconds = 0;
+  std::string begin = {};
+  bool repeatIndefinite = false;
+  bool mirror = false;
+  bool paused = false;
+};
 
 /**
  * One animated Group on the path from a Layer to a geometry element. `prefix` is the accumulated
@@ -106,10 +113,6 @@ struct SVGShapeFrame {
 /** Immutable inputs shared by every frame of one baked shape track. */
 struct SVGShapeBakeContext {
   ModifierResolver* resolver = nullptr;
-  SVGExportSession* oracle = nullptr;
-  const Layer* layer = nullptr;
-  std::string instancePath = {};
-  float frameRate = 60;
   const std::vector<Element*>* scope = nullptr;
   const std::vector<const Element*>* sources = nullptr;
   const std::vector<SVGSampledShapeBinding>* sampled = nullptr;
@@ -173,11 +176,6 @@ class SVGAnimationWriter {
     return _plan;
   }
 
-  /** Uses the session's fresh ordered runtime actors for evaluation, never for interval proof. */
-  void setFrameOracle(SVGExportSession* session) {
-    _frameOracle = session;
-  }
-
   /**
    * Installs the exporter's static image encoder so ImageRef tracks resolve each referenced Image
    * through the same decode / encode path as a static pattern. Without a resolver, ImageRef tracks
@@ -189,7 +187,7 @@ class SVGAnimationWriter {
   }
 
   /** Selects one actual layer slot so normal writes never animate other copies of the same node. */
-  void SetLayerContext(const SVGInstanceLayerSnapshot* layer);
+  void SetLayerContext(const SVGDocumentLayerContext* layer);
 
   /** Reports whether the active instance scope animates a node's visibility. */
   bool HasVisibilityAnimation(const Node* node) const;
@@ -252,7 +250,7 @@ class SVGAnimationWriter {
                                                                  : _budget.failureReason;
   }
 
-  /** Selects one actual session scope without recreating or coalescing its ordered drivers. */
+  /** Selects one actual instance scope without recreating or coalescing its ordered drivers. */
   void BeginInstance(const std::string& instancePath);
   /**
    * Pops the most recently pushed instance.
@@ -346,6 +344,9 @@ class SVGAnimationWriter {
    */
   bool WriteElementTransformAnimates(XMLBuilder& out, const SVGGroupTransformStep* steps,
                                      size_t count, const Matrix& staticTransform);
+
+  /** Returns true when any flattened group step owns an animated transform channel. */
+  bool HasElementTransformAnimates(const SVGGroupTransformStep* steps, size_t count) const;
 
   /** Compiles flattened group steps into a reusable simplified transform plan. */
   bool BuildElementTransformPlan(const SVGGroupTransformStep* steps, size_t count,
@@ -503,8 +504,8 @@ class SVGAnimationWriter {
                                 const std::vector<Element*>& scope, SVGSampledDataTrack* track);
 
   /** Samples the final prepared shape through its source modifiers for a prepared leaf host. */
-  bool BuildPreparedShapeDataTrack(const Element* source, const std::vector<Element*>& scope,
-                                   ModifierResolver* resolver, SVGSampledDataTrack* track);
+  bool BuildShapeDataTrack(const Element* source, const std::vector<Element*>& scope,
+                           ModifierResolver* resolver, SVGSampledDataTrack* track);
 
   /**
    * Emits transform tracks for a wrapper <g> around content that already bakes `staticMatrix`
@@ -680,7 +681,6 @@ class SVGAnimationWriter {
   struct LayerTransformPlan;
 
   const SVGAnimationPlan* _plan = nullptr;
-  SVGExportSession* _frameOracle = nullptr;
   const Layer* _activeLayerSource = nullptr;
   std::string _activeLayerPath = {};
   std::string _activeLayerInstancePath = {};

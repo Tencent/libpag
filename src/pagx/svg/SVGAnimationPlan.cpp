@@ -31,8 +31,10 @@
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
+#include "pagx/nodes/LinearGradient.h"
 #include "pagx/nodes/NoiseFilter.h"
 #include "pagx/nodes/NoiseStyle.h"
+#include "pagx/nodes/RadialGradient.h"
 #include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/TextBox.h"
@@ -389,7 +391,7 @@ bool SVGAnimationPlan::SelectRootDrivers(PAGXDocument* document, RuntimeBinding*
         diagnostic.nodeId = node->id;
         diagnostic.channelOrOutput = "animation";
         diagnostic.outputClass = "none";
-        diagnostic.stateSource = "export-session";
+        diagnostic.stateSource = "template-static";
         diagnostic.message = "The default root timeline is a host-driven StateMachine.";
         diagnostic.action = options.policy == SVGAnimationPolicy::Strict
                                 ? SVGDiagnosticAction::Rejected
@@ -553,6 +555,39 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
                             strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen,
                             target.first);
           continue;
+        }
+        bool degenerateGradientChannel = false;
+        if (target.first->nodeType() == NodeType::LinearGradient) {
+          const auto* gradient = static_cast<const LinearGradient*>(target.first);
+          float dx = gradient->endPoint.x - gradient->startPoint.x;
+          float dy = gradient->endPoint.y - gradient->startPoint.y;
+          if (dx * dx + dy * dy < 1e-8f &&
+              (channel->name == "startPoint.x" || channel->name == "startPoint.y" ||
+               channel->name == "endPoint.x" || channel->name == "endPoint.y")) {
+            degenerateGradientChannel = true;
+          }
+        } else if (target.first->nodeType() == NodeType::RadialGradient) {
+          const auto* gradient = static_cast<const RadialGradient*>(target.first);
+          if (gradient->radius >= 0.0f && gradient->radius < 1e-4f &&
+              (channel->name == "center.x" || channel->name == "center.y" ||
+               channel->name == "radius")) {
+            degenerateGradientChannel = true;
+          }
+        }
+        if (degenerateGradientChannel) {
+          auto message = "gradient '" + target.first->id +
+                         "' is degenerate before the animation; channel '" + channel->name +
+                         "' is frozen to its static endpoint color.";
+          if (strict) {
+            plan->_rejected = true;
+            AddWarning(warnings, driver, message);
+            AddPlanDiagnostic(diagnostics, driver, "animation-rejected", channel->name, message,
+                              SVGDiagnosticAction::Rejected, target.first);
+            continue;
+          }
+          AddWarning(warnings, driver, message);
+          AddPlanDiagnostic(diagnostics, driver, "animation-frozen", channel->name, message,
+                            SVGDiagnosticAction::Frozen, target.first);
         }
         auto descriptor = DescribeSVGChannel(target.first->nodeType(), channel->name);
         if (target.first->nodeType() == NodeType::BlendFilter && channel->name == "color" &&

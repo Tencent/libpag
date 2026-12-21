@@ -3249,14 +3249,24 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, LayoutGlyphBudgetUsesActualRuns) {
 }
 
 /**
- * Prepared selector dependencies retain the authored selector identity instead of an incidental
- * runtime pointer, including when the owning layer is rebuilt in place.
+ * A refreshed layer rebuilds its runtime selector with the authored range parameters intact.
  */
-PAGX_TEST(PAGXRuntimeTest, TextSelectorKeepsAuthoredSourceTag) {
+PAGX_TEST(PAGXRuntimeTest, TextSelectorRefreshKeepsAuthoredParameters) {
   auto document = pagx::PAGXDocument::Make(100, 100);
   auto* layer = document->makeNode<pagx::Layer>();
   auto* modifier = document->makeNode<pagx::TextModifier>();
   auto* selector = document->makeNode<pagx::RangeSelector>();
+  selector->start = 1.0f;
+  selector->end = 4.0f;
+  selector->offset = 2.0f;
+  selector->unit = pagx::SelectorUnit::Index;
+  selector->shape = pagx::SelectorShape::RampUp;
+  selector->easeIn = 0.25f;
+  selector->easeOut = 0.75f;
+  selector->mode = pagx::SelectorMode::Subtract;
+  selector->weight = 0.5f;
+  selector->randomOrder = true;
+  selector->randomSeed = 7;
   modifier->selectors = {selector};
   layer->contents = {modifier};
   document->layers = {layer};
@@ -3264,12 +3274,32 @@ PAGX_TEST(PAGXRuntimeTest, TextSelectorKeepsAuthoredSourceTag) {
   auto build = pagx::LayerBuilder::BuildForRuntime(document.get(), true);
   auto runtime = build.binding.get<tgfx::RangeSelector>(selector);
   ASSERT_NE(runtime, nullptr);
-  EXPECT_EQ(runtime->sourceTag(), selector);
+  EXPECT_FLOAT_EQ(runtime->start(), 1.0f);
+  EXPECT_FLOAT_EQ(runtime->end(), 4.0f);
+  EXPECT_FLOAT_EQ(runtime->offset(), 2.0f);
+  EXPECT_EQ(runtime->unit(), tgfx::SelectorUnit::Index);
+  EXPECT_EQ(runtime->shape(), tgfx::SelectorShape::RampUp);
+  EXPECT_FLOAT_EQ(runtime->easeIn(), 0.25f);
+  EXPECT_FLOAT_EQ(runtime->easeOut(), 0.75f);
+  EXPECT_EQ(runtime->mode(), tgfx::SelectorMode::Subtract);
+  EXPECT_FLOAT_EQ(runtime->weight(), 0.5f);
+  EXPECT_TRUE(runtime->randomOrder());
+  EXPECT_EQ(runtime->randomSeed(), 7u);
   ASSERT_TRUE(pagx::LayerBuilder::RefreshLayerInPlace(layer, &build.binding, document.get()));
   auto refreshed = build.binding.get<tgfx::RangeSelector>(selector);
   ASSERT_NE(refreshed, nullptr);
   EXPECT_NE(refreshed, runtime);
-  EXPECT_EQ(refreshed->sourceTag(), selector);
+  EXPECT_FLOAT_EQ(refreshed->start(), 1.0f);
+  EXPECT_FLOAT_EQ(refreshed->end(), 4.0f);
+  EXPECT_FLOAT_EQ(refreshed->offset(), 2.0f);
+  EXPECT_EQ(refreshed->unit(), tgfx::SelectorUnit::Index);
+  EXPECT_EQ(refreshed->shape(), tgfx::SelectorShape::RampUp);
+  EXPECT_FLOAT_EQ(refreshed->easeIn(), 0.25f);
+  EXPECT_FLOAT_EQ(refreshed->easeOut(), 0.75f);
+  EXPECT_EQ(refreshed->mode(), tgfx::SelectorMode::Subtract);
+  EXPECT_FLOAT_EQ(refreshed->weight(), 0.5f);
+  EXPECT_TRUE(refreshed->randomOrder());
+  EXPECT_EQ(refreshed->randomSeed(), 7u);
 }
 
 /**
@@ -3313,7 +3343,7 @@ PAGX_TEST(PAGXRuntimeTest, PainterRefreshRebuildsTypedAccessors) {
   EXPECT_TRUE(build.binding.contains(solid));
 }
 
-PAGX_TEST(PAGXRuntimeTest, RuntimeColorsKeepConvertedSRGBValuesAndTags) {
+PAGX_TEST(PAGXRuntimeTest, RuntimeColorsKeepConvertedSRGBValues) {
   const pagx::Color p3Red = {1, 0, 0, 1, pagx::ColorSpace::DisplayP3};
   const pagx::Color p3Blue = {0, 0, 1, 1, pagx::ColorSpace::DisplayP3};
   auto fixture = MakeResourceFanoutFixture();
@@ -3330,18 +3360,14 @@ PAGX_TEST(PAGXRuntimeTest, RuntimeColorsKeepConvertedSRGBValuesAndTags) {
   auto converted = pagx::ToTGFX(p3Red);
   EXPECT_EQ(first->color(), converted);
   EXPECT_EQ(second->color(), converted);
-  EXPECT_EQ(first->colorSpace(), tgfx::VectorColorSpace::SRGB);
-  EXPECT_EQ(second->colorSpace(), tgfx::VectorColorSpace::SRGB);
   pagx::KeyValue readback = {};
   ASSERT_TRUE(build.binding.read(solid, "color", &readback));
   EXPECT_EQ(std::get<pagx::Color>(readback).colorSpace, pagx::ColorSpace::SRGB);
   ASSERT_TRUE(build.binding.apply(solid, "color", p3Blue, 1));
   EXPECT_EQ(first->color(), pagx::ToTGFX(p3Blue));
   EXPECT_EQ(second->color(), pagx::ToTGFX(p3Blue));
-  first->setColorSpace(tgfx::VectorColorSpace::DisplayP3);
   ASSERT_TRUE(build.binding.apply(fixture.firstFill, "color", p3Red, 1));
   EXPECT_EQ(first->color(), pagx::ToTGFX(p3Red));
-  EXPECT_EQ(first->colorSpace(), tgfx::VectorColorSpace::SRGB);
   EXPECT_EQ(solid->color, p3Red);
 
   auto gradientFixture = MakeResourceFanoutFixture();
@@ -3363,16 +3389,12 @@ PAGX_TEST(PAGXRuntimeTest, RuntimeColorsKeepConvertedSRGBValuesAndTags) {
   for (const auto& runtime : {firstGradient, secondGradient}) {
     EXPECT_EQ(runtime->colors()[0], pagx::ToTGFX(p3Red));
     EXPECT_EQ(runtime->colors()[1], tgfx::Color::Blue());
-    ASSERT_EQ(runtime->colorSpaces().size(), 2u);
-    EXPECT_EQ(runtime->colorSpaces()[0], tgfx::VectorColorSpace::SRGB);
-    EXPECT_EQ(runtime->colorSpaces()[1], tgfx::VectorColorSpace::SRGB);
   }
   ASSERT_TRUE(gradientBuild.binding.apply(start, "color", p3Blue, 1));
   ASSERT_TRUE(gradientBuild.binding.read(start, "color", &readback));
   EXPECT_EQ(std::get<pagx::Color>(readback).colorSpace, pagx::ColorSpace::SRGB);
   for (const auto& runtime : {firstGradient, secondGradient}) {
     EXPECT_EQ(runtime->colors()[0], pagx::ToTGFX(p3Blue));
-    EXPECT_EQ(runtime->colorSpaces()[0], tgfx::VectorColorSpace::SRGB);
   }
   EXPECT_EQ(start->color, p3Red);
 }
@@ -3891,8 +3913,8 @@ PAGX_TEST(PAGXRuntimeTest, InitiallyEmptyTextsKeepPositionAndSourceOrder) {
     auto contents = RuntimeTextContents(fixture, build);
     ASSERT_EQ(contents.size(), 6u);
     for (size_t index = 0; index < fixture.texts.size(); ++index) {
-      EXPECT_EQ(contents[index * 2]->sourceTag(), fixture.texts[index]);
-      EXPECT_EQ(contents[index * 2 + 1]->sourceTag(), fixture.fills[index]);
+      EXPECT_EQ(contents[index * 2]->type(), tgfx::VectorElement::Type::Text);
+      EXPECT_EQ(contents[index * 2 + 1]->type(), tgfx::VectorElement::Type::FillStyle);
       ASSERT_TRUE(build.binding.apply(fixture.texts[index], "text", std::string(""), 1));
     }
     for (const auto& holder : holders) {
@@ -3944,10 +3966,10 @@ PAGX_TEST(PAGXRuntimeTest, RefreshRemovesEmptyTextTargetsAndRebuildsInsertionOrd
     }
     auto contents = RuntimeTextContents(fixture, build);
     ASSERT_EQ(contents.size(), 4u);
-    EXPECT_EQ(contents[0]->sourceTag(), fixture.texts[1]);
-    EXPECT_EQ(contents[1]->sourceTag(), fixture.fills[1]);
-    EXPECT_EQ(contents[2]->sourceTag(), fixture.texts[2]);
-    EXPECT_EQ(contents[3]->sourceTag(), fixture.fills[2]);
+    EXPECT_EQ(contents[0]->type(), tgfx::VectorElement::Type::Text);
+    EXPECT_EQ(contents[1]->type(), tgfx::VectorElement::Type::FillStyle);
+    EXPECT_EQ(contents[2]->type(), tgfx::VectorElement::Type::Text);
+    EXPECT_EQ(contents[3]->type(), tgfx::VectorElement::Type::FillStyle);
     build.binding.remove(fixture.layer);
     EXPECT_FALSE(build.binding.contains(fixture.texts[1]));
     EXPECT_FALSE(build.binding.contains(fixture.texts[2]));

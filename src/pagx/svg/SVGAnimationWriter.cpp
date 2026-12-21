@@ -36,6 +36,7 @@
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
+#include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
 #include "pagx/nodes/Layer.h"
@@ -55,9 +56,7 @@
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGCoverageLedger.h"
-#include "pagx/svg/SVGExportSession.h"
 #include "pagx/svg/SVGPathParser.h"
-#include "pagx/svg/SVGPreparedEmitter.h"
 #include "pagx/types/Color.h"
 #include "pagx/utils/ColorSpaceUtils.h"
 #include "pagx/utils/ExporterUtils.h"
@@ -154,6 +153,8 @@ struct SmilSequence {
   std::vector<double> sourceKeyTimes = {};
   std::vector<SmilSpline> sourceKeySplines = {};
   bool sourceKeysUseSpline = false;
+  // Keeps gated intervals explicit so holds become <set to> gates instead of compact discrete keys.
+  bool preferGated = false;
 };
 
 struct SmilTiming {
@@ -1436,7 +1437,7 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
     return WriteConstantSequence(out, attributeName, transformType, additiveReplace, sequence);
   }
   if (sequence.discrete && sequence.gates.empty()) {
-    if (sequence.compactDiscrete && sequence.values.size() >= 2 &&
+    if (!sequence.preferGated && sequence.compactDiscrete && sequence.values.size() >= 2 &&
         sequence.values.size() == sequence.keyTimes.size() && !HasIsolatedEvents(sequence)) {
       return WriteCompactKeyedAnimation(out, attributeName, transformType, additiveReplace,
                                         sequence, timing, extraName, extraValue, sequence.values,
@@ -1453,7 +1454,8 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
     }
     return !out.failed();
   }
-  if (!timing.paused && timing.phase == 0 && timing.repeatStartSeconds == 0) {
+  if (!sequence.preferGated && !timing.paused && timing.phase == 0 &&
+      timing.repeatStartSeconds == 0) {
     std::vector<std::string> holdValues;
     std::vector<double> holdKeyTimes;
     if (BuildCompactHoldKeys(sequence, &holdValues, &holdKeyTimes)) {
@@ -1465,8 +1467,8 @@ bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* at
   // A single continuous phase needs no clock host: one animate with values/keyTimes preserves the
   // same intervals while keeping the compact form the authored pipeline emits. Per-gate splines,
   // linear intervals and mixed holds with equal endpoints map to one keySplines list.
-  if (!timing.paused && timing.phase == 0 && timing.repeatStartSeconds == 0 &&
-      !sequence.gates.empty() && !HasIsolatedEvents(sequence) &&
+  if (!sequence.preferGated && !timing.paused && timing.phase == 0 &&
+      timing.repeatStartSeconds == 0 && !sequence.gates.empty() && !HasIsolatedEvents(sequence) &&
       sequence.gates.front().start == 0 && sequence.gates.back().end == 1) {
     bool compact = true;
     bool allLinear = true;
@@ -1862,7 +1864,7 @@ bool BuildTranslateSequence(const SVGAnimationBinding& binding, bool xAxis, doub
   return true;
 }
 
-std::string FormatAnimatedColor(const Color& value) {
+std::string FormatAnimatedColor(const Color& value, bool percentColors = false) {
   if (value.colorSpace == ColorSpace::DisplayP3) {
     // Keep the authored P3 components: converting here would clamp out-of-gamut values before the
     // browser interpolates them, which is exactly the gamut loss the static path avoids.
@@ -1876,8 +1878,9 @@ std::string FormatAnimatedColor(const Color& value) {
   double red = color.red * 255.0;
   double green = color.green * 255.0;
   double blue = color.blue * 255.0;
-  if (red == std::round(red) && green == std::round(green) && blue == std::round(blue) &&
-      red >= 0 && red <= 255 && green >= 0 && green <= 255 && blue >= 0 && blue <= 255) {
+  if (!percentColors && red == std::round(red) && green == std::round(green) &&
+      blue == std::round(blue) && red >= 0 && red <= 255 && green >= 0 && green <= 255 &&
+      blue >= 0 && blue <= 255) {
     char buffer[8] = {};
     snprintf(buffer, sizeof(buffer), "#%02X%02X%02X", static_cast<int>(red),
              static_cast<int>(green), static_cast<int>(blue));
@@ -1889,7 +1892,8 @@ std::string FormatAnimatedColor(const Color& value) {
 
 bool BuildColorSequences(const Channel* channel, const SVGTrackClock& clock, float alphaScale,
                          SmilSequence* colorSequence, SmilSequence* alphaSequence,
-                         SVGTrackBudget* budget, double initialFrame, SVGClockIdPool* clockIds) {
+                         SVGTrackBudget* budget, double initialFrame, SVGClockIdPool* clockIds,
+                         bool percentColors = false) {
   TrackTolerance tolerance(
       budget, std::min(budget->colorTolerance, std::fabs(alphaScale) > 0
                                                    ? budget->alphaTolerance / std::fabs(alphaScale)
@@ -1906,16 +1910,17 @@ bool BuildColorSequences(const Channel* channel, const SVGTrackClock& clock, flo
   if (initial == nullptr) {
     return false;
   }
-  colorSequence->initialValue = FormatAnimatedColor(*initial);
+  colorSequence->initialValue = FormatAnimatedColor(*initial, percentColors);
   alphaSequence->initialValue = FormatNumber(initial->alpha * alphaScale);
   Color finalValue = std::get<Color>(compiled.events.back().value);
-  colorSequence->finalValue = FormatAnimatedColor(finalValue);
+  colorSequence->finalValue = FormatAnimatedColor(finalValue, percentColors);
   alphaSequence->finalValue = FormatNumber(finalValue.alpha * alphaScale);
   colorSequence->clockId = ClockIdentity({}, budget, clockIds);
   alphaSequence->clockId = ClockIdentity({}, budget, clockIds);
   for (const auto& event : compiled.events) {
     auto value = std::get<Color>(event.value);
-    AppendSmilEvent(colorSequence, event.frame, compiled.clock, FormatAnimatedColor(value));
+    AppendSmilEvent(colorSequence, event.frame, compiled.clock,
+                    FormatAnimatedColor(value, percentColors));
     AppendSmilEvent(alphaSequence, event.frame, compiled.clock,
                     FormatNumber(value.alpha * alphaScale));
   }
@@ -1925,8 +1930,8 @@ bool BuildColorSequences(const Channel* channel, const SVGTrackClock& clock, flo
     SmilGate gate = {};
     gate.start = segment.startFrame / compiled.clock.endFrame();
     gate.end = segment.endFrame / compiled.clock.endFrame();
-    gate.startValue = FormatAnimatedColor(start);
-    gate.endValue = FormatAnimatedColor(end);
+    gate.startValue = FormatAnimatedColor(start, percentColors);
+    gate.endValue = FormatAnimatedColor(end, percentColors);
     gate.kind = segment.kind;
     gate.spline = CompiledSpline(segment);
     gate.tickAligned = ReachableContentFrame(segment.startFrame, compiled.clock) &&
@@ -2395,7 +2400,7 @@ bool SVGAnimationWriter::ResolveLeafTiming(const SVGAnimationBinding& binding,
   return true;
 }
 
-void SVGAnimationWriter::SetLayerContext(const SVGInstanceLayerSnapshot* layer) {
+void SVGAnimationWriter::SetLayerContext(const SVGDocumentLayerContext* layer) {
   _activeLayerSource = layer == nullptr ? nullptr : layer->source;
   _activeLayerPath = layer == nullptr ? std::string() : layer->layerPath;
   _activeLayerInstancePath = layer == nullptr ? std::string() : layer->instancePath;
@@ -2873,7 +2878,7 @@ bool BuildNumericSequence(const SVGNumericTrackEvaluator& evaluator,
 bool WriteExpressionAttribute(XMLBuilder& out, const SVGExpressionEvaluator& evaluator,
                               SVGTrackBudget* budget, const char* attributeName,
                               const char* transformType = nullptr, bool replace = false,
-                              SVGClockIdPool* clockIds = nullptr) {
+                              SVGClockIdPool* clockIds = nullptr, bool preferGated = false) {
   SVGCompiledNumericTrack compiled = {};
   SmilSequence sequence = {};
   SmilTiming timing = {};
@@ -2883,6 +2888,7 @@ bool WriteExpressionAttribute(XMLBuilder& out, const SVGExpressionEvaluator& eva
     budget->reject("derived attribute could not resolve its complete source clocks");
     return false;
   }
+  sequence.preferGated = preferGated;
   return WriteAnimateElement(out, budget, attributeName, transformType, replace, sequence, timing,
                              nullptr, nullptr, clockIds);
 }
@@ -3359,7 +3365,7 @@ bool SVGAnimationWriter::WriteRepeaterCopyOpacityAnimates(XMLBuilder& out, const
     expression.Outputs(
         {expression.Binary(SVGExpressionOperator::Multiply, alpha, expression.Constant(bases[i]))});
     if (!WriteExpressionAttribute(out, expression, &_budget, attributes[i], nullptr, false,
-                                  &_clockIdPool)) {
+                                  &_clockIdPool, true)) {
       return false;
     }
     wrote = true;
@@ -3412,30 +3418,6 @@ Rect SVGAnimationWriter::EllipseAnimationBounds(const Ellipse* ellipse) const {
 }
 
 namespace {
-
-bool SameFloatTrack(const Channel* first, const Channel* second) {
-  if (first == second) {
-    return true;
-  }
-  if (first == nullptr || second == nullptr || first->valueType() != ChannelValueType::Float ||
-      second->valueType() != ChannelValueType::Float) {
-    return false;
-  }
-  const auto& a = static_cast<const TypedChannel<float>*>(first)->keyframes;
-  const auto& b = static_cast<const TypedChannel<float>*>(second)->keyframes;
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (a[i].time != b[i].time || a[i].value != b[i].value ||
-        a[i].interpolation != b[i].interpolation || a[i].bezierOut.x != b[i].bezierOut.x ||
-        a[i].bezierOut.y != b[i].bezierOut.y || a[i].bezierIn.x != b[i].bezierIn.x ||
-        a[i].bezierIn.y != b[i].bezierIn.y) {
-      return false;
-    }
-  }
-  return true;
-}
 
 class ShapeTrackEvaluator : public SVGNumericTrackEvaluator {
  public:
@@ -3797,16 +3779,7 @@ bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node*
     }
     return true;
   }
-  bool circular = size.width == size.height;
-  if (circular) {
-    auto* width = FindBinding(element, "size.width");
-    auto* height = FindBinding(element, "size.height");
-    if ((width == nullptr) != (height == nullptr) ||
-        (width != nullptr && !SameFloatTrack(width->channel, height->channel))) {
-      _budget.reject("animated ellipse aspect ratio requires an ellipse host");
-      return false;
-    }
-  }
+  bool circular = false;
   EmitNumericComponent(out, "cx", compiled, 5, &_budget, timing, &_clockIdPool);
   if (!_budget.reserve(compiled.segments.size() + 1, 0)) {
     return false;
@@ -3823,6 +3796,28 @@ bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node*
     EmitNumericComponent(out, "ry", compiled, 8, &_budget, timing, &_clockIdPool);
   }
   return true;
+}
+
+bool SVGAnimationWriter::HasElementTransformAnimates(const SVGGroupTransformStep* steps,
+                                                     size_t count) const {
+  if (_plan == nullptr || steps == nullptr || count == 0) {
+    return false;
+  }
+  const char* repeaterNames[] = {"offset",     "anchor.x", "anchor.y", "position.x",
+                                 "position.y", "rotation", "scale.x",  "scale.y"};
+  for (size_t i = 0; i < count; ++i) {
+    const Node* source =
+        steps[i].repeater != nullptr ? static_cast<const Node*>(steps[i].repeater) : steps[i].group;
+    const char* const* names =
+        steps[i].repeater != nullptr ? repeaterNames : GroupTransformChannelNames;
+    size_t nameCount = steps[i].repeater != nullptr ? 8 : GroupTransformChannelCount;
+    for (size_t j = 0; j < nameCount; ++j) {
+      if (FindBinding(source, names[j]) != nullptr) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 bool SVGAnimationWriter::BuildElementTransformPlan(const SVGGroupTransformStep* steps, size_t count,
@@ -4431,49 +4426,6 @@ void AppendProjectedExpression(TransformExpressionEvaluator* evaluator,
   evaluator->append("scale", {scaleX, scaleY});
   evaluator->append("skewX", {ScaleExpression(expression, skew, RADIANS_TO_DEGREES)});
 }
-
-class LayerOracleTransformEvaluator : public TransformExpressionEvaluator {
- public:
-  SVGExportSession* oracle = nullptr;
-  const Layer* layer = nullptr;
-  std::string instancePath = "root";
-
-  bool evaluate(double elapsedUs, std::vector<double>* values) const override {
-    if (oracle == nullptr) {
-      return TransformExpressionEvaluator::evaluate(elapsedUs, values);
-    }
-    if (!std::isfinite(elapsedUs) || elapsedUs < 0 || elapsedUs >= 0x1p63) {
-      return false;
-    }
-    auto frame = oracle->PrepareFrame(static_cast<int64_t>(elapsedUs));
-    const auto* snapshot = frame != nullptr ? frame->LookupLayer(instancePath, layer) : nullptr;
-    if (snapshot == nullptr) {
-      return false;
-    }
-    const auto& matrix = snapshot->matrix3D;
-    double w = matrix.getRowColumn(3, 3);
-    if (w == 0 || matrix.getRowColumn(3, 0) != 0 || matrix.getRowColumn(3, 1) != 0) {
-      return false;
-    }
-    double a = matrix.getRowColumn(0, 0) / w;
-    double b = matrix.getRowColumn(1, 0) / w;
-    double c = matrix.getRowColumn(0, 1) / w;
-    double d = matrix.getRowColumn(1, 1) / w;
-    double scaleX = std::hypot(a, b);
-    double angle = scaleX > 0 ? std::atan2(b, a) : (c != 0 || d != 0 ? std::atan2(-c, d) : 0);
-    double cosine = std::cos(angle);
-    double sine = std::sin(angle);
-    double scaleY = cosine * d - sine * c;
-    double skew = scaleX > 0 ? std::atan((cosine * c + sine * d) / scaleX) : 0;
-    *values = {matrix.getRowColumn(0, 3) / w,
-               matrix.getRowColumn(1, 3) / w,
-               angle * RADIANS_TO_DEGREES,
-               scaleX,
-               scaleY,
-               skew * RADIANS_TO_DEGREES};
-    return true;
-  }
-};
 
 bool AppendGroupExpression(TransformExpressionEvaluator* evaluator,
                            const SVGAnimationWriter* writer, const Group* group,
@@ -5432,10 +5384,7 @@ bool SVGAnimationWriter::BuildLayerOrderedTransformPlan(const Layer* layer,
   if (bindings == nullptr || bindings->empty()) {
     return false;
   }
-  LayerOracleTransformEvaluator evaluator;
-  evaluator.oracle = _frameOracle;
-  evaluator.layer = layer;
-  evaluator.instancePath = ActiveInstancePath();
+  TransformExpressionEvaluator evaluator;
   evaluator.extent = _transformExtent;
   auto* expression = &evaluator.expression;
   const char* names[] = {"x",          "y",          "z",       "rotation.x",
@@ -5637,6 +5586,50 @@ bool SVGAnimationWriter::PrepareLayerTransform(const Layer* layer, bool* hosted)
   return true;
 }
 
+namespace {
+
+bool TransformTrackInitialMatrix(const SVGTransformTrackPlan& plan, Matrix* result) {
+  if (result == nullptr) {
+    return false;
+  }
+  Matrix matrix = Matrix::Identity();
+  const auto& values = plan.track.initialValue;
+  for (const auto& part : plan.parts) {
+    if (part.first > values.size() || part.count > values.size() - part.first) {
+      return false;
+    }
+    for (size_t index = 0; index < part.count; ++index) {
+      if (!std::isfinite(values[part.first + index])) {
+        return false;
+      }
+    }
+    Matrix partMatrix = Matrix::Identity();
+    if (part.type == "translate" && part.count == 2) {
+      partMatrix = Matrix::Translate(static_cast<float>(values[part.first]),
+                                     static_cast<float>(values[part.first + 1]));
+    } else if (part.type == "scale" && part.count == 2) {
+      partMatrix = Matrix::Scale(static_cast<float>(values[part.first]),
+                                 static_cast<float>(values[part.first + 1]));
+    } else if (part.type == "rotate" && part.count == 1) {
+      partMatrix = Matrix::Rotate(static_cast<float>(values[part.first]));
+    } else if (part.type == "skewX" && part.count == 1) {
+      partMatrix.c =
+          std::tan(static_cast<float>(values[part.first]) * 3.14159265358979323846f / 180.0f);
+    } else if (part.type == "skewY" && part.count == 1) {
+      partMatrix.b =
+          std::tan(static_cast<float>(values[part.first]) * 3.14159265358979323846f / 180.0f);
+    } else {
+      return false;
+    }
+    matrix = matrix * partMatrix;
+  }
+  *result = matrix;
+  return std::isfinite(matrix.a) && std::isfinite(matrix.b) && std::isfinite(matrix.c) &&
+         std::isfinite(matrix.d) && std::isfinite(matrix.tx) && std::isfinite(matrix.ty);
+}
+
+}  // namespace
+
 bool SVGAnimationWriter::EmitLayerTransformHosts(XMLBuilder& out, const LayerTransformPlan& plan,
                                                  size_t* hostCount) {
   if (hostCount == nullptr) {
@@ -5653,13 +5646,11 @@ bool SVGAnimationWriter::EmitLayerTransformHosts(XMLBuilder& out, const LayerTra
   if (plan.numeric.parts.size() <= 1) {
     return EmitTransformPlanInline(out, plan.numeric, &_budget, &_clockIdPool);
   }
-  std::string baseTransform = {};
-  if (_frameOracle != nullptr) {
-    baseTransform = FormatTransformMatrix(LayerTransformBaseMatrix(plan.layer));
-    if (failed()) {
-      return false;
-    }
+  Matrix baseMatrix = BuildLayerMatrix(plan.layer);
+  if (!TransformTrackInitialMatrix(plan.numeric, &baseMatrix)) {
+    baseMatrix = BuildLayerMatrix(plan.layer);
   }
+  std::string baseTransform = FormatTransformMatrix(baseMatrix);
   size_t opened = 0;
   if (!OpenTransformHosts(out, plan.numeric, baseTransform, &opened)) {
     return false;
@@ -5708,38 +5699,32 @@ bool SVGAnimationWriter::WriteLayerTransformAnimates(XMLBuilder& out, const Laye
 }
 
 Matrix SVGAnimationWriter::LayerTransformBaseMatrix(const Layer* layer) {
-  if (_frameOracle == nullptr || layer == nullptr) {
-    _budget.reject("layer transform baseline requires its actual source FrameOracle");
+  if (layer == nullptr) {
     return {};
   }
-  auto frame = _frameOracle->PrepareFrame(0);
-  const SVGInstanceLayerSnapshot* snapshot = nullptr;
-  if (frame != nullptr && OwnsLayerContext(layer) && !_activeLayerPath.empty()) {
-    snapshot = frame->LookupLayer(_activeLayerPath);
-  } else if (frame != nullptr) {
-    for (const auto& candidate : frame->layers) {
-      if (candidate.source == layer && candidate.instancePath == ActiveInstancePath()) {
-        if (snapshot != nullptr) {
-          _budget.reject("layer transform baseline requires its actual layer-slot identity");
-          return {};
-        }
-        snapshot = &candidate;
-      }
+  std::unique_ptr<LayerTransformPlan> owned = nullptr;
+  const LayerTransformPlan* plan = nullptr;
+  if (_pendingLayerTransform != nullptr && _pendingLayerTransform->layer == layer) {
+    plan = _pendingLayerTransform.get();
+  } else {
+    owned = std::make_unique<LayerTransformPlan>();
+    owned->layer = layer;
+    if (!BuildLayerTransformPlan(layer, owned.get()) || !owned->valid) {
+      return BuildLayerMatrix(layer);
     }
+    plan = owned.get();
   }
-  if (snapshot == nullptr) {
-    _budget.reject("layer transform baseline is missing its actual source slot");
-    return {};
+  if (plan == nullptr || !plan->valid) {
+    return BuildLayerMatrix(layer);
   }
-  const auto& matrix = snapshot->matrix3D;
-  auto w = matrix.getRowColumn(3, 3);
-  if (w == 0 || matrix.getRowColumn(3, 0) != 0 || matrix.getRowColumn(3, 1) != 0) {
-    _budget.reject("layer transform baseline requires a plane-affine source projection");
-    return {};
+  if (plan->exactTranslate || plan->numeric.parts.empty()) {
+    return BuildLayerMatrix(layer);
   }
-  return {matrix.getRowColumn(0, 0) / w, matrix.getRowColumn(1, 0) / w,
-          matrix.getRowColumn(0, 1) / w, matrix.getRowColumn(1, 1) / w,
-          matrix.getRowColumn(0, 3) / w, matrix.getRowColumn(1, 3) / w};
+  Matrix result = BuildLayerMatrix(layer);
+  if (!TransformTrackInitialMatrix(plan->numeric, &result)) {
+    return BuildLayerMatrix(layer);
+  }
+  return result;
 }
 
 bool SVGAnimationWriter::WriteVisibilityAnimate(XMLBuilder& out, const Node* target) {
@@ -6590,6 +6575,22 @@ bool SVGAnimationWriter::WriteSampledDataAnimates(XMLBuilder& out,
   sequence.keyTimes = track.keyTimes;
   sequence.discrete = track.discrete;
   sequence.compactDiscrete = track.discrete;
+  if (!track.discrete) {
+    sequence.initialValue = track.values.front();
+    sequence.finalValue = track.values.back();
+    sequence.gates.reserve(track.values.size() - 1);
+    for (size_t i = 0; i + 1 < track.values.size(); ++i) {
+      SmilGate gate = {};
+      gate.start = track.keyTimes[i];
+      gate.end = track.keyTimes[i + 1];
+      gate.startValue = track.values[i];
+      gate.endValue = track.values[i + 1];
+      gate.kind = gate.startValue == gate.endValue ? SVGCompiledSegmentKind::Hold
+                                                   : SVGCompiledSegmentKind::Linear;
+      gate.tickAligned = true;
+      sequence.gates.push_back(std::move(gate));
+    }
+  }
   if (timing.mirror) {
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2.0;
@@ -6611,6 +6612,60 @@ static bool SameSourceSet(const std::vector<const Element*>& left,
   return true;
 }
 
+static void CollectResolvedShapePaths(const std::vector<Element*>& elements,
+                                      std::vector<const Path*>* paths) {
+  if (paths == nullptr) {
+    return;
+  }
+  for (auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    auto type = element->nodeType();
+    if (type == NodeType::Path) {
+      paths->push_back(static_cast<const Path*>(element));
+    } else if (type == NodeType::Group || type == NodeType::TextBox) {
+      CollectResolvedShapePaths(static_cast<const Group*>(element)->elements, paths);
+    }
+  }
+}
+
+static bool BuildPathDataWithPoints(const PathData& source, const std::vector<Point>& points,
+                                    PathData* result) {
+  if (result == nullptr || points.size() != source.points().size()) {
+    return false;
+  }
+  size_t pointIndex = 0;
+  for (auto verb : source.verbs()) {
+    size_t count = static_cast<size_t>(PathData::PointsPerVerb(verb));
+    if (count > points.size() - std::min(pointIndex, points.size())) {
+      return false;
+    }
+    switch (verb) {
+      case PathVerb::Move:
+        result->moveTo(points[pointIndex].x, points[pointIndex].y);
+        break;
+      case PathVerb::Line:
+        result->lineTo(points[pointIndex].x, points[pointIndex].y);
+        break;
+      case PathVerb::Quad:
+        result->quadTo(points[pointIndex].x, points[pointIndex].y, points[pointIndex + 1].x,
+                       points[pointIndex + 1].y);
+        break;
+      case PathVerb::Cubic:
+        result->cubicTo(points[pointIndex].x, points[pointIndex].y, points[pointIndex + 1].x,
+                        points[pointIndex + 1].y, points[pointIndex + 2].x,
+                        points[pointIndex + 2].y);
+        break;
+      case PathVerb::Close:
+        result->close();
+        break;
+    }
+    pointIndex += count;
+  }
+  return true;
+}
+
 bool SVGAnimationWriter::BakeShapeFrame(const SVGShapeBakeContext& context, double frame,
                                         SVGShapeFrame* result) {
   struct TrimSnapshot {
@@ -6625,50 +6680,11 @@ bool SVGAnimationWriter::BakeShapeFrame(const SVGShapeBakeContext& context, doub
   };
   if (context.scope == nullptr || context.sources == nullptr || context.sampled == nullptr ||
       context.trims == nullptr || context.corners == nullptr || result == nullptr ||
-      (context.oracle == nullptr && context.resolver == nullptr)) {
+      context.resolver == nullptr) {
     return false;
   }
   const auto& sources = *context.sources;
   const auto& sampled = *context.sampled;
-  if (context.oracle != nullptr && context.layer != nullptr && !context.instancePath.empty() &&
-      context.frameRate > 0) {
-    auto elapsedUs = static_cast<int64_t>(
-        std::llround(static_cast<double>(frame) * 1000000.0 / context.frameRate));
-    auto sourceFrame = context.oracle->PrepareProbeFrame(elapsedUs);
-    if (sourceFrame == nullptr) {
-    }
-    if (sourceFrame != nullptr) {
-      const auto* layerSnapshot = sourceFrame->LookupLayer(context.instancePath, context.layer);
-      if (layerSnapshot != nullptr) {
-        for (const auto& op : layerSnapshot->draws) {
-          if (op.shape == nullptr) {
-            continue;
-          }
-          bool matched = false;
-          for (const auto* source : sources) {
-            if (op.sourceTag == source) {
-              matched = true;
-              break;
-            }
-          }
-          if (!matched) {
-            continue;
-          }
-          PathData data = PathDataFromSVGString("");
-          if (!TGFXPathToPathData(op.shape->getPath(), &data, 200000, 0.25f)) {
-            return false;
-          }
-          result->d = PathDataToSVGString(data);
-          result->points = data.points();
-          result->verbs = data.verbs();
-          return !result->d.empty();
-        }
-      }
-    }
-  }
-  if (context.resolver == nullptr) {
-    return false;
-  }
   std::vector<ShapeGeometryOverride> overrides = {};
   overrides.reserve(sources.size());
   for (const auto* source : sources) {
@@ -6736,6 +6752,9 @@ bool SVGAnimationWriter::BakeShapeFrame(const SVGShapeBakeContext& context, doub
     }
     if (source->nodeType() == NodeType::Path) {
       const auto* path = static_cast<const Path*>(source);
+      if (path->data == nullptr) {
+        return false;
+      }
       std::vector<Point> points = path->data->points();
       bool changed = false;
       for (const auto& entry : sampled) {
@@ -6808,14 +6827,37 @@ bool SVGAnimationWriter::BakeShapeFrame(const SVGShapeBakeContext& context, doub
   }
   auto resolved = context.resolver->resolveWithOverrides(*context.scope, overrides);
   context.resolver->clearModifierOverrides();
-  for (auto* element : resolved) {
-    if (element->nodeType() != NodeType::Path) {
+  std::vector<const Path*> resolvedPaths = {};
+  CollectResolvedShapePaths(resolved, &resolvedPaths);
+  for (const auto* path : resolvedPaths) {
+    if (!SameSourceSet(context.resolver->sourcesOf(path), sources)) {
       continue;
     }
-    if (!SameSourceSet(context.resolver->sourcesOf(element), sources)) {
-      continue;
+    if (path->data == nullptr) {
+      return false;
     }
-    const auto* path = static_cast<const Path*>(element);
+    const ShapeGeometryOverride* pointOverride = nullptr;
+    for (const auto& override : overrides) {
+      if (override.hasPoints && override.target == path) {
+        pointOverride = &override;
+        break;
+      }
+    }
+    if (pointOverride != nullptr) {
+      PathData data = PathDataFromSVGString("");
+      if (!BuildPathDataWithPoints(*path->data, pointOverride->points, &data) || data.isEmpty()) {
+        return false;
+      }
+      auto renderPos = path->renderPosition();
+      auto scale = path->renderScale();
+      if (renderPos.x != 0.0f || renderPos.y != 0.0f || scale != 1.0f) {
+        data.transform(Matrix::Translate(renderPos.x, renderPos.y) * Matrix::Scale(scale, scale));
+      }
+      result->d = PathDataToSVGString(data);
+      result->points = data.points();
+      result->verbs = data.verbs();
+      return !result->d.empty();
+    }
     result->d = PathDataToSVGString(*path->data);
     result->points = path->data->points();
     result->verbs = path->data->verbs();
@@ -6874,27 +6916,14 @@ bool SVGAnimationWriter::AppendRefinedShapeInterval(const SVGShapeBakeContext& c
                                     shapes);
 }
 
-bool SVGAnimationWriter::BuildPreparedShapeDataTrack(const Element* source,
-                                                     const std::vector<Element*>& scope,
-                                                     ModifierResolver* resolver,
-                                                     SVGSampledDataTrack* track) {
+bool SVGAnimationWriter::BuildShapeDataTrack(const Element* source,
+                                             const std::vector<Element*>& scope,
+                                             ModifierResolver* resolver,
+                                             SVGSampledDataTrack* track) {
   if (_plan == nullptr || source == nullptr || track == nullptr) {
     return false;
   }
-  std::vector<const Element*> sources = {};
-  for (auto* element : scope) {
-    if (element == nullptr) {
-      continue;
-    }
-    auto type = element->nodeType();
-    if (type == NodeType::Rectangle || type == NodeType::Ellipse || type == NodeType::Path ||
-        type == NodeType::Polystar) {
-      sources.push_back(element);
-    }
-  }
-  if (std::find(sources.begin(), sources.end(), source) == sources.end()) {
-    sources.push_back(source);
-  }
+  std::vector<const Element*> sources = {source};
   std::vector<SVGSampledShapeBinding> sampled = {};
   std::vector<TrimPath*> animatedTrims = {};
   std::vector<RoundCorner*> animatedCorners = {};
@@ -7162,10 +7191,6 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
 
   SVGShapeBakeContext context = {};
   context.resolver = resolver;
-  context.oracle = _frameOracle;
-  context.layer = _activeLayerSource;
-  context.instancePath = _activeLayerInstancePath;
-  context.frameRate = animation->frameRate > 0 ? animation->frameRate : 60.0f;
   context.scope = &scope;
   context.sources = &sources;
   context.sampled = &sampled;
@@ -7265,7 +7290,10 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
   track->source = sources.front();
   track->animation = animation;
   track->timeline = sampled.front().binding->timeline;
-  track->discrete = allHold || (needsShapeRefinement && !topologyStable);
+  bool singleSourceTrim = !animatedTrims.empty() && animatedCorners.empty() &&
+                          sources.size() == 1 && sources.front() != nullptr &&
+                          sources.front()->nodeType() != NodeType::Polystar;
+  track->discrete = allHold || (needsShapeRefinement && !topologyStable && !singleSourceTrim);
   return true;
 }
 
@@ -7620,7 +7648,7 @@ bool SVGAnimationWriter::WritePaintAnimates(XMLBuilder& out, const Node* painter
       SmilSequence alphaSequence;
       if (BuildColorSequences(channel, SVGTrackCompiler::Clock(*colorBinding),
                               painterAlpha * alphaMultiplier, &colorSequence, &alphaSequence,
-                              &_budget, timing.initialFrame, &_clockIdPool)) {
+                              &_budget, timing.initialFrame, &_clockIdPool, true)) {
         if (timing.mirror) {
           ApplyPingPong(&colorSequence);
           ApplyPingPong(&alphaSequence);
