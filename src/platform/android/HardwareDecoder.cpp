@@ -267,8 +267,8 @@ bool HardwareDecoder::release(int64_t index, bool render) {
   return false;
 }
 
-std::shared_ptr<tgfx::ImageBuffer> HardwareDecoder::acquire(int64_t timestampNanoseconds) {
-  return imageReader->acquireNextBuffer(timestampNanoseconds);
+std::shared_ptr<tgfx::ImageBuffer> HardwareDecoder::acquire(int64_t timestampMicroseconds) {
+  return imageReader->acquireNextBuffer(timestampMicroseconds);
 }
 
 }  // namespace pag
