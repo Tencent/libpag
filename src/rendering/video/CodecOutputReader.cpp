@@ -79,16 +79,15 @@ std::shared_ptr<tgfx::ImageBuffer> CodecOutputReader::render(CodecOutputSource& 
   if (!hasOutput && (frameRead == nullptr || !frameRead->isCurrent())) {
     return nullptr;
   }
-  auto timestamp = outputTimestamp * 1000;
   if (hasOutput && !releasePendingOutput(source, true)) {
     return nullptr;
   }
   frameRead = std::make_shared<FrameRead>();
   frameRead->sourceGeneration = timeline.generation;
   frameRead->generation = timeline.generation->load(std::memory_order_acquire);
-  frameRead->options->targetTimestamp = timestamp;
-  frameRead->verifiedTargetTimestamp = timestamp;
-  frameRead->buffer = source.acquire(timestamp);
+  frameRead->options->targetTimestamp = outputTimestamp;
+  frameRead->verifiedTargetTimestamp = outputTimestamp;
+  frameRead->buffer = source.acquire(outputTimestamp);
   return frameRead->buffer;
 }
 
