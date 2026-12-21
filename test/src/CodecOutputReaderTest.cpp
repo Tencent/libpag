@@ -90,10 +90,10 @@ class FakeCodecOutputSource : public CodecOutputSource {
     return releaseSucceeds;
   }
 
-  std::shared_ptr<tgfx::ImageBuffer> acquire(int64_t timestampNanoseconds) override {
-    acquisitionTargets.push_back(timestampNanoseconds);
+  std::shared_ptr<tgfx::ImageBuffer> acquire(int64_t timestampMicroseconds) override {
+    acquisitionTargets.push_back(timestampMicroseconds);
     releaseCountsAtAcquire.push_back(releases.size());
-    buffer = std::make_shared<CodecDeliveryBuffer>(receiptTimestamp, timestampNanoseconds,
+    buffer = std::make_shared<CodecDeliveryBuffer>(receiptTimestamp, timestampMicroseconds,
                                                    deliveryState);
     return buffer;
   }
@@ -117,7 +117,7 @@ PAG_TEST(CodecOutputReaderTest, NativeTimestampBindsReadyCredentialAtAcquire) {
   CodecOutputReader reader(timeline);
   FakeCodecOutputSource source;
   source.outputs.push_back({7, 1234, 1, false});
-  source.receiptTimestamp = 1234000;
+  source.receiptTimestamp = 1234;
   ASSERT_EQ(reader.decode(source), DecodingResult::Success);
   EXPECT_EQ(reader.presentationTime(), 1234);
   EXPECT_EQ(reader.getFrameRead(), nullptr);
@@ -127,12 +127,12 @@ PAG_TEST(CodecOutputReaderTest, NativeTimestampBindsReadyCredentialAtAcquire) {
   EXPECT_EQ(read->buffer, source.buffer);
   EXPECT_EQ(read->sourceGeneration, timeline.generation);
   EXPECT_EQ(read->generation, timeline.generation->load());
-  EXPECT_EQ(read->options->targetTimestamp, 1234000);
+  EXPECT_EQ(read->options->targetTimestamp, 1234);
   EXPECT_EQ(read->verifiedTargetTimestamp, source.buffer->targetTimestamp);
   EXPECT_TRUE(read->hasVerifiedDelivery());
   ASSERT_EQ(source.releases.size(), 1u);
   EXPECT_EQ(source.releases[0], std::make_pair(int64_t{7}, true));
-  EXPECT_EQ(source.acquisitionTargets, std::vector<int64_t>({1234000}));
+  EXPECT_EQ(source.acquisitionTargets, std::vector<int64_t>({1234}));
   EXPECT_EQ(source.releaseCountsAtAcquire, std::vector<size_t>({1}));
 }
 
@@ -141,7 +141,7 @@ PAG_TEST(CodecOutputReaderTest, FlushOffsetIsNotAPlaybackTime) {
   CodecOutputReader reader(timeline);
   FakeCodecOutputSource source;
   source.outputs.push_back({1, 1000, 1, false});
-  source.receiptTimestamp = 1000000;
+  source.receiptTimestamp = 1000;
   ASSERT_EQ(reader.decode(source), DecodingResult::Success);
   ASSERT_NE(reader.render(source), nullptr);
   auto previousRead = reader.getFrameRead();
@@ -155,12 +155,12 @@ PAG_TEST(CodecOutputReaderTest, FlushOffsetIsNotAPlaybackTime) {
   ASSERT_TRUE(timeline.encode(1000, &rawTimestamp));
   ASSERT_EQ(rawTimestamp, 4001);
   source.outputs.push_back({2, rawTimestamp, 1, false});
-  source.receiptTimestamp = rawTimestamp * 1000;
+  source.receiptTimestamp = rawTimestamp;
   ASSERT_EQ(reader.decode(source), DecodingResult::Success);
   EXPECT_EQ(reader.presentationTime(), 1000);
   ASSERT_NE(reader.render(source), nullptr);
-  EXPECT_EQ(source.acquisitionTargets.back(), 4001000);
-  EXPECT_EQ(reader.getFrameRead()->options->targetTimestamp, 4001000);
+  EXPECT_EQ(source.acquisitionTargets.back(), 4001);
+  EXPECT_EQ(reader.getFrameRead()->options->targetTimestamp, 4001);
   EXPECT_TRUE(reader.getFrameRead()->hasVerifiedDelivery());
 }
 
@@ -173,18 +173,18 @@ PAG_TEST(CodecOutputReaderTest, ReorderedOutputsPreserveTheirOwnMediaTimesAndTar
     int64_t rawTimestamp = 0;
     ASSERT_TRUE(timeline.encode(mediaTime, &rawTimestamp));
     source.outputs.push_back({mediaTime, rawTimestamp, 1, false});
-    source.receiptTimestamp = rawTimestamp * 1000;
+    source.receiptTimestamp = rawTimestamp;
     ASSERT_EQ(reader.decode(source), DecodingResult::Success);
     EXPECT_EQ(reader.presentationTime(), mediaTime);
     ASSERT_NE(reader.render(source), nullptr);
-    EXPECT_EQ(source.acquisitionTargets.back(), rawTimestamp * 1000);
+    EXPECT_EQ(source.acquisitionTargets.back(), rawTimestamp);
     EXPECT_TRUE(reader.getFrameRead()->hasVerifiedDelivery());
   }
-  EXPECT_EQ(source.acquisitionTargets, std::vector<int64_t>({5001000, 3001000, 4001000}));
+  EXPECT_EQ(source.acquisitionTargets, std::vector<int64_t>({5001, 3001, 4001}));
 }
 
 PAG_TEST(CodecOutputReaderTest, MismatchedReceiptTimesOutWithoutVerification) {
-  for (auto receipt : {int64_t{0}, int64_t{2000000}}) {
+  for (auto receipt : {int64_t{0}, int64_t{2000}}) {
     CodecTimeline timeline(3000);
     CodecOutputReader reader(timeline);
     FakeCodecOutputSource source;
@@ -193,7 +193,7 @@ PAG_TEST(CodecOutputReaderTest, MismatchedReceiptTimesOutWithoutVerification) {
     ASSERT_EQ(reader.decode(source), DecodingResult::Success);
     ASSERT_NE(reader.render(source), nullptr);
     EXPECT_EQ(source.buffer->status(), tgfx::ImageBufferStatus::Timeout);
-    EXPECT_EQ(source.acquisitionTargets, std::vector<int64_t>({1000000}));
+    EXPECT_EQ(source.acquisitionTargets, std::vector<int64_t>({1000}));
     EXPECT_FALSE(reader.getFrameRead()->matchesTarget());
     EXPECT_FALSE(reader.getFrameRead()->hasVerifiedDelivery());
   }
@@ -208,11 +208,11 @@ PAG_TEST(CodecOutputReaderTest, SameSampleRetryAcquiresWithoutDoubleRelease) {
   ASSERT_NE(reader.render(source), nullptr);
   EXPECT_FALSE(reader.getFrameRead()->hasVerifiedDelivery());
   ASSERT_EQ(reader.decode(source), DecodingResult::TryAgainLater);
-  source.receiptTimestamp = 1000000;
+  source.receiptTimestamp = 1000;
   ASSERT_NE(reader.render(source), nullptr);
   EXPECT_TRUE(reader.getFrameRead()->hasVerifiedDelivery());
   EXPECT_EQ(source.releases.size(), 1u);
-  EXPECT_EQ(source.acquisitionTargets, std::vector<int64_t>({1000000, 1000000}));
+  EXPECT_EQ(source.acquisitionTargets, std::vector<int64_t>({1000, 1000}));
 }
 
 PAG_TEST(CodecOutputReaderTest, OldGenerationOutputIsDiscardedBeforeCurrentOutput) {
@@ -230,7 +230,7 @@ PAG_TEST(CodecOutputReaderTest, OldGenerationOutputIsDiscardedBeforeCurrentOutpu
   EXPECT_EQ(source.releases[0], std::make_pair(int64_t{1}, false));
   ASSERT_EQ(reader.decode(source), DecodingResult::Success);
   EXPECT_EQ(reader.presentationTime(), 1000);
-  source.receiptTimestamp = 4001000;
+  source.receiptTimestamp = 4001;
   ASSERT_NE(reader.render(source), nullptr);
   EXPECT_TRUE(reader.getFrameRead()->hasVerifiedDelivery());
 }
@@ -293,7 +293,7 @@ PAG_TEST(CodecOutputReaderTest, ImageEndMarkerRendersBeforeEndOfStream) {
   CodecOutputReader reader(timeline);
   FakeCodecOutputSource source;
   source.outputs.push_back({5, 3000, 1, true});
-  source.receiptTimestamp = 3000000;
+  source.receiptTimestamp = 3000;
   ASSERT_EQ(reader.decode(source), DecodingResult::Success);
   EXPECT_TRUE(source.releases.empty());
   ASSERT_NE(reader.render(source), nullptr);
@@ -349,7 +349,7 @@ PAG_TEST(CodecOutputReaderTest, RenderReleaseFailureRetainsIndexAndInvalidatesCr
   CodecOutputReader reader(timeline);
   FakeCodecOutputSource source;
   source.outputs.push_back({1, 1000, 1, false});
-  source.receiptTimestamp = 1000000;
+  source.receiptTimestamp = 1000;
   ASSERT_EQ(reader.decode(source), DecodingResult::Success);
   ASSERT_NE(reader.render(source), nullptr);
   auto previousRead = reader.getFrameRead();
