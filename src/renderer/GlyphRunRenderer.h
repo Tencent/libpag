@@ -49,8 +49,9 @@ class GlyphRunRenderer {
    * inverse matrix to convert from layout coordinates to Text local coordinates. Writes the
    * resulting TextBlob and per-glyph anchors directly into text->glyphData. Each written run stores
    * the complete logical source text segment of text->text in TextBlob text, including '\t' and
-   * '\n' separators, and stores the source characters mapped to its glyphs in mappingText,
-   * excluding separators and missing glyphs.
+   * '\n' separators. Fonts built for this Text carry a GlyphID-to-Unicode table derived from the
+   * source slots when that table can be validated; those typefaces are not stored in the Font
+   * render cache.
    *
    * Side effect: lazily caches a built tgfx::Typeface on each referenced pagx::Font node, so
    * concurrent calls touching overlapping Font nodes are not safe; callers must serialize per
@@ -61,7 +62,7 @@ class GlyphRunRenderer {
   /**
    * Builds a TextBlob from runtime layout glyph runs (TextLayoutGlyphRun), applying the inverse
    * matrix to convert from layout coordinates to Text local coordinates. Each written run stores
-   * its own actualText in TextBlob text and its mappingText in mappingText.
+   * its own actualText in TextBlob text.
    *
    * @param actualText Fallback text assigned to the first written run when no written run carries
    * actualText.

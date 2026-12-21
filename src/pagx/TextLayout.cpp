@@ -184,17 +184,12 @@ static bool FindLeadingGapStart(const std::vector<TextLayoutSourceSpan>& globalS
 
 static void BuildLayoutGlyphRunTextInternal(const std::string& sourceText,
                                             const std::vector<TextLayoutSourceSpan>& spans,
-                                            std::string* actualText, std::string* mappingText,
-                                            bool hasLeadingGap, uint32_t leadingGapStart) {
-  if (actualText != nullptr) {
-    actualText->clear();
-  }
-  if (mappingText != nullptr) {
-    mappingText->clear();
-  }
-  if (actualText == nullptr && mappingText == nullptr) {
+                                            std::string* actualText, bool hasLeadingGap,
+                                            uint32_t leadingGapStart) {
+  if (actualText == nullptr) {
     return;
   }
+  actualText->clear();
   const uint32_t sourceSize = ClampByteOffset(sourceText.size(), sourceText.size());
   auto uniqueSpans = NormalizeSourceSpans(spans, sourceSize);
   if (uniqueSpans.empty()) {
@@ -210,19 +205,14 @@ static void BuildLayoutGlyphRunTextInternal(const std::string& sourceText,
     }
     const char* clusterData = sourceText.data() + span.start;
     size_t clusterLength = span.end - span.start;
-    if (mappingText != nullptr) {
-      mappingText->append(clusterData, clusterLength);
-    }
-    if (actualText != nullptr) {
-      actualText->append(clusterData, clusterLength);
-    }
+    actualText->append(clusterData, clusterLength);
   }
 }
 
 void BuildLayoutGlyphRunText(const std::string& sourceText,
                              const std::vector<TextLayoutSourceSpan>& spans,
-                             std::string* actualText, std::string* mappingText) {
-  BuildLayoutGlyphRunTextInternal(sourceText, spans, actualText, mappingText, false, 0);
+                             std::string* actualText) {
+  BuildLayoutGlyphRunTextInternal(sourceText, spans, actualText, false, 0);
 }
 
 template <typename GlyphType>
@@ -247,8 +237,8 @@ static void BuildRunTextWithLeadingGap(const std::string& content,
     hasLeadingGap =
         FindLeadingGapStart(globalSpans, normalizedSpans.front().start, &leadingGapStart);
   }
-  BuildLayoutGlyphRunTextInternal(content, runSpans, &run->actualText, &run->mappingText,
-                                  hasLeadingGap, leadingGapStart);
+  BuildLayoutGlyphRunTextInternal(content, runSpans, &run->actualText, hasLeadingGap,
+                                  leadingGapStart);
 }
 
 // Build context that maintains state during text layout

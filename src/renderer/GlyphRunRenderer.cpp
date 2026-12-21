@@ -18,6 +18,9 @@
 
 #include "GlyphRunRenderer.h"
 #include <cmath>
+#include <cstdint>
+#include <unordered_map>
+#include <utility>
 #include "base/utils/MathUtil.h"
 #include "pagx/TextLayout.h"
 #include "pagx/nodes/Font.h"
@@ -26,36 +29,43 @@
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/utils/Base64.h"
+#include "renderer/BidiResolver.h"
+#include "renderer/LineBreaker.h"
 #include "renderer/ToTGFX.h"
+#include "renderer/UTF8Utils.h"
 #include "tgfx/core/CustomTypeface.h"
 #include "tgfx/core/Font.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Path.h"
 #include "tgfx/core/RSXform.h"
 #include "tgfx/core/TextBlobBuilder.h"
-#include "tgfx/core/UTF.h"
 
 namespace pagx {
 
 struct UTF8Codepoint {
   const char* data = nullptr;
   size_t length = 0;
+  tgfx::Unichar unichar = 0;
 };
 
-static void ParseUTF8Codepoints(const std::string& text, std::vector<UTF8Codepoint>* codepoints) {
-  const char* ptr = text.data();
-  const char* end = ptr + text.size();
-  while (ptr < end) {
-    const char* start = ptr;
-    auto unicode = tgfx::UTF::NextUTF8(&ptr, end);
-    if (unicode < 0) {
-      break;
+// DecodeUTF8 reports invalid sequences as one-byte U+FFFD, which stays distinguishable from a
+// valid three-byte literal U+FFFD.
+static bool ParseUTF8Codepoints(const std::string& text, std::vector<UTF8Codepoint>* codepoints) {
+  size_t offset = 0;
+  while (offset < text.size()) {
+    int32_t decoded = 0;
+    size_t consumed = DecodeUTF8(text.data() + offset, text.size() - offset, &decoded);
+    if (consumed == 0 || (decoded == 0xFFFD && consumed == 1)) {
+      return false;
     }
     UTF8Codepoint codepoint = {};
-    codepoint.data = start;
-    codepoint.length = static_cast<size_t>(ptr - start);
+    codepoint.data = text.data() + offset;
+    codepoint.length = consumed;
+    codepoint.unichar = static_cast<tgfx::Unichar>(decoded);
     codepoints->push_back(codepoint);
+    offset += consumed;
   }
+  return true;
 }
 
 // Returns true if the matrix can be represented as an RSXform (uniform scale + rotation +
@@ -87,8 +97,7 @@ static GlyphPositionMode PromoteMode(GlyphPositionMode a, GlyphPositionMode b) {
 static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font& font,
                                 const tgfx::GlyphID* glyphs, size_t count,
                                 const std::vector<tgfx::Matrix>& glyphMatrices,
-                                GlyphPositionMode mode, const std::string& actualText,
-                                const std::string& mappingText) {
+                                GlyphPositionMode mode, const std::string& actualText) {
   if (mode == GlyphPositionMode::Matrix) {
     auto& buffer = builder.allocRunMatrix(font, count);
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -103,7 +112,6 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       buffer.positions[offset + 5] = m.getTranslateY();
     }
     buffer.text->assign(actualText);
-    buffer.mappingText->assign(mappingText);
   } else if (mode == GlyphPositionMode::RSXform) {
     auto& buffer = builder.allocRunRSXform(font, count);
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -114,7 +122,6 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
           tgfx::RSXform::Make(m.getScaleX(), m.getSkewY(), m.getTranslateX(), m.getTranslateY());
     }
     buffer.text->assign(actualText);
-    buffer.mappingText->assign(mappingText);
   } else {
     auto& buffer = builder.allocRunPos(font, count);
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -124,30 +131,46 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
           tgfx::Point::Make(glyphMatrices[i].getTranslateX(), glyphMatrices[i].getTranslateY());
     }
     buffer.text->assign(actualText);
-    buffer.mappingText->assign(mappingText);
   }
 }
 
-std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fontNode) {
-  if (fontNode == nullptr) {
+static bool ApplyGlyphMapping(tgfx::CustomTypefaceBuilder* builder,
+                              const std::vector<tgfx::Unichar>& pagxMapping,
+                              const std::vector<tgfx::GlyphID>& builderGlyphIDs,
+                              size_t glyphCount) {
+  if (builder == nullptr || glyphCount == 0) {
+    return false;
+  }
+  std::vector<tgfx::Unichar> builderMapping(glyphCount + 1, 0);
+  bool hasMapping = false;
+  for (size_t pagxID = 1; pagxID < pagxMapping.size(); pagxID++) {
+    auto unicode = pagxMapping[pagxID];
+    if (unicode == 0) {
+      continue;
+    }
+    if (pagxID >= builderGlyphIDs.size()) {
+      return false;
+    }
+    auto builderID = builderGlyphIDs[pagxID];
+    if (builderID == 0 || builderID != pagxID ||
+        static_cast<size_t>(builderID) >= builderMapping.size()) {
+      return false;
+    }
+    builderMapping[builderID] = unicode;
+    hasMapping = true;
+  }
+  if (!hasMapping) {
+    return false;
+  }
+  builder->setGlyphToUnicodeMap(std::move(builderMapping));
+  return true;
+}
+
+static std::shared_ptr<tgfx::Typeface> BuildTypefaceInternal(
+    Font* fontNode, const std::vector<tgfx::Unichar>* pagxMapping) {
+  if (fontNode == nullptr || fontNode->glyphs.empty()) {
     return nullptr;
   }
-  if (fontNode->renderCache == nullptr) {
-    fontNode->renderCache = std::make_unique<FontRenderCache>();
-  }
-  auto& cache = *fontNode->renderCache;
-  if (cache.built) {
-    return cache.typeface;
-  }
-
-  // Mark the build as attempted up-front so that pathological Fonts (empty glyphs, mixed
-  // path+image, or builders that fail to detach) are not retried on every render call.
-  cache.built = true;
-
-  if (fontNode->glyphs.empty()) {
-    return nullptr;
-  }
-
   bool hasPath = false;
   bool hasImage = false;
   for (const auto& glyph : fontNode->glyphs) {
@@ -165,21 +188,44 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
   std::shared_ptr<tgfx::Typeface> typeface = nullptr;
   if (hasPath) {
     tgfx::PathTypefaceBuilder builder(fontNode->unitsPerEm);
-    for (const auto& glyph : fontNode->glyphs) {
+    std::vector<tgfx::GlyphID> builderGlyphIDs = {};
+    if (pagxMapping != nullptr) {
+      builderGlyphIDs.assign(fontNode->glyphs.size() + 1, 0);
+    }
+    size_t glyphCount = 0;
+    for (size_t i = 0; i < fontNode->glyphs.size(); i++) {
+      const auto& glyph = fontNode->glyphs[i];
+      tgfx::GlyphID builderID = 0;
       if (glyph->path != nullptr) {
         auto path = ToTGFX(*glyph->path);
         if (glyph->offset.x != 0 || glyph->offset.y != 0) {
           path.transform(tgfx::Matrix::MakeTrans(glyph->offset.x, glyph->offset.y));
         }
-        builder.addGlyph(path, glyph->advance);
+        builderID = builder.addGlyph(path, glyph->advance);
       } else {
-        builder.addGlyph(tgfx::Path(), glyph->advance);
+        builderID = builder.addGlyph(tgfx::Path(), glyph->advance);
       }
+      if (builderID != 0) {
+        glyphCount++;
+        if (pagxMapping != nullptr) {
+          builderGlyphIDs[i + 1] = builderID;
+        }
+      }
+    }
+    if (pagxMapping != nullptr &&
+        !ApplyGlyphMapping(&builder, *pagxMapping, builderGlyphIDs, glyphCount)) {
+      return nullptr;
     }
     typeface = builder.detach();
   } else {
     tgfx::ImageTypefaceBuilder builder(fontNode->unitsPerEm);
-    for (const auto& glyph : fontNode->glyphs) {
+    std::vector<tgfx::GlyphID> builderGlyphIDs = {};
+    if (pagxMapping != nullptr) {
+      builderGlyphIDs.assign(fontNode->glyphs.size() + 1, 0);
+    }
+    size_t glyphCount = 0;
+    for (size_t i = 0; i < fontNode->glyphs.size(); i++) {
+      const auto& glyph = fontNode->glyphs[i];
       if (glyph->image == nullptr) {
         continue;
       }
@@ -196,24 +242,93 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
         codec = tgfx::ImageCodec::MakeFrom(imageNode->filePath);
       }
       if (codec) {
-        builder.addGlyph(codec, ToTGFX(glyph->offset), glyph->advance);
+        auto builderID = builder.addGlyph(codec, ToTGFX(glyph->offset), glyph->advance);
+        if (builderID != 0) {
+          glyphCount++;
+          if (pagxMapping != nullptr) {
+            builderGlyphIDs[i + 1] = builderID;
+          }
+        }
       }
+    }
+    if (pagxMapping != nullptr &&
+        !ApplyGlyphMapping(&builder, *pagxMapping, builderGlyphIDs, glyphCount)) {
+      return nullptr;
     }
     typeface = builder.detach();
   }
+  return typeface;
+}
 
-  fontNode->renderCache->typeface = typeface;
+static std::shared_ptr<tgfx::Typeface> BuildTypefaceWithMapping(
+    Font* fontNode, const std::vector<tgfx::Unichar>& pagxMapping) {
+  if (fontNode == nullptr || pagxMapping.size() != fontNode->glyphs.size() + 1) {
+    return nullptr;
+  }
+  return BuildTypefaceInternal(fontNode, &pagxMapping);
+}
+
+std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fontNode) {
+  if (fontNode == nullptr) {
+    return nullptr;
+  }
+  if (fontNode->renderCache == nullptr) {
+    fontNode->renderCache = std::make_unique<FontRenderCache>();
+  }
+  auto& cache = *fontNode->renderCache;
+  if (cache.built) {
+    return cache.typeface;
+  }
+
+  // Mark the build as attempted up-front so that pathological Fonts (empty glyphs, mixed
+  // path+image, or builders that fail to detach) are not retried on every render call.
+  cache.built = true;
+  auto typeface = BuildTypefaceInternal(fontNode, nullptr);
+  cache.typeface = typeface;
   return typeface;
 }
 
 struct ResolvedGlyphRun {
   std::shared_ptr<tgfx::Typeface> typeface = nullptr;
   std::string actualText = {};
-  std::string mappingText = {};
+};
+
+struct EmbeddedGlyphMapping {
+  Font* font = nullptr;
+  tgfx::GlyphID glyphID = 0;
+  tgfx::Unichar unicode = 0;
+};
+
+struct FontMappingState {
+  std::unordered_map<tgfx::GlyphID, tgfx::Unichar> glyphToUnicode = {};
+  bool valid = true;
 };
 
 static bool IsGlyphRunSeparator(const UTF8Codepoint& codepoint) {
   return codepoint.length == 1 && (codepoint.data[0] == '\n' || codepoint.data[0] == '\t');
+}
+
+// Rejects code points that LineBreaker classifies as combining marks or emoji components, whose
+// glyph order or one-to-one source slot mapping cannot be verified from the slot-consuming PAGX
+// contract.
+static bool IsUnsafeMappingCodepoint(tgfx::Unichar unichar) {
+  return LineBreaker::GetLineBreakClass(unichar) == LineBreakClass::CM;
+}
+
+static bool HasUnsafeEmbeddedBidi(const std::string& text) {
+  if (text.empty()) {
+    return false;
+  }
+  auto bidi = BidiResolver::Resolve(text);
+  if (bidi.isRTL) {
+    return true;
+  }
+  for (const auto& run : bidi.runs) {
+    if (run.level != 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool ConsumeEmbeddedCodepoint(const std::vector<UTF8Codepoint>& codepoints,
@@ -240,21 +355,29 @@ static void FlushPendingSeparators(std::string* pendingSeparators, std::string* 
   pendingSeparators->clear();
 }
 
-static void CollectEmbeddedRunTexts(const GlyphRun& run,
+static bool CollectEmbeddedRunTexts(const GlyphRun& run,
                                     const std::vector<UTF8Codepoint>& codepoints,
                                     size_t* codepointIndex, std::string* pendingSeparators,
-                                    ResolvedGlyphRun* resolved) {
+                                    ResolvedGlyphRun* resolved,
+                                    std::vector<EmbeddedGlyphMapping>* mappings) {
   for (size_t i = 0; i < run.glyphs.size(); i++) {
     UTF8Codepoint codepoint = {};
     if (!ConsumeEmbeddedCodepoint(codepoints, codepointIndex, pendingSeparators, &codepoint)) {
-      break;
+      return false;
     }
     FlushPendingSeparators(pendingSeparators, &resolved->actualText);
     if (run.glyphs[i] != 0) {
       resolved->actualText.append(codepoint.data, codepoint.length);
-      resolved->mappingText.append(codepoint.data, codepoint.length);
+      if (mappings != nullptr) {
+        EmbeddedGlyphMapping mapping = {};
+        mapping.font = run.font;
+        mapping.glyphID = run.glyphs[i];
+        mapping.unicode = codepoint.unichar;
+        mappings->push_back(mapping);
+      }
     }
   }
+  return true;
 }
 
 static void SkipEmbeddedRunSource(size_t glyphCount, const std::vector<UTF8Codepoint>& codepoints,
@@ -275,9 +398,6 @@ static void AppendTrailingEmbeddedSource(const std::vector<UTF8Codepoint>& codep
     const auto& codepoint = codepoints[*codepointIndex];
     (*codepointIndex)++;
     resolved->actualText.append(codepoint.data, codepoint.length);
-    if (!IsGlyphRunSeparator(codepoint)) {
-      resolved->mappingText.append(codepoint.data, codepoint.length);
-    }
   }
 }
 
@@ -287,8 +407,34 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
   }
 
   std::vector<UTF8Codepoint> codepoints = {};
-  ParseUTF8Codepoints(text->text, &codepoints);
+  bool sourceValid = ParseUTF8Codepoints(text->text, &codepoints);
+  size_t sourceSlotCount = 0;
+  bool unsafeSource = false;
+  if (sourceValid) {
+    for (const auto& codepoint : codepoints) {
+      if (IsGlyphRunSeparator(codepoint)) {
+        continue;
+      }
+      sourceSlotCount++;
+      if (!unsafeSource && IsUnsafeMappingCodepoint(codepoint.unichar)) {
+        unsafeSource = true;
+      }
+    }
+    if (!unsafeSource) {
+      unsafeSource = HasUnsafeEmbeddedBidi(text->text);
+    }
+  }
+  size_t glyphSlotCount = 0;
+  for (const auto* run : text->glyphRuns) {
+    if (run == nullptr || run->glyphs.empty()) {
+      continue;
+    }
+    glyphSlotCount += run->glyphs.size();
+  }
+  bool mappingEligible = sourceValid && !unsafeSource && sourceSlotCount == glyphSlotCount;
+
   std::vector<ResolvedGlyphRun> resolvedRuns(text->glyphRuns.size());
+  std::vector<EmbeddedGlyphMapping> mappingEntries = {};
   std::string pendingSeparators = {};
   size_t codepointIndex = 0;
   size_t lastOutputRun = 0;
@@ -308,7 +454,10 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
     }
     auto& resolved = resolvedRuns[runIndex];
     resolved.typeface = std::move(typeface);
-    CollectEmbeddedRunTexts(*run, codepoints, &codepointIndex, &pendingSeparators, &resolved);
+    if (!CollectEmbeddedRunTexts(*run, codepoints, &codepointIndex, &pendingSeparators, &resolved,
+                                 &mappingEntries)) {
+      mappingEligible = false;
+    }
     lastOutputRun = runIndex;
     hasOutputRun = true;
   }
@@ -316,6 +465,37 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
   if (hasOutputRun) {
     AppendTrailingEmbeddedSource(codepoints, &codepointIndex, &pendingSeparators,
                                  &resolvedRuns[lastOutputRun]);
+  }
+
+  std::unordered_map<Font*, std::shared_ptr<tgfx::Typeface>> mappedTypefaces = {};
+  if (mappingEligible && !mappingEntries.empty()) {
+    std::unordered_map<Font*, FontMappingState> fontStates = {};
+    for (const auto& entry : mappingEntries) {
+      auto& state = fontStates[entry.font];
+      if (entry.glyphID > entry.font->glyphs.size()) {
+        state.valid = false;
+        continue;
+      }
+      auto inserted = state.glyphToUnicode.emplace(entry.glyphID, entry.unicode);
+      if (!inserted.second && inserted.first->second != entry.unicode) {
+        state.valid = false;
+      }
+    }
+    for (const auto& stateEntry : fontStates) {
+      auto* fontNode = stateEntry.first;
+      const auto& state = stateEntry.second;
+      if (!state.valid || state.glyphToUnicode.empty()) {
+        continue;
+      }
+      std::vector<tgfx::Unichar> pagxMapping(fontNode->glyphs.size() + 1, 0);
+      for (const auto& glyphEntry : state.glyphToUnicode) {
+        pagxMapping[glyphEntry.first] = glyphEntry.second;
+      }
+      auto mappedTypeface = BuildTypefaceWithMapping(fontNode, pagxMapping);
+      if (mappedTypeface != nullptr) {
+        mappedTypefaces[fontNode] = std::move(mappedTypeface);
+      }
+    }
   }
 
   tgfx::TextBlobBuilder builder = {};
@@ -330,7 +510,12 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
       continue;
     }
 
-    tgfx::Font font(resolved.typeface, run->fontSize);
+    auto typeface = resolved.typeface;
+    auto mapped = mappedTypefaces.find(run->font);
+    if (mapped != mappedTypefaces.end()) {
+      typeface = mapped->second;
+    }
+    tgfx::Font font(typeface, run->fontSize);
     font.setFauxBold(text->fauxBold);
     font.setFauxItalic(text->fauxItalic);
     size_t count = run->glyphs.size();
@@ -417,7 +602,7 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
 
     // Step 3: Write glyphs into the TextBlob with the determined mode.
     WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode,
-                        resolved.actualText, resolved.mappingText);
+                        resolved.actualText);
   }
 
   text->glyphData->textBlob = builder.build();
@@ -483,8 +668,7 @@ std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
       runText = actualText;
       useFallbackText = false;
     }
-    WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode, runText,
-                        run.mappingText);
+    WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode, runText);
   }
 
   return builder.build();

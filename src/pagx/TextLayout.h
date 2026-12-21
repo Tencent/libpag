@@ -44,16 +44,15 @@ struct TextLayoutSourceSpan {
 };
 
 /**
- * Builds a run's mappingText and actualText from glyph cluster spans. Spans are clamped to the
- * source text, deduplicated by start offset, and ordered by logical start offset. mappingText
- * contains only the unique cluster slices; actualText also keeps whitespace and control
- * characters in gaps between adjacent clusters. Source text outside the span range is excluded.
- * Null output pointers are ignored. A subset of a run's glyphs can be passed to rebuild the two
- * texts for an embedded glyph subset.
+ * Builds a run's actualText from glyph cluster spans. Spans are clamped to the source text,
+ * deduplicated by start offset, and ordered by logical start offset. actualText keeps the unique
+ * cluster slices and also preserves whitespace and control characters in gaps between adjacent
+ * clusters. Source text outside the span range is excluded. Null output pointers are ignored. A
+ * subset of a run's glyphs can be passed to rebuild actualText for an embedded glyph subset.
  */
 void BuildLayoutGlyphRunText(const std::string& sourceText,
                              const std::vector<TextLayoutSourceSpan>& spans,
-                             std::string* actualText, std::string* mappingText);
+                             std::string* actualText);
 
 /**
  * A run of positioned glyphs with the same font, produced by the text layout engine.
@@ -68,9 +67,6 @@ struct TextLayoutGlyphRun {
   // Logical-order source UTF-8 of the run, including layout separators between visible clusters
   // and excluding missing glyphs and overflow-hidden content.
   std::string actualText = {};
-  // Logical-order source UTF-8 of each glyph's cluster, shared clusters once, layout separators
-  // excluded.
-  std::string mappingText = {};
   // Per-glyph HarfBuzz cluster byte range [start, end) in the shape source text, parallel to
   // glyphs; zero when unknown.
   std::vector<uint32_t> clusterStarts = {};
