@@ -697,6 +697,29 @@ CLI_TEST(PAGXHTMLD2CTest, PreparedSnapshotRastersAndOutsets) {
   EXPECT_EQ(html.find("data-export="), std::string::npos);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, PreparedCurvedForegroundKeepsItsPaintBounds) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="200" data-from="ardot">
+    <Layer id="frame" width="120" height="60" data-node-type="4">
+      <Path data="M8 4H98Q108 4 108 14V44H8Z"/><Fill color="#FFFFFF"/>
+      <Stroke width="1" placement="foreground"><ConicGradient center="50,20">
+        <ColorStop offset="0" color="#000000"/><ColorStop offset="1" color="#FFFFFF"/>
+      </ConicGradient></Stroke>
+      <Layer id="label" data-node-type="13"><Text text="editable"/></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  std::string error;
+  auto page = pagx::HTMLD2CPage::Prepare(*doc, {}, &error);
+  ASSERT_TRUE(page) << error;
+  ASSERT_FALSE(page->assets().empty());
+  const auto& stroke = page->assets().back();
+  EXPECT_EQ(stroke.source, doc->layers.front());
+  EXPECT_NE(stroke.source, stroke.layer);
+  EXPECT_EQ(stroke.bounds.x, 8);
+  EXPECT_EQ(stroke.bounds.y, 4);
+  EXPECT_EQ(stroke.bounds.width, 100);
+  EXPECT_EQ(stroke.bounds.height, 40);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, PreparedSnapshotRetainsEmbeddedPhotos) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="80"><Resources>
     <Image id="photo" source="hash:abcd1234"/></Resources><Layer id="photoLayer" width="80" height="64">
