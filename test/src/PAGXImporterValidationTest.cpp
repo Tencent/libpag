@@ -670,7 +670,9 @@ PAGX_TEST(PAGXImporterValidationTest, SpringUnknownModelRejected) {
   auto* channel = FirstFloatChannel(doc);
   ASSERT_NE(channel, nullptr);
   ASSERT_FALSE(channel->keyframes.empty());
-  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), channel, 0), nullptr);
+  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(
+                doc.get(), channel, channel->keyframes[0].time, channel->keyframes[0].spring),
+            nullptr);
 }
 
 /**
@@ -684,7 +686,9 @@ PAGX_TEST(PAGXImporterValidationTest, SpringAttributesWithoutSpringRejected) {
   auto* channel = FirstFloatChannel(doc);
   ASSERT_NE(channel, nullptr);
   ASSERT_FALSE(channel->keyframes.empty());
-  EXPECT_EQ(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), channel, 0), nullptr);
+  EXPECT_EQ(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(
+                doc.get(), channel, channel->keyframes[0].time, channel->keyframes[0].spring),
+            nullptr);
   EXPECT_TRUE(channel->keyframes[0].spring.isValid());
 }
 

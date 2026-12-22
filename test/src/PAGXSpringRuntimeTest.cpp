@@ -906,9 +906,13 @@ PAGX_TEST(PAGXSpringRuntimeTest, InvalidSpringDeclarationBindingFallsBackToLinea
   ASSERT_FALSE(xChannel->keyframes.empty());
   EXPECT_FALSE(alphaChannel->keyframes[0].spring.isValid());
   EXPECT_FALSE(xChannel->keyframes[0].spring.isValid());
-  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), alphaChannel, 0),
+  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(
+                doc.get(), alphaChannel, alphaChannel->keyframes[0].time,
+                alphaChannel->keyframes[0].spring),
             nullptr);
-  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), xChannel, 0), nullptr);
+  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(
+                doc.get(), xChannel, xChannel->keyframes[0].time, xChannel->keyframes[0].spring),
+            nullptr);
 
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_NE(scene, nullptr);

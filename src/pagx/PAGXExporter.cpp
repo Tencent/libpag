@@ -400,10 +400,9 @@ static void WriteTypedChannel(XMLBuilder& xml, const PAGXDocument* doc,
   xml.addAttribute("type", typeName);
   xml.addAttribute("pivotInterpolation", channel->pivotInterpolation, false);
   xml.closeElementStart();
-  size_t keyIndex = 0;
   for (const auto& key : channel->keyframes) {
     const auto* rawSpring =
-        detail::SpringRawMetadataAccess::GetKeyframeRaw(doc, channel, keyIndex++);
+        detail::SpringRawMetadataAccess::GetKeyframeRaw(doc, channel, key.time, key.spring);
     xml.openElement("Key");
     xml.addRequiredAttribute("time", key.time);
     xml.addRequiredAttribute("value", KeyframeValueToString<T>(key.value));

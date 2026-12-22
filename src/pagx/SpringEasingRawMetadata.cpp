@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/SpringEasingRawMetadata.h"
+#include <cmath>
 #include <unordered_map>
 #include <utility>
 #include "pagx/PAGXDocument.h"
@@ -27,9 +28,24 @@ namespace pagx {
 
 namespace detail {
 
+struct KeyframeRawEntry {
+  Frame time = ZeroFrame;
+  SpringEasing spring = {};
+  std::shared_ptr<const SpringEasingRawDeclaration> raw = nullptr;
+};
+
+static bool SameSpringValue(float lhs, float rhs) {
+  return lhs == rhs || (std::isnan(lhs) && std::isnan(rhs));
+}
+
+static bool IsSameSpring(const SpringEasing& lhs, const SpringEasing& rhs) {
+  return lhs.model == rhs.model && SameSpringValue(lhs.bounce, rhs.bounce) &&
+         SameSpringValue(lhs.stiffness, rhs.stiffness) &&
+         SameSpringValue(lhs.damping, rhs.damping) && SameSpringValue(lhs.mass, rhs.mass);
+}
+
 struct SpringRawMetadataStore {
-  std::unordered_map<const Channel*, std::vector<std::shared_ptr<const SpringEasingRawDeclaration>>>
-      keyframeRaw = {};
+  std::unordered_map<const Channel*, std::vector<KeyframeRawEntry>> keyframeRaw = {};
   std::unordered_map<const StateTransition*, std::shared_ptr<const SpringEasingRawDeclaration>>
       transitionRaw = {};
 };
@@ -45,7 +61,7 @@ SpringRawMetadataStore* SpringRawMetadataAccess::EnsureStore(PAGXDocument* docum
 }
 
 void SpringRawMetadataAccess::SetKeyframeRaw(
-    PAGXDocument* document, const Channel* channel, size_t index,
+    PAGXDocument* document, const Channel* channel, Frame time, const SpringEasing& spring,
     std::shared_ptr<const SpringEasingRawDeclaration> raw) {
   if (document == nullptr || channel == nullptr) {
     return;
@@ -58,29 +74,44 @@ void SpringRawMetadataAccess::SetKeyframeRaw(
     if (it == document->springRawMetadata->keyframeRaw.end()) {
       return;
     }
-    if (index < it->second.size()) {
-      it->second[index] = nullptr;
+    auto& entries = it->second;
+    for (auto entryIt = entries.begin(); entryIt != entries.end(); ++entryIt) {
+      if (entryIt->time == time && IsSameSpring(entryIt->spring, spring)) {
+        entries.erase(entryIt);
+        break;
+      }
+    }
+    if (entries.empty()) {
+      document->springRawMetadata->keyframeRaw.erase(it);
     }
     return;
   }
   auto* store = EnsureStore(document);
   auto& entries = store->keyframeRaw[channel];
-  if (entries.size() <= index) {
-    entries.resize(index + 1);
+  for (auto& entry : entries) {
+    if (entry.time == time && IsSameSpring(entry.spring, spring)) {
+      entry.raw = std::move(raw);
+      return;
+    }
   }
-  entries[index] = std::move(raw);
+  entries.push_back({time, spring, std::move(raw)});
 }
 
 const SpringEasingRawDeclaration* SpringRawMetadataAccess::GetKeyframeRaw(
-    const PAGXDocument* document, const Channel* channel, size_t index) {
+    const PAGXDocument* document, const Channel* channel, Frame time, const SpringEasing& spring) {
   if (document == nullptr || channel == nullptr || document->springRawMetadata == nullptr) {
     return nullptr;
   }
   auto it = document->springRawMetadata->keyframeRaw.find(channel);
-  if (it == document->springRawMetadata->keyframeRaw.end() || index >= it->second.size()) {
+  if (it == document->springRawMetadata->keyframeRaw.end()) {
     return nullptr;
   }
-  return it->second[index].get();
+  for (const auto& entry : it->second) {
+    if (entry.time == time && IsSameSpring(entry.spring, spring)) {
+      return entry.raw.get();
+    }
+  }
+  return nullptr;
 }
 
 void SpringRawMetadataAccess::SetTransitionRaw(

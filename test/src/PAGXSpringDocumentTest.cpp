@@ -16,6 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -63,6 +64,19 @@ static pagx::StateTransition* FindFirstTransition(pagx::PAGXDocument* doc) {
     return machine->regions[0]->transitions[0];
   }
   return nullptr;
+}
+
+static std::string KeyElementAtTime(const std::string& xml, const std::string& time) {
+  const std::string prefix = "<Key time=\"" + time + "\"";
+  auto begin = xml.find(prefix);
+  if (begin == std::string::npos) {
+    return {};
+  }
+  auto end = xml.find("/>", begin);
+  if (end == std::string::npos) {
+    return {};
+  }
+  return xml.substr(begin, end - begin + 2);
 }
 
 /**
@@ -113,8 +127,10 @@ PAGX_TEST(PAGXSpringDocumentTest, SpringInterpolationRoundTrip) {
   EXPECT_FLOAT_EQ(loadedProp->keyframes[0].spring.bounce, 0.35f);
   EXPECT_EQ(loadedProp->keyframes[0].spring.model, pagx::SpringEasingModel::NormalizedV1);
   EXPECT_TRUE(loadedProp->keyframes[0].spring.isValid());
-  EXPECT_EQ(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(loaded.get(), loadedProp, 0),
-            nullptr);
+  EXPECT_EQ(
+      pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(
+          loaded.get(), loadedProp, loadedProp->keyframes[0].time, loadedProp->keyframes[0].spring),
+      nullptr);
   EXPECT_EQ(loadedProp->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Linear);
 }
 
@@ -283,7 +299,9 @@ PAGX_TEST(PAGXSpringDocumentTest, ModifiedInvalidSpringExportsEditedFields) {
   ASSERT_FALSE(channel->keyframes.empty());
   EXPECT_FALSE(channel->keyframes[0].spring.isValid());
   EXPECT_TRUE(std::isnan(channel->keyframes[0].spring.bounce));
-  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), channel, 0), nullptr);
+  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(
+                doc.get(), channel, channel->keyframes[0].time, channel->keyframes[0].spring),
+            nullptr);
 
   const std::string preserved = pagx::PAGXExporter::ToXML(*doc);
   EXPECT_NE(preserved.find("interpolation=\"spring\""), std::string::npos);
@@ -337,7 +355,9 @@ PAGX_TEST(PAGXSpringDocumentTest, CorrectedOutOfRangeBounceExportsEditedValue) {
   auto& spring = channel->keyframes[0].spring;
   EXPECT_FALSE(spring.isValid());
   EXPECT_TRUE(std::isnan(spring.bounce));
-  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), channel, 0), nullptr);
+  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(
+                doc.get(), channel, channel->keyframes[0].time, channel->keyframes[0].spring),
+            nullptr);
 
   spring.bounce = 0.0f;
   EXPECT_TRUE(spring.isValid());
@@ -375,7 +395,9 @@ PAGX_TEST(PAGXSpringDocumentTest, PhysicalSpringMissingMassKeepsParsedFields) {
   EXPECT_FLOAT_EQ(key.spring.damping, 18.0f);
   EXPECT_TRUE(std::isnan(key.spring.mass));
   EXPECT_FALSE(key.spring.isValid());
-  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), channel, 0), nullptr);
+  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(
+                doc.get(), channel, channel->keyframes[0].time, channel->keyframes[0].spring),
+            nullptr);
 
   key.spring.mass = 1.0f;
   EXPECT_TRUE(key.spring.isValid());
@@ -411,8 +433,10 @@ PAGX_TEST(PAGXSpringDocumentTest, NonSpringAttributesDoNotReviveAsRawSpring) {
   auto* keyChannel = FirstFloatChannel(keyDoc);
   ASSERT_NE(keyChannel, nullptr);
   ASSERT_FALSE(keyChannel->keyframes.empty());
-  EXPECT_EQ(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(keyDoc.get(), keyChannel, 0),
-            nullptr);
+  EXPECT_EQ(
+      pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(
+          keyDoc.get(), keyChannel, keyChannel->keyframes[0].time, keyChannel->keyframes[0].spring),
+      nullptr);
   EXPECT_TRUE(keyChannel->keyframes[0].spring.isValid());
   keyChannel->keyframes[0].interpolation = pagx::KeyframeInterpolationType::Spring;
   const std::string keyXml = pagx::PAGXExporter::ToXML(*keyDoc);
@@ -483,8 +507,9 @@ PAGX_TEST(PAGXSpringDocumentTest, InvalidKnownSpringWithoutRawSkipsNonFiniteFiel
   auto* normalizedChannel = FirstFloatChannel(normalizedDoc);
   ASSERT_NE(normalizedChannel, nullptr);
   ASSERT_FALSE(normalizedChannel->keyframes.empty());
-  pagx::detail::SpringRawMetadataAccess::SetKeyframeRaw(normalizedDoc.get(), normalizedChannel, 0,
-                                                        nullptr);
+  pagx::detail::SpringRawMetadataAccess::SetKeyframeRaw(
+      normalizedDoc.get(), normalizedChannel, normalizedChannel->keyframes[0].time,
+      normalizedChannel->keyframes[0].spring, nullptr);
   const std::string normalizedXml = pagx::PAGXExporter::ToXML(*normalizedDoc);
   EXPECT_NE(normalizedXml.find("interpolation=\"spring\""), std::string::npos);
   EXPECT_NE(normalizedXml.find("springModel=\"normalized-v1\""), std::string::npos);
@@ -500,8 +525,9 @@ PAGX_TEST(PAGXSpringDocumentTest, InvalidKnownSpringWithoutRawSkipsNonFiniteFiel
   auto* physicalChannel = FirstFloatChannel(physicalDoc);
   ASSERT_NE(physicalChannel, nullptr);
   ASSERT_FALSE(physicalChannel->keyframes.empty());
-  pagx::detail::SpringRawMetadataAccess::SetKeyframeRaw(physicalDoc.get(), physicalChannel, 0,
-                                                        nullptr);
+  pagx::detail::SpringRawMetadataAccess::SetKeyframeRaw(
+      physicalDoc.get(), physicalChannel, physicalChannel->keyframes[0].time,
+      physicalChannel->keyframes[0].spring, nullptr);
   const std::string physicalXml = pagx::PAGXExporter::ToXML(*physicalDoc);
   EXPECT_NE(physicalXml.find("interpolation=\"spring\""), std::string::npos);
   EXPECT_NE(physicalXml.find("springModel=\"physical-v1\""), std::string::npos);
@@ -511,6 +537,100 @@ PAGX_TEST(PAGXSpringDocumentTest, InvalidKnownSpringWithoutRawSkipsNonFiniteFiel
   auto physicalReloaded = pagx::PAGXImporter::FromXML(physicalXml);
   ASSERT_NE(physicalReloaded, nullptr);
   EXPECT_TRUE(HasSpringError(physicalReloaded, "requires a 'springMass'"));
+}
+
+/**
+ * Test case: invalid spring declarations keep their authored raw attributes attached to their
+ * keyframe time when keys are inserted, erased or reordered.
+ */
+PAGX_TEST(PAGXSpringDocumentTest, InvalidSpringRawFollowsKeyframeTimeAcrossInsertEraseReorder) {
+  const std::string xml = R"PAGX(<pagx width="100" height="100">
+  <Layer id="box">
+    <Rectangle position="50,50" size="80,60"/>
+    <Fill color="#00FF00"/>
+  </Layer>
+  <Animations>
+    <Animation id="a" duration="60" frameRate="60">
+      <Object target="box">
+        <Channel name="alpha" type="float">
+          <Key time="0" value="0"/>
+          <Key time="20" value="0.25" interpolation="spring" springBounce="1.5"/>
+          <Key time="40" value="0.5"/>
+          <Key time="60" value="0.75" interpolation="spring" springModel="physical-v1" springStiffness="120" springDamping="18"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>
+)PAGX";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(HasSpringError(doc, "springBounce must be within [-0.5, 1]"));
+  EXPECT_TRUE(HasSpringError(doc, "requires a 'springMass'"));
+  auto* channel = FirstFloatChannel(doc);
+  ASSERT_NE(channel, nullptr);
+  ASSERT_EQ(channel->keyframes.size(), 4u);
+
+  auto exported = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_NE(KeyElementAtTime(exported, "20").find("springBounce=\"1.5\""), std::string::npos);
+  EXPECT_NE(KeyElementAtTime(exported, "60").find("springStiffness=\"120\""), std::string::npos);
+  EXPECT_NE(KeyElementAtTime(exported, "60").find("springDamping=\"18\""), std::string::npos);
+  EXPECT_EQ(KeyElementAtTime(exported, "60").find("springMass"), std::string::npos);
+
+  pagx::Keyframe<float> inserted = {};
+  inserted.time = 10;
+  inserted.value = 0.1f;
+  channel->keyframes.insert(channel->keyframes.begin() + 1, inserted);
+  ASSERT_EQ(channel->keyframes.size(), 5u);
+  exported = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(KeyElementAtTime(exported, "10").empty());
+  EXPECT_EQ(KeyElementAtTime(exported, "10").find("spring"), std::string::npos);
+  EXPECT_NE(KeyElementAtTime(exported, "20").find("springBounce=\"1.5\""), std::string::npos);
+  EXPECT_NE(KeyElementAtTime(exported, "60").find("springStiffness=\"120\""), std::string::npos);
+
+  channel->keyframes.erase(channel->keyframes.begin());
+  ASSERT_EQ(channel->keyframes.size(), 4u);
+  exported = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_NE(KeyElementAtTime(exported, "20").find("springBounce=\"1.5\""), std::string::npos);
+  EXPECT_NE(KeyElementAtTime(exported, "60").find("springStiffness=\"120\""), std::string::npos);
+
+  std::reverse(channel->keyframes.begin(), channel->keyframes.end());
+  ASSERT_EQ(channel->keyframes.front().time, 60);
+  exported = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_NE(KeyElementAtTime(exported, "20").find("springBounce=\"1.5\""), std::string::npos);
+  EXPECT_NE(KeyElementAtTime(exported, "60").find("springDamping=\"18\""), std::string::npos);
+
+  for (auto it = channel->keyframes.begin(); it != channel->keyframes.end(); ++it) {
+    if (it->time == 20) {
+      channel->keyframes.erase(it);
+      break;
+    }
+  }
+  exported = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_EQ(exported.find("springBounce=\"1.5\""), std::string::npos);
+  EXPECT_NE(KeyElementAtTime(exported, "60").find("springStiffness=\"120\""), std::string::npos);
+}
+
+/**
+ * Test case: raw spring metadata is validated against both time and spring parameters on export,
+ * so editing the key time or replacing the invalid spring does not reuse stale raw attributes.
+ */
+PAGX_TEST(PAGXSpringDocumentTest, InvalidSpringRawRequiresMatchingTimeAndSpring) {
+  auto doc = MakeSpringKey("interpolation=\"spring\" springBounce=\"1.5\"");
+  ASSERT_NE(doc, nullptr);
+  auto* channel = FirstFloatChannel(doc);
+  ASSERT_NE(channel, nullptr);
+  ASSERT_FALSE(channel->keyframes.empty());
+
+  channel->keyframes[0].time = 15;
+  auto exported = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(KeyElementAtTime(exported, "15").empty());
+  EXPECT_EQ(exported.find("springBounce=\"1.5\""), std::string::npos);
+
+  channel->keyframes[0].time = 0;
+  channel->keyframes[0].spring.bounce = 2.0f;
+  exported = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_EQ(exported.find("springBounce=\"1.5\""), std::string::npos);
 }
 
 }  // namespace pag

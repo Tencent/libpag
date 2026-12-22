@@ -18,11 +18,11 @@
 
 #pragma once
 
-#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+#include "pagx/nodes/Keyframe.h"
 
 namespace pagx {
 
@@ -41,10 +41,12 @@ struct SpringRawMetadataStore;
 
 class SpringRawMetadataAccess {
  public:
-  static void SetKeyframeRaw(PAGXDocument* document, const Channel* channel, size_t index,
+  static void SetKeyframeRaw(PAGXDocument* document, const Channel* channel, Frame time,
+                             const SpringEasing& spring,
                              std::shared_ptr<const SpringEasingRawDeclaration> raw);
   static const SpringEasingRawDeclaration* GetKeyframeRaw(const PAGXDocument* document,
-                                                          const Channel* channel, size_t index);
+                                                          const Channel* channel, Frame time,
+                                                          const SpringEasing& spring);
   static void SetTransitionRaw(PAGXDocument* document, const StateTransition* transition,
                                std::shared_ptr<const SpringEasingRawDeclaration> raw);
   static const SpringEasingRawDeclaration* GetTransitionRaw(const PAGXDocument* document,

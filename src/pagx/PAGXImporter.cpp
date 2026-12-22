@@ -1922,10 +1922,10 @@ static void ParseKeyframes(const DOMNode* channelNode, TypedChannel<T>* channel,
             ReportError(doc, child.get(), "Invalid bezierIn value '" + bezierIn + "'.");
           }
         }
-        const size_t keyIndex = channel->keyframes.size();
         channel->keyframes.push_back(key);
         if (springResult.raw != nullptr) {
-          detail::SpringRawMetadataAccess::SetKeyframeRaw(doc, channel, keyIndex, springResult.raw);
+          detail::SpringRawMetadataAccess::SetKeyframeRaw(doc, channel, key.time, key.spring,
+                                                          springResult.raw);
         }
       } else {
         ReportError(doc, child.get(),
