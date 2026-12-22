@@ -32,6 +32,7 @@ class Assets {
   explicit Assets(HTMLWriterContext& context) : context(context) {
   }
   std::string resolve(const Image* image);
+  std::string rasterURL(const Data* png);
   std::string error = {};
 
  private:

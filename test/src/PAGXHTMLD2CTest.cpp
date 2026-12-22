@@ -20,6 +20,7 @@
 #include <fstream>
 #include "base/PAGTest.h"
 #include "cli/CommandExport.h"
+#include "pagx/HTMLD2CPage.h"
 #include "pagx/HTMLExporter.h"
 #include "pagx/HTMLImporter.h"
 #include "pagx/PAGXExporter.h"
@@ -649,6 +650,77 @@ CLI_TEST(PAGXHTMLD2CTest, FileNamesAndSingleFrameSelection) {
   EXPECT_TRUE(fragment().empty());
   EXPECT_FALSE(error.empty());
 }
+CLI_TEST(PAGXHTMLD2CTest, PreparedSnapshotRastersAndOutsets) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="300" height="150" data-from="ardot">
+    <Resources><Image id="pic" source="hash:abcdef12"/></Resources>
+    <Layer id="one" name="same" width="32" height="32" data-node-type="15" data-node-id="1:2">
+      <Rectangle size="32,32" position="16,16"/><Fill><ImagePattern image="@pic"/></Fill>
+      <Fill color="#00000080"/></Layer>
+    <Layer id="two" name="same" x="50" width="32" height="32" data-node-type="15" data-node-id="1:3">
+      <Rectangle size="32,32" position="16,16"/><Fill><ImagePattern image="@pic"/></Fill>
+      <Fill color="#00000080"/></Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  auto png = MakeTestPNGImage(doc.get())->data;
+  ASSERT_TRUE(doc->loadFileData("hash:abcdef12", png));
+  std::string error;
+  pagx::HTMLD2CReport report;
+  auto page = pagx::HTMLD2CPage::Prepare(*doc, {}, &error);
+  ASSERT_TRUE(page) << error;
+  auto& assets = page->assets();
+  ASSERT_EQ(assets.size(), 2u);
+  EXPECT_EQ(assets[0].source, doc->layers.front());
+  EXPECT_EQ(assets[1].source, doc->layers.back());
+  EXPECT_EQ(assets[0].bounds.width, 32);
+  EXPECT_FALSE(page->toData({}, &report, &error));
+  EXPECT_FALSE(error.empty());
+  std::vector<pagx::HTMLD2CPage::Raster> rasters = {{png, {-4, -2, 40, 40}},
+                                                    {nullptr, assets[1].bounds}};
+  EXPECT_FALSE(page->toData(rasters, &report, &error));
+  EXPECT_FALSE(error.empty());
+  rasters[1].png = png;
+  auto data = page->toData(rasters, &report, &error);
+  ASSERT_TRUE(data) << error;
+  ASSERT_TRUE(error.empty());
+  ASSERT_EQ(report.frames.size(), 1u);
+  EXPECT_EQ(report.frames[0].width, 300);
+  EXPECT_EQ(report.frames[0].placeholders, 0u);
+  std::unordered_map<std::string, std::string> entries;
+  ASSERT_TRUE(ExtractZipEntries(data.get(), &entries, &error));
+  EXPECT_EQ(entries.size(), 2u);
+  const auto& html = entries.at("index.html");
+  EXPECT_NE(html.find("left:-12.5%"), std::string::npos);
+  EXPECT_NE(html.find("top:-6.25%"), std::string::npos);
+  EXPECT_NE(html.find("width:125%"), std::string::npos);
+  EXPECT_NE(html.find("src=\"assets/art"), std::string::npos);
+  EXPECT_NE(html.find("data-node-id=\"1:3\""), std::string::npos);
+  EXPECT_EQ(html.find("data-ph="), std::string::npos);
+  EXPECT_EQ(html.find("data-export="), std::string::npos);
+}
+
+CLI_TEST(PAGXHTMLD2CTest, PreparedSnapshotRetainsEmbeddedPhotos) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="80"><Resources>
+    <Image id="photo" source="hash:abcd1234"/></Resources><Layer id="photoLayer" width="80" height="64">
+    <Rectangle size="80,64" position="40,32"/><Fill><ImagePattern image="@photo"/></Fill></Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  std::string error;
+  auto missing = pagx::HTMLD2CPage::Prepare(*doc, {}, &error);
+  ASSERT_TRUE(missing) << error;
+  EXPECT_EQ(missing->assets().size(), 1u);
+  EXPECT_FALSE(missing->toData({}, nullptr, &error));
+  missing.reset();
+  auto png = MakeTestPNGImage(doc.get())->data;
+  ASSERT_TRUE(doc->loadFileData("hash:abcd1234", png));
+  auto page = pagx::HTMLD2CPage::Prepare(*doc, {}, &error);
+  ASSERT_TRUE(page) << error;
+  EXPECT_TRUE(page->assets().empty());
+  auto data = page->toData({}, nullptr, &error);
+  ASSERT_TRUE(data) << error;
+  std::unordered_map<std::string, std::string> entries;
+  ASSERT_TRUE(ExtractZipEntries(data.get(), &entries, &error));
+  EXPECT_EQ(entries.size(), 2u);
+  EXPECT_NE(entries.at("index.html").find("<img "), std::string::npos);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, MissingHashAndEmbeddedZipResource) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="300" height="150"><Resources>
     <Image id="pic" source="hash:abcdef12"/></Resources><Layer id="2:3" name="photo" width="32" height="32" data-component-id="cover">

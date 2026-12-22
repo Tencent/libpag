@@ -503,7 +503,7 @@ static HTMLPageContent BuildRenderedPage(PAGXDocument& doc, const d2c::Frame& fr
 std::string BuildHTML(PAGXDocument& doc, const d2c::Frame& frame, HTMLOutputMode mode,
                       const HTMLExportRequest& request, HTMLWriterContext& ctx,
                       d2c::Converter* converter, HTMLD2CFrameReport& report, bool exportAnimations,
-                      std::string* errorMsg) {
+                      std::string* errorMsg, const d2c::D2CNode* prepared) {
   HTMLPageContent page;
   // The complete authored handoff preset has a public component-class and asset-slot contract.
   // Other combinations keep the native layer writer, including selectively requested slots.
@@ -514,11 +514,12 @@ std::string BuildHTML(PAGXDocument& doc, const d2c::Frame& frame, HTMLOutputMode
       ctx.addWarning(
           "HTMLExporter: warning: CSS animations are unavailable for D2C handoff pages.");
     }
-    auto tree = converter->buildPage(frame, report);
+    std::optional<d2c::D2CNode> tree;
+    if (!prepared) tree = converter->buildPage(frame, report);
     d2c::SourceMap sources(converter->sourceRoot(frame.layer, report), doc.layers, *converter);
     d2c::Assets assets(ctx);
     d2c::Emitter handoff(request, report, assets, sources);
-    page = handoff.content(tree, mode);
+    page = handoff.content(prepared ? *prepared : *tree, mode);
     if (!assets.error.empty()) ctx.resourceError = assets.error;
   } else {
     std::optional<d2c::SourceMap> sources;

@@ -22,6 +22,17 @@
 #include "pagx/nodes/Image.h"
 
 namespace pagx::d2c {
+std::string Assets::rasterURL(const Data* png) {
+  if (!error.empty()) return {};
+  auto [asset, first] = externalURLs.try_emplace(png);
+  if (first) {
+    auto name = context.nextId("art") + ".png";
+    if (!context.writeResource(name, png->bytes(), png->size(), &error)) return {};
+    asset->second = context.staticImgUrlPrefix + name;
+  }
+  return asset->second;
+}
+
 std::string Assets::resolve(const Image* image) {
   if (!image || !error.empty()) return {};
   auto [it, inserted] = images.emplace(image, "");

@@ -27,6 +27,7 @@
 #include "pagx/html/d2c/D2CColorBinding.h"
 #include "pagx/html/d2c/D2CConverter.h"
 #include "pagx/utils/ExporterUtils.h"
+#include "pagx/utils/ImageMime.h"
 #include "pagx/utils/OutputView.h"
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/utils/MemZipWriter.h"
@@ -65,6 +66,7 @@ struct Session {
   HTMLD2COptions analysisOptions = options;
   std::optional<d2c::Converter> converter = {};
   std::vector<Frame> frames = {};
+  const d2c::D2CNode* prepared = nullptr;
 
   bool open(bool single) {
     if (error) error->clear();
@@ -138,7 +140,7 @@ struct Session {
     stats.width = f.bounds.width;
     stats.height = f.bounds.height;
     auto html = BuildHTML(document, drawing, mode, options, ctx, converter ? &*converter : nullptr,
-                          stats, exportAnimations, error);
+                          stats, exportAnimations, error, prepared);
     if (report && converter) {
       const auto& notes = converter->coverageDiagnostics();
       stats.diagnostics.insert(stats.diagnostics.begin(), notes.begin(), notes.end());
@@ -463,15 +465,14 @@ static bool WriteFiles(PAGXDocument& doc, const std::string& filePath,
   return true;
 }
 
-static std::shared_ptr<Data> RenderData(Session& session) {
+static std::shared_ptr<Data> RenderData(Session& session, HTMLD2CFrameReport stats = {}) {
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
   auto* error = session.error;
-  if (!session.open(true)) return nullptr;
+  if (!session.prepared && !session.open(true)) return nullptr;
   MemZipWriter zip;
   HTMLWriterContext ctx;
   ctx.zipWriter = &zip;
   ctx.staticImgUrlPrefix = "assets/";
-  HTMLD2CFrameReport stats;
   auto html = session.render(session.frames.front(), HTMLOutputMode::FullDocument, ctx, stats);
   if (!ctx.zipWriteError.empty()) {
     Fail(error, "failed to write resource into archive: " + ctx.zipWriteError);
@@ -482,6 +483,7 @@ static std::shared_ptr<Data> RenderData(Session& session) {
   if (data) session.completed(std::move(stats));
   return data;
 #else
+  (void)stats;
   if (session.report) *session.report = {};
   Fail(session.error, "HTML ZIP export requires PAG_BUILD_HTML or PAG_BUILD_PPT");
   return nullptr;
@@ -497,6 +499,96 @@ std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& doc, const HTMLExportRe
                                            std::string* error) {
   Session session{doc, options, report, error, bounds};
   return RenderData(session);
+}
+
+namespace {
+bool ValidBounds(const Rect& rect) {
+  return std::isfinite(rect.x) && std::isfinite(rect.y) && std::isfinite(rect.width) &&
+         std::isfinite(rect.height) && rect.width > 0 && rect.height > 0;
+}
+
+class PreparedPage final : public HTMLD2CPage {
+ public:
+  PreparedPage(PAGXDocument& document, const HTMLD2COptions& options)
+      : request(HTMLExportRequest::D2C(options)), session{document, request, &analysis, nullptr} {
+    request.artboards = false;
+  }
+
+  bool prepare(std::string* error) {
+    session.error = error;
+    if (!session.open(true)) return false;
+    tree = session.converter->buildPage(session.frames.front(), stats);
+    session.prepared = &tree;
+    return collect(tree, error);
+  }
+
+  const std::vector<Asset>& assets() const override {
+    return inputs;
+  }
+
+  std::shared_ptr<Data> toData(const std::vector<Raster>& rasters, HTMLD2CReport* report,
+                               std::string* error) override {
+    if (report) *report = {};
+    if (error) error->clear();
+    if (rasters.size() != slots.size()) {
+      Fail(error, "D2C raster count does not match the prepared page");
+      return nullptr;
+    }
+    for (size_t i = 0; i < slots.size(); ++i) {
+      auto& raster = rasters[i];
+      auto mime = raster.png ? DetectImageMime(raster.png->bytes(), raster.png->size()) : nullptr;
+      if (!mime || std::string_view(mime) != "image/png" || !ValidBounds(raster.bounds)) {
+        Fail(error, "invalid D2C raster for " + slots[i]->sourceId);
+        return nullptr;
+      }
+    }
+    analysis.frames.clear();
+    analysis.occluded = 0;
+    session.error = error;
+    for (size_t i = 0; i < slots.size(); ++i) slots[i]->raster = &rasters[i];
+    auto data = RenderData(session, stats);
+    for (auto* slot : slots) slot->raster = nullptr;
+    if (data && analysis.frames.front().placeholders != 0) {
+      Fail(error, "D2C page has unresolved images");
+      return nullptr;
+    }
+    if (report) *report = analysis;
+    return data;
+  }
+
+ private:
+  bool collect(d2c::D2CNode& node, std::string* error) {
+    if (node.kind == d2c::Kind::Placeholder && !node.svg) {
+      if (node.useImageAsset && node.image && session.resources.imageBytes(node.image, error)) {
+        return true;
+      }
+      if (error && !error->empty()) return false;
+      if (!node.paintLayer || !ValidBounds(node.assetBounds))
+        return Fail(error, "invalid D2C paint scope " + node.sourceId);
+      inputs.push_back({node.paintLayer, node.source, node.instances, node.assetBounds});
+      slots.push_back(&node);
+    }
+    for (auto& child : node.children)
+      if (!collect(child, error)) return false;
+    return true;
+  }
+
+  HTMLExportRequest request;
+  HTMLD2CReport analysis;
+  Session session;
+  HTMLD2CFrameReport stats;
+  d2c::D2CNode tree;
+  std::vector<Asset> inputs;
+  std::vector<d2c::D2CNode*> slots;
+};
+}  // namespace
+
+std::unique_ptr<HTMLD2CPage> HTMLD2CPage::Prepare(PAGXDocument& document,
+                                                  const HTMLD2COptions& options,
+                                                  std::string* error) {
+  auto page = std::make_unique<PreparedPage>(document, options);
+  if (!page->prepare(error)) return nullptr;
+  return page;
 }
 
 HTMLExportRequest HTMLExportRequest::D2C(const HTMLD2COptions& options) {
