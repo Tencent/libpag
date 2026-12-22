@@ -8289,11 +8289,11 @@ PAGX_TEST(PAGXTest, KeyframeLinearFloat) {
   prop->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   prop->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
 
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(0, 60.0f)), 0.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(500'000, 60.0f)), 0.5f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(1'000'000, 60.0f)), 1.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(2'000'000, 60.0f)), 1.0f);  // clamp end
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(-100'000, 60.0f)), 0.0f);   // clamp start
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(0, 60.0f)), 0.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(500'000, 60.0f)), 0.5f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(1'000'000, 60.0f)), 1.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(2'000'000, 60.0f)), 1.0f);  // clamp end
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(-100'000, 60.0f)), 0.0f);   // clamp start
 }
 
 /**
@@ -8305,10 +8305,10 @@ PAGX_TEST(PAGXTest, KeyframeHoldFloat) {
   prop->keyframes.push_back({0, 0.25f, pagx::KeyframeInterpolationType::Hold, {}, {}});
   prop->keyframes.push_back({60, 0.75f, pagx::KeyframeInterpolationType::Hold, {}, {}});
 
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(0, 60.0f)), 0.25f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(300'000, 60.0f)), 0.25f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(900'000, 60.0f)), 0.25f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(1'000'000, 60.0f)), 0.75f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(0, 60.0f)), 0.25f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(300'000, 60.0f)), 0.25f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(900'000, 60.0f)), 0.25f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(1'000'000, 60.0f)), 0.75f);
 }
 
 /**
@@ -8324,16 +8324,16 @@ PAGX_TEST(PAGXTest, KeyframeBezierFloatStandardEase) {
       {60, 1.0f, pagx::KeyframeInterpolationType::None, {}, pagx::Point{0.58f, 1.0f}});
 
   // Endpoints anchor exactly.
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(0, 60.0f)), 0.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAtTime(1'000'000, 60.0f)), 1.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(0, 60.0f)), 0.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(prop->evaluateAt(1'000'000, 60.0f)), 1.0f);
 
   // Symmetric ease should pass through 0.5 at the temporal midpoint.
-  auto mid = std::get<float>(prop->evaluateAtTime(500'000, 60.0f));
+  auto mid = std::get<float>(prop->evaluateAt(500'000, 60.0f));
   EXPECT_NEAR(mid, 0.5f, 1.0e-3f);
 
   // Monotonic increasing.
-  auto q1 = std::get<float>(prop->evaluateAtTime(250'000, 60.0f));
-  auto q3 = std::get<float>(prop->evaluateAtTime(750'000, 60.0f));
+  auto q1 = std::get<float>(prop->evaluateAt(250'000, 60.0f));
+  auto q3 = std::get<float>(prop->evaluateAt(750'000, 60.0f));
   EXPECT_GT(q1, 0.0f);
   EXPECT_LT(q1, mid);
   EXPECT_GT(q3, mid);
@@ -8351,7 +8351,7 @@ PAGX_TEST(PAGXTest, KeyframeLinearColor) {
   prop->keyframes.push_back({0, red, pagx::KeyframeInterpolationType::Linear, {}, {}});
   prop->keyframes.push_back({60, blue, pagx::KeyframeInterpolationType::Linear, {}, {}});
 
-  auto mid = std::get<pagx::Color>(prop->evaluateAtTime(500'000, 60.0f));
+  auto mid = std::get<pagx::Color>(prop->evaluateAt(500'000, 60.0f));
   EXPECT_FLOAT_EQ(mid.red, 0.5f);
   EXPECT_FLOAT_EQ(mid.green, 0.0f);
   EXPECT_FLOAT_EQ(mid.blue, 0.5f);
@@ -8368,26 +8368,26 @@ PAGX_TEST(PAGXTest, KeyframeDiscreteHold) {
   auto* boolProp = doc->makeNode<pagx::TypedChannel<bool>>();
   boolProp->keyframes.push_back({0, false, pagx::KeyframeInterpolationType::Linear, {}, {}});
   boolProp->keyframes.push_back({60, true, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  EXPECT_FALSE(std::get<bool>(boolProp->evaluateAtTime(500'000, 60.0f)));
-  EXPECT_TRUE(std::get<bool>(boolProp->evaluateAtTime(1'000'000, 60.0f)));
+  EXPECT_FALSE(std::get<bool>(boolProp->evaluateAt(500'000, 60.0f)));
+  EXPECT_TRUE(std::get<bool>(boolProp->evaluateAt(1'000'000, 60.0f)));
 
   auto* intProp = doc->makeNode<pagx::TypedChannel<int>>();
   intProp->keyframes.push_back({0, 1, pagx::KeyframeInterpolationType::Linear, {}, {}});
   intProp->keyframes.push_back({60, 4, pagx::KeyframeInterpolationType::Linear, {}, {}});
-  EXPECT_EQ(std::get<int>(intProp->evaluateAtTime(500'000, 60.0f)), 1);
-  EXPECT_EQ(std::get<int>(intProp->evaluateAtTime(1'000'000, 60.0f)), 4);
+  EXPECT_EQ(std::get<int>(intProp->evaluateAt(500'000, 60.0f)), 1);
+  EXPECT_EQ(std::get<int>(intProp->evaluateAt(1'000'000, 60.0f)), 4);
 
   auto* strProp = doc->makeNode<pagx::TypedChannel<std::string>>();
   strProp->keyframes.push_back(
       {0, std::string("a"), pagx::KeyframeInterpolationType::Linear, {}, {}});
   strProp->keyframes.push_back(
       {60, std::string("b"), pagx::KeyframeInterpolationType::Linear, {}, {}});
-  EXPECT_EQ(std::get<std::string>(strProp->evaluateAtTime(500'000, 60.0f)), "a");
-  EXPECT_EQ(std::get<std::string>(strProp->evaluateAtTime(1'000'000, 60.0f)), "b");
+  EXPECT_EQ(std::get<std::string>(strProp->evaluateAt(500'000, 60.0f)), "a");
+  EXPECT_EQ(std::get<std::string>(strProp->evaluateAt(1'000'000, 60.0f)), "b");
 }
 
 /**
- * Test case: evaluateAtTime(microseconds, frameRate) is consistent with evaluateAt(frame) at exact
+ * Test case: evaluateAt(microseconds, frameRate) is consistent with evaluateAt(frame) at exact
  * keyframe times for Linear interpolation, and continuous in between for the float path.
  */
 PAGX_TEST(PAGXTest, KeyframeMicrosVsFrameAlignment) {
@@ -8397,7 +8397,7 @@ PAGX_TEST(PAGXTest, KeyframeMicrosVsFrameAlignment) {
   prop->keyframes.push_back({60, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
 
   // Frame 30 corresponds to 500_000 microseconds at 60 fps.
-  auto byMicros = std::get<float>(prop->evaluateAtTime(500'000, 60.0f));
+  auto byMicros = std::get<float>(prop->evaluateAt(500'000, 60.0f));
   auto byFrame = std::get<float>(prop->evaluateAt(30));
   EXPECT_NEAR(byMicros, byFrame, 1.0e-6f);
 }

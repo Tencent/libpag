@@ -26,8 +26,8 @@
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/RangeSelector.h"
 #include "pagx/nodes/TextModifier.h"
-#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
+#include "pagx/utils/FrameRate.h"
 #include "pagx/utils/StringParser.h"
 
 namespace pagx {

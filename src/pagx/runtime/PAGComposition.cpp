@@ -34,7 +34,7 @@
 #include "pagx/nodes/Node.h"
 #include "pagx/nodes/StateMachine.h"
 #include "pagx/nodes/StateMachineTimeline.h"
-#include "pagx/runtime/FrameRate.h"
+#include "pagx/utils/FrameRate.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/layers/Layer.h"
 

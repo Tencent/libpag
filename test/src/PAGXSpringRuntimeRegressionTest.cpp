@@ -25,6 +25,7 @@
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGScene.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/animation/ChannelInternal.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
@@ -99,8 +100,8 @@ PAGX_TEST(PAGXSpringRuntimeRegressionTest, DiscreteTrailingSpringReturnsLastKeyf
   EXPECT_TRUE(std::get<bool>(visible->evaluateAt(pagx::Frame{60})));
   EXPECT_TRUE(std::get<bool>(visible->evaluateAt(pagx::Frame{90})));
   EXPECT_TRUE(std::get<bool>(visible->evaluateAt(pagx::Frame{167})));
-  EXPECT_TRUE(std::get<bool>(visible->evaluateAtTime(1'000'000, 60.0f)));
-  EXPECT_TRUE(std::get<bool>(visible->evaluateAtTime(3'000'000, 60.0f)));
+  EXPECT_TRUE(std::get<bool>(pagx::detail::EvaluateChannelAtTime(visible, 1'000'000, 60.0f)));
+  EXPECT_TRUE(std::get<bool>(pagx::detail::EvaluateChannelAtTime(visible, 3'000'000, 60.0f)));
 }
 
 /**
@@ -123,10 +124,16 @@ PAGX_TEST(PAGXSpringRuntimeRegressionTest, ChannelCanSuppressTrailingSpringTail)
   EXPECT_NEAR(std::get<float>(channel->evaluateAt(pagx::Frame{90})), 150.3241f, 1.0e-3f);
   EXPECT_NEAR(std::get<float>(channel->evaluateAt(pagx::Frame{167})), 150.0f, 1.0e-3f);
 
-  EXPECT_NEAR(std::get<float>(channel->evaluateAtTime(1'500'000, 60.0f)), 150.3241f, 1.0e-3f);
-  EXPECT_NEAR(std::get<float>(channel->evaluateAtTime(1'500'000, 60.0f, true)), 150.3241f, 1.0e-3f);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(1'500'000, 60.0f, false)), 150.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(3'000'000, 60.0f, false)), 150.0f);
+  EXPECT_NEAR(std::get<float>(pagx::detail::EvaluateChannelAtTime(channel, 1'500'000, 60.0f)),
+              150.3241f, 1.0e-3f);
+  EXPECT_NEAR(std::get<float>(pagx::detail::EvaluateChannelAtTime(channel, 1'500'000, 60.0f, true)),
+              150.3241f, 1.0e-3f);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::detail::EvaluateChannelAtTime(channel, 1'500'000, 60.0f, false)),
+      150.0f);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::detail::EvaluateChannelAtTime(channel, 3'000'000, 60.0f, false)),
+      150.0f);
 
   auto* perspective = doc->makeNode<pagx::TypedChannel<float>>();
   perspective->name = "perspective";
@@ -134,9 +141,10 @@ PAGX_TEST(PAGXSpringRuntimeRegressionTest, ChannelCanSuppressTrailingSpringTail)
   pagx::Keyframe<float> perspectiveEnd = end;
   perspectiveEnd.value = 400.0f;
   perspective->keyframes.push_back(perspectiveEnd);
-  float perspectiveWithTail = std::get<float>(perspective->evaluateAtTime(1'500'000, 60.0f));
+  float perspectiveWithTail =
+      std::get<float>(pagx::detail::EvaluateChannelAtTime(perspective, 1'500'000, 60.0f));
   float perspectiveWithoutTail =
-      std::get<float>(perspective->evaluateAtTime(1'500'000, 60.0f, false));
+      std::get<float>(pagx::detail::EvaluateChannelAtTime(perspective, 1'500'000, 60.0f, false));
   EXPECT_FLOAT_EQ(perspectiveWithoutTail, 400.0f);
   EXPECT_GT(std::fabs(perspectiveWithTail - perspectiveWithoutTail), 1.0f);
 }

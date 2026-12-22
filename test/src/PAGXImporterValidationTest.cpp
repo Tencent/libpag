@@ -25,7 +25,8 @@
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
-#include "pagx/runtime/FrameRate.h"
+#include "pagx/SpringEasingRawMetadata.h"
+#include "pagx/utils/FrameRate.h"
 #include "pagx/utils/OutputView.h"
 #include "utils/TestUtils.h"
 
@@ -669,7 +670,7 @@ PAGX_TEST(PAGXImporterValidationTest, SpringUnknownModelRejected) {
   auto* channel = FirstFloatChannel(doc);
   ASSERT_NE(channel, nullptr);
   ASSERT_FALSE(channel->keyframes.empty());
-  ASSERT_NE(channel->keyframes[0].rawSpring, nullptr);
+  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), channel, 0), nullptr);
 }
 
 /**
@@ -683,7 +684,7 @@ PAGX_TEST(PAGXImporterValidationTest, SpringAttributesWithoutSpringRejected) {
   auto* channel = FirstFloatChannel(doc);
   ASSERT_NE(channel, nullptr);
   ASSERT_FALSE(channel->keyframes.empty());
-  EXPECT_EQ(channel->keyframes[0].rawSpring, nullptr);
+  EXPECT_EQ(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), channel, 0), nullptr);
   EXPECT_TRUE(channel->keyframes[0].spring.isValid());
 }
 

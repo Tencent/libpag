@@ -39,6 +39,7 @@
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/utils/NodeLimits.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/layers/Layer.h"
 #include "tgfx/layers/filters/NoiseFilter.h"
@@ -538,14 +539,14 @@ PAGX_TEST(PAGXWriterClampRegressionTest, RepeaterCopiesClampWrites) {
   ASSERT_NE(scene, nullptr);
   auto tgfxRepeater = scene->mutableBinding()->get<tgfx::Repeater>(repeater);
   ASSERT_NE(tgfxRepeater, nullptr);
-  EXPECT_FLOAT_EQ(tgfxRepeater->copies(), pagx::MAX_REPEATER_COPIES);
+  EXPECT_FLOAT_EQ(tgfxRepeater->copies(), pagx::detail::MAX_REPEATER_COPIES);
 
   auto timeline = scene->getAnimation("a");
   ASSERT_NE(timeline, nullptr);
   ApplyAtTime(timeline.get(), 0);
-  EXPECT_FLOAT_EQ(tgfxRepeater->copies(), pagx::MAX_REPEATER_COPIES);
+  EXPECT_FLOAT_EQ(tgfxRepeater->copies(), pagx::detail::MAX_REPEATER_COPIES);
   ApplyAtTime(timeline.get(), 200'000);
-  EXPECT_FLOAT_EQ(tgfxRepeater->copies(), pagx::MAX_REPEATER_COPIES);
+  EXPECT_FLOAT_EQ(tgfxRepeater->copies(), pagx::detail::MAX_REPEATER_COPIES);
   ApplyAtTime(timeline.get(), 350'000);
   EXPECT_FLOAT_EQ(tgfxRepeater->copies(), 0.0f);
   ApplyAtTime(timeline.get(), 550'000);
@@ -555,8 +556,8 @@ PAGX_TEST(PAGXWriterClampRegressionTest, RepeaterCopiesClampWrites) {
   ApplyAtTime(timeline.get(), 900'000);
   EXPECT_FLOAT_EQ(tgfxRepeater->copies(), 0.0f);
 
-  ExpectStaticRepeaterCopies(1.0e30f, pagx::MAX_REPEATER_COPIES);
-  ExpectStaticRepeaterCopies(inf, pagx::MAX_REPEATER_COPIES);
+  ExpectStaticRepeaterCopies(1.0e30f, pagx::detail::MAX_REPEATER_COPIES);
+  ExpectStaticRepeaterCopies(inf, pagx::detail::MAX_REPEATER_COPIES);
   ExpectStaticRepeaterCopies(nan, 0.0f);
   ExpectStaticRepeaterCopies(-1.0f, -1.0f);
   ExpectStaticRepeaterCopies(-inf, -1.0f);
@@ -597,9 +598,9 @@ PAGX_TEST(PAGXWriterClampRegressionTest, PolystarPointCountClampWrites) {
   auto timeline = scene->getAnimation("a");
   ASSERT_NE(timeline, nullptr);
   ApplyAtTime(timeline.get(), 0);
-  EXPECT_FLOAT_EQ(tgfxStar->pointCount(), pagx::MAX_POLYSTAR_POINT_COUNT);
+  EXPECT_FLOAT_EQ(tgfxStar->pointCount(), pagx::detail::MAX_POLYSTAR_POINT_COUNT);
   ApplyAtTime(timeline.get(), 200'000);
-  EXPECT_FLOAT_EQ(tgfxStar->pointCount(), pagx::MAX_POLYSTAR_POINT_COUNT);
+  EXPECT_FLOAT_EQ(tgfxStar->pointCount(), pagx::detail::MAX_POLYSTAR_POINT_COUNT);
   ApplyAtTime(timeline.get(), 350'000);
   EXPECT_FLOAT_EQ(tgfxStar->pointCount(), 0.0f);
   ApplyAtTime(timeline.get(), 550'000);
@@ -607,9 +608,9 @@ PAGX_TEST(PAGXWriterClampRegressionTest, PolystarPointCountClampWrites) {
   ApplyAtTime(timeline.get(), 800'000);
   EXPECT_FLOAT_EQ(tgfxStar->pointCount(), 0.0f);
 
-  ExpectStaticPolystarPointCount(20000.0f, pagx::MAX_POLYSTAR_POINT_COUNT);
-  ExpectStaticPolystarPointCount(1.0e9f, pagx::MAX_POLYSTAR_POINT_COUNT);
-  ExpectStaticPolystarPointCount(inf, pagx::MAX_POLYSTAR_POINT_COUNT);
+  ExpectStaticPolystarPointCount(20000.0f, pagx::detail::MAX_POLYSTAR_POINT_COUNT);
+  ExpectStaticPolystarPointCount(1.0e9f, pagx::detail::MAX_POLYSTAR_POINT_COUNT);
+  ExpectStaticPolystarPointCount(inf, pagx::detail::MAX_POLYSTAR_POINT_COUNT);
   ExpectStaticPolystarPointCount(nan, 0.0f);
   ExpectStaticPolystarPointCount(-5.0f, 0.0f);
   ExpectStaticPolystarPointCount(-inf, 0.0f);
@@ -635,7 +636,7 @@ PAGX_TEST(PAGXWriterClampRegressionTest, PolystarContentBoundsGuard) {
   EXPECT_NEAR(normalBounds.height, 72.36068f, 1.0e-3f);
 
   auto* maxPointStar = doc->makeNode<pagx::Polystar>();
-  maxPointStar->pointCount = pagx::MAX_POLYSTAR_POINT_COUNT;
+  maxPointStar->pointCount = pagx::detail::MAX_POLYSTAR_POINT_COUNT;
   maxPointStar->outerRadius = 40.0f;
   maxPointStar->innerRadius = 10.0f;
   auto maxBounds = maxPointStar->getContentBounds();

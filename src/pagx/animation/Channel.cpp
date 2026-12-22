@@ -18,7 +18,9 @@
 
 #include "pagx/nodes/Channel.h"
 #include <string>
+#include "pagx/animation/ChannelInternal.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
+#include "pagx/utils/FrameRate.h"
 
 namespace pagx {
 
@@ -45,21 +47,84 @@ KeyValue EvaluateChannel(const std::vector<Keyframe<T>>& keyframes, double frame
   return EvaluateKeyframeSequence<T>(keyframes, framePosition, pivotInterpolation, frameRate,
                                      includeTrailingSpringTail);
 }
-}  // namespace
 
 template <typename T>
-KeyValue TypedChannel<T>::onEvaluateAtFrame(Frame frame, float frameRate,
-                                            bool includeTrailingSpringTail) const {
-  return EvaluateChannel(keyframes, static_cast<double>(frame), name, pivotInterpolation, frameRate,
-                         includeTrailingSpringTail);
+KeyValue EvaluateTypedChannel(const TypedChannel<T>* channel, double framePosition, float frameRate,
+                              bool includeTrailingSpringTail) {
+  return EvaluateChannel(channel->keyframes, framePosition, channel->name,
+                         channel->pivotInterpolation, frameRate, includeTrailingSpringTail);
+}
+
+KeyValue EvaluateChannelAtPosition(const Channel* channel, double framePosition, float frameRate,
+                                   bool includeTrailingSpringTail) {
+  if (channel == nullptr) {
+    return {};
+  }
+  const float effectiveFrameRate = NormalizeFrameRate(frameRate);
+  switch (channel->valueType()) {
+    case ChannelValueType::Float:
+      return EvaluateTypedChannel(static_cast<const TypedChannel<float>*>(channel), framePosition,
+                                  effectiveFrameRate, includeTrailingSpringTail);
+    case ChannelValueType::Bool:
+      return EvaluateTypedChannel(static_cast<const TypedChannel<bool>*>(channel), framePosition,
+                                  effectiveFrameRate, includeTrailingSpringTail);
+    case ChannelValueType::Int:
+      return EvaluateTypedChannel(static_cast<const TypedChannel<int>*>(channel), framePosition,
+                                  effectiveFrameRate, includeTrailingSpringTail);
+    case ChannelValueType::String:
+      return EvaluateTypedChannel(static_cast<const TypedChannel<std::string>*>(channel),
+                                  framePosition, effectiveFrameRate, includeTrailingSpringTail);
+    case ChannelValueType::ImageRef:
+      return EvaluateTypedChannel(static_cast<const TypedChannel<ImageRef>*>(channel),
+                                  framePosition, effectiveFrameRate, includeTrailingSpringTail);
+    case ChannelValueType::Color:
+      return EvaluateTypedChannel(static_cast<const TypedChannel<Color>*>(channel), framePosition,
+                                  effectiveFrameRate, includeTrailingSpringTail);
+    case ChannelValueType::Matrix:
+      return EvaluateTypedChannel(static_cast<const TypedChannel<Matrix>*>(channel), framePosition,
+                                  effectiveFrameRate, includeTrailingSpringTail);
+    case ChannelValueType::Matrix3D:
+      return EvaluateTypedChannel(static_cast<const TypedChannel<Matrix3D>*>(channel),
+                                  framePosition, effectiveFrameRate, includeTrailingSpringTail);
+    case ChannelValueType::PAGImage:
+      break;
+  }
+  return {};
+}
+}  // namespace
+
+namespace detail {
+
+KeyValue EvaluateChannelAtFrame(const Channel* channel, Frame frame, float frameRate,
+                                bool includeTrailingSpringTail) {
+  return EvaluateChannelAtPosition(channel, static_cast<double>(frame), frameRate,
+                                   includeTrailingSpringTail);
+}
+
+KeyValue EvaluateChannelAtTime(const Channel* channel, int64_t microseconds, float frameRate,
+                               bool includeTrailingSpringTail) {
+  const float effectiveFrameRate = NormalizeFrameRate(frameRate);
+  const double framePosition =
+      static_cast<double>(microseconds) * static_cast<double>(effectiveFrameRate) / 1.0e6;
+  return EvaluateChannelAtPosition(channel, framePosition, effectiveFrameRate,
+                                   includeTrailingSpringTail);
+}
+
+}  // namespace detail
+
+template <typename T>
+KeyValue TypedChannel<T>::onEvaluateAtFrame(Frame frame) const {
+  return EvaluateChannel(keyframes, static_cast<double>(frame), name, pivotInterpolation,
+                         DEFAULT_PAGX_FRAME_RATE, true);
 }
 
 template <typename T>
-KeyValue TypedChannel<T>::onEvaluateAtMicros(int64_t microseconds, float frameRate,
-                                             bool includeTrailingSpringTail) const {
-  double framePosition = static_cast<double>(microseconds) * static_cast<double>(frameRate) / 1.0e6;
-  return EvaluateChannel(keyframes, framePosition, name, pivotInterpolation, frameRate,
-                         includeTrailingSpringTail);
+KeyValue TypedChannel<T>::onEvaluateAtMicros(int64_t microseconds, float frameRate) const {
+  double framePosition =
+      frameRate > 0.0f ? static_cast<double>(microseconds) * static_cast<double>(frameRate) / 1.0e6
+                       : 0.0;
+  return EvaluateChannel(keyframes, framePosition, name, pivotInterpolation,
+                         NormalizeFrameRate(frameRate), true);
 }
 
 template <>

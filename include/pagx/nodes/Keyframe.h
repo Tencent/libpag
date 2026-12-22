@@ -20,10 +20,7 @@
 
 #include <cmath>
 #include <cstdint>
-#include <memory>
 #include <string>
-#include <utility>
-#include <vector>
 #include "pagx/types/Color.h"
 #include "pagx/types/Point.h"
 
@@ -152,18 +149,6 @@ struct SpringEasing {
 };
 
 /**
- * SpringEasingRawDeclaration holds the authored spring attributes of a Spring interpolation whose
- * declaration failed validation, so exporters can write them back verbatim. It is only allocated
- * for invalid Spring declarations; non-Spring interpolation never retains one.
- */
-struct SpringEasingRawDeclaration {
-  /**
-   * The authored spring attribute name/value pairs in document order.
-   */
-  std::vector<std::pair<std::string, std::string>> attributes = {};
-};
-
-/**
  * ImageRef references an image resource by id. Used as a KeyValue alternative for image-valued
  * properties so keyframes can switch between image resources over time.
  */
@@ -218,13 +203,6 @@ struct Keyframe {
    * segment from this keyframe to the next and are ignored by other interpolation types.
    */
   SpringEasing spring = {};
-
-  /**
-   * The authored spring attributes retained for lossless export when this keyframe uses Spring
-   * interpolation and its spring declaration failed validation; null when the declaration parsed
-   * successfully or the interpolation is not Spring.
-   */
-  std::shared_ptr<const SpringEasingRawDeclaration> rawSpring = nullptr;
 };
 
 }  // namespace pagx

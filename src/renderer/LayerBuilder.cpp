@@ -79,6 +79,7 @@
 #include "pagx/types/TileMode.h"
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/LayerTransformUtils.h"
+#include "pagx/utils/NodeLimits.h"
 #include "pagx/utils/TextUtils.h"
 #include "pagx/utils/TextureFilterUtils.h"
 #include "renderer/GlyphRunRenderer.h"
@@ -1504,7 +1505,7 @@ class LayerBuilderContext {
     if (std::isinf(value) && value < 0.0f) {
       return -1.0f;
     }
-    return std::min(value, MAX_REPEATER_COPIES);
+    return std::min(value, detail::MAX_REPEATER_COPIES);
   }
 
   // Non-positive counts produce an empty path; NaN and -inf also map to 0 so tgfx never converts a
@@ -1513,7 +1514,7 @@ class LayerBuilderContext {
     if (std::isnan(value) || value <= 0.0f) {
       return 0.0f;
     }
-    return std::min(value, MAX_POLYSTAR_POINT_COUNT);
+    return std::min(value, detail::MAX_POLYSTAR_POINT_COUNT);
   }
 
   static tgfx::Color ClampTGFXColor(const tgfx::Color& color) {

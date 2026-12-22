@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/runtime/KeyframeEvaluator.h"
+#include "pagx/runtime/BezierEasing.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
 
 namespace pagx {
@@ -52,8 +53,33 @@ static KeyValue EvaluateLerp(const KeyValue& a, const KeyValue& b, double t) {
 
 KeyValue EvaluateKeyframeSegment(const KeyValue& leftValue, const KeyValue& rightValue,
                                  double progress, KeyframeInterpolationType interp,
-                                 const Point* bezierOut, const Point* bezierIn,
-                                 const SpringEasing* spring, double segmentDurationSeconds) {
+                                 const Point* bezierOut, const Point* bezierIn) {
+  switch (interp) {
+    case KeyframeInterpolationType::None:
+    case KeyframeInterpolationType::Hold:
+      return leftValue;
+    case KeyframeInterpolationType::Linear:
+      return EvaluateLerp(leftValue, rightValue, progress);
+    case KeyframeInterpolationType::Spring:
+      return leftValue;
+    case KeyframeInterpolationType::Bezier:
+      if (bezierOut == nullptr || bezierIn == nullptr) {
+        return EvaluateLerp(leftValue, rightValue, progress);
+      }
+      return EvaluateLerp(
+          leftValue, rightValue,
+          SolveBezierEasing(static_cast<double>(bezierOut->x), static_cast<double>(bezierOut->y),
+                            static_cast<double>(bezierIn->x), static_cast<double>(bezierIn->y),
+                            progress));
+  }
+  return leftValue;
+}
+
+KeyValue EvaluateKeyframeSegmentWithSpring(const KeyValue& leftValue, const KeyValue& rightValue,
+                                           double progress, KeyframeInterpolationType interp,
+                                           const Point* bezierOut, const Point* bezierIn,
+                                           const SpringEasing* spring,
+                                           double segmentDurationSeconds) {
   if (interp == KeyframeInterpolationType::None || interp == KeyframeInterpolationType::Hold) {
     return progress >= 1.0 ? rightValue : leftValue;
   }

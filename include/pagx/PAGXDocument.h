@@ -64,6 +64,12 @@ namespace detail {
 // document; the definition stays out of the public surface so nothing else can reach for it.
 struct DocumentAccess;
 
+// Defined in src/pagx/SpringEasingRawMetadata.h. Invalid spring declarations keep their authored
+// attributes in a document-owned side table so public keyframe and transition models stay free of
+// import/export bookkeeping.
+class SpringRawMetadataAccess;
+struct SpringRawMetadataStore;
+
 }  // namespace detail
 
 /**
@@ -631,8 +637,11 @@ class PAGXDocument : public Node {
   // prove that a notification cannot have changed which ids exist in this document.
   uint64_t nodeRegistryVersion = 0;
 
+  std::shared_ptr<detail::SpringRawMetadataStore> springRawMetadata = nullptr;
+
   friend class OutputViewDeclarationAccess;
   friend class OutputViewValidationAccess;
+  friend class detail::SpringRawMetadataAccess;
   friend class PAGXImporter;
   friend class PAGXExporter;
   friend class TextLayoutContext;

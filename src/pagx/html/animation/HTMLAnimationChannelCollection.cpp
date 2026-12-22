@@ -36,8 +36,8 @@
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/Repeater.h"
-#include "pagx/runtime/FrameRate.h"
 #include "pagx/types/Matrix.h"
+#include "pagx/utils/FrameRate.h"
 
 namespace pagx {
 namespace html_animation {

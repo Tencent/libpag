@@ -20,12 +20,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include "pagx/animation/ChannelInternal.h"
 #include "pagx/html/animation/HTMLAnimationChannelTypes.h"
 #include "pagx/html/animation/HTMLAnimationCssParts.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
-#include "pagx/runtime/FrameRate.h"
+#include "pagx/utils/FrameRate.h"
 
 namespace pagx {
 namespace html_animation {
@@ -255,7 +256,7 @@ namespace {
 
 KeyValue EvaluateChannelAtFrame(const Channel* ch, Frame frame, float frameRate,
                                 bool includeTrailingSpringTail) {
-  return ch->evaluateAtFrame(frame, NormalizeFrameRate(frameRate), includeTrailingSpringTail);
+  return detail::EvaluateChannelAtFrame(ch, frame, frameRate, includeTrailingSpringTail);
 }
 
 bool IncludesSpringTail(const BundleChannelSet& chSet, Frame frame) {

@@ -27,12 +27,6 @@
 namespace pagx {
 
 /**
- * Upper bound for authored or animated polystar point counts. Larger values are clamped before
- * renderers convert the count to an integer and iterate over the vertices.
- */
-inline constexpr float MAX_POLYSTAR_POINT_COUNT = 10000.0f;
-
-/**
  * Polystar represents a polygon or star shape with configurable points, radii, and roundness.
  */
 class Polystar : public Element, public LayoutNode {

@@ -33,6 +33,7 @@
 #include "pagx/nodes/RoundCorner.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/types/MergePathMode.h"
+#include "pagx/utils/NodeLimits.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/Path.h"
 #include "tgfx/core/PathEffect.h"
@@ -669,7 +670,7 @@ std::vector<Element*> ModifierResolver::resolve(const std::vector<Element*>& ele
         // values near INT_MAX would invoke UB in the cast, and values around
         // 1e6 would still allocate gigabytes via `generated.reserve(maxCount)`
         // below. 10000 is comfortably above any visually meaningful copy count.
-        copiesF = std::min(copiesF, MAX_REPEATER_COPIES);
+        copiesF = std::min(copiesF, detail::MAX_REPEATER_COPIES);
 
         // Snapshot the entire current scope (shapes + painters + nested groups
         // + anything else accumulated so far) as the body of every copy. This

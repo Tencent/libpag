@@ -18,7 +18,6 @@
 
 #pragma once
 
-#include <memory>
 #include <string>
 #include <vector>
 #include "pagx/nodes/Keyframe.h"
@@ -105,13 +104,6 @@ class StateTransition : public Node {
    * transition is always allowed.
    */
   std::vector<TransitionCondition*> conditions = {};
-
-  /**
-   * The authored spring attributes retained for lossless export when interpolation is Spring and
-   * the spring declaration failed validation; null when the declaration parsed successfully or
-   * the interpolation is not Spring.
-   */
-  std::shared_ptr<const SpringEasingRawDeclaration> rawSpring = nullptr;
 
   NodeType nodeType() const override {
     return NodeType::StateTransition;

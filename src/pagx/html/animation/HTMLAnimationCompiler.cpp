@@ -53,7 +53,7 @@
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Text.h"
-#include "pagx/runtime/FrameRate.h"
+#include "pagx/utils/FrameRate.h"
 
 namespace pagx {
 namespace html_animation {

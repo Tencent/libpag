@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "pagx/SpringEasingRawMetadata.h"
 #include "pagx/nodes/Keyframe.h"
 
 namespace pagx {

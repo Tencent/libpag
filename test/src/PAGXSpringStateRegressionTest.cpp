@@ -216,7 +216,7 @@ PAGX_TEST(PAGXSpringStateRegressionTest, BezierPartialMixAlphaKeepsOvershoot) {
   ASSERT_NE(timeline, nullptr);
   auto tgfxLayer = scene->mutableBinding()->get<tgfx::Layer>(layer);
   ASSERT_NE(tgfxLayer, nullptr);
-  auto evaluated = std::get<float>(channel->evaluateAtTime(int64_t{500000}, 60.0f));
+  auto evaluated = std::get<float>(channel->evaluateAt(int64_t{500000}, 60.0f));
   EXPECT_NEAR(evaluated, 1.25f, 1.0e-5f);
 
   tgfxLayer->setAlpha(0.2f);
@@ -258,7 +258,7 @@ PAGX_TEST(PAGXSpringStateRegressionTest, SpringAlphaOvershootClampsToUnitRange) 
   ASSERT_NE(timeline, nullptr);
   auto tgfxLayer = scene->mutableBinding()->get<tgfx::Layer>(layer);
   ASSERT_NE(tgfxLayer, nullptr);
-  auto evaluated = std::get<float>(channel->evaluateAtTime(int64_t{273000}, 60.0f));
+  auto evaluated = std::get<float>(channel->evaluateAt(int64_t{273000}, 60.0f));
   ASSERT_GT(evaluated, 1.0f);
 
   timeline->setCurrentTime(273000);
@@ -309,7 +309,7 @@ PAGX_TEST(PAGXSpringStateRegressionTest, SpringInnerRadiusOvershootClampsToNonNe
   ASSERT_NE(timeline, nullptr);
   auto tgfxStar = scene->mutableBinding()->get<tgfx::Polystar>(star);
   ASSERT_NE(tgfxStar, nullptr);
-  auto evaluated = std::get<float>(channel->evaluateAtTime(int64_t{273000}, 60.0f));
+  auto evaluated = std::get<float>(channel->evaluateAt(int64_t{273000}, 60.0f));
   ASSERT_LT(evaluated, 0.0f);
 
   timeline->setCurrentTime(273000);

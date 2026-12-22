@@ -22,11 +22,12 @@
 #include "pagx/PAGScene.h"
 #include "pagx/PAGStateMachineRegion.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/animation/ChannelInternal.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
-#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
+#include "pagx/utils/FrameRate.h"
 
 namespace pagx {
 
@@ -55,8 +56,8 @@ static void ApplyResolved(
   for (const auto& entry : resolvedTargets) {
     auto* targetNode = entry.first;
     for (auto* channel : entry.second) {
-      auto value =
-          channel->evaluateAtTime(microseconds, effectiveFrameRate, includeTrailingSpringTail);
+      auto value = detail::EvaluateChannelAtTime(channel, microseconds, effectiveFrameRate,
+                                                 includeTrailingSpringTail);
       binding->apply(targetNode, channel->name, value, mix);
     }
   }

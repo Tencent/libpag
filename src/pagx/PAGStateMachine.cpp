@@ -31,8 +31,8 @@
 #include "pagx/nodes/StateRegion.h"
 #include "pagx/nodes/StateTransition.h"
 #include "pagx/nodes/TransitionCondition.h"
-#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
+#include "pagx/utils/FrameRate.h"
 
 namespace pagx {
 

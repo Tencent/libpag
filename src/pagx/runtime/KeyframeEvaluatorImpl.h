@@ -25,7 +25,6 @@
 #include <vector>
 #include "pagx/nodes/Keyframe.h"
 #include "pagx/runtime/EasingMath.h"
-#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/runtime/MatrixDecompose.h"
@@ -33,6 +32,7 @@
 #include "pagx/types/Color.h"
 #include "pagx/types/Matrix.h"
 #include "pagx/utils/ColorSpaceUtils.h"
+#include "pagx/utils/FrameRate.h"
 
 namespace pagx {
 

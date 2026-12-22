@@ -27,6 +27,8 @@
 #include "pagx/PAGScene.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXImporter.h"
+#include "pagx/SpringEasingRawMetadata.h"
+#include "pagx/animation/ChannelInternal.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
@@ -312,7 +314,7 @@ PAGX_TEST(PAGXSpringRuntimeTest, SpringEasingNearCriticalBandIsContinuous) {
 }
 
 /**
- * Test case: EvaluateKeyframeSegment uses the same spring curve as EvaluateKeyframeSequence, and a
+ * Test case: EvaluateKeyframeSegmentWithSpring uses the same spring curve as EvaluateKeyframeSequence, and a
  * null spring parameter selects the default critically damped spring.
  */
 PAGX_TEST(PAGXSpringRuntimeTest, EvaluateKeyframeSegmentSpring) {
@@ -328,18 +330,18 @@ PAGX_TEST(PAGXSpringRuntimeTest, EvaluateKeyframeSegmentSpring) {
   right.interpolation = pagx::KeyframeInterpolationType::Linear;
 
   double progress = 0.3;
-  auto segment = std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, progress,
-                                                               left.interpolation, &left.bezierOut,
-                                                               &right.bezierIn, &left.spring));
+  auto segment = std::get<float>(
+      pagx::EvaluateKeyframeSegmentWithSpring(left.value, right.value, progress, left.interpolation,
+                                              &left.bezierOut, &right.bezierIn, &left.spring));
   auto sequence = pagx::EvaluateKeyframeSequence<float>({left, right}, progress * right.time);
   EXPECT_NEAR(segment, sequence, 1.0e-4);
 
-  auto defaultSpring = std::get<float>(
-      pagx::EvaluateKeyframeSegment(left.value, right.value, progress, left.interpolation));
+  auto defaultSpring = std::get<float>(pagx::EvaluateKeyframeSegmentWithSpring(
+      left.value, right.value, progress, left.interpolation));
   pagx::SpringEasing critical = {};
   auto criticalSpring = std::get<float>(
-      pagx::EvaluateKeyframeSegment(left.value, right.value, progress, left.interpolation,
-                                    &left.bezierOut, &right.bezierIn, &critical));
+      pagx::EvaluateKeyframeSegmentWithSpring(left.value, right.value, progress, left.interpolation,
+                                              &left.bezierOut, &right.bezierIn, &critical));
   EXPECT_NEAR(defaultSpring, criticalSpring, 1.0e-6);
 }
 
@@ -410,13 +412,13 @@ PAGX_TEST(PAGXSpringRuntimeTest, PhysicalSpringZeroDurationFallsBackToClampedLin
       std::fabs(PhysicalSpringValue(physical, 0.5, 0.0) - NormalizedSpringProgress(0.5f, 0.5)),
       0.1);
 
-  auto segment = std::get<float>(pagx::EvaluateKeyframeSegment(
+  auto segment = std::get<float>(pagx::EvaluateKeyframeSegmentWithSpring(
       10.0f, 20.0f, 0.4, pagx::KeyframeInterpolationType::Spring, nullptr, nullptr, &physical));
   EXPECT_FLOAT_EQ(segment, 14.0f);
-  auto clampedSegment = std::get<float>(pagx::EvaluateKeyframeSegment(
+  auto clampedSegment = std::get<float>(pagx::EvaluateKeyframeSegmentWithSpring(
       10.0f, 20.0f, 1.5, pagx::KeyframeInterpolationType::Spring, nullptr, nullptr, &physical));
   EXPECT_FLOAT_EQ(clampedSegment, 20.0f);
-  auto nanSegment = std::get<float>(pagx::EvaluateKeyframeSegment(
+  auto nanSegment = std::get<float>(pagx::EvaluateKeyframeSegmentWithSpring(
       10.0f, 20.0f, std::numeric_limits<double>::quiet_NaN(),
       pagx::KeyframeInterpolationType::Spring, nullptr, nullptr, &physical));
   EXPECT_FLOAT_EQ(nanSegment, 10.0f);
@@ -551,7 +553,7 @@ PAGX_TEST(PAGXSpringRuntimeTest, SpringFallbackSemanticsMatchClampedLinear) {
 }
 
 /**
- * Test case: EvaluateKeyframeInterpolationProgress and EvaluateKeyframeSegment agree on
+ * Test case: EvaluateKeyframeInterpolationProgress and EvaluateKeyframeSegmentWithSpring agree on
  * None/Hold steps at progress 1, Linear extrapolation, NaN progress falling back to 0, and clamp
  * behavior for missing Bezier handles.
  */
@@ -606,18 +608,18 @@ PAGX_TEST(PAGXSpringRuntimeTest, EvaluateKeyframeInterpolationProgressHoldNoneAn
               pagx::SolveBezierEasing(0.4, 0.0, 0.2, 1.0, 0.6), 1.0e-6);
 
   for (auto type : stepTypes) {
-    auto belowStep = pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 0.5, type);
+    auto belowStep = pagx::EvaluateKeyframeSegmentWithSpring(10.0f, 20.0f, 0.5, type);
     EXPECT_FLOAT_EQ(std::get<float>(belowStep), 10.0f);
-    auto atStep = pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 1.0, type);
+    auto atStep = pagx::EvaluateKeyframeSegmentWithSpring(10.0f, 20.0f, 1.0, type);
     EXPECT_FLOAT_EQ(std::get<float>(atStep), 20.0f);
-    auto pastStep = pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 1.5, type);
+    auto pastStep = pagx::EvaluateKeyframeSegmentWithSpring(10.0f, 20.0f, 1.5, type);
     EXPECT_FLOAT_EQ(std::get<float>(pastStep), 20.0f);
   }
-  auto bezierNullHandles =
-      pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 1.5, pagx::KeyframeInterpolationType::Bezier);
+  auto bezierNullHandles = pagx::EvaluateKeyframeSegmentWithSpring(
+      10.0f, 20.0f, 1.5, pagx::KeyframeInterpolationType::Bezier);
   EXPECT_FLOAT_EQ(std::get<float>(bezierNullHandles), 20.0f);
-  auto bezierMid =
-      pagx::EvaluateKeyframeSegment(10.0f, 20.0f, 0.5, pagx::KeyframeInterpolationType::Bezier);
+  auto bezierMid = pagx::EvaluateKeyframeSegmentWithSpring(10.0f, 20.0f, 0.5,
+                                                           pagx::KeyframeInterpolationType::Bezier);
   EXPECT_FLOAT_EQ(std::get<float>(bezierMid), 15.0f);
   pagx::Keyframe<float> left = {};
   left.time = 0;
@@ -770,7 +772,7 @@ PAGX_TEST(PAGXSpringRuntimeTest, SpringEasingColorClampsOvershoot) {
 
   pagx::KeyValue left = pagx::Color{0.0f, 0.0f, 0.0f, 1.0f, pagx::ColorSpace::SRGB};
   pagx::KeyValue right = pagx::Color{1.0f, 0.0f, 0.0f, 1.0f, pagx::ColorSpace::SRGB};
-  auto color = std::get<pagx::Color>(pagx::EvaluateKeyframeSegment(
+  auto color = std::get<pagx::Color>(pagx::EvaluateKeyframeSegmentWithSpring(
       left, right, overshootProgress, pagx::KeyframeInterpolationType::Spring, nullptr, nullptr,
       &spring));
   EXPECT_FLOAT_EQ(color.red, 1.0f);
@@ -904,8 +906,9 @@ PAGX_TEST(PAGXSpringRuntimeTest, InvalidSpringDeclarationBindingFallsBackToLinea
   ASSERT_FALSE(xChannel->keyframes.empty());
   EXPECT_FALSE(alphaChannel->keyframes[0].spring.isValid());
   EXPECT_FALSE(xChannel->keyframes[0].spring.isValid());
-  ASSERT_NE(alphaChannel->keyframes[0].rawSpring, nullptr);
-  ASSERT_NE(xChannel->keyframes[0].rawSpring, nullptr);
+  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), alphaChannel, 0),
+            nullptr);
+  ASSERT_NE(pagx::detail::SpringRawMetadataAccess::GetKeyframeRaw(doc.get(), xChannel, 0), nullptr);
 
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_NE(scene, nullptr);
@@ -1016,9 +1019,9 @@ PAGX_TEST(PAGXSpringRuntimeTest, InvalidSpringDeclarationBindingFallsBackToLinea
 #endif
 
 /**
- * Test case: the Channel compatibility overloads keep their original frame and microsecond
- * meanings, evaluateAtFrame/evaluateAtTime normalize a non-positive or non-finite frame rate to
- * 60 fps, and the frame overload honors trailing spring tail suppression.
+ * Test case: the public Channel entry points keep their original frame and microsecond
+ * semantics, while the internal evaluation helpers normalize a non-positive or non-finite frame
+ * rate to 60 fps and honor trailing spring tail suppression.
  */
 PAGX_TEST(PAGXSpringRuntimeTest, ChannelFrameRateAndTrailingTailSemantics) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
@@ -1032,34 +1035,63 @@ PAGX_TEST(PAGXSpringRuntimeTest, ChannelFrameRateAndTrailingTailSemantics) {
   end.interpolation = pagx::KeyframeInterpolationType::Linear;
   channel->keyframes.push_back(end);
 
-  float atDefaultRate = std::get<float>(channel->evaluateAtFrame(pagx::Frame{30}, 60.0f));
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(pagx::Frame{30})), atDefaultRate);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtFrame(pagx::Frame{30}, 0.0f)), atDefaultRate);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtFrame(pagx::Frame{30}, -30.0f)),
-                  atDefaultRate);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtFrame(
-                      pagx::Frame{30}, std::numeric_limits<float>::quiet_NaN())),
-                  atDefaultRate);
-  float byTime = std::get<float>(channel->evaluateAtTime(500'000, 60.0f));
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(int64_t{500'000}, 60.0f)), byTime);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(int64_t{500'000}, 0.0f)), byTime);
-  EXPECT_FLOAT_EQ(byTime, atDefaultRate);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(500'000, 0.0f)), byTime);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(500'000, -30.0f)), byTime);
+  float atDefaultRate = std::get<float>(channel->evaluateAt(pagx::Frame{30}));
   EXPECT_FLOAT_EQ(
-      std::get<float>(channel->evaluateAtTime(500'000, std::numeric_limits<float>::quiet_NaN())),
+      std::get<float>(pagx::detail::EvaluateChannelAtFrame(channel, pagx::Frame{30}, 60.0f, true)),
+      atDefaultRate);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::detail::EvaluateChannelAtFrame(channel, pagx::Frame{30}, 0.0f, true)),
+      atDefaultRate);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::detail::EvaluateChannelAtFrame(channel, pagx::Frame{30}, -30.0f, true)),
+      atDefaultRate);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::detail::EvaluateChannelAtFrame(
+                      channel, pagx::Frame{30}, std::numeric_limits<float>::quiet_NaN(), true)),
+                  atDefaultRate);
+
+  float byTime = std::get<float>(channel->evaluateAt(int64_t{500'000}, 60.0f));
+  EXPECT_FLOAT_EQ(byTime, atDefaultRate);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::detail::EvaluateChannelAtTime(channel, int64_t{500'000}, 60.0f, true)),
       byTime);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::detail::EvaluateChannelAtTime(channel, int64_t{500'000}, 0.0f, true)),
+      byTime);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::detail::EvaluateChannelAtTime(channel, int64_t{500'000}, -30.0f, true)),
+      byTime);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::detail::EvaluateChannelAtTime(
+                      channel, int64_t{500'000}, std::numeric_limits<float>::quiet_NaN(), true)),
+                  byTime);
+
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(int64_t{500'000}, 0.0f)), 50.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(int64_t{500'000}, -30.0f)), 50.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(int64_t{500'000},
+                                                      std::numeric_limits<float>::quiet_NaN())),
+                  50.0f);
 
   EXPECT_NEAR(std::get<float>(channel->evaluateAt(pagx::Frame{60})), 158.4776f, 1.0e-3f);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtFrame(pagx::Frame{60}, 60.0f, false)), 150.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtFrame(pagx::Frame{90}, 60.0f, false)), 150.0f);
-  EXPECT_NEAR(std::get<float>(channel->evaluateAtFrame(pagx::Frame{90}, 60.0f, true)), 150.3241f,
-              1.0e-3f);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(1'000'000, 60.0f, false)), 150.0f);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(1'500'000, 60.0f, false)), 150.0f);
-  float tailByTime = std::get<float>(channel->evaluateAtTime(1'500'000, 60.0f));
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::detail::EvaluateChannelAtFrame(channel, pagx::Frame{60}, 60.0f, false)),
+      150.0f);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::detail::EvaluateChannelAtFrame(channel, pagx::Frame{90}, 60.0f, false)),
+      150.0f);
+  EXPECT_NEAR(
+      std::get<float>(pagx::detail::EvaluateChannelAtFrame(channel, pagx::Frame{90}, 60.0f, true)),
+      150.3241f, 1.0e-3f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::detail::EvaluateChannelAtTime(channel, int64_t{1'000'000},
+                                                                      60.0f, false)),
+                  150.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::detail::EvaluateChannelAtTime(channel, int64_t{1'500'000},
+                                                                      60.0f, false)),
+                  150.0f);
+  float tailByTime = std::get<float>(
+      pagx::detail::EvaluateChannelAtTime(channel, int64_t{1'500'000}, 60.0f, true));
   EXPECT_NEAR(tailByTime, 150.3241f, 1.0e-3f);
-  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAtTime(1'500'000, 0.0f)), tailByTime);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::detail::EvaluateChannelAtTime(channel, int64_t{1'500'000}, 0.0f, true)),
+      tailByTime);
   EXPECT_GT(tailByTime, 150.0f);
 }
 

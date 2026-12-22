@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include "pagx/SpringEasingRawMetadata.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLDOM.h"
 

@@ -31,6 +31,7 @@
 #include "base/utils/Log.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/SpringEasingParser.h"
+#include "pagx/SpringEasingRawMetadata.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -86,11 +87,11 @@
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/nodes/ViewModel.h"
 #include "pagx/nodes/ViewModelProperty.h"
-#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Color.h"
 #include "pagx/utils/Base64.h"
+#include "pagx/utils/FrameRate.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/ImportResources.h"
 #include "pagx/utils/LayerTransformUtils.h"
@@ -1896,7 +1897,6 @@ static void ParseKeyframes(const DOMNode* channelNode, TypedChannel<T>* channel,
                                                        doc, child.get());
         auto springResult = ParseSpringAttributes(child.get(), key.interpolation);
         key.spring = springResult.spring;
-        key.rawSpring = springResult.raw;
         for (const auto& message : springResult.errors) {
           ReportError(doc, child.get(), message);
         }
@@ -1922,7 +1922,11 @@ static void ParseKeyframes(const DOMNode* channelNode, TypedChannel<T>* channel,
             ReportError(doc, child.get(), "Invalid bezierIn value '" + bezierIn + "'.");
           }
         }
+        const size_t keyIndex = channel->keyframes.size();
         channel->keyframes.push_back(key);
+        if (springResult.raw != nullptr) {
+          detail::SpringRawMetadataAccess::SetKeyframeRaw(doc, channel, keyIndex, springResult.raw);
+        }
       } else {
         ReportError(doc, child.get(),
                     "Element '" + child->name + "' is not allowed in 'Channel'. Expected: Key.");
@@ -2171,7 +2175,9 @@ static StateTransition* ParseTransition(const DOMNode* node, PAGXDocument* doc) 
   }
   auto springResult = ParseSpringAttributes(node, transition->interpolation);
   transition->spring = springResult.spring;
-  transition->rawSpring = springResult.raw;
+  if (springResult.raw != nullptr) {
+    detail::SpringRawMetadataAccess::SetTransitionRaw(doc, transition, springResult.raw);
+  }
   for (const auto& message : springResult.errors) {
     ReportError(doc, node, message);
   }

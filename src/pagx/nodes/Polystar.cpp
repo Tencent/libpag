@@ -21,6 +21,7 @@
 #include <cmath>
 #include <limits>
 #include "pagx/nodes/LayoutNode.h"
+#include "pagx/utils/NodeLimits.h"
 
 namespace pagx {
 
@@ -30,7 +31,7 @@ Rect Polystar::getContentBounds() const {
   }
   // Clamp infinite and oversized counts before ceilf and the int conversion so the vertex loop
   // stays bounded and the conversion cannot overflow.
-  auto clampedPointCount = std::min(pointCount, MAX_POLYSTAR_POINT_COUNT);
+  auto clampedPointCount = std::min(pointCount, detail::MAX_POLYSTAR_POINT_COUNT);
   auto numPoints = static_cast<int>(ceilf(clampedPointCount));
   if (numPoints <= 0) {
     return Rect::MakeXYWH(0, 0, 0, 0);

@@ -40,8 +40,8 @@
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TrimPath.h"
-#include "pagx/runtime/FrameRate.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
+#include "pagx/utils/FrameRate.h"
 
 namespace pagx {
 namespace html_animation {

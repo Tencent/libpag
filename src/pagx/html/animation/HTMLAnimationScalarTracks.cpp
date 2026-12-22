@@ -30,7 +30,7 @@
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/Layer.h"
-#include "pagx/runtime/FrameRate.h"
+#include "pagx/utils/FrameRate.h"
 #include "pagx/utils/StringParser.h"
 
 namespace pagx {
