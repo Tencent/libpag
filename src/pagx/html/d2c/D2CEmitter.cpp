@@ -197,7 +197,7 @@ void Emitter::emitChildren(const D2CNode& n, std::string& out) {
 void Emitter::emit(const D2CNode& n, const D2CNode& parent, bool relative, bool negativeGap,
                    std::string& out) {
   auto start = out.size();
-  auto url = n.useImageAsset && !n.svg ? assets.resolve(n.image) : std::string{};
+  auto url = n.useImageAsset && !n.svg && !n.raster ? assets.resolve(n.image) : std::string{};
   bool row = parent.layout && parent.layout->row;
   auto css =
       nodeStyle(n, row, !url.empty(), parent.layout && parent.layout->align == Alignment::Stretch);
@@ -216,7 +216,7 @@ void Emitter::emit(const D2CNode& n, const D2CNode& parent, bool relative, bool 
   }
   if (negativeGap) css[row ? "margin-left" : "margin-top"] = Pixels(parent.layout->gap);
   if (relative) css.try_emplace("position", "relative");
-  if (n.inkBounds) css.try_emplace("position", "relative");
+  if (n.inkBounds || n.raster) css.try_emplace("position", "relative");
   std::string name = classFor(n.hint, css), tag = n.tag, attrs;
   if (n.inkBounds) {
     auto ink = n.paint;
@@ -275,7 +275,24 @@ void Emitter::emit(const D2CNode& n, const D2CNode& parent, bool relative, bool 
           // Paint servers inherit from their defining SVG. Place themed stops inside the instance.
           auto id = "v" + options.scopeId + "-" + std::to_string(++inlineVectors);
           content = std::regex_replace(n.svg->body, std::regex("__ID([0-9]+)__"), id + "-$1");
-        } else content = "<use" + Attr("href", "#" + symbol(*n.svg)) + "/>";
+        } else
+          content = "<use" + Attr("href", "#" + symbol(*n.svg)) + "/>";
+      } else if (n.raster) {
+        // Keep the inferred layout, source and blend mode on the host. The bitmap already
+        // contains the layer alpha and can extend past the host's box in either direction.
+        tag = "div";
+        const auto& r = n.raster->bounds;
+        const auto& b = n.assetBounds;
+        auto percent = [](float v) { return Number(v * 100, 5) + "%"; };
+        Style img = {{"position", "absolute"},
+                     {"pointer-events", "none"},
+                     {"max-width", "none"},
+                     {"left", percent((r.x - b.x) / b.width)},
+                     {"top", percent((r.y - b.y) / b.height)},
+                     {"width", percent(r.width / b.width)},
+                     {"height", percent(r.height / b.height)}};
+        content = "<img" + Attr("class", classFor("art", img)) +
+                  Attr("src", assets.rasterURL(n.raster->png.get())) + Attr("alt", n.name) + ">";
       } else if (!url.empty()) {
         tag = "img";
         attrs += Attr("src", url) + Attr("alt", n.name);
@@ -295,7 +312,7 @@ void Emitter::emit(const D2CNode& n, const D2CNode& parent, bool relative, bool 
       }
       break;
   }
-  attrs += sources.attributes(n, n.kind == Kind::Placeholder && !n.svg && url.empty());
+  attrs += sources.attributes(n, n.kind == Kind::Placeholder && !n.svg && !n.raster && url.empty());
   ++report.tags[tag];
   out += "<" + tag + Attr("class", name) + attrs + ">";
   if (n.kind == Kind::Box && !n.children.empty()) {

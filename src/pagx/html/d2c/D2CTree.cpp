@@ -347,6 +347,8 @@ bool Converter::graphic(D2CNode& n, const Layer* l, const Stats& counts, Point o
     n.kind = Kind::Placeholder;
     n.largeImage = std::max(n.box.width, n.box.height) > options.iconMax;
   }
+  n.paintLayer = l;
+  n.assetBounds = parentBounds(l);
   // Whole-node assets already include their paint and filters. Only raw images need the
   // original clipping geometry. Backdrop sampling belongs to the HTML host.
   auto style = paint(l, n.box, false);

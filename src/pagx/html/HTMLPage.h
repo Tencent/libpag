@@ -43,5 +43,5 @@ std::string FontLinks(const HTMLD2COptions& options,
 std::string BuildHTML(PAGXDocument& doc, const d2c::Frame& frame, HTMLOutputMode mode,
                       const HTMLExportRequest& options, HTMLWriterContext& context,
                       d2c::Converter* converter, HTMLD2CFrameReport& report, bool exportAnimations,
-                      std::string* errorMsg);
+                      std::string* errorMsg, const d2c::D2CNode* prepared = nullptr);
 }  // namespace pagx

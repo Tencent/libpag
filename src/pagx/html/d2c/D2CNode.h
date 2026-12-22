@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include "pagx/HTMLD2CPage.h"
 #include "pagx/nodes/Layer.h"
 #include "pagx/types/ScaleMode.h"
 
@@ -119,6 +120,10 @@ struct D2CNode {
   bool largeImage = false;
   const Image* image = nullptr;
   bool useImageAsset = false;
+  // Preserve the paint view even when buildPaintPhase reassigns source to the original layer.
+  const Layer* paintLayer = nullptr;
+  Rect assetBounds = {};
+  const HTMLD2CPage::Raster* raster = nullptr;
   ScaleMode scaleMode = ScaleMode::Zoom;
   std::optional<SvgContent> svg = {};
   std::string tag = {};
