@@ -759,6 +759,7 @@ void PAGXSerializer::writeVectorElement(const Element* node) {
       xml.addOptionalAttribute("topRightRadius", rect->topRightRadius);
       xml.addOptionalAttribute("bottomRightRadius", rect->bottomRightRadius);
       xml.addOptionalAttribute("bottomLeftRadius", rect->bottomLeftRadius);
+      xml.addAttribute("smoothness", rect->resolvedSmoothness(), Default<Rectangle>().smoothness);
       xml.addAttribute("reversed", rect->reversed, Default<Rectangle>().reversed);
       xml.addOptionalAttribute("left", rect->left);
       xml.addOptionalAttribute("right", rect->right);

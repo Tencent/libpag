@@ -2234,9 +2234,16 @@ void SVGWriter::writeRectangle(SVGBuilder& out, const Rectangle* rect, const Fil
 
   std::string transform = MatrixToSVGTransform(m);
   const bool uniformRoundness = IsUniformRoundness(radii);
-  if (!uniformRoundness) {
+  const bool smoothPath =
+      rect->resolvedSmoothness() > 0.0f && HasVisibleRoundness(ScaledRectangleRadii(radii, w, h));
+  if (!uniformRoundness || smoothPath) {
     PathData pathData = PathDataFromSVGString("");
-    AppendRoundedRectPath(&pathData, Rect::MakeXYWH(x, y, w, h), radii, rect->reversed);
+    RoundedRectPath outline = {};
+    outline.bounds = Rect::MakeXYWH(x, y, w, h);
+    outline.radii = radii;
+    outline.smoothness = rect->resolvedSmoothness();
+    outline.reversed = rect->reversed;
+    AppendRoundedRectPath(&pathData, outline);
     out.openElement("path");
     if (!transform.empty()) {
       out.addAttribute("transform", transform);

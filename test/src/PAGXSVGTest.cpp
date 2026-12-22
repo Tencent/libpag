@@ -23,6 +23,8 @@
 #include <fstream>
 #include <set>
 #include "cli/CommandVerify.h"
+#include "pagx/PAGScene.h"
+#include "pagx/PAGSurface.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
@@ -9371,6 +9373,194 @@ PAGX_TEST(PAGXSVGTest, SVGImport_MultiNoiseIgnoresLuminanceMatrixAlpha) {
   auto* noise = static_cast<pagx::NoiseFilter*>(filtered->filters[0]);
   EXPECT_EQ(noise->mode, pagx::NoiseMode::Multi);
   EXPECT_FLOAT_EQ(noise->opacity, 0.4f);
+}
+
+static pagx::PathData FirstSVGPathData(const std::string& svg) {
+  auto dPos = svg.find(" d=\"");
+  if (dPos == std::string::npos) {
+    return pagx::PathDataFromSVGString("");
+  }
+  auto dStart = dPos + 4;
+  auto dEnd = svg.find('"', dStart);
+  if (dEnd == std::string::npos) {
+    return pagx::PathDataFromSVGString("");
+  }
+  return pagx::PathDataFromSVGString(svg.substr(dStart, dEnd - dStart));
+}
+
+static std::vector<uint8_t> RenderSVGExportedPixels(
+    const std::shared_ptr<pagx::PAGXDocument>& doc) {
+  if (doc == nullptr) {
+    return {};
+  }
+  auto scene = pagx::PAGScene::Make(doc);
+  if (scene == nullptr) {
+    return {};
+  }
+  auto surface =
+      pagx::PAGSurface::MakeOffscreen(static_cast<int>(doc->width), static_cast<int>(doc->height));
+  if (surface == nullptr || !scene->draw(surface)) {
+    return {};
+  }
+  return ReadPAGXSurfacePixels(surface);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_SmoothRectangleCorners) {
+  auto uniformDoc = pagx::PAGXDocument::Make(300, 200);
+  auto* uniformLayer = uniformDoc->makeNode<pagx::Layer>("L");
+  uniformLayer->width = 300;
+  uniformLayer->height = 200;
+  auto* uniformRect = uniformDoc->makeNode<pagx::Rectangle>("R");
+  uniformRect->position = {150, 100};
+  uniformRect->size = {200, 100};
+  uniformRect->roundness = 20;
+  uniformRect->smoothness = 0.6f;
+  auto* uniformFill = uniformDoc->makeNode<pagx::Fill>();
+  auto* uniformSolid = uniformDoc->makeNode<pagx::SolidColor>();
+  uniformSolid->color = {0x27 / 255.0f, 0x58 / 255.0f, 0xEB / 255.0f, 1.0f};
+  uniformFill->color = uniformSolid;
+  uniformLayer->contents = {uniformRect, uniformFill};
+  uniformDoc->layers = {uniformLayer};
+  auto uniformSvg = pagx::SVGExporter::ToSVG(*uniformDoc);
+  ASSERT_FALSE(uniformSvg.empty());
+  EXPECT_NE(uniformSvg.find("<path"), std::string::npos) << uniformSvg;
+  EXPECT_EQ(uniformSvg.find("<rect"), std::string::npos) << uniformSvg;
+  EXPECT_EQ(uniformSvg.find("rx=\""), std::string::npos) << uniformSvg;
+  EXPECT_EQ(uniformSvg.find("nan"), std::string::npos) << uniformSvg;
+  auto uniformPath = FirstSVGPathData(uniformSvg);
+  ASSERT_FALSE(uniformPath.verbs().empty());
+  EXPECT_NEAR(uniformPath.points()[0].x, 250.0f, 0.01f);
+  EXPECT_NEAR(uniformPath.points()[0].y, 82.0f, 0.01f);
+
+  auto uniformPixels = RenderSVGExportedPixels(uniformDoc);
+  ASSERT_FALSE(uniformPixels.empty());
+  auto reloaded = pagx::SVGImporter::ParseString(uniformSvg);
+  ASSERT_NE(reloaded, nullptr);
+  auto reloadedPixels = RenderSVGExportedPixels(reloaded);
+  ASSERT_FALSE(reloadedPixels.empty());
+  ASSERT_EQ(uniformPixels.size(), reloadedPixels.size());
+  int alphaMismatch = 0;
+  double alphaDifference = 0.0;
+  double alphaTotal = 0.0;
+  for (size_t index = 0; index + 3 < uniformPixels.size(); index += 4) {
+    int firstAlpha = uniformPixels[index + 3];
+    int secondAlpha = reloadedPixels[index + 3];
+    if (std::abs(firstAlpha - secondAlpha) > 128) {
+      alphaMismatch++;
+    }
+    alphaDifference += std::abs(firstAlpha - secondAlpha);
+    alphaTotal += firstAlpha;
+  }
+  EXPECT_EQ(alphaMismatch, 0);
+  EXPECT_LT(alphaDifference / std::max(1.0, alphaTotal), 0.01);
+
+  auto perCornerDoc = pagx::PAGXDocument::Make(300, 200);
+  auto* cornerLayer = perCornerDoc->makeNode<pagx::Layer>("L");
+  cornerLayer->width = 300;
+  cornerLayer->height = 200;
+  auto* cornerRect = perCornerDoc->makeNode<pagx::Rectangle>("R");
+  cornerRect->position = {150, 100};
+  cornerRect->size = {200, 100};
+  cornerRect->topLeftRadius = 8;
+  cornerRect->topRightRadius = 16;
+  cornerRect->bottomRightRadius = 22;
+  cornerRect->bottomLeftRadius = 12;
+  cornerRect->smoothness = 0.5f;
+  auto* cornerFill = perCornerDoc->makeNode<pagx::Fill>();
+  auto* cornerSolid = perCornerDoc->makeNode<pagx::SolidColor>();
+  cornerSolid->color = {0x27 / 255.0f, 0x58 / 255.0f, 0xEB / 255.0f, 1.0f};
+  cornerFill->color = cornerSolid;
+  cornerLayer->contents = {cornerRect, cornerFill};
+  perCornerDoc->layers = {cornerLayer};
+  auto cornerSvg = pagx::SVGExporter::ToSVG(*perCornerDoc);
+  ASSERT_FALSE(cornerSvg.empty());
+  EXPECT_NE(cornerSvg.find("<path"), std::string::npos) << cornerSvg;
+  EXPECT_EQ(cornerSvg.find("rx=\""), std::string::npos) << cornerSvg;
+  auto cornerPath = FirstSVGPathData(cornerSvg);
+  ASSERT_FALSE(cornerPath.verbs().empty());
+  EXPECT_NEAR(cornerPath.points()[0].x, 250.0f, 0.01f);
+  EXPECT_NEAR(cornerPath.points()[0].y, 74.0f, 0.01f);
+
+  auto rotatedDoc = pagx::PAGXDocument::Make(300, 200);
+  auto* rotatedLayer = rotatedDoc->makeNode<pagx::Layer>("L");
+  rotatedLayer->width = 300;
+  rotatedLayer->height = 200;
+  rotatedLayer->rotationZ = 15;
+  auto* rotatedRect = rotatedDoc->makeNode<pagx::Rectangle>("R");
+  rotatedRect->position = {150, 100};
+  rotatedRect->size = {160, 100};
+  rotatedRect->roundness = 16;
+  rotatedRect->smoothness = 0.8f;
+  auto* rotatedFill = rotatedDoc->makeNode<pagx::Fill>();
+  auto* rotatedSolid = rotatedDoc->makeNode<pagx::SolidColor>();
+  rotatedSolid->color = {1.0f, 0.5f, 0.2f, 1.0f};
+  rotatedFill->color = rotatedSolid;
+  rotatedLayer->contents = {rotatedRect, rotatedFill};
+  rotatedDoc->layers = {rotatedLayer};
+  auto rotatedSvg = pagx::SVGExporter::ToSVG(*rotatedDoc);
+  ASSERT_FALSE(rotatedSvg.empty());
+  EXPECT_NE(rotatedSvg.find("<path"), std::string::npos) << rotatedSvg;
+  EXPECT_EQ(rotatedSvg.find("<rect"), std::string::npos) << rotatedSvg;
+  EXPECT_NE(rotatedSvg.find("transform=\""), std::string::npos) << rotatedSvg;
+
+  auto imageDoc = pagx::PAGXDocument::Make(300, 200);
+  auto* imageLayer = imageDoc->makeNode<pagx::Layer>("L");
+  imageLayer->width = 300;
+  imageLayer->height = 200;
+  auto* imageRect = imageDoc->makeNode<pagx::Rectangle>("R");
+  imageRect->position = {150, 100};
+  imageRect->size = {200, 120};
+  imageRect->roundness = 30;
+  imageRect->smoothness = 0.6f;
+  auto* pattern = imageDoc->makeNode<pagx::ImagePattern>();
+  pattern->image = MakeTestPNGImage(imageDoc.get());
+  pattern->tileModeX = pagx::TileMode::Repeat;
+  pattern->tileModeY = pagx::TileMode::Repeat;
+  auto* imageFill = imageDoc->makeNode<pagx::Fill>();
+  imageFill->color = pattern;
+  imageLayer->contents = {imageRect, imageFill};
+  imageDoc->layers = {imageLayer};
+  auto imageSvg = pagx::SVGExporter::ToSVG(*imageDoc);
+  ASSERT_FALSE(imageSvg.empty());
+  EXPECT_NE(imageSvg.find("<pattern"), std::string::npos) << imageSvg;
+  EXPECT_NE(imageSvg.find("<path"), std::string::npos) << imageSvg;
+  EXPECT_EQ(imageSvg.find("<rect"), std::string::npos) << imageSvg;
+  EXPECT_EQ(imageSvg.find("rx=\""), std::string::npos) << imageSvg;
+
+  struct StrokeAlignCase {
+    pagx::StrokeAlign align = pagx::StrokeAlign::Center;
+    float startX = 0;
+    float startY = 0;
+  };
+  const std::vector<StrokeAlignCase> strokeCases = {{pagx::StrokeAlign::Inside, 145.0f, 82.0f},
+                                                    {pagx::StrokeAlign::Outside, 155.0f, 90.0f}};
+  for (const auto& strokeCase : strokeCases) {
+    auto strokeDoc = pagx::PAGXDocument::Make(300, 300);
+    auto* strokeLayer = strokeDoc->makeNode<pagx::Layer>("L");
+    strokeLayer->width = 300;
+    strokeLayer->height = 300;
+    auto* strokeRect = strokeDoc->makeNode<pagx::Rectangle>("R");
+    strokeRect->position = {100, 100};
+    strokeRect->size = {100, 100};
+    strokeRect->roundness = 20;
+    strokeRect->smoothness = 0.8f;
+    auto* stroke = strokeDoc->makeNode<pagx::Stroke>();
+    auto* strokeColor = strokeDoc->makeNode<pagx::SolidColor>();
+    strokeColor->color = {0, 0, 0, 1};
+    stroke->color = strokeColor;
+    stroke->width = 10;
+    stroke->align = strokeCase.align;
+    strokeLayer->contents = {strokeRect, stroke};
+    strokeDoc->layers = {strokeLayer};
+    auto strokeSvg = pagx::SVGExporter::ToSVG(*strokeDoc);
+    ASSERT_FALSE(strokeSvg.empty());
+    EXPECT_NE(strokeSvg.find("<path"), std::string::npos) << strokeSvg;
+    EXPECT_EQ(strokeSvg.find("<rect"), std::string::npos) << strokeSvg;
+    auto strokePath = FirstSVGPathData(strokeSvg);
+    ASSERT_FALSE(strokePath.verbs().empty());
+    EXPECT_NEAR(strokePath.points()[0].x, strokeCase.startX, 0.01f);
+    EXPECT_NEAR(strokePath.points()[0].y, strokeCase.startY, 0.01f);
+  }
 }
 
 }  // namespace pag

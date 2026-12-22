@@ -133,6 +133,26 @@ static bool AccessRectangleCorner(Node* node, KeyValue* getOut, const KeyValue* 
   return true;
 }
 
+template <typename T, float T::*Member>
+static bool AccessRectangleSmoothness(Node* node, KeyValue* getOut, const KeyValue* setIn) {
+  auto* self = static_cast<T*>(node);
+  if (getOut == nullptr && setIn == nullptr) {
+    self->*Member = Default<T>().*Member;
+    return true;
+  }
+  if (getOut != nullptr) {
+    *getOut = self->resolvedSmoothness();
+    return true;
+  }
+  const auto* value = std::get_if<float>(setIn);
+  if (value == nullptr || !std::isfinite(*value)) {
+    return false;
+  }
+  self->*Member = *value;
+  self->*Member = self->resolvedSmoothness();
+  return true;
+}
+
 template <typename T, auto Field>
 static bool AccessSkewAngle(Node* node, KeyValue* getOut, const KeyValue* setIn) {
   auto* self = static_cast<T*>(node);
@@ -566,6 +586,8 @@ static bool AccessEnum(Node* node, KeyValue* getOut, const KeyValue* setIn) {
   { name, cls, &AccessOptionalColor<T, &T::member>, ChannelValueType::Color, nullptr }
 #define FIELD_RECTANGLE_CORNER(T, name, member, cls) \
   { name, cls, &AccessRectangleCorner<T, &T::member>, ChannelValueType::Float, nullptr }
+#define FIELD_RECTANGLE_SMOOTHNESS(T, name, member, cls) \
+  { name, cls, &AccessRectangleSmoothness<T, &T::member>, ChannelValueType::Float, nullptr }
 // The width/height dimension channels and their percent siblings. Both accessors cross-clear the
 // two members (see AccessDimensionAxis), so writing one clears the other: a stale percent would
 // keep overriding a freshly written absolute value, and vice versa. Only the absolute channel
@@ -660,6 +682,7 @@ static std::vector<ChannelDef> BuildRectangleFields() {
                              Anim),
       FIELD_RECTANGLE_CORNER(Rectangle, RECTANGLE_BOTTOM_LEFT_RADIUS_CHANNEL, bottomLeftRadius,
                              Anim),
+      FIELD_RECTANGLE_SMOOTHNESS(Rectangle, "smoothness", smoothness, NoFlags),
       FIELD_BOOL(Rectangle, "reversed", reversed, NoFlags),
   };
   AppendLayoutNodeFields<Rectangle>(table);

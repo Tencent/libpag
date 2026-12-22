@@ -280,6 +280,13 @@ void PrepareGeometryTarget(TargetResolver& resolver, Node* targetNode, const Ani
       if (role != TargetChannelRole::Unknown) {
         hasGeometryChannel = true;
       }
+      if (nType == NodeType::Rectangle && (role == TargetChannelRole::RectangleRoundness ||
+                                           role == TargetChannelRole::RectangleTopLeftRadius ||
+                                           role == TargetChannelRole::RectangleTopRightRadius ||
+                                           role == TargetChannelRole::RectangleBottomRightRadius ||
+                                           role == TargetChannelRole::RectangleBottomLeftRadius)) {
+        resolver.ctx.animation.radiusAnimatedShapes.insert(targetNode);
+      }
       if (nType == NodeType::Rectangle && (role == TargetChannelRole::RectangleTopLeftRadius ||
                                            role == TargetChannelRole::RectangleTopRightRadius ||
                                            role == TargetChannelRole::RectangleBottomRightRadius ||

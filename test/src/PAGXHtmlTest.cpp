@@ -35,6 +35,9 @@
 #include "base/PAGTest.h"
 #include "pagx/HTMLExporter.h"
 #include "pagx/HTMLImporter.h"
+#include "pagx/PAGAnimation.h"
+#include "pagx/PAGScene.h"
+#include "pagx/PAGSurface.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXImporter.h"
@@ -12226,6 +12229,536 @@ CLI_TEST(PAGXHtmlTest, MergedTextLayoutFailureKeepsTheOtherAnimationsSelector) {
   EXPECT_NE(warning.find("animation 'badLayout'"), std::string::npos) << warning;
   EXPECT_EQ(warning.find("goodAnim"), std::string::npos) << warning;
   EXPECT_EQ(warning.find("sharing this mount"), std::string::npos) << warning;
+}
+
+CLI_TEST(PAGXHtmlTest, RectangleSmoothnessExportStructure) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  const std::string staticXml = R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="120,80" roundness="16" smoothness="1"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+  </pagx>)";
+  auto staticHtml = LoadXMLAndConvert(staticXml, options, false);
+  ASSERT_FALSE(staticHtml.empty());
+  EXPECT_NE(staticHtml.find("<path"), std::string::npos) << staticHtml;
+  EXPECT_EQ(staticHtml.find("border-radius"), std::string::npos) << staticHtml;
+  EXPECT_NE(staticHtml.find("d=\"M160 42"), std::string::npos) << staticHtml;
+
+  const std::string insideStrokeXml = R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="120,80" roundness="16" smoothness="1"/>
+      <Stroke color="#000000" width="4" align="inside"/>
+    </Layer>
+  </pagx>)";
+  auto insideStrokeHtml = LoadXMLAndConvert(insideStrokeXml, options, false);
+  ASSERT_FALSE(insideStrokeHtml.empty());
+  auto clipPos = insideStrokeHtml.find("<clipPath");
+  ASSERT_NE(clipPos, std::string::npos) << insideStrokeHtml;
+  auto clipEnd = insideStrokeHtml.find("</clipPath>", clipPos);
+  ASSERT_NE(clipEnd, std::string::npos) << insideStrokeHtml;
+  auto clipTag = insideStrokeHtml.substr(clipPos, clipEnd - clipPos);
+  EXPECT_NE(clipTag.find("<path"), std::string::npos) << clipTag;
+  EXPECT_EQ(clipTag.find("<rect"), std::string::npos) << clipTag;
+  EXPECT_EQ(clipTag.find("rx=\""), std::string::npos) << clipTag;
+
+  const std::string zeroRadiusXml = R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="120,80" roundness="0" smoothness="1"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+  </pagx>)";
+  auto zeroRadiusHtml = LoadXMLAndConvert(zeroRadiusXml, options, false);
+  ASSERT_FALSE(zeroRadiusHtml.empty());
+  EXPECT_NE(zeroRadiusHtml.find("<div"), std::string::npos) << zeroRadiusHtml;
+  EXPECT_EQ(zeroRadiusHtml.find("border-radius"), std::string::npos) << zeroRadiusHtml;
+  EXPECT_EQ(zeroRadiusHtml.find("<path"), std::string::npos) << zeroRadiusHtml;
+
+  const std::vector<std::string> radiusAnimations = {
+      R"(<pagx width="100" height="60"><Layer id="L" width="100" height="60">
+      <Rectangle id="R" position="50,30" size="100,60" roundness="0" smoothness="1"/>
+      <Fill color="#2758EB"/></Layer>
+      <Animations><Animation id="a" duration="60"><Object target="R">
+        <Channel name="roundness" type="float"><Key time="0" value="0"/><Key time="60" value="20"/></Channel>
+      </Object></Animation></Animations></pagx>)",
+      R"(<pagx width="100" height="60"><Layer id="L" width="100" height="60">
+      <Rectangle id="R" position="50,30" size="100,60" roundness="0" topLeftRadius="0" smoothness="1"/>
+      <Fill color="#2758EB"/></Layer>
+      <Animations><Animation id="a" duration="60"><Object target="R">
+        <Channel name="topLeftRadius" type="float"><Key time="0" value="0"/><Key time="60" value="20"/></Channel>
+      </Object></Animation></Animations></pagx>)"};
+  for (const auto& radiusXml : radiusAnimations) {
+    auto radiusHtml = LoadXMLAndConvert(radiusXml, options, true);
+    ASSERT_FALSE(radiusHtml.empty());
+    auto radiusTag = FindTagContaining(radiusHtml, "id=\"R\"");
+    ASSERT_FALSE(radiusTag.empty()) << radiusHtml;
+    EXPECT_NE(radiusTag.find("<path"), std::string::npos) << radiusTag;
+    EXPECT_NE(radiusTag.find("animation:"), std::string::npos) << radiusTag;
+    auto rule = KeyframesRuleNamed(radiusHtml, AnimationNameOfTag(radiusTag));
+    ASSERT_FALSE(rule.empty()) << radiusHtml;
+    EXPECT_NE(rule.find("d: path("), std::string::npos) << rule;
+    EXPECT_EQ(rule.find("border-radius"), std::string::npos) << rule;
+  }
+
+  const std::string heightXml = R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="200,100" roundness="20" smoothness="1"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+    <Animations>
+      <Animation id="heightAnim" duration="120" frameRate="60" loop="once">
+        <Object target="R">
+          <Channel name="size.height" type="float">
+            <Key time="0" value="100"/>
+            <Key time="60" value="40"/>
+            <Key time="120" value="100"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+  auto heightHtml = LoadXMLAndConvert(heightXml, options, true);
+  ASSERT_FALSE(heightHtml.empty());
+  auto heightTag = FindTagContaining(heightHtml, "id=\"R\"");
+  ASSERT_FALSE(heightTag.empty()) << heightHtml;
+  EXPECT_NE(heightTag.find("<path"), std::string::npos) << heightTag;
+  auto heightRule = KeyframesRuleNamed(heightHtml, AnimationNameOfTag(heightTag));
+  ASSERT_FALSE(heightRule.empty()) << heightHtml;
+  EXPECT_NE(heightRule.find("d: path("), std::string::npos) << heightRule;
+  EXPECT_EQ(heightRule.find("border-radius"), std::string::npos) << heightRule;
+  EXPECT_TRUE(RuleStopAt(heightRule, "16.6667%").find("d: path(") != std::string::npos)
+      << heightRule;
+  EXPECT_TRUE(RuleStopAt(heightRule, "25%").find("d: path(") != std::string::npos) << heightRule;
+  EXPECT_TRUE(RuleStopAt(heightRule, "50%").find("d: path(") != std::string::npos) << heightRule;
+  EXPECT_GT(CountOccurrences(heightRule, "d: path("), static_cast<size_t>(4));
+
+  const std::string holdXml = R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="200,100" roundness="20" smoothness="1"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+    <Animations>
+      <Animation id="holdAnim" duration="60" frameRate="60" loop="once">
+        <Object target="R">
+          <Channel name="size.height" type="float">
+            <Key time="0" value="100" interpolation="hold"/>
+            <Key time="60" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+  auto holdHtml = LoadXMLAndConvert(holdXml, options, true);
+  ASSERT_FALSE(holdHtml.empty());
+  auto holdTag = FindTagContaining(holdHtml, "id=\"R\"");
+  ASSERT_FALSE(holdTag.empty()) << holdHtml;
+  auto holdRule = KeyframesRuleNamed(holdHtml, AnimationNameOfTag(holdTag));
+  ASSERT_FALSE(holdRule.empty()) << holdHtml;
+  EXPECT_NE(holdRule.find("steps(1"), std::string::npos) << holdRule;
+  EXPECT_EQ(holdRule.find("25%"), std::string::npos) << holdRule;
+
+  const std::string bezierXml = R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="200,100" roundness="20" smoothness="1"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+    <Animations>
+      <Animation id="bezierAnim" duration="60" frameRate="60" loop="once">
+        <Object target="R">
+          <Channel name="size.height" type="float">
+            <Key time="0" value="100" interpolation="bezier" bezierOut="0.42,0"/>
+            <Key time="60" value="40" bezierIn="0.58,1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+  auto bezierHtml = LoadXMLAndConvert(bezierXml, options, true);
+  ASSERT_FALSE(bezierHtml.empty());
+  auto bezierTag = FindTagContaining(bezierHtml, "id=\"R\"");
+  ASSERT_FALSE(bezierTag.empty()) << bezierHtml;
+  auto bezierRule = KeyframesRuleNamed(bezierHtml, AnimationNameOfTag(bezierTag));
+  ASSERT_FALSE(bezierRule.empty()) << bezierHtml;
+  EXPECT_NE(bezierRule.find("d: path("), std::string::npos) << bezierRule;
+  EXPECT_TRUE(RuleStopAt(bezierRule, "25%").find("d: path(") != std::string::npos) << bezierRule;
+  EXPECT_GT(CountOccurrences(bezierRule, "d: path("), static_cast<size_t>(10)) << bezierRule;
+
+  auto imageDoc = pagx::PAGXDocument::Make(300, 200);
+  auto* imageLayer = imageDoc->makeNode<pagx::Layer>("L");
+  imageLayer->width = 300;
+  imageLayer->height = 200;
+  auto* imageShape = imageDoc->makeNode<pagx::Rectangle>("R");
+  imageShape->position = {150, 100};
+  imageShape->size = {200, 120};
+  imageShape->roundness = 30;
+  imageShape->smoothness = 0.6f;
+  auto* image = imageDoc->makeNode<pagx::Image>();
+  image->filePath = ProjectPath::Absolute("resources/apitest/imageReplacement.png");
+  auto* pattern = imageDoc->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  pattern->tileModeX = pagx::TileMode::Decal;
+  pattern->tileModeY = pagx::TileMode::Decal;
+  pattern->scaleMode = pagx::ScaleMode::Stretch;
+  auto* imageFill = imageDoc->makeNode<pagx::Fill>();
+  imageFill->color = pattern;
+  imageLayer->contents = {imageShape, imageFill};
+  imageDoc->layers = {imageLayer};
+  auto imageOutDir = ProjectPath::Absolute("test/out/PAGXHtmlTest/smoothness_image");
+  std::error_code imageEc;
+  std::filesystem::remove_all(imageOutDir, imageEc);
+  std::string imageError;
+  auto imageHtml = pagx::HTMLExporter::ToHTML(
+      *imageDoc, imageOutDir, pagx::HTMLOutputMode::Fragment, options, false, &imageError);
+  ASSERT_FALSE(imageHtml.empty()) << imageError;
+  EXPECT_NE(imageHtml.find("<img"), std::string::npos) << imageHtml;
+  EXPECT_EQ(imageHtml.find("border-radius"), std::string::npos) << imageHtml;
+  std::string generatedPng;
+  for (const auto& entry : std::filesystem::directory_iterator(imageOutDir)) {
+    if (entry.path().extension() == ".png") {
+      generatedPng = entry.path().string();
+      break;
+    }
+  }
+  ASSERT_FALSE(generatedPng.empty());
+  auto generatedCodec = tgfx::ImageCodec::MakeFrom(generatedPng);
+  ASSERT_NE(generatedCodec, nullptr);
+  const int generatedWidth = generatedCodec->width();
+  const int generatedHeight = generatedCodec->height();
+  ASSERT_GT(generatedWidth, 4);
+  ASSERT_GT(generatedHeight, 4);
+  auto generatedInfo = tgfx::ImageInfo::Make(
+      generatedWidth, generatedHeight, tgfx::ColorType::RGBA_8888, tgfx::AlphaType::Premultiplied,
+      static_cast<size_t>(generatedWidth) * 4);
+  std::vector<uint8_t> generatedPixels(static_cast<size_t>(generatedWidth) *
+                                       static_cast<size_t>(generatedHeight) * 4);
+  ASSERT_TRUE(generatedCodec->readPixels(generatedInfo, generatedPixels.data()));
+  EXPECT_EQ(generatedPixels[3], 0);
+  const size_t centerOffset =
+      (static_cast<size_t>(generatedHeight / 2) * static_cast<size_t>(generatedWidth) +
+       static_cast<size_t>(generatedWidth / 2)) *
+      4;
+  EXPECT_GT(generatedPixels[centerOffset + 3], 200);
+
+  const std::string blurXml = R"(<pagx width="200" height="160">
+    <Layer id="glass" width="200" height="160">
+      <Rectangle position="100,80" size="200,160" roundness="20" smoothness="1"/>
+      <Fill color="#FFFFFF" alpha="0.2"/>
+      <BackgroundBlurStyle blurX="10" blurY="10"/>
+    </Layer>
+  </pagx>)";
+  auto blurHtml = LoadXMLAndConvert(blurXml, options, false);
+  ASSERT_FALSE(blurHtml.empty());
+  EXPECT_NE(blurHtml.find("backdrop-filter:blur(10px)"), std::string::npos) << blurHtml;
+  EXPECT_NE(blurHtml.find("clip-path:path("), std::string::npos) << blurHtml;
+  EXPECT_EQ(blurHtml.find("clip-path:inset("), std::string::npos) << blurHtml;
+}
+
+static std::vector<uint8_t> ReadSmoothnessSurfacePixels(
+    const std::shared_ptr<pagx::PAGSurface>& surface) {
+  std::vector<uint8_t> pixels = {};
+  if (surface == nullptr) {
+    return pixels;
+  }
+  const size_t rowBytes = static_cast<size_t>(surface->width()) * 4;
+  pixels.resize(rowBytes * static_cast<size_t>(surface->height()));
+  if (!surface->readPixels(pixels.data(), rowBytes)) {
+    pixels.clear();
+  }
+  return pixels;
+}
+
+static std::vector<uint8_t> RenderSmoothnessNativeFrame(
+    const std::shared_ptr<pagx::PAGScene>& scene, const std::shared_ptr<pagx::PAGSurface>& surface,
+    const std::string& animationId, int64_t timeUs) {
+  if (scene == nullptr || surface == nullptr) {
+    return {};
+  }
+  auto timeline = scene->getAnimation(animationId);
+  if (timeline != nullptr) {
+    timeline->setCurrentTime(timeUs);
+    timeline->apply(1.0f);
+  }
+  if (!scene->draw(surface)) {
+    return {};
+  }
+  return ReadSmoothnessSurfacePixels(surface);
+}
+
+static std::vector<uint8_t> DecodeSmoothnessPng(const std::string& path, int width, int height) {
+  auto codec = tgfx::ImageCodec::MakeFrom(path);
+  if (codec == nullptr || codec->width() != width || codec->height() != height) {
+    return {};
+  }
+  auto info = tgfx::ImageInfo::Make(width, height, tgfx::ColorType::RGBA_8888,
+                                    tgfx::AlphaType::Premultiplied, static_cast<size_t>(width) * 4);
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+  if (!codec->readPixels(info, pixels.data())) {
+    return {};
+  }
+  return pixels;
+}
+
+static double SmoothnessPixelError(const std::vector<uint8_t>& first,
+                                   const std::vector<uint8_t>& second) {
+  if (first.empty() || first.size() != second.size()) {
+    return 1e30;
+  }
+  double sum = 0.0;
+  for (size_t index = 0; index < first.size(); index++) {
+    sum += std::abs(static_cast<int>(first[index]) - static_cast<int>(second[index]));
+  }
+  return sum / static_cast<double>(first.size());
+}
+
+static int SmoothnessLargePixelDiffs(const std::vector<uint8_t>& first,
+                                     const std::vector<uint8_t>& second, int threshold) {
+  if (first.empty() || first.size() != second.size()) {
+    return -1;
+  }
+  int count = 0;
+  for (size_t index = 0; index + 3 < first.size(); index += 4) {
+    int maxDelta = 0;
+    for (size_t channel = 0; channel < 4; channel++) {
+      int delta = std::abs(static_cast<int>(first[index + channel]) -
+                           static_cast<int>(second[index + channel]));
+      maxDelta = std::max(maxDelta, delta);
+    }
+    if (maxDelta > threshold) {
+      count++;
+    }
+  }
+  return count;
+}
+
+static bool WriteSmoothnessHtmlFile(pagx::PAGXDocument& doc, const std::string& htmlPath,
+                                    const std::string& resourceDir, std::string* error) {
+  pagx::HTMLExportOptions options;
+  auto fragment = pagx::HTMLExporter::ToHTML(doc, resourceDir, pagx::HTMLOutputMode::Fragment,
+                                             options, true, error);
+  if (fragment.empty()) {
+    return false;
+  }
+  auto fullHtml =
+      WrapHtmlDocument(fragment, static_cast<int>(doc.width), static_cast<int>(doc.height));
+  std::ofstream file(htmlPath, std::ios::binary);
+  if (!file) {
+    return false;
+  }
+  file.write(fullHtml.data(), static_cast<std::streamsize>(fullHtml.size()));
+  return true;
+}
+
+CLI_TEST(PAGXHtmlTest, RectangleSmoothnessHeightAnimationBrowserSeek) {
+  if (!NodeAvailable()) {
+    GTEST_SKIP() << "Node.js not available, skipping HTML smoothness browser seek";
+  }
+  auto outDir = ProjectPath::Absolute("test/out/PAGXHtmlTest/smoothness_seek");
+  std::filesystem::create_directories(outDir);
+
+  const std::string linearXml = R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="200,100" roundness="20" smoothness="1"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+    <Animations>
+      <Animation id="heightAnim" duration="120" frameRate="60" loop="once">
+        <Object target="R">
+          <Channel name="size.height" type="float">
+            <Key time="0" value="100"/>
+            <Key time="60" value="40"/>
+            <Key time="120" value="100"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+  const std::string holdXml = R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="200,100" roundness="20" smoothness="1"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+    <Animations>
+      <Animation id="holdAnim" duration="60" frameRate="60" loop="once">
+        <Object target="R">
+          <Channel name="size.height" type="float">
+            <Key time="0" value="100" interpolation="hold"/>
+            <Key time="60" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+  const std::string bezierXml = R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="200,100" roundness="20" smoothness="1"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+    <Animations>
+      <Animation id="bezierAnim" duration="60" frameRate="60" loop="once">
+        <Object target="R">
+          <Channel name="size.height" type="float">
+            <Key time="0" value="100" interpolation="bezier" bezierOut="0.42,0"/>
+            <Key time="60" value="40" bezierIn="0.58,1"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)";
+
+  auto linearExportDoc = pagx::PAGXImporter::FromXML(linearXml);
+  auto holdExportDoc = pagx::PAGXImporter::FromXML(holdXml);
+  auto bezierExportDoc = pagx::PAGXImporter::FromXML(bezierXml);
+  ASSERT_NE(linearExportDoc, nullptr);
+  ASSERT_NE(holdExportDoc, nullptr);
+  ASSERT_NE(bezierExportDoc, nullptr);
+  ASSERT_TRUE(linearExportDoc->errors.empty());
+  ASSERT_TRUE(holdExportDoc->errors.empty());
+  ASSERT_TRUE(bezierExportDoc->errors.empty());
+
+  auto linearHtmlPath = outDir + "/linear_smooth.html";
+  auto holdHtmlPath = outDir + "/hold_smooth.html";
+  auto bezierHtmlPath = outDir + "/bezier_smooth.html";
+  std::string error;
+  ASSERT_TRUE(
+      WriteSmoothnessHtmlFile(*linearExportDoc, linearHtmlPath, outDir + "/linear_smooth", &error))
+      << error;
+  ASSERT_TRUE(
+      WriteSmoothnessHtmlFile(*holdExportDoc, holdHtmlPath, outDir + "/hold_smooth", &error))
+      << error;
+  ASSERT_TRUE(
+      WriteSmoothnessHtmlFile(*bezierExportDoc, bezierHtmlPath, outDir + "/bezier_smooth", &error))
+      << error;
+
+  struct SeekTask {
+    std::string html;
+    std::string png;
+    double seekMs = 0;
+  };
+  std::vector<SeekTask> tasks = {};
+  const std::vector<int> linearFrames = {0, 20, 30, 40, 60, 80, 90, 100, 120};
+  for (int frame : linearFrames) {
+    tasks.push_back({linearHtmlPath, outDir + "/linear_" + std::to_string(frame) + ".png",
+                     static_cast<double>(frame) * 1000.0 / 60.0});
+  }
+  const std::vector<int> shortFrames = {0, 15, 30, 45, 60};
+  for (int frame : shortFrames) {
+    tasks.push_back({holdHtmlPath, outDir + "/hold_" + std::to_string(frame) + ".png",
+                     static_cast<double>(frame) * 1000.0 / 60.0});
+    tasks.push_back({bezierHtmlPath, outDir + "/bezier_" + std::to_string(frame) + ".png",
+                     static_cast<double>(frame) * 1000.0 / 60.0});
+  }
+  auto tasksPath = outDir + "/tasks.json";
+  {
+    std::ofstream tasksFile(tasksPath, std::ios::binary);
+    ASSERT_TRUE(tasksFile.is_open());
+    tasksFile << "[";
+    for (size_t index = 0; index < tasks.size(); index++) {
+      if (index > 0) {
+        tasksFile << ",";
+      }
+      tasksFile << "{\"html\":\"" << tasks[index].html << "\",\"png\":\"" << tasks[index].png
+                << "\",\"width\":200,\"height\":100,\"scale\":1,\"seekMs\":" << tasks[index].seekMs
+                << "}";
+    }
+    tasksFile << "]";
+  }
+  auto scriptPath = ProjectPath::Absolute("test/screenshot.js");
+  auto cmd = "node " + scriptPath + " --batch " + tasksPath + " 2>&1";
+  auto rc = std::system(cmd.c_str());
+  ASSERT_EQ(rc, 0) << "Chromium batch seek capture failed";
+  std::error_code ec;
+  std::filesystem::remove(tasksPath, ec);
+
+  auto linearNativeDoc = pagx::PAGXImporter::FromXML(linearXml);
+  auto holdNativeDoc = pagx::PAGXImporter::FromXML(holdXml);
+  auto bezierNativeDoc = pagx::PAGXImporter::FromXML(bezierXml);
+  auto linearSharpDoc = pagx::PAGXImporter::FromXML(linearXml);
+  ASSERT_NE(linearNativeDoc, nullptr);
+  ASSERT_NE(holdNativeDoc, nullptr);
+  ASSERT_NE(bezierNativeDoc, nullptr);
+  ASSERT_NE(linearSharpDoc, nullptr);
+  auto linearNativeScene = pagx::PAGScene::Make(linearNativeDoc);
+  auto holdNativeScene = pagx::PAGScene::Make(holdNativeDoc);
+  auto bezierNativeScene = pagx::PAGScene::Make(bezierNativeDoc);
+  auto* sharpRect = linearSharpDoc->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(sharpRect, nullptr);
+  sharpRect->smoothness = 0.0f;
+  auto linearSharpScene = pagx::PAGScene::Make(linearSharpDoc);
+  ASSERT_NE(linearNativeScene, nullptr);
+  ASSERT_NE(holdNativeScene, nullptr);
+  ASSERT_NE(bezierNativeScene, nullptr);
+  ASSERT_NE(linearSharpScene, nullptr);
+  auto linearSurface = pagx::PAGSurface::MakeOffscreen(200, 100);
+  auto holdSurface = pagx::PAGSurface::MakeOffscreen(200, 100);
+  auto bezierSurface = pagx::PAGSurface::MakeOffscreen(200, 100);
+  auto sharpSurface = pagx::PAGSurface::MakeOffscreen(200, 100);
+  ASSERT_NE(linearSurface, nullptr);
+  ASSERT_NE(holdSurface, nullptr);
+  ASSERT_NE(bezierSurface, nullptr);
+  ASSERT_NE(sharpSurface, nullptr);
+
+  for (int frame : linearFrames) {
+    const int64_t timeUs = static_cast<int64_t>(std::llround(frame * 1000000.0 / 60.0));
+    auto browser =
+        DecodeSmoothnessPng(outDir + "/linear_" + std::to_string(frame) + ".png", 200, 100);
+    ASSERT_FALSE(browser.empty()) << "frame " << frame;
+    auto native =
+        RenderSmoothnessNativeFrame(linearNativeScene, linearSurface, "heightAnim", timeUs);
+    ASSERT_FALSE(native.empty()) << "frame " << frame;
+    const double error = SmoothnessPixelError(browser, native);
+    const int largeDiffs = SmoothnessLargePixelDiffs(browser, native, 48);
+    EXPECT_LT(error, 0.6) << "frame " << frame << " error=" << error;
+    EXPECT_LT(largeDiffs, 120) << "frame " << frame << " largeDiffs=" << largeDiffs;
+    if (frame == 20 || frame == 30 || frame == 40) {
+      auto sharp =
+          RenderSmoothnessNativeFrame(linearSharpScene, sharpSurface, "heightAnim", timeUs);
+      ASSERT_FALSE(sharp.empty()) << "frame " << frame;
+      EXPECT_LT(error, SmoothnessPixelError(browser, sharp))
+          << "frame " << frame << " smooth=" << error
+          << " sharp=" << SmoothnessPixelError(browser, sharp);
+      EXPECT_LT(SmoothnessLargePixelDiffs(browser, native, 48),
+                SmoothnessLargePixelDiffs(browser, sharp, 48))
+          << "frame " << frame;
+    }
+  }
+
+  for (int frame : shortFrames) {
+    const int64_t timeUs = static_cast<int64_t>(std::llround(frame * 1000000.0 / 60.0));
+    auto holdBrowser =
+        DecodeSmoothnessPng(outDir + "/hold_" + std::to_string(frame) + ".png", 200, 100);
+    ASSERT_FALSE(holdBrowser.empty()) << "hold frame " << frame;
+    auto holdNative = RenderSmoothnessNativeFrame(holdNativeScene, holdSurface, "holdAnim", timeUs);
+    ASSERT_FALSE(holdNative.empty()) << "hold frame " << frame;
+    EXPECT_LT(SmoothnessPixelError(holdBrowser, holdNative), 0.6) << "hold frame " << frame;
+    EXPECT_LT(SmoothnessLargePixelDiffs(holdBrowser, holdNative, 48), 120)
+        << "hold frame " << frame;
+
+    auto bezierBrowser =
+        DecodeSmoothnessPng(outDir + "/bezier_" + std::to_string(frame) + ".png", 200, 100);
+    ASSERT_FALSE(bezierBrowser.empty()) << "bezier frame " << frame;
+    auto bezierNative =
+        RenderSmoothnessNativeFrame(bezierNativeScene, bezierSurface, "bezierAnim", timeUs);
+    ASSERT_FALSE(bezierNative.empty()) << "bezier frame " << frame;
+    EXPECT_LT(SmoothnessPixelError(bezierBrowser, bezierNative), 0.6) << "bezier frame " << frame;
+    EXPECT_LT(SmoothnessLargePixelDiffs(bezierBrowser, bezierNative, 48), 120)
+        << "bezier frame " << frame;
+  }
+  auto holdStart = DecodeSmoothnessPng(outDir + "/hold_0.png", 200, 100);
+  auto holdMid = DecodeSmoothnessPng(outDir + "/hold_30.png", 200, 100);
+  auto holdEnd = DecodeSmoothnessPng(outDir + "/hold_60.png", 200, 100);
+  ASSERT_FALSE(holdStart.empty());
+  ASSERT_FALSE(holdMid.empty());
+  ASSERT_FALSE(holdEnd.empty());
+  EXPECT_LT(SmoothnessPixelError(holdStart, holdMid), 0.01);
+  EXPECT_GT(SmoothnessLargePixelDiffs(holdStart, holdEnd, 48), 100);
+  auto bezierEarly = DecodeSmoothnessPng(outDir + "/bezier_15.png", 200, 100);
+  ASSERT_FALSE(bezierEarly.empty());
+  const int64_t earlyTimeUs = static_cast<int64_t>(std::llround(15 * 1000000.0 / 60.0));
+  auto linearEarlyNative =
+      RenderSmoothnessNativeFrame(linearNativeScene, linearSurface, "heightAnim", earlyTimeUs);
+  ASSERT_FALSE(linearEarlyNative.empty());
+  EXPECT_GT(SmoothnessLargePixelDiffs(bezierEarly, linearEarlyNative, 16), 100);
 }
 
 }  // namespace pag

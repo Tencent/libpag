@@ -949,6 +949,8 @@ static Rectangle* ParseRectangle(const DOMNode* node, PAGXDocument* doc) {
       GetRadiusAttribute(node, "bottomRightRadius", Default<Rectangle>().bottomRightRadius, doc);
   rect->bottomLeftRadius =
       GetRadiusAttribute(node, "bottomLeftRadius", Default<Rectangle>().bottomLeftRadius, doc);
+  rect->smoothness = GetRadiusAttribute(node, "smoothness", Default<Rectangle>().smoothness, doc);
+  rect->smoothness = rect->resolvedSmoothness();
   rect->reversed = GetBoolAttribute(node, "reversed", Default<Rectangle>().reversed, doc);
   rect->left = GetFloatAttributeOrNaN(node, "left", doc);
   rect->right = GetFloatAttributeOrNaN(node, "right", doc);

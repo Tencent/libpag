@@ -60,6 +60,7 @@
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
+#include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/types/Data.h"
 #include "renderer/ImageEmbedder.h"
@@ -4794,6 +4795,84 @@ CLI_TEST(PAGXCliTest, Embed_Usage_NoInputErrors_HelpPrints) {
   EXPECT_NE(helpOutput.find("Usage: pagx embed"), std::string::npos);
   EXPECT_NE(helpOutput.find("--skip-fonts"), std::string::npos);
   EXPECT_NE(helpOutput.find("--skip-images"), std::string::npos);
+}
+
+CLI_TEST(PAGXCliTest, Verify_RectangleSmoothnessMaskKeepsClip) {
+  auto roundedPath = TempDir() + "/smooth_mask_rounded.pagx";
+  {
+    std::ofstream file(roundedPath);
+    file << R"(<pagx width="200" height="100">
+      <Layer id="m" visible="false">
+        <Rectangle position="50,50" size="80,60" roundness="10" smoothness="1"/>
+        <Fill color="#FFFFFF"/>
+      </Layer>
+      <Layer width="200" height="100" mask="@m" maskType="alpha">
+        <Rectangle position="100,50" size="200,100"/><Fill color="#FF0000"/>
+      </Layer>
+    </pagx>)";
+  }
+  std::ostringstream roundedOutput;
+  auto* old = std::cerr.rdbuf(roundedOutput.rdbuf());
+  auto roundedRet =
+      CallRun(pagx::cli::RunVerify, {"verify", "--skip-render", "--skip-layout", roundedPath});
+  std::cerr.rdbuf(old);
+  EXPECT_EQ(roundedRet, 0) << roundedOutput.str();
+  EXPECT_EQ(roundedOutput.str().find("rectangular alpha mask can use clipToBounds"),
+            std::string::npos);
+  EXPECT_EQ(roundedOutput.str().find("mask covers entire canvas"), std::string::npos);
+
+  auto zeroRadiusPath = TempDir() + "/smooth_mask_zero_radius.pagx";
+  {
+    std::ofstream file(zeroRadiusPath);
+    file << R"(<pagx width="200" height="100">
+      <Layer id="m" visible="false">
+        <Rectangle position="100,50" size="200,100" roundness="0" smoothness="1"/>
+        <Fill color="#FFFFFF"/>
+      </Layer>
+      <Layer width="200" height="100" mask="@m" maskType="alpha">
+        <Rectangle position="100,50" size="200,100"/><Fill color="#FF0000"/>
+      </Layer>
+    </pagx>)";
+  }
+  std::ostringstream zeroOutput;
+  old = std::cerr.rdbuf(zeroOutput.rdbuf());
+  CallRun(pagx::cli::RunVerify, {"verify", "--skip-render", "--skip-layout", zeroRadiusPath});
+  std::cerr.rdbuf(old);
+  EXPECT_NE(zeroOutput.str().find("rectangular alpha mask can use clipToBounds"), std::string::npos)
+      << zeroOutput.str();
+}
+
+CLI_TEST(PAGXCliTest, Export_RectangleSmoothnessRoundTrip) {
+  auto inputPath = TempDir() + "/rectangle_smoothness_export.pagx";
+  {
+    std::ofstream file(inputPath);
+    file << R"(<pagx width="200" height="100">
+      <Layer id="L" width="200" height="100">
+        <Rectangle id="R" position="100,50" size="120,80" roundness="16" smoothness="1"/>
+        <Fill color="#2758EB"/>
+      </Layer>
+    </pagx>)";
+  }
+  auto svgPath = TempDir() + "/rectangle_smoothness_export.svg";
+  auto svgRet =
+      CallRun(pagx::cli::RunExport, {"export", "--input", inputPath, "--output", svgPath});
+  EXPECT_EQ(svgRet, 0);
+  auto svg = ReadTextFile(svgPath);
+  EXPECT_NE(svg.find("<path"), std::string::npos);
+  EXPECT_EQ(svg.find("<rect"), std::string::npos);
+  EXPECT_EQ(svg.find("rx=\""), std::string::npos);
+  EXPECT_EQ(svg.find("nan"), std::string::npos);
+
+  auto formattedPath = TempDir() + "/rectangle_smoothness_formatted.pagx";
+  auto formatRet = CallRun(pagx::cli::RunFormat, {"format", "-o", formattedPath, inputPath});
+  EXPECT_EQ(formatRet, 0);
+  auto formatted = ReadTextFile(formattedPath);
+  EXPECT_NE(formatted.find("smoothness="), std::string::npos) << formatted;
+  auto reloaded = pagx::PAGXImporter::FromFile(formattedPath);
+  ASSERT_NE(reloaded, nullptr);
+  auto* rect = reloaded->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(rect, nullptr);
+  EXPECT_FLOAT_EQ(rect->smoothness, 1.0f);
 }
 
 }  // namespace pag

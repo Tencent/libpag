@@ -43,6 +43,7 @@
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/core/Matrix.h"
 #include "tgfx/layers/DisplayList.h"
@@ -78,10 +79,30 @@ static std::vector<uint8_t> RenderPAGXScenePixels(
   return ReadPAGXSurfacePixels(surface);
 }
 
+static int CountSignificantPixelDifferences(const std::vector<uint8_t>& first,
+                                            const std::vector<uint8_t>& second, int tolerance) {
+  if (first.empty() || first.size() != second.size()) {
+    return -1;
+  }
+  int count = 0;
+  for (size_t index = 0; index + 3 < first.size(); index += 4) {
+    int maxDelta = 0;
+    for (size_t channel = 0; channel < 4; channel++) {
+      int delta = std::abs(static_cast<int>(first[index + channel]) -
+                           static_cast<int>(second[index + channel]));
+      maxDelta = std::max(maxDelta, delta);
+    }
+    if (maxDelta > tolerance) {
+      count++;
+    }
+  }
+  return count;
+}
+
 static std::vector<uint8_t> RenderTGFXPerCornerRectanglePixels(
     int surfaceWidth, int surfaceHeight, const tgfx::Matrix& matrix, float centerX, float centerY,
     float width, float height, const std::array<float, 4>& radii, bool reversed,
-    const tgfx::Color& color) {
+    const tgfx::Color& color, float smoothness = 0.0f) {
   pag::DeviceLockScope deviceLock;
   if (!static_cast<bool>(deviceLock)) {
     return {};
@@ -96,6 +117,7 @@ static std::vector<uint8_t> RenderTGFXPerCornerRectanglePixels(
   rect->setPosition(tgfx::Point::Make(centerX, centerY));
   rect->setSize(tgfx::Size(width, height));
   rect->setRoundness(radii);
+  rect->setSmoothness(smoothness);
   rect->setReversed(reversed);
   auto fill = tgfx::FillStyle::Make(tgfx::SolidColor::Make(color));
   layer->setContents({rect, fill});
@@ -103,6 +125,43 @@ static std::vector<uint8_t> RenderTGFXPerCornerRectanglePixels(
   displayList.root()->addChild(layer);
   displayList.render(surface.get(), true);
   return ReadReferenceSurfacePixels(surface);
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeSingleRectDocument(
+    int docWidth, int docHeight, float centerX, float centerY, float width, float height,
+    const std::array<float, 4>& radii, float smoothness, bool reversed, const tgfx::Color& color) {
+  auto doc = pagx::PAGXDocument::Make(static_cast<float>(docWidth), static_cast<float>(docHeight));
+  auto* layer = doc->makeNode<pagx::Layer>("L");
+  layer->width = static_cast<float>(docWidth);
+  layer->height = static_cast<float>(docHeight);
+  doc->layers.push_back(layer);
+  auto* rect = doc->makeNode<pagx::Rectangle>("R");
+  rect->position = {centerX, centerY};
+  rect->size = {width, height};
+  rect->topLeftRadius = radii[0];
+  rect->topRightRadius = radii[1];
+  rect->bottomRightRadius = radii[2];
+  rect->bottomLeftRadius = radii[3];
+  rect->smoothness = smoothness;
+  rect->reversed = reversed;
+  layer->contents.push_back(rect);
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {color.red, color.green, color.blue, color.alpha};
+  fill->color = solid;
+  layer->contents.push_back(fill);
+  return doc;
+}
+
+static std::vector<uint8_t> RenderPAGXSingleRectPixels(int docWidth, int docHeight, float centerX,
+                                                       float centerY, float width, float height,
+                                                       const std::array<float, 4>& radii,
+                                                       float smoothness, bool reversed,
+                                                       const tgfx::Color& color) {
+  auto doc = MakeSingleRectDocument(docWidth, docHeight, centerX, centerY, width, height, radii,
+                                    smoothness, reversed, color);
+  auto scene = pagx::PAGScene::Make(doc);
+  return RenderPAGXScenePixels(scene, docWidth, docHeight);
 }
 
 static bool HasErrorContaining(const std::vector<std::string>& errors, const std::string& first,
@@ -1320,6 +1379,930 @@ PAGX_TEST(PAGXRectangleCornerTest, RectangleCornerOptimizerPreservesMask) {
   ASSERT_NE(colorAnimatedOwner, nullptr);
   EXPECT_NE(colorAnimatedOwner->mask, nullptr);
   EXPECT_FALSE(colorAnimatedOwner->hasScrollRect);
+}
+
+/**
+ * Test case: smoothness defaults to 0 and is omitted from XML, preserves explicit zero corners and
+ * inheritance across two round trips, clamps finite values, rejects malformed XML values, and
+ * exposes a normalized reflection channel without becoming animatable.
+ */
+PAGX_TEST(PAGXRectangleCornerTest, RectangleSmoothnessStaticRoundTripAndChannels) {
+  const std::string xml = R"(<pagx width="300" height="200">
+  <Layer id="L" width="300" height="200">
+    <Rectangle id="old" position="150,100" size="120,80" roundness="12"/>
+    <Rectangle id="zero" position="150,100" size="120,80" roundness="7" topLeftRadius="0" topRightRadius="0" bottomRightRadius="0" bottomLeftRadius="0"/>
+    <Rectangle id="deflt" position="150,100" size="120,80"/>
+    <Rectangle id="R" position="140,60" size="216,72" roundness="12" topLeftRadius="24" bottomRightRadius="0" smoothness="0.6"/>
+    <Rectangle id="trimmed" position="150,100" size="120,80" roundness="10" smoothness=" 0.6 "/>
+    <Rectangle id="clampLow" position="150,100" size="120,80" roundness="10" smoothness="-0.2"/>
+    <Rectangle id="clampHigh" position="150,100" size="120,80" roundness="10" smoothness="1.2"/>
+    <Rectangle id="empty" position="150,100" size="120,80" roundness="10" smoothness=""/>
+  </Layer>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty()) << doc->errors.front();
+  auto* oldRect = doc->findNode<pagx::Rectangle>("old");
+  auto* zeroRect = doc->findNode<pagx::Rectangle>("zero");
+  auto* defaultRect = doc->findNode<pagx::Rectangle>("deflt");
+  auto* sampleRect = doc->findNode<pagx::Rectangle>("R");
+  auto* trimmedRect = doc->findNode<pagx::Rectangle>("trimmed");
+  auto* clampLowRect = doc->findNode<pagx::Rectangle>("clampLow");
+  auto* clampHighRect = doc->findNode<pagx::Rectangle>("clampHigh");
+  auto* emptyRect = doc->findNode<pagx::Rectangle>("empty");
+  ASSERT_NE(oldRect, nullptr);
+  ASSERT_NE(zeroRect, nullptr);
+  ASSERT_NE(defaultRect, nullptr);
+  ASSERT_NE(sampleRect, nullptr);
+  ASSERT_NE(trimmedRect, nullptr);
+  ASSERT_NE(clampLowRect, nullptr);
+  ASSERT_NE(clampHighRect, nullptr);
+  ASSERT_NE(emptyRect, nullptr);
+  EXPECT_FLOAT_EQ(oldRect->smoothness, 0.0f);
+  EXPECT_FLOAT_EQ(zeroRect->smoothness, 0.0f);
+  EXPECT_FLOAT_EQ(defaultRect->smoothness, 0.0f);
+  EXPECT_FLOAT_EQ(sampleRect->smoothness, 0.6f);
+  EXPECT_EQ(sampleRect->resolvedRoundness(), (std::array<float, 4>{24, 12, 0, 12}));
+  EXPECT_FLOAT_EQ(trimmedRect->smoothness, 0.6f);
+  EXPECT_FLOAT_EQ(clampLowRect->smoothness, 0.0f);
+  EXPECT_FLOAT_EQ(clampLowRect->resolvedSmoothness(), 0.0f);
+  EXPECT_FLOAT_EQ(clampHighRect->smoothness, 1.0f);
+  EXPECT_FLOAT_EQ(clampHighRect->resolvedSmoothness(), 1.0f);
+  EXPECT_FLOAT_EQ(emptyRect->smoothness, 0.0f);
+
+  auto exported = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(exported.empty());
+  EXPECT_EQ(CountOccurrences(exported, "smoothness="), 3);
+  EXPECT_EQ(exported.find("smoothness=\"0\""), std::string::npos);
+  EXPECT_NE(exported.find("id=\"R\" position=\"140,60\" size=\"216,72\" roundness=\"12\" "
+                          "topLeftRadius=\"24\" bottomRightRadius=\"0\" smoothness=\"0.6"),
+            std::string::npos)
+      << exported;
+  EXPECT_NE(exported.find("smoothness=\"1\"/>"), std::string::npos) << exported;
+  auto reloaded = pagx::PAGXImporter::FromXML(exported);
+  ASSERT_NE(reloaded, nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto* reloadedSample = reloaded->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(reloadedSample, nullptr);
+  EXPECT_FLOAT_EQ(reloadedSample->smoothness, 0.6f);
+  EXPECT_EQ(reloadedSample->resolvedRoundness(), (std::array<float, 4>{24, 12, 0, 12}));
+  EXPECT_FLOAT_EQ(reloadedSample->topLeftRadius, 24.0f);
+  EXPECT_TRUE(std::isnan(reloadedSample->topRightRadius));
+  EXPECT_FLOAT_EQ(reloadedSample->bottomRightRadius, 0.0f);
+  EXPECT_TRUE(std::isnan(reloadedSample->bottomLeftRadius));
+  EXPECT_FLOAT_EQ(reloaded->findNode<pagx::Rectangle>("clampHigh")->smoothness, 1.0f);
+  EXPECT_FLOAT_EQ(reloaded->findNode<pagx::Rectangle>("clampLow")->smoothness, 0.0f);
+  auto secondExport = pagx::PAGXExporter::ToXML(*reloaded);
+  EXPECT_EQ(secondExport, exported);
+
+  EXPECT_TRUE(pagx::ChannelExists(pagx::NodeType::Rectangle, "smoothness"));
+  EXPECT_FALSE(pagx::IsAnimatableChannel(pagx::NodeType::Rectangle, "smoothness"));
+  EXPECT_FALSE(pagx::RequiresLayout(pagx::NodeType::Rectangle, "smoothness"));
+  const auto channels = pagx::ListChannels(pagx::NodeType::Rectangle);
+  EXPECT_NE(std::find(channels.begin(), channels.end(), "smoothness"), channels.end());
+  pagx::KeyValue out;
+  EXPECT_TRUE(pagx::GetNodeChannel(sampleRect, "smoothness", &out));
+  EXPECT_FLOAT_EQ(std::get<float>(out), 0.6f);
+  EXPECT_TRUE(pagx::SetNodeChannel(sampleRect, "smoothness", pagx::KeyValue(1.2f)));
+  EXPECT_FLOAT_EQ(sampleRect->smoothness, 1.0f);
+  EXPECT_TRUE(pagx::GetNodeChannel(sampleRect, "smoothness", &out));
+  EXPECT_FLOAT_EQ(std::get<float>(out), 1.0f);
+  EXPECT_TRUE(pagx::SetNodeChannel(sampleRect, "smoothness", pagx::KeyValue(-0.5f)));
+  EXPECT_FLOAT_EQ(sampleRect->smoothness, 0.0f);
+  EXPECT_FALSE(pagx::SetNodeChannel(sampleRect, "smoothness", pagx::KeyValue(NAN)));
+  EXPECT_FALSE(pagx::SetNodeChannel(sampleRect, "smoothness", pagx::KeyValue(INFINITY)));
+  EXPECT_FALSE(pagx::SetNodeChannel(sampleRect, "smoothness", pagx::KeyValue(std::string("x"))));
+  EXPECT_FLOAT_EQ(sampleRect->smoothness, 0.0f);
+  EXPECT_TRUE(pagx::SetNodeChannelFromString(sampleRect, "smoothness", "0.6"));
+  EXPECT_FLOAT_EQ(sampleRect->smoothness, 0.6f);
+  EXPECT_TRUE(pagx::SetNodeChannelFromString(sampleRect, "smoothness", "1.2"));
+  EXPECT_FLOAT_EQ(sampleRect->smoothness, 1.0f);
+  EXPECT_FALSE(pagx::SetNodeChannelFromString(sampleRect, "smoothness", "nan"));
+  EXPECT_FALSE(pagx::SetNodeChannelFromString(sampleRect, "smoothness", "inf"));
+  EXPECT_FALSE(pagx::SetNodeChannelFromString(sampleRect, "smoothness", "abc"));
+  EXPECT_FLOAT_EQ(sampleRect->smoothness, 1.0f);
+  EXPECT_TRUE(pagx::ResetNodeChannel(sampleRect, "smoothness"));
+  EXPECT_FLOAT_EQ(sampleRect->smoothness, 0.0f);
+  EXPECT_FALSE(pagx::SetNodeChannelFromString(sampleRect, "smoothness", "0.6px"));
+  EXPECT_FLOAT_EQ(sampleRect->smoothness, 0.0f);
+
+  const std::vector<std::string> invalidValues = {"nan", "inf", "0.6px", "abc", "  "};
+  for (const auto& value : invalidValues) {
+    auto invalidDoc = pagx::PAGXImporter::FromXML(
+        R"(<pagx width="100" height="100"><Layer id="L"><Rectangle id="bad" position="50,50" size="60,60" smoothness=")" +
+        value + R"("/></Layer></pagx>)");
+    ASSERT_NE(invalidDoc, nullptr);
+    EXPECT_FALSE(invalidDoc->errors.empty()) << value;
+    EXPECT_TRUE(HasErrorContaining(invalidDoc->errors, "smoothness")) << value;
+    auto* badRect = invalidDoc->findNode<pagx::Rectangle>("bad");
+    ASSERT_NE(badRect, nullptr);
+    EXPECT_FLOAT_EQ(badRect->smoothness, 0.0f) << value;
+    EXPECT_FLOAT_EQ(badRect->resolvedSmoothness(), 0.0f) << value;
+  }
+
+  auto normalizedDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* normalizedLayer = normalizedDoc->makeNode<pagx::Layer>("L");
+  normalizedDoc->layers.push_back(normalizedLayer);
+  auto* normalizedRect = normalizedDoc->makeNode<pagx::Rectangle>("R");
+  normalizedRect->size = {60, 60};
+  normalizedLayer->contents.push_back(normalizedRect);
+  normalizedRect->smoothness = NAN;
+  EXPECT_FLOAT_EQ(normalizedRect->resolvedSmoothness(), 0.0f);
+  auto nanExport = pagx::PAGXExporter::ToXML(*normalizedDoc);
+  EXPECT_EQ(nanExport.find("smoothness="), std::string::npos);
+  EXPECT_EQ(nanExport.find("nan"), std::string::npos);
+  normalizedRect->smoothness = INFINITY;
+  EXPECT_FLOAT_EQ(normalizedRect->resolvedSmoothness(), 0.0f);
+  auto infExport = pagx::PAGXExporter::ToXML(*normalizedDoc);
+  EXPECT_EQ(infExport.find("smoothness="), std::string::npos);
+  normalizedRect->smoothness = -0.2f;
+  EXPECT_FLOAT_EQ(normalizedRect->resolvedSmoothness(), 0.0f);
+  auto lowExport = pagx::PAGXExporter::ToXML(*normalizedDoc);
+  EXPECT_EQ(lowExport.find("smoothness="), std::string::npos);
+  normalizedRect->smoothness = 1.2f;
+  EXPECT_FLOAT_EQ(normalizedRect->resolvedSmoothness(), 1.0f);
+  auto highExport = pagx::PAGXExporter::ToXML(*normalizedDoc);
+  EXPECT_NE(highExport.find("smoothness=\"1\""), std::string::npos) << highExport;
+  normalizedRect->smoothness = 0.6f;
+  auto middleExport = pagx::PAGXExporter::ToXML(*normalizedDoc);
+  EXPECT_NE(middleExport.find("smoothness=\"0.6"), std::string::npos) << middleExport;
+}
+
+/**
+ * Test case: smoothness renders pixel-identically to a directly constructed TGFX rectangle for
+ * uniform, per-corner and reversed inputs, and differs from the same input without smoothness.
+ */
+PAGX_TEST(PAGXRectangleCornerTest, RectangleSmoothnessPixelMatch) {
+  const tgfx::Color blue = {0x27 / 255.0f, 0x58 / 255.0f, 0xEB / 255.0f, 1.0f};
+  struct PixelCase {
+    int width = 0;
+    int height = 0;
+    float centerX = 0;
+    float centerY = 0;
+    float shapeWidth = 0;
+    float shapeHeight = 0;
+    std::array<float, 4> radii = {};
+    float smoothness = 0.0f;
+    bool reversed = false;
+  };
+  const std::vector<PixelCase> cases = {
+      {1200, 852, 600, 426, 1200, 852, {16, 16, 16, 16}, 1.0f, false},
+      {216, 36, 108, 18, 216, 36, {8, 8, 8, 8}, 0.6f, false},
+      {216, 36, 108, 18, 216, 36, {8, 8, 8, 8}, 0.6f, true},
+      {240, 180, 120, 90, 200, 140, {8, 16, 22, 12}, 0.5f, false},
+  };
+  for (const auto& item : cases) {
+    auto pagxPixels = RenderPAGXSingleRectPixels(item.width, item.height, item.centerX,
+                                                 item.centerY, item.shapeWidth, item.shapeHeight,
+                                                 item.radii, item.smoothness, item.reversed, blue);
+    ASSERT_FALSE(pagxPixels.empty());
+    auto reference = RenderTGFXPerCornerRectanglePixels(
+        item.width, item.height, tgfx::Matrix::I(), item.centerX, item.centerY, item.shapeWidth,
+        item.shapeHeight, item.radii, item.reversed, blue, item.smoothness);
+    ASSERT_FALSE(reference.empty());
+    EXPECT_EQ(CountPixelDifferences(pagxPixels, reference), 0)
+        << item.width << "x" << item.height << " smoothness=" << item.smoothness
+        << " reversed=" << item.reversed;
+    auto sharpReference = RenderTGFXPerCornerRectanglePixels(
+        item.width, item.height, tgfx::Matrix::I(), item.centerX, item.centerY, item.shapeWidth,
+        item.shapeHeight, item.radii, item.reversed, blue, 0.0f);
+    ASSERT_FALSE(sharpReference.empty());
+    EXPECT_GT(CountPixelDifferences(reference, sharpReference), 0);
+  }
+}
+
+/**
+ * Test case: effective smoothness is reduced before radii scale, the authored radii and smoothness
+ * are not written back, and enlarging the shape restores both the effective smoothness and radii.
+ */
+PAGX_TEST(PAGXRectangleCornerTest, RectangleSmoothnessEffectiveClamp) {
+  const tgfx::Color blue = {0x27 / 255.0f, 0x58 / 255.0f, 0x1B / 255.0f, 1.0f};
+  const std::array<float, 4> radii = {40, 40, 4, 4};
+  auto narrow = pagx::ResolveRectangleCorners(radii, 1.0f, 100.0f, 60.0f);
+  EXPECT_EQ(narrow.radii, (std::array<float, 4>{40, 40, 4, 4}));
+  EXPECT_FLOAT_EQ(narrow.smoothness, 0.25f);
+  auto widened = pagx::ResolveRectangleCorners(radii, 1.0f, 200.0f, 100.0f);
+  EXPECT_EQ(widened.radii, (std::array<float, 4>{40, 40, 4, 4}));
+  EXPECT_FLOAT_EQ(widened.smoothness, 1.0f);
+
+  auto narrowPixels =
+      RenderPAGXSingleRectPixels(100, 60, 50, 30, 100, 60, radii, 1.0f, false, blue);
+  ASSERT_FALSE(narrowPixels.empty());
+  auto narrowReference = RenderTGFXPerCornerRectanglePixels(100, 60, tgfx::Matrix::I(), 50, 30, 100,
+                                                            60, radii, false, blue, 1.0f);
+  ASSERT_FALSE(narrowReference.empty());
+  EXPECT_EQ(CountPixelDifferences(narrowPixels, narrowReference), 0);
+
+  auto widePixels =
+      RenderPAGXSingleRectPixels(200, 100, 100, 50, 200, 100, radii, 1.0f, false, blue);
+  ASSERT_FALSE(widePixels.empty());
+  auto wideReference = RenderTGFXPerCornerRectanglePixels(200, 100, tgfx::Matrix::I(), 100, 50, 200,
+                                                          100, radii, false, blue, 1.0f);
+  ASSERT_FALSE(wideReference.empty());
+  EXPECT_EQ(CountPixelDifferences(widePixels, wideReference), 0);
+
+  auto doc = MakeSingleRectDocument(200, 100, 100, 50, 100, 60, radii, 1.0f, false, blue);
+  auto* rect = doc->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(rect, nullptr);
+  auto* animation = doc->makeNode<pagx::Animation>("sizeAnim");
+  animation->duration = 60;
+  animation->frameRate = 60;
+  animation->loop = pagx::LoopMode::Once;
+  doc->animations.push_back(animation);
+  auto* object = doc->makeNode<pagx::AnimationObject>();
+  object->target = "R";
+  animation->objects.push_back(object);
+  auto* widthChannel = doc->makeNode<pagx::TypedChannel<float>>();
+  widthChannel->name = "size.width";
+  widthChannel->keyframes = {
+      {0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+      {60, 200.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+  };
+  object->channels.push_back(widthChannel);
+  auto* heightChannel = doc->makeNode<pagx::TypedChannel<float>>();
+  heightChannel->name = "size.height";
+  heightChannel->keyframes = {
+      {0, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+      {60, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+  };
+  object->channels.push_back(heightChannel);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto timeline = scene->getAnimation("sizeAnim");
+  ASSERT_NE(timeline, nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(200, 100);
+  ASSERT_NE(surface, nullptr);
+  timeline->setCurrentTime(0);
+  timeline->apply(1.0f);
+  auto startPixels = RenderPAGXScenePixels(scene, surface);
+  ASSERT_FALSE(startPixels.empty());
+  auto startReference = RenderTGFXPerCornerRectanglePixels(200, 100, tgfx::Matrix::I(), 100, 50,
+                                                           100, 60, radii, false, blue, 1.0f);
+  ASSERT_FALSE(startReference.empty());
+  EXPECT_EQ(CountPixelDifferences(startPixels, startReference), 0);
+  timeline->setCurrentTime(1000000);
+  timeline->apply(1.0f);
+  auto endPixels = RenderPAGXScenePixels(scene, surface);
+  ASSERT_FALSE(endPixels.empty());
+  EXPECT_EQ(CountPixelDifferences(endPixels, wideReference), 0);
+  EXPECT_FLOAT_EQ(rect->smoothness, 1.0f);
+  EXPECT_EQ(rect->resolvedRoundness(), radii);
+  timeline->setCurrentTime(0);
+  timeline->apply(1.0f);
+  auto restoredPixels = RenderPAGXScenePixels(scene, surface);
+  EXPECT_EQ(CountPixelDifferences(startPixels, restoredPixels), 0);
+
+  auto collapsed = pagx::ResolveRectangleCorners(radii, 1.0f, 60.0f, 100.0f);
+  EXPECT_EQ(collapsed.radii, (std::array<float, 4>{30, 30, 3, 3}));
+  EXPECT_FLOAT_EQ(collapsed.smoothness, 0.0f);
+  auto collapsedPixels =
+      RenderPAGXSingleRectPixels(60, 100, 30, 50, 60, 100, radii, 1.0f, false, blue);
+  ASSERT_FALSE(collapsedPixels.empty());
+  auto collapsedReference = RenderTGFXPerCornerRectanglePixels(60, 100, tgfx::Matrix::I(), 30, 50,
+                                                               60, 100, radii, false, blue, 1.0f);
+  ASSERT_FALSE(collapsedReference.empty());
+  EXPECT_EQ(CountPixelDifferences(collapsedPixels, collapsedReference), 0);
+
+  auto collapsedDoc = MakeSingleRectDocument(200, 100, 100, 50, 60, 100, radii, 1.0f, false, blue);
+  auto* collapsedRect = collapsedDoc->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(collapsedRect, nullptr);
+  auto* collapsedAnimation = collapsedDoc->makeNode<pagx::Animation>("collapseAnim");
+  collapsedAnimation->duration = 60;
+  collapsedAnimation->frameRate = 60;
+  collapsedAnimation->loop = pagx::LoopMode::Once;
+  collapsedDoc->animations.push_back(collapsedAnimation);
+  auto* collapsedObject = collapsedDoc->makeNode<pagx::AnimationObject>();
+  collapsedObject->target = "R";
+  collapsedAnimation->objects.push_back(collapsedObject);
+  auto* collapseWidth = collapsedDoc->makeNode<pagx::TypedChannel<float>>();
+  collapseWidth->name = "size.width";
+  collapseWidth->keyframes = {
+      {0, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+      {60, 200.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+  };
+  collapsedObject->channels.push_back(collapseWidth);
+  auto collapsedScene = pagx::PAGScene::Make(collapsedDoc);
+  ASSERT_NE(collapsedScene, nullptr);
+  auto collapsedTimeline = collapsedScene->getAnimation("collapseAnim");
+  ASSERT_NE(collapsedTimeline, nullptr);
+  auto collapsedSurface = pagx::PAGSurface::MakeOffscreen(200, 100);
+  ASSERT_NE(collapsedSurface, nullptr);
+  collapsedTimeline->setCurrentTime(0);
+  collapsedTimeline->apply(1.0f);
+  auto smallPixels = RenderPAGXScenePixels(collapsedScene, collapsedSurface);
+  ASSERT_FALSE(smallPixels.empty());
+  auto smallReference = RenderTGFXPerCornerRectanglePixels(200, 100, tgfx::Matrix::I(), 100, 50, 60,
+                                                           100, radii, false, blue, 1.0f);
+  ASSERT_FALSE(smallReference.empty());
+  EXPECT_EQ(CountPixelDifferences(smallPixels, smallReference), 0);
+  collapsedTimeline->setCurrentTime(1000000);
+  collapsedTimeline->apply(1.0f);
+  auto grownPixels = RenderPAGXScenePixels(collapsedScene, collapsedSurface);
+  ASSERT_FALSE(grownPixels.empty());
+  auto grownReference = RenderTGFXPerCornerRectanglePixels(200, 100, tgfx::Matrix::I(), 100, 50,
+                                                           200, 100, radii, false, blue, 1.0f);
+  ASSERT_FALSE(grownReference.empty());
+  EXPECT_EQ(CountPixelDifferences(grownPixels, grownReference), 0);
+  EXPECT_FLOAT_EQ(collapsedRect->smoothness, 1.0f);
+  EXPECT_EQ(collapsedRect->resolvedRoundness(), radii);
+}
+
+/**
+ * Test case: zero-size, all-zero-radius, oversized-corner and reversed smooth rectangles render
+ * without generating non-finite geometry, and all-zero-radius shapes can grow smooth corners later.
+ */
+PAGX_TEST(PAGXRectangleCornerTest, RectangleSmoothnessDegenerateInputs) {
+  const tgfx::Color blue = {0x27 / 255.0f, 0x58 / 255.0f, 0xEB / 255.0f, 1.0f};
+  const std::array<float, 4> zeroRadii = {0, 0, 0, 0};
+  auto zeroPixels =
+      RenderPAGXSingleRectPixels(100, 60, 50, 30, 100, 60, zeroRadii, 1.0f, false, blue);
+  ASSERT_FALSE(zeroPixels.empty());
+  auto zeroReference = RenderTGFXPerCornerRectanglePixels(100, 60, tgfx::Matrix::I(), 50, 30, 100,
+                                                          60, zeroRadii, false, blue, 1.0f);
+  ASSERT_FALSE(zeroReference.empty());
+  EXPECT_EQ(CountPixelDifferences(zeroPixels, zeroReference), 0);
+
+  auto singleCornerRef = RenderTGFXPerCornerRectanglePixels(100, 60, tgfx::Matrix::I(), 50, 30, 100,
+                                                            60, {20, 0, 0, 0}, false, blue, 1.0f);
+  ASSERT_FALSE(singleCornerRef.empty());
+  auto singleCornerPixels =
+      RenderPAGXSingleRectPixels(100, 60, 50, 30, 100, 60, {20, 0, 0, 0}, 1.0f, false, blue);
+  ASSERT_FALSE(singleCornerPixels.empty());
+  EXPECT_EQ(CountPixelDifferences(singleCornerPixels, singleCornerRef), 0);
+
+  auto growDoc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="60">
+    <Layer id="L" width="100" height="60">
+      <Rectangle id="R" position="50,30" size="100,60" roundness="0" smoothness="1"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+    <Animations>
+      <Animation id="grow" duration="60" frameRate="60" loop="once">
+        <Object target="R">
+          <Channel name="topLeftRadius" type="float">
+            <Key time="0" value="0"/><Key time="60" value="20"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(growDoc, nullptr);
+  ASSERT_TRUE(growDoc->errors.empty());
+  auto growScene = pagx::PAGScene::Make(growDoc);
+  ASSERT_NE(growScene, nullptr);
+  auto growTimeline = growScene->getAnimation("grow");
+  ASSERT_NE(growTimeline, nullptr);
+  auto growSurface = pagx::PAGSurface::MakeOffscreen(100, 60);
+  ASSERT_NE(growSurface, nullptr);
+  growTimeline->setCurrentTime(0);
+  growTimeline->apply(1.0f);
+  auto sharpFrame = RenderPAGXScenePixels(growScene, growSurface);
+  EXPECT_EQ(CountPixelDifferences(sharpFrame, zeroReference), 0);
+  growTimeline->setCurrentTime(1000000);
+  growTimeline->apply(1.0f);
+  auto smoothFrame = RenderPAGXScenePixels(growScene, growSurface);
+  auto smoothReference = RenderTGFXPerCornerRectanglePixels(100, 60, tgfx::Matrix::I(), 50, 30, 100,
+                                                            60, {20, 0, 0, 0}, false, blue, 1.0f);
+  EXPECT_EQ(CountPixelDifferences(smoothFrame, smoothReference), 0);
+  auto sharpCornerReference = RenderTGFXPerCornerRectanglePixels(
+      100, 60, tgfx::Matrix::I(), 50, 30, 100, 60, {20, 0, 0, 0}, false, blue, 0.0f);
+  EXPECT_GT(CountPixelDifferences(smoothReference, sharpCornerReference), 0);
+
+  const std::vector<std::string> degenerateSizes = {"0,0", "0,80", "80,0"};
+  for (const auto& sizeAttr : degenerateSizes) {
+    auto doc = pagx::PAGXImporter::FromXML(
+        R"(<pagx width="80" height="80"><Layer id="L" width="80" height="80"><Rectangle id="R" position="40,40" size=")" +
+        sizeAttr +
+        R"(" roundness="10" smoothness="1" reversed="true"/><Fill color="#2758EB"/></Layer></pagx>)");
+    ASSERT_NE(doc, nullptr) << sizeAttr;
+    ASSERT_TRUE(doc->errors.empty()) << sizeAttr;
+    auto exported = pagx::PAGXExporter::ToXML(*doc);
+    EXPECT_NE(exported.find("smoothness=\"1\""), std::string::npos) << sizeAttr;
+    EXPECT_EQ(exported.find("nan"), std::string::npos) << sizeAttr;
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    EXPECT_EQ(svg.find("nan"), std::string::npos) << sizeAttr;
+    auto scene = pagx::PAGScene::Make(doc);
+    auto pixels = RenderPAGXScenePixels(scene, 80, 80);
+    EXPECT_TRUE(pixels.empty() || pixels.size() == 80u * 80u * 4u) << sizeAttr;
+  }
+
+  for (bool reversed : {false, true}) {
+    auto pixels =
+        RenderPAGXSingleRectPixels(60, 40, 30, 20, 60, 40, {500, 0, 0, 0}, 1.0f, reversed, blue);
+    ASSERT_FALSE(pixels.empty());
+    auto reference = RenderTGFXPerCornerRectanglePixels(60, 40, tgfx::Matrix::I(), 30, 20, 60, 40,
+                                                        {500, 0, 0, 0}, reversed, blue, 1.0f);
+    ASSERT_FALSE(reference.empty());
+    EXPECT_EQ(CountPixelDifferences(pixels, reference), 0) << "reversed=" << reversed;
+  }
+
+  auto reversedDoc =
+      MakeSingleRectDocument(100, 60, 50, 30, 100, 60, {10, 20, 30, 40}, 0.7f, true, blue);
+  auto* reversedRect = reversedDoc->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(reversedRect, nullptr);
+  auto reversedScene = pagx::PAGScene::Make(reversedDoc);
+  ASSERT_NE(reversedScene, nullptr);
+  auto reversedPixels = RenderPAGXScenePixels(reversedScene, 100, 60);
+  auto reversedReference = RenderTGFXPerCornerRectanglePixels(
+      100, 60, tgfx::Matrix::I(), 50, 30, 100, 60, {10, 20, 30, 40}, true, blue, 0.7f);
+  EXPECT_EQ(CountPixelDifferences(reversedPixels, reversedReference), 0);
+  EXPECT_FLOAT_EQ(reversedRect->smoothness, 0.7f);
+  EXPECT_EQ(reversedRect->resolvedRoundness(), (std::array<float, 4>{10, 20, 30, 40}));
+}
+
+/**
+ * Test case: static smoothness combines with uniform roundness, per-corner radius and size
+ * animations, stays untouched across seek, replay and loop wrap, and does not trigger the corner
+ * channel conflict rules.
+ */
+PAGX_TEST(PAGXRectangleCornerTest, RectangleSmoothnessAnimationRuntime) {
+  const tgfx::Color blue = {0x27 / 255.0f, 0x58 / 255.0f, 0xEB / 255.0f, 1.0f};
+  auto uniformDoc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="150">
+    <Layer id="L" width="200" height="150">
+      <Rectangle id="R" position="100,75" size="120,80" roundness="0" smoothness="0.6"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+    <Animations>
+      <Animation id="uniformAnim" duration="60" frameRate="60" loop="loop">
+        <Object target="R">
+          <Channel name="roundness" type="float">
+            <Key time="0" value="0"/>
+            <Key time="30" value="30"/>
+            <Key time="60" value="0"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(uniformDoc, nullptr);
+  ASSERT_TRUE(uniformDoc->errors.empty());
+  auto uniformScene = pagx::PAGScene::Make(uniformDoc);
+  ASSERT_NE(uniformScene, nullptr);
+  auto* uniformRect = uniformDoc->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(uniformRect, nullptr);
+  auto uniformTgfx = uniformScene->mutableBinding()->get<tgfx::Rectangle>(uniformRect);
+  ASSERT_NE(uniformTgfx, nullptr);
+  auto uniformTimeline = uniformScene->getAnimation("uniformAnim");
+  ASSERT_NE(uniformTimeline, nullptr);
+  auto uniformSurface = pagx::PAGSurface::MakeOffscreen(200, 150);
+  ASSERT_NE(uniformSurface, nullptr);
+  const std::vector<int64_t> uniformTimes = {0, 250000, 500000, 750000, 1000000};
+  for (int64_t time : uniformTimes) {
+    uniformTimeline->setCurrentTime(time);
+    uniformTimeline->apply(1.0f);
+    EXPECT_FLOAT_EQ(uniformTgfx->smoothness(), 0.6f) << "time " << time;
+    auto radii = uniformTgfx->roundness();
+    auto pixels = RenderPAGXScenePixels(uniformScene, uniformSurface);
+    ASSERT_FALSE(pixels.empty()) << "time " << time;
+    auto reference = RenderTGFXPerCornerRectanglePixels(200, 150, tgfx::Matrix::I(), 100, 75, 120,
+                                                        80, radii, false, blue, 0.6f);
+    ASSERT_FALSE(reference.empty()) << "time " << time;
+    EXPECT_EQ(CountPixelDifferences(pixels, reference), 0) << "time " << time;
+  }
+  uniformTimeline->setCurrentTime(250000);
+  uniformTimeline->apply(1.0f);
+  EXPECT_NEAR(uniformTgfx->roundness()[0], 15.0f, 0.05f);
+  uniformTimeline->setCurrentTime(500000);
+  uniformTimeline->apply(0.5f);
+  EXPECT_FLOAT_EQ(uniformTgfx->smoothness(), 0.6f);
+  EXPECT_TRUE(std::isfinite(uniformTgfx->roundness()[0]));
+  uniformTimeline->setCurrentTime(0);
+  uniformTimeline->apply(1.0f);
+  EXPECT_FLOAT_EQ(uniformTgfx->roundness()[0], 0.0f);
+  EXPECT_FLOAT_EQ(uniformTgfx->smoothness(), 0.6f);
+
+  auto cornerDoc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="150">
+    <Layer id="L" width="200" height="150">
+      <Rectangle id="R" position="100,75" size="120,80" roundness="0"
+                 topLeftRadius="0" topRightRadius="0" bottomRightRadius="0" bottomLeftRadius="0"
+                 smoothness="0.6"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+    <Animations>
+      <Animation id="cornerAnim" duration="60" frameRate="60" loop="once">
+        <Object target="R">
+          <Channel name="topLeftRadius" type="float">
+            <Key time="0" value="0"/><Key time="30" value="40"/><Key time="60" value="0"/>
+          </Channel>
+          <Channel name="bottomRightRadius" type="float">
+            <Key time="0" value="0"/><Key time="30" value="20"/><Key time="60" value="0"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(cornerDoc, nullptr);
+  ASSERT_TRUE(cornerDoc->errors.empty());
+  auto cornerScene = pagx::PAGScene::Make(cornerDoc);
+  ASSERT_NE(cornerScene, nullptr);
+  auto* cornerRect = cornerDoc->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(cornerRect, nullptr);
+  auto cornerTgfx = cornerScene->mutableBinding()->get<tgfx::Rectangle>(cornerRect);
+  ASSERT_NE(cornerTgfx, nullptr);
+  auto cornerTimeline = cornerScene->getAnimation("cornerAnim");
+  ASSERT_NE(cornerTimeline, nullptr);
+  auto cornerSurface = pagx::PAGSurface::MakeOffscreen(200, 150);
+  ASSERT_NE(cornerSurface, nullptr);
+  cornerTimeline->setCurrentTime(500000);
+  cornerTimeline->apply(1.0f);
+  EXPECT_EQ(cornerTgfx->roundness(), (std::array<float, 4>{40, 0, 20, 0}));
+  EXPECT_FLOAT_EQ(cornerTgfx->smoothness(), 0.6f);
+  auto cornerPixels = RenderPAGXScenePixels(cornerScene, cornerSurface);
+  auto cornerReference = RenderTGFXPerCornerRectanglePixels(
+      200, 150, tgfx::Matrix::I(), 100, 75, 120, 80, {40, 0, 20, 0}, false, blue, 0.6f);
+  EXPECT_EQ(CountPixelDifferences(cornerPixels, cornerReference), 0);
+  cornerTimeline->setCurrentTime(0);
+  cornerTimeline->apply(1.0f);
+  EXPECT_EQ(cornerTgfx->roundness(), (std::array<float, 4>{0, 0, 0, 0}));
+  auto cornerStartPixels = RenderPAGXScenePixels(cornerScene, cornerSurface);
+  auto cornerZeroReference = RenderTGFXPerCornerRectanglePixels(
+      200, 150, tgfx::Matrix::I(), 100, 75, 120, 80, {0, 0, 0, 0}, false, blue, 0.6f);
+  EXPECT_EQ(CountPixelDifferences(cornerStartPixels, cornerZeroReference), 0);
+  cornerTimeline->setCurrentTime(500000);
+  cornerTimeline->apply(1.0f);
+  EXPECT_EQ(CountPixelDifferences(RenderPAGXScenePixels(cornerScene, cornerSurface), cornerPixels),
+            0);
+
+  auto sizeDoc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="200,100" roundness="20" smoothness="1"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+    <Animations>
+      <Animation id="sizeAnim" duration="60" frameRate="60" loop="once">
+        <Object target="R">
+          <Channel name="size.height" type="float">
+            <Key time="0" value="100"/>
+            <Key time="30" value="60"/>
+            <Key time="60" value="100"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(sizeDoc, nullptr);
+  ASSERT_TRUE(sizeDoc->errors.empty());
+  auto sizeScene = pagx::PAGScene::Make(sizeDoc);
+  ASSERT_NE(sizeScene, nullptr);
+  auto* sizeRect = sizeDoc->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(sizeRect, nullptr);
+  auto sizeTgfx = sizeScene->mutableBinding()->get<tgfx::Rectangle>(sizeRect);
+  ASSERT_NE(sizeTgfx, nullptr);
+  auto sizeTimeline = sizeScene->getAnimation("sizeAnim");
+  ASSERT_NE(sizeTimeline, nullptr);
+  auto sizeSurface = pagx::PAGSurface::MakeOffscreen(200, 100);
+  ASSERT_NE(sizeSurface, nullptr);
+  const std::vector<int64_t> sizeTimes = {0, 250000, 500000, 750000, 1000000};
+  for (int64_t time : sizeTimes) {
+    sizeTimeline->setCurrentTime(time);
+    sizeTimeline->apply(1.0f);
+    EXPECT_FLOAT_EQ(sizeTgfx->smoothness(), 1.0f) << "time " << time;
+    EXPECT_EQ(sizeTgfx->roundness(), (std::array<float, 4>{20, 20, 20, 20})) << "time " << time;
+    auto size = sizeTgfx->size();
+    auto pixels = RenderPAGXScenePixels(sizeScene, sizeSurface);
+    ASSERT_FALSE(pixels.empty()) << "time " << time;
+    auto reference =
+        RenderTGFXPerCornerRectanglePixels(200, 100, tgfx::Matrix::I(), 100, 50, size.width,
+                                           size.height, {20, 20, 20, 20}, false, blue, 1.0f);
+    ASSERT_FALSE(reference.empty()) << "time " << time;
+    EXPECT_EQ(CountPixelDifferences(pixels, reference), 0) << "time " << time;
+  }
+  sizeTimeline->setCurrentTime(500000);
+  sizeTimeline->apply(1.0f);
+  auto midPixels = RenderPAGXScenePixels(sizeScene, sizeSurface);
+  auto sharpMidReference = RenderTGFXPerCornerRectanglePixels(
+      200, 100, tgfx::Matrix::I(), 100, 50, 200, 60, {20, 20, 20, 20}, false, blue, 0.0f);
+  EXPECT_GT(CountPixelDifferences(midPixels, sharpMidReference), 0);
+  EXPECT_FLOAT_EQ(sizeRect->smoothness, 1.0f);
+  EXPECT_EQ(sizeRect->resolvedRoundness(), (std::array<float, 4>{20, 20, 20, 20}));
+
+  auto allowedUniform = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer id="L"><Rectangle id="R" position="50,50" size="80,60" smoothness="0.6"/></Layer>
+    <Animations><Animation id="a" duration="60"><Object target="R">
+      <Channel name="roundness" type="float"><Key time="0" value="0"/><Key time="60" value="20"/></Channel>
+    </Object></Animation></Animations>
+  </pagx>)");
+  ASSERT_NE(allowedUniform, nullptr);
+  EXPECT_TRUE(allowedUniform->errors.empty());
+  EXPECT_NE(pagx::PAGScene::Make(allowedUniform), nullptr);
+
+  auto allowedCorners = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer id="L"><Rectangle id="R" position="50,50" size="80,60" smoothness="0.6"/></Layer>
+    <Animations><Animation id="a" duration="60"><Object target="R">
+      <Channel name="topLeftRadius" type="float"><Key time="0" value="0"/><Key time="60" value="20"/></Channel>
+    </Object></Animation></Animations>
+  </pagx>)");
+  ASSERT_NE(allowedCorners, nullptr);
+  EXPECT_TRUE(allowedCorners->errors.empty());
+  EXPECT_NE(pagx::PAGScene::Make(allowedCorners), nullptr);
+
+  auto conflictingSmooth = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer id="L"><Rectangle id="R" position="50,50" size="80,60" smoothness="0.6"/></Layer>
+    <Animations><Animation id="a" duration="60"><Object target="R">
+      <Channel name="roundness" type="float"><Key time="0" value="0"/><Key time="60" value="20"/></Channel>
+      <Channel name="topLeftRadius" type="float"><Key time="0" value="0"/><Key time="60" value="20"/></Channel>
+    </Object></Animation></Animations>
+  </pagx>)");
+  ASSERT_NE(conflictingSmooth, nullptr);
+  EXPECT_TRUE(HasErrorContaining(conflictingSmooth->errors, "roundness"));
+  EXPECT_TRUE(HasErrorContaining(conflictingSmooth->errors, "topLeftRadius"));
+  EXPECT_EQ(pagx::PAGScene::Make(conflictingSmooth), nullptr);
+}
+
+/**
+ * Test case: smooth rectangles behave the same as direct geometry across alpha/luminance/contour
+ * masks, keep the native start point under trim and dash, combine with RoundCorner, and are not
+ * merged with a differently smoothed twin.
+ */
+PAGX_TEST(PAGXRectangleCornerTest, RectangleSmoothnessClipMaskAndModifiers) {
+  const std::vector<std::string> maskTypes = {"alpha", "luminance", "contour"};
+  auto directDoc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer id="L" width="100" height="100">
+      <Rectangle id="R" position="50,50" size="100,100" roundness="20" smoothness="1"/>
+      <Fill color="#FF0000"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(directDoc, nullptr);
+  ASSERT_TRUE(directDoc->errors.empty());
+  auto directScene = pagx::PAGScene::Make(directDoc);
+  ASSERT_NE(directScene, nullptr);
+  auto directPixels = RenderPAGXScenePixels(directScene, 100, 100);
+  ASSERT_EQ(directPixels.size(), 100u * 100u * 4u);
+  EXPECT_EQ(directPixels[(1 * 100 + 1) * 4 + 3], 0);
+  EXPECT_EQ(directPixels[(50 * 100 + 50) * 4 + 3], 255);
+
+  for (const auto& maskType : maskTypes) {
+    auto maskedDoc = pagx::PAGXImporter::FromXML(
+        R"(<pagx width="100" height="100">
+    <Layer id="maskLayer" visible="false">
+      <Rectangle position="50,50" size="100,100" roundness="20" smoothness="1"/>
+      <Fill color="#FFFFFF"/>
+    </Layer>
+    <Layer id="host" width="100" height="100" mask="@maskLayer" maskType=")" +
+        maskType + R"(">
+      <Rectangle position="50,50" size="100,100"/>
+      <Fill color="#FF0000"/>
+    </Layer>
+  </pagx>)");
+    ASSERT_NE(maskedDoc, nullptr) << maskType;
+    ASSERT_TRUE(maskedDoc->errors.empty()) << maskType;
+    auto maskedScene = pagx::PAGScene::Make(maskedDoc);
+    ASSERT_NE(maskedScene, nullptr) << maskType;
+    auto maskedPixels = RenderPAGXScenePixels(maskedScene, 100, 100);
+    ASSERT_EQ(maskedPixels.size(), directPixels.size()) << maskType;
+    EXPECT_LE(CountSignificantPixelDifferences(directPixels, maskedPixels, 2), 0) << maskType;
+  }
+
+  auto animatedDirect = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer id="L" width="100" height="100">
+      <Rectangle id="R" position="50,50" size="100,100" roundness="0" topLeftRadius="0" smoothness="1"/>
+      <Fill color="#FF0000"/>
+    </Layer>
+    <Animations>
+      <Animation id="maskAnim" duration="60" frameRate="60" loop="once">
+        <Object target="R">
+          <Channel name="topLeftRadius" type="float">
+            <Key time="0" value="0"/><Key time="60" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(animatedDirect, nullptr);
+  ASSERT_TRUE(animatedDirect->errors.empty());
+  auto animatedMasked = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer id="maskLayer" visible="false">
+      <Rectangle id="M" position="50,50" size="100,100" roundness="0" topLeftRadius="0" smoothness="1"/>
+      <Fill color="#FFFFFF"/>
+    </Layer>
+    <Layer id="host" width="100" height="100" mask="@maskLayer" maskType="alpha">
+      <Rectangle position="50,50" size="100,100"/>
+      <Fill color="#FF0000"/>
+    </Layer>
+    <Animations>
+      <Animation id="maskAnim" duration="60" frameRate="60" loop="once">
+        <Object target="M">
+          <Channel name="topLeftRadius" type="float">
+            <Key time="0" value="0"/><Key time="60" value="40"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(animatedMasked, nullptr);
+  ASSERT_TRUE(animatedMasked->errors.empty());
+  auto animatedDirectScene = pagx::PAGScene::Make(animatedDirect);
+  auto animatedMaskedScene = pagx::PAGScene::Make(animatedMasked);
+  ASSERT_NE(animatedDirectScene, nullptr);
+  ASSERT_NE(animatedMaskedScene, nullptr);
+  auto animatedDirectTimeline = animatedDirectScene->getAnimation("maskAnim");
+  auto animatedMaskedTimeline = animatedMaskedScene->getAnimation("maskAnim");
+  ASSERT_NE(animatedDirectTimeline, nullptr);
+  ASSERT_NE(animatedMaskedTimeline, nullptr);
+  auto animatedDirectSurface = pagx::PAGSurface::MakeOffscreen(100, 100);
+  auto animatedMaskedSurface = pagx::PAGSurface::MakeOffscreen(100, 100);
+  ASSERT_NE(animatedDirectSurface, nullptr);
+  ASSERT_NE(animatedMaskedSurface, nullptr);
+  for (int64_t time : {int64_t(0), int64_t(1000000)}) {
+    animatedDirectTimeline->setCurrentTime(time);
+    animatedDirectTimeline->apply(1.0f);
+    animatedMaskedTimeline->setCurrentTime(time);
+    animatedMaskedTimeline->apply(1.0f);
+    auto first = RenderPAGXScenePixels(animatedDirectScene, animatedDirectSurface);
+    auto second = RenderPAGXScenePixels(animatedMaskedScene, animatedMaskedSurface);
+    EXPECT_LE(CountSignificantPixelDifferences(first, second, 2), 0) << "time " << time;
+  }
+
+  auto trimDoc = pagx::PAGXDocument::Make(200, 150);
+  auto* trimLayer = trimDoc->makeNode<pagx::Layer>("L");
+  trimLayer->width = 200;
+  trimLayer->height = 150;
+  trimDoc->layers.push_back(trimLayer);
+  auto* trimRect = trimDoc->makeNode<pagx::Rectangle>("R");
+  trimRect->position = {100, 75};
+  trimRect->size = {120, 80};
+  trimRect->roundness = 10;
+  trimRect->topLeftRadius = 8;
+  trimRect->topRightRadius = 16;
+  trimRect->bottomRightRadius = 22;
+  trimRect->bottomLeftRadius = 12;
+  trimRect->smoothness = 0.5f;
+  trimLayer->contents.push_back(trimRect);
+  auto* trim = trimDoc->makeNode<pagx::TrimPath>();
+  trim->start = 0.0f;
+  trim->end = 0.5f;
+  trimLayer->contents.push_back(trim);
+  auto* trimFill = trimDoc->makeNode<pagx::Fill>();
+  auto* trimSolid = trimDoc->makeNode<pagx::SolidColor>();
+  trimSolid->color = {1, 0, 0, 1};
+  trimFill->color = trimSolid;
+  trimLayer->contents.push_back(trimFill);
+  auto trimSvg = pagx::SVGExporter::ToSVG(*trimDoc);
+  ASSERT_FALSE(trimSvg.empty());
+  auto trimDPos = trimSvg.find(" d=\"");
+  ASSERT_NE(trimDPos, std::string::npos);
+  auto trimDStart = trimDPos + 4;
+  auto trimDEnd = trimSvg.find('"', trimDStart);
+  ASSERT_GT(trimDEnd, trimDStart);
+  auto trimPathData =
+      pagx::PathDataFromSVGString(trimSvg.substr(trimDStart, trimDEnd - trimDStart));
+  ASSERT_FALSE(trimPathData.verbs().empty());
+  EXPECT_NEAR(trimPathData.points()[0].x, 160.0f, 0.1f);
+  EXPECT_NEAR(trimPathData.points()[0].y, 59.0f, 0.1f);
+
+  auto dashDoc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="100">
+    <Layer id="L" width="200" height="100">
+      <Rectangle id="R" position="100,50" size="120,80" roundness="16" smoothness="1"/>
+      <Stroke color="#000000" width="2" dashes="8,4"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(dashDoc, nullptr);
+  ASSERT_TRUE(dashDoc->errors.empty());
+  auto dashSvg = pagx::SVGExporter::ToSVG(*dashDoc);
+  ASSERT_FALSE(dashSvg.empty());
+  EXPECT_NE(dashSvg.find("<path"), std::string::npos) << dashSvg;
+  EXPECT_EQ(dashSvg.find("rx=\""), std::string::npos) << dashSvg;
+  EXPECT_EQ(dashSvg.find("nan"), std::string::npos) << dashSvg;
+  auto dashDPos = dashSvg.find(" d=\"");
+  ASSERT_NE(dashDPos, std::string::npos);
+  auto dashDStart = dashDPos + 4;
+  auto dashDEnd = dashSvg.find('"', dashDStart);
+  ASSERT_GT(dashDEnd, dashDStart);
+  auto dashPathData =
+      pagx::PathDataFromSVGString(dashSvg.substr(dashDStart, dashDEnd - dashDStart));
+  ASSERT_FALSE(dashPathData.verbs().empty());
+  EXPECT_NEAR(dashPathData.points()[0].x, 160.0f, 0.1f);
+  EXPECT_NEAR(dashPathData.points()[0].y, 42.0f, 0.1f);
+
+  auto smoothModifierDoc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="150">
+    <Layer id="L" width="200" height="150">
+      <Rectangle id="R" position="100,75" size="120,80" roundness="10" smoothness="0.5"/>
+      <RoundCorner radius="6"/>
+      <Fill color="#FF0000"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(smoothModifierDoc, nullptr);
+  ASSERT_TRUE(smoothModifierDoc->errors.empty());
+  auto modifierSvg = pagx::SVGExporter::ToSVG(*smoothModifierDoc);
+  EXPECT_NE(modifierSvg.find("<path"), std::string::npos);
+  EXPECT_EQ(modifierSvg.find("nan"), std::string::npos);
+  auto smoothScene = pagx::PAGScene::Make(smoothModifierDoc);
+  ASSERT_NE(smoothScene, nullptr);
+  auto smoothPixels = RenderPAGXScenePixels(smoothScene, 200, 150);
+  ASSERT_FALSE(smoothPixels.empty());
+  auto sharpModifierDoc = pagx::PAGXImporter::FromXML(
+      R"(<pagx width="200" height="150"><Layer id="L" width="200" height="150">
+      <Rectangle id="R" position="100,75" size="120,80" roundness="10" smoothness="0"/>
+      <RoundCorner radius="6"/><Fill color="#FF0000"/></Layer></pagx>)");
+  ASSERT_NE(sharpModifierDoc, nullptr);
+  ASSERT_TRUE(sharpModifierDoc->errors.empty());
+  auto sharpScene = pagx::PAGScene::Make(sharpModifierDoc);
+  ASSERT_NE(sharpScene, nullptr);
+  auto sharpPixels = RenderPAGXScenePixels(sharpScene, 200, 150);
+  EXPECT_GT(CountPixelDifferences(smoothPixels, sharpPixels), 0);
+
+  auto smoothDoc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="150">
+    <Layer id="L" width="200" height="150">
+      <Rectangle id="R" position="100,75" size="120,80" roundness="16" smoothness="0"/><Fill color="#2758EB"/>
+    </Layer>
+  </pagx>)");
+  auto smoothTwinDoc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="150">
+    <Layer id="L" width="200" height="150">
+      <Rectangle id="R" position="100,75" size="120,80" roundness="16" smoothness="0.6"/><Fill color="#2758EB"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(smoothDoc, nullptr);
+  ASSERT_NE(smoothTwinDoc, nullptr);
+  auto smoothTwinScene = pagx::PAGScene::Make(smoothTwinDoc);
+  auto sharpTwinScene = pagx::PAGScene::Make(smoothDoc);
+  ASSERT_NE(smoothTwinScene, nullptr);
+  ASSERT_NE(sharpTwinScene, nullptr);
+  auto smoothTwinPixels = RenderPAGXScenePixels(smoothTwinScene, 200, 150);
+  auto sharpTwinPixels = RenderPAGXScenePixels(sharpTwinScene, 200, 150);
+  EXPECT_GT(CountPixelDifferences(smoothTwinPixels, sharpTwinPixels), 0);
+  auto smoothTwinSvg = pagx::SVGExporter::ToSVG(*smoothTwinDoc);
+  auto sharpTwinSvg = pagx::SVGExporter::ToSVG(*smoothDoc);
+  EXPECT_NE(smoothTwinSvg, sharpTwinSvg);
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeSmoothMaskOptimizerDocument(float roundness,
+                                                                           float smoothness,
+                                                                           bool animated) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* mask = doc->makeNode<pagx::Layer>();
+  mask->visible = false;
+  doc->layers.push_back(mask);
+  auto* maskRect = doc->makeNode<pagx::Rectangle>("maskRect");
+  maskRect->position = {25, 25};
+  maskRect->size = {50, 50};
+  maskRect->roundness = roundness;
+  maskRect->smoothness = smoothness;
+  mask->contents.push_back(maskRect);
+  auto* maskFill = doc->makeNode<pagx::Fill>();
+  auto* maskSolid = doc->makeNode<pagx::SolidColor>();
+  maskSolid->color = {1, 1, 1, 1};
+  maskFill->color = maskSolid;
+  mask->contents.push_back(maskFill);
+  auto* owner = doc->makeNode<pagx::Layer>("owner");
+  owner->mask = mask;
+  owner->maskType = pagx::MaskType::Alpha;
+  doc->layers.push_back(owner);
+  auto* group = doc->makeNode<pagx::Group>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 50};
+  rect->size = {100, 100};
+  group->elements.push_back(rect);
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0, 1, 0, 1};
+  fill->color = solid;
+  group->elements.push_back(fill);
+  owner->contents.push_back(group);
+  if (animated) {
+    auto* animation = doc->makeNode<pagx::Animation>("maskAnim");
+    animation->duration = 60;
+    animation->frameRate = 60;
+    doc->animations.push_back(animation);
+    auto* object = doc->makeNode<pagx::AnimationObject>();
+    object->target = "maskRect";
+    animation->objects.push_back(object);
+    auto* channel = doc->makeNode<pagx::TypedChannel<float>>();
+    channel->name = "topLeftRadius";
+    channel->keyframes = {
+        {0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+        {60, 30.0f, pagx::KeyframeInterpolationType::Linear, {}, {}},
+    };
+    object->channels.push_back(channel);
+  }
+  return doc;
+}
+
+/**
+ * Test case: optimizer keeps rectangular alpha masks whose smooth rectangle has a visible corner
+ * radius or a radius animation, while smoothness alone does not block a plain rectangular mask.
+ */
+PAGX_TEST(PAGXRectangleCornerTest, RectangleSmoothnessOptimizerMask) {
+  auto roundedDoc = MakeSmoothMaskOptimizerDocument(8.0f, 0.6f, false);
+  pagx::PAGXOptimizer::Optimize(roundedDoc.get());
+  auto* roundedOwner = roundedDoc->findNode<pagx::Layer>("owner");
+  ASSERT_NE(roundedOwner, nullptr);
+  EXPECT_NE(roundedOwner->mask, nullptr);
+  EXPECT_FALSE(roundedOwner->hasScrollRect);
+
+  auto zeroDoc = MakeSmoothMaskOptimizerDocument(0.0f, 1.0f, false);
+  pagx::PAGXOptimizer::Optimize(zeroDoc.get());
+  auto* zeroOwner = zeroDoc->findNode<pagx::Layer>("owner");
+  ASSERT_NE(zeroOwner, nullptr);
+  EXPECT_EQ(zeroOwner->mask, nullptr);
+  EXPECT_TRUE(zeroOwner->hasScrollRect);
+  EXPECT_FLOAT_EQ(zeroOwner->scrollRect.width, 50.0f);
+  EXPECT_FLOAT_EQ(zeroOwner->scrollRect.height, 50.0f);
+
+  auto animatedDoc = MakeSmoothMaskOptimizerDocument(0.0f, 1.0f, true);
+  pagx::PAGXOptimizer::Optimize(animatedDoc.get());
+  auto* animatedOwner = animatedDoc->findNode<pagx::Layer>("owner");
+  ASSERT_NE(animatedOwner, nullptr);
+  EXPECT_NE(animatedOwner->mask, nullptr);
+  EXPECT_FALSE(animatedOwner->hasScrollRect);
 }
 
 #endif

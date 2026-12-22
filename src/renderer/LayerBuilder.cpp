@@ -1600,6 +1600,7 @@ class LayerBuilderContext {
     auto size = node->renderSize();
     rect->setSize({size.width, size.height});
     rect->setRoundness(node->resolvedRoundness());
+    rect->setSmoothness(node->resolvedSmoothness());
     rect->setReversed(node->reversed);
     _result.binding.set(node, rect);
     _result.binding.setAccessor(

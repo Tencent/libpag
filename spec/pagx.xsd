@@ -569,6 +569,7 @@
     <xs:attribute name="topRightRadius" type="xs:decimal"/>
     <xs:attribute name="bottomRightRadius" type="xs:decimal"/>
     <xs:attribute name="bottomLeftRadius" type="xs:decimal"/>
+    <xs:attribute name="smoothness" type="xs:decimal" default="0"/>
     <xs:attribute name="position" type="PointType"/>
     <xs:attribute name="reversed" type="BoolType" default="false"/>
   </xs:complexType>

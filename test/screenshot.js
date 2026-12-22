@@ -52,7 +52,7 @@ const FATAL_ERROR_PATTERNS = [
 ];
 
 async function captureShared(page, task) {
-  const { html, png, width, height, scale } = task;
+  const { html, png, width, height, scale, seekMs } = task;
   await page.setViewport({
     width,
     height,
@@ -61,6 +61,17 @@ async function captureShared(page, task) {
   const fileUrl = 'file://' + path.resolve(html);
   await page.goto(fileUrl, { waitUntil: 'load', timeout: SINGLE_TASK_TIMEOUT_MS });
   await page.evaluate(() => document.fonts.ready);
+  if (typeof seekMs === 'number') {
+    await page.evaluate((timeMs) => {
+      for (const animation of document.getAnimations()) {
+        animation.pause();
+        animation.currentTime = timeMs;
+      }
+      return new Promise((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(resolve));
+      });
+    }, seekMs);
+  }
   await page.screenshot({
     path: path.resolve(png),
     type: 'png',

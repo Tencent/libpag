@@ -499,6 +499,10 @@ class HTMLWriterContext {
     // Rectangles whose per-corner radius channels drive their outline; their static tag must be a
     // <path> (a <rect> only supports uniform rx/ry) so the per-frame path data can be rewritten.
     std::unordered_set<const Node*> perCornerAnimatedShapes = {};
+    // Rectangles whose uniform roundness or any per-corner radius channel is animated. A smooth
+    // rectangle with any animated radius must also use a <path> host because CSS border-radius and
+    // SVG rx/ry cannot represent smooth corners at any frame.
+    std::unordered_set<const Node*> radiusAnimatedShapes = {};
     // Shape -> the matrix a flattened Group baked into its static path data. The frame rebuilds the
     // same path in the shape's own space, so it has to reapply the matrix the tag no longer carries.
     std::unordered_map<const Element*, Matrix> bakedShapeMatrices = {};
