@@ -700,6 +700,19 @@ class LayerBuilderContext {
 
   void setDocument(const PAGXDocument* document) {
     _document = document;
+    _mappingTable = nullptr;
+    _mappingTableBuilt = false;
+  }
+
+  GlyphRunMappingTable* GetMappingTable() {
+    // Built lazily so refreshes that reuse existing TextBlobs skip the document scan.
+    if (!_mappingTableBuilt) {
+      _mappingTableBuilt = true;
+      if (_document != nullptr) {
+        _mappingTable = GlyphRunRenderer::BuildMappingTable(*_document);
+      }
+    }
+    return _mappingTable.get();
   }
 
   // Builds a single Composition's subtree, exposed for PAGComposition runtime slots that need
@@ -1091,7 +1104,7 @@ class LayerBuilderContext {
   }
 
   std::shared_ptr<tgfx::Layer> build(const PAGXDocument& document) {
-    _document = &document;
+    setDocument(&document);
     // Build layer tree.
     auto rootLayer = tgfx::Layer::Make();
     // Apply canvas clipping: the root layer clips to the canvas dimensions.
@@ -1271,12 +1284,12 @@ class LayerBuilderContext {
   // Generate TextBlob for a Text node using GlyphRunRenderer with the given inverse matrix.
   // For standalone Text (not inside TextBox), inverseMatrix is Identity.
   // For TextBox children, inverseMatrix cancels the cumulative Group transforms.
-  static void PrepareTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
+  void PrepareTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
     if (!text->glyphData->layoutRuns.empty()) {
       text->glyphData->textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
           text->glyphData->layoutRuns, inverseMatrix, text->text);
     } else if (!text->glyphRuns.empty()) {
-      GlyphRunRenderer::BuildTextBlob(text, inverseMatrix);
+      GlyphRunRenderer::BuildTextBlob(text, inverseMatrix, GetMappingTable());
     }
   }
 
@@ -3612,6 +3625,8 @@ class LayerBuilderContext {
   // Maps pagx Image node pointers to their tgfx::Image wrappers. The cache only lives for one
   // build, so its raw pointer keys are valid for that build's document snapshot.
   const PAGXDocument* _document = nullptr;
+  std::shared_ptr<GlyphRunMappingTable> _mappingTable = nullptr;
+  bool _mappingTableBuilt = false;
   std::unordered_map<const Image*, std::shared_ptr<tgfx::Image>> _imageCache = {};
   // TextBlob fingerprint cache. Keyed by FNV-1a 64-bit hash over every BuildTextBlob input.
   // glyphSum acts as a secondary check guarding against the (vanishingly rare) hash collision.

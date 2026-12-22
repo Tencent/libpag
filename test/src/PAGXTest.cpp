@@ -20249,6 +20249,65 @@ PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedMappingSharesTypefacePerFontWithinTe
   EXPECT_NE(typefaceA1, typefaceB);
 }
 
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedMappingSharesTypefaceAcrossTexts) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 3, 1000);
+  ASSERT_NE(font, nullptr);
+
+  auto* textA = doc->makeNode<pagx::Text>();
+  textA->text = "AB";
+  auto* runA = doc->makeNode<pagx::GlyphRun>();
+  runA->font = font;
+  runA->fontSize = 20;
+  runA->glyphs = {1, 2};
+  textA->glyphRuns.push_back(runA);
+
+  auto* textB = doc->makeNode<pagx::Text>();
+  textB->text = "BC";
+  auto* runB = doc->makeNode<pagx::GlyphRun>();
+  runB->font = font;
+  runB->fontSize = 20;
+  runB->glyphs = {2, 3};
+  textB->glyphRuns.push_back(runB);
+
+  auto* layerA = doc->makeNode<pagx::Layer>();
+  layerA->width = 200;
+  layerA->height = 100;
+  auto* fillA = doc->makeNode<pagx::Fill>();
+  layerA->contents = {textA, fillA};
+  doc->layers.push_back(layerA);
+
+  auto* layerB = doc->makeNode<pagx::Layer>();
+  layerB->width = 200;
+  layerB->height = 100;
+  auto* fillB = doc->makeNode<pagx::Fill>();
+  layerB->contents = {textB, fillB};
+  doc->layers.push_back(layerB);
+
+  doc->applyLayout();
+  auto layer = pagx::LayerBuilder::Build(doc.get());
+  ASSERT_NE(layer, nullptr);
+  ASSERT_NE(textA->glyphData->textBlob, nullptr);
+  ASSERT_NE(textB->glyphData->textBlob, nullptr);
+  EXPECT_EQ(textA->glyphData->textBlob->text(), "AB");
+  EXPECT_EQ(textB->glyphData->textBlob->text(), "BC");
+
+  auto runMapsA = CollectBlobRunUnicodeMaps(*textA->glyphData->textBlob);
+  ASSERT_EQ(runMapsA.size(), 1u);
+  const std::vector<tgfx::Unichar> expectedMap = {0, 'A', 'B', 'C'};
+  ExpectGlyphUnicodeMap(runMapsA[0], expectedMap);
+  auto runMapsB = CollectBlobRunUnicodeMaps(*textB->glyphData->textBlob);
+  ASSERT_EQ(runMapsB.size(), 1u);
+  ExpectGlyphUnicodeMap(runMapsB[0], expectedMap);
+
+  auto typefaceA = GetBlobRunTypeface(*textA->glyphData->textBlob, 0);
+  auto typefaceB = GetBlobRunTypeface(*textB->glyphData->textBlob, 0);
+  ASSERT_NE(typefaceA, nullptr);
+  ASSERT_NE(typefaceB, nullptr);
+  EXPECT_EQ(typefaceA, typefaceB);
+}
+
 PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedBitmapMappingRequiresMatchingBuilderIds) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   ASSERT_NE(doc, nullptr);
@@ -20320,6 +20379,42 @@ PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedBitmapMappingRequiresMatchingBuilder
   auto shiftedMaps = CollectBlobRunUnicodeMaps(*shiftedBlob);
   ASSERT_EQ(shiftedMaps.size(), 1u);
   EXPECT_TRUE(shiftedMaps[0].empty());
+
+  auto* invalidFont = doc->makeNode<pagx::Font>();
+  invalidFont->unitsPerEm = 1000;
+  auto* invalidFirstGlyph = doc->makeNode<pagx::Glyph>();
+  invalidFirstGlyph->image = doc->makeNode<pagx::Image>();
+  invalidFirstGlyph->image->filePath = imagePath;
+  invalidFirstGlyph->advance = 500;
+  invalidFont->glyphs.push_back(invalidFirstGlyph);
+  auto* invalidCodecGlyph = doc->makeNode<pagx::Glyph>();
+  invalidCodecGlyph->image = doc->makeNode<pagx::Image>();
+  invalidCodecGlyph->advance = 500;
+  invalidFont->glyphs.push_back(invalidCodecGlyph);
+  auto* invalidThirdGlyph = doc->makeNode<pagx::Glyph>();
+  invalidThirdGlyph->image = doc->makeNode<pagx::Image>();
+  invalidThirdGlyph->image->filePath = imagePath;
+  invalidThirdGlyph->advance = 500;
+  invalidFont->glyphs.push_back(invalidThirdGlyph);
+  auto* invalidText = doc->makeNode<pagx::Text>();
+  invalidText->text = "AC";
+  auto* invalidRun = doc->makeNode<pagx::GlyphRun>();
+  invalidRun->font = invalidFont;
+  invalidRun->fontSize = 20;
+  invalidRun->glyphs = {1, 3};
+  invalidText->glyphRuns.push_back(invalidRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(invalidText, tgfx::Matrix::I());
+  ASSERT_NE(invalidText->glyphData, nullptr);
+  auto invalidBlob = invalidText->glyphData->textBlob;
+  ASSERT_NE(invalidBlob, nullptr);
+  EXPECT_EQ(invalidBlob->text(), "AC");
+  auto invalidGlyphs = CollectBlobRunGlyphs(*invalidBlob);
+  ASSERT_EQ(invalidGlyphs.size(), 1u);
+  EXPECT_EQ(invalidGlyphs[0], expectedShiftedGlyphs);
+  auto invalidMaps = CollectBlobRunUnicodeMaps(*invalidBlob);
+  ASSERT_EQ(invalidMaps.size(), 1u);
+  EXPECT_TRUE(invalidMaps[0].empty());
 }
 
 PAGX_TEST(PAGXTest, GlyphRunRendererLayoutRunsActualTextConcatenationAndFallback) {

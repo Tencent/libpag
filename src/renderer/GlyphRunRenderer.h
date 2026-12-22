@@ -20,6 +20,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "tgfx/core/Matrix.h"
 #include "tgfx/core/TextBlob.h"
@@ -29,8 +30,21 @@ namespace pagx {
 
 class GlyphRun;
 class Font;
+class PAGXDocument;
 class Text;
 struct TextLayoutGlyphRun;
+
+// Document-wide mapped typefaces for embedded GlyphRuns. Fonts whose Texts agree on one
+// GlyphID-to-Unicode mapping share one mapped typeface (same tgfx builder ID and glyph cache);
+// conflicting Fonts are omitted and fall back to per-Text mapped typefaces.
+struct GlyphRunMappingTable {
+  struct Entry {
+    std::unordered_map<tgfx::GlyphID, tgfx::Unichar> glyphToUnicode = {};
+    std::shared_ptr<tgfx::Typeface> typeface = nullptr;
+    bool built = false;
+  };
+  std::unordered_map<Font*, Entry> fonts = {};
+};
 
 /**
  * GlyphRunRenderer converts glyph run data (in layout coordinate system) into tgfx::TextBlob
@@ -49,15 +63,22 @@ class GlyphRunRenderer {
    * inverse matrix to convert from layout coordinates to Text local coordinates. Writes the
    * resulting TextBlob and per-glyph anchors directly into text->glyphData. Each written run stores
    * the complete logical source text segment of text->text in TextBlob text, including '\t' and
-   * '\n' separators. Fonts built for this Text carry a GlyphID-to-Unicode table derived from the
-   * source slots when that table can be validated; those typefaces are not stored in the Font
-   * render cache.
+   * '\n' separators. Embedded Fonts receive a GlyphID-to-Unicode table derived from validated
+   * source slots; mapped typefaces stay out of the Font render cache and mappingTable lets Texts
+   * with a consistent Font mapping share one mapped typeface.
    *
    * Side effect: lazily caches a built tgfx::Typeface on each referenced pagx::Font node, so
    * concurrent calls touching overlapping Font nodes are not safe; callers must serialize per
    * PAGXDocument.
    */
-  static void BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix);
+  static void BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix,
+                            GlyphRunMappingTable* mappingTable = nullptr);
+
+  /**
+   * Aggregates embedded GlyphRun mappings across the document's Text nodes so consistent Fonts can
+   * share one mapped typeface during a layer build.
+   */
+  static std::shared_ptr<GlyphRunMappingTable> BuildMappingTable(const PAGXDocument& document);
 
   /**
    * Builds a TextBlob from runtime layout glyph runs (TextLayoutGlyphRun), applying the inverse
