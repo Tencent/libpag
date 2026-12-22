@@ -241,6 +241,68 @@ bool ParseStrictFloat(const std::string& text, float* outValue);
 bool ParseStrictInt(const std::string& text, int* outValue, bool* outOfRange = nullptr);
 bool ParseStrictBool(const std::string& text, bool* outValue);
 
+//==============================================================================
+// Exact decimal
+//==============================================================================
+
+/**
+ * ExactDecimal holds a normalized base-10 value parsed by ParseExactDecimal. Digits are stored
+ * without leading integer zeros or trailing fractional zeros, and zero is always non-negative with
+ * both digit strings empty, so comparisons never round through float or long double.
+ */
+struct ExactDecimal {
+  bool negative = false;
+  std::string integerDigits = {};
+  std::string fractionDigits = {};
+
+  bool IsZero() const {
+    return integerDigits.empty() && fractionDigits.empty();
+  }
+
+  /**
+   * Returns -1 when negative, 0 when zero and 1 when positive.
+   */
+  int CompareToZero() const {
+    if (IsZero()) {
+      return 0;
+    }
+    return negative ? -1 : 1;
+  }
+
+  /**
+   * Compares two exact decimals, returning -1, 0 or 1.
+   */
+  int CompareTo(const ExactDecimal& other) const;
+
+  /**
+   * Reports how ExactDecimal::ToFloat converted the decimal into a float.
+   */
+  enum class ToFloatStatus {
+    Success,
+    Underflow,
+    Overflow,
+    InvalidFormat,
+  };
+
+  /**
+   * Converts to float using a cached C numeric locale so the conversion is independent of the
+   * process locale. Subnormal results are preserved; zero converts to 0.
+   *
+   * @param outValue receives the converted value when the result is Success; left untouched
+   * otherwise.
+   * @return Success on a finite conversion, Underflow when a non-zero value rounds to zero,
+   * Overflow when the value exceeds the finite float range, or InvalidFormat when the normalized
+   * decimal text cannot be consumed completely.
+   */
+  ToFloatStatus ToFloat(float* outValue) const;
+};
+
+/**
+ * Parses a strict base-10 decimal with an optional sign, an optional decimal point and at least
+ * one digit. Exponent notation, hexadecimal floats and surrounding whitespace are rejected.
+ */
+bool ParseExactDecimal(const std::string& text, ExactDecimal* outValue);
+
 /**
  * Parses a PAGX color attribute string into a Color. Accepts the three formats permitted by the
  * PAGX schema: hex (`#RGB`, `#RRGGBB`, `#RRGGBBAA`, sRGB), functional sRGB (`srgb(r, g, b[, a])`),
@@ -275,6 +337,12 @@ Matrix MatrixFromString(const std::string& str);
 // Advances ptr past spaces, tabs and commas, for parsing delimiter-separated numeric tuples.
 const char* SkipWhitespaceAndComma(const char* ptr, const char* end);
 std::vector<float> ParseFloatList(const std::string& str);
+
+/**
+ * Formats a float as a locale-independent fixed-decimal string with up to nine significant
+ * digits so every finite float round-trips exactly. Both zeros and non-finite values format as
+ * "0"; scientific notation is never emitted.
+ */
 std::string FloatToString(float value);
 
 /**
@@ -309,7 +377,7 @@ bool ParseCSSColorFunction(const std::string& value, Color& out);
 
 /**
  * Formats a float as a pixel coordinate or size with at most two decimal places. Unlike
- * FloatToString (which uses %g and preserves full float precision), this trims sub-pixel
+ * FloatToString (which keeps full float precision in fixed notation), this trims sub-pixel
  * noise that only adds visual clutter to HTML/CSS output. Use this for left/top/width/height
  * /translate/line-height-style numbers. Do not use for SVG path data, transform matrices,
  * color channels, or other precision-sensitive values.
@@ -318,9 +386,8 @@ std::string CoordToString(float value);
 
 /**
  * Formats a float for CSS/HTML output using at most three decimal places, with trailing
- * zeros and a bare trailing dot stripped. Unlike FloatToString (which uses %g and prints
- * up to 6 significant digits, producing inconsistent precision such as 0.0823529 next to
- * -1.90915 next to -11.31), this gives uniform fractional precision suitable for
+ * zeros and a bare trailing dot stripped. Unlike FloatToString (which keeps full float
+ * precision in fixed notation), this gives uniform fractional precision suitable for
  * transform matrix coefficients, rotation degrees, scale factors, alpha values, gradient
  * stop percentages, SVG path data, and other CSS numerics. Px coordinates should still
  * use CoordToString (two decimal places). PAGX serialization and SVG export keep
