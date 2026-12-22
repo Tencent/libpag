@@ -176,6 +176,12 @@ Matrix Converter::placement(const Layer* layer) const {
   return m;
 }
 
+void Converter::measurePaintPhase(const Layer* view) {
+  // A split painter has no layout box of its own. Its geometry (including a curved path)
+  // defines the paint origin and size independently of the container's layout.
+  if (auto box = SingleGeometry(view->contents)) bounds.emplace(view, *box);
+}
+
 Rect Converter::localBounds(const Layer* l) {
   if (auto it = bounds.find(l); it != bounds.end()) return it->second;
   const auto resolved = l->layoutBounds();

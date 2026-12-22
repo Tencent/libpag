@@ -90,6 +90,7 @@ class Converter {
   Frame drawingFrame(const Frame& frame) const;
   const Layer* sourceRoot(const Layer* drawingRoot, HTMLD2CFrameReport& report) const;
   Rect localBounds(const Layer* layer);
+  void measurePaintPhase(const Layer* view);
   Rect parentBounds(const Layer* layer, bool maskAware = false);
   const Expanded& expand(const Layer* layer);
   Matrix placement(const Layer* layer) const;
