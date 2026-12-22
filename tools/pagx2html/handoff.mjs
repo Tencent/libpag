@@ -8,8 +8,9 @@ function describe(slot, page, index, revision, scale) {
   const d = slot.dataset;
   const style = getComputedStyle(slot);
   return {
-    key: String(index), nodeId: d.nodeId, name: d.ph || '', format: d.export,
-    frame: page.dataset?.nodeId, instancePath: d.pagxInstancePath || '',
+    key: String(index), nodeId: d.nodeId, nodeType: d.nodeType, name: d.ph || '', format: d.export,
+    frame: page.dataset?.nodeId, frameRef: page.dataset?.pagxSourceRef,
+    instancePath: d.pagxInstancePath || '',
     owner: d.pagxOwner, sourceRef: d.pagxSourceRef, revision, scale,
     designWidth: Number(d.pagxAssetWidth) || undefined,
     designHeight: Number(d.pagxAssetHeight) || undefined,
@@ -29,14 +30,33 @@ async function place(target, asset, isCurrent) {
   image.style.cssText = 'display:block;width:100%;height:100%;pointer-events:none';
   image.src = url;
   await image.decode();
-  if (asset.width != null && (asset.width !== image.naturalWidth || asset.height !== image.naturalHeight))
+  if ((asset.width != null || asset.height != null) &&
+      (asset.width !== image.naturalWidth || asset.height !== image.naturalHeight))
     throw Error('Exported image has unexpected dimensions');
+  // A shadow or outside stroke may extend past the layout box asymmetrically.
+  // Only an explicit render rectangle can tell us the origin of those pixels.
+  if (asset.bounds != null) {
+    const { x, y, width, height } = asset.bounds;
+    const { designWidth: w, designHeight: h, scale } = request;
+    if (request.space !== 'bounds' || ![x, y, width, height, w, h].every(Number.isFinite) ||
+        w <= 0 || h <= 0 || width <= 0 || height <= 0 ||
+        image.naturalWidth !== Math.round(width * scale) ||
+        image.naturalHeight !== Math.round(height * scale))
+      throw Error('Invalid exported image bounds');
+    Object.assign(image.style, {
+      position: 'absolute', left: 100 * x / w + '%', top: 100 * y / h + '%',
+      width: 100 * width / w + '%', height: 100 * height / h + '%',
+      maxWidth: 'none', maxHeight: 'none',
+    });
+  }
   if (!isCurrent(target) || slot.childElementCount || slot.textContent.trim())
     throw Error('Slot changed during export');
   // Leave ownership, positioning, z-order and hit testing on the existing host.
   const display = getComputedStyle(slot).display;
   slot.classList.remove('ph', 'ph-img', 'ph-icon');
   if (getComputedStyle(slot).display !== display) slot.style.display = display;
+  if (asset.bounds != null && getComputedStyle(slot).position === 'static')
+    slot.style.position = 'relative';
   slot.replaceChildren(image);
 }
 
@@ -79,7 +99,8 @@ export async function fillHandoff(root, exportNodes, {
     groups.get(key).targets.push({ slot, request: r, page, appearance });
   }
   const queue = [...groups.values()];
-  const result = { requests: queue.length, batches: 0, filled: 0, failed: [], exportMs: 0, totalMs: 0 };
+  const result = { requests: queue.length, batches: 0, filled: 0, failed: [], exportMs: 0,
+    decodeMs: 0, totalMs: 0 };
   for (const group of queue) for (const target of group.targets) pending.set(target.slot, target);
   try {
     for (let i = 0; i < queue.length; i += batchSize) {
@@ -93,7 +114,8 @@ export async function fillHandoff(root, exportNodes, {
       } catch (e) {
         error = e;
       }
-      result.exportMs += performance.now() - batchStart;
+      const decodeStart = performance.now();
+      result.exportMs += decodeStart - batchStart;
       await Promise.all(batch.flatMap(({ request, targets }) => targets.map(async target => {
         try {
           if (error) throw error;
@@ -103,6 +125,7 @@ export async function fillHandoff(root, exportNodes, {
           result.failed.push({ slot: target.slot, request: target.request, reason: String(e) });
         }
       })));
+      result.decodeMs += performance.now() - decodeStart;
     }
   } finally {
     for (const group of queue) for (const target of group.targets)

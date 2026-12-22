@@ -1162,6 +1162,107 @@ async function sharedHandoff(browser, cli, out, resources, badge, adapter, png) 
   } finally { await page.close(); }
 }
 
+async function ardotHandoff(page, adapter, ardot, png) {
+  const entry = fs.readFileSync(path.resolve(__dirname, '../tools/pagx2html/ardot-page.mjs'), 'utf8')
+    .replace('./ardot.mjs', ardot).replace('./handoff.mjs', adapter);
+  const mod = 'data:text/javascript;base64,' + Buffer.from(entry).toString('base64');
+  const result = await page.evaluate(async (mod, png) => {
+    const { exportArdotPage, fillArdotPage } = await import(mod);
+    const outer = '7:8', inner = '7:8;9:2', id = '7:8;9:2;3:4';
+    const scoped = [outer, inner, id].join('__');
+    const mount = document.createElement('div');
+    document.body.append(mount);
+    mount.innerHTML = `<div class="page-wrap">
+      <div class="page" data-node-id="clip" data-pagx-source-ref="2">
+        <div class="ph" data-node-type="4" data-export="png" data-node-id="${scoped}"
+          data-pagx-owner="2" data-pagx-source-ref="5" style="width:80px;height:60px"></div>
+      </div></div>
+      <template data-comp="unused"></template>
+      <template data-pagx-source-map>
+        <span data-pagx-source-ref="1"></span>
+        <span data-pagx-source-def="1" data-node-id="1:2"><span data-pagx-source-ref="2"></span></span>
+        <span data-pagx-source-def="2" data-node-id="clip"><span data-pagx-source-ref="3"></span></span>
+        <span data-pagx-source-def="3" data-node-id="${outer}" data-node-type="16">
+          <span data-pagx-source-ref="4"></span></span>
+        <span data-pagx-source-def="4" data-node-id="${outer}__${inner}" data-node-type="16">
+          <span data-pagx-source-ref="5"></span></span>
+        <span data-pagx-source-def="5" data-node-id="${scoped}" data-node-type="4"></span>
+      </template>`;
+    const frame = mount.querySelector('.page'), slot = frame.firstElementChild;
+    const defs = mount.querySelector('[data-pagx-source-map]').content;
+    const def = defs.querySelector('[data-pagx-source-def="5"]');
+    const calls = [];
+    const options = {
+      frameId: '1:2', revision: () => 'day-v1',
+      callTool({arguments: args}) {
+        calls.push([args.format, ...args.nodeIds]);
+        return {exportedFiles: args.format === 'pagx' ? {'1:2': 'frame.pagx'} : {[id]: 'badge.png'}};
+      },
+      assetURL: file => file === 'badge.png' ? png : undefined,
+      openPage: file => file === 'frame.pagx' ? frame : undefined,
+    };
+    const legacy = {...options, allowLegacyScopedIds: true};
+    const blocked = async opts => {
+      const result = await fillArdotPage(frame, opts);
+      return result.failed.length === 1 && slot.matches('.ph:empty') && !calls.length;
+    };
+    const rejected = [await blocked(options)];
+    def.dataset.ardotNodeId = '7:8;9:2;3:5';
+    rejected.push(await blocked(legacy));
+    delete def.dataset.ardotNodeId;
+    for (const bad of ['7:8__7:80;9:2__7:80;9:2;3:4', '7:8__7:8;9:2', scoped + '__slot',
+      '7:8__7:8;9:2__7:8;9:20;3:4']) {
+      slot.dataset.nodeId = def.dataset.nodeId = bad;
+      rejected.push(await blocked(legacy));
+    }
+    slot.dataset.nodeId = def.dataset.nodeId = scoped;
+    const alias = def.cloneNode();
+    alias.dataset.pagxSourceDef = '6';
+    defs.append(alias);
+    rejected.push(await blocked(legacy));
+    alias.remove();
+    const edge = defs.querySelector('[data-pagx-source-ref="5"]').cloneNode();
+    def.append(edge);
+    rejected.push(await blocked(legacy));
+    edge.remove();
+    def.dataset.ardotNodeId = id;
+    const backup = slot.cloneNode();
+    const current = await exportArdotPage(options);
+    const placed = !!slot.querySelector('img');
+    slot.replaceWith(backup);
+    delete def.dataset.ardotNodeId;
+    const previous = await fillArdotPage(frame, legacy);
+    // A 32x24 design slot displayed at twice its original size. The 2x PNG
+    // includes asymmetric effect outsets and must not enlarge the layout box.
+    const expanded = backup.cloneNode(false);
+    expanded.classList.add('ph');
+    expanded.dataset.pagxAssetWidth = '32';
+    expanded.dataset.pagxAssetHeight = '24';
+    expanded.style.cssText = 'width:64px;height:48px';
+    backup.replaceWith(expanded);
+    const render = bounds => fillArdotPage(frame, {...legacy, scale: 2, assetURL: () => ({url: png, bounds})});
+    const bounds = {x: -5, y: -2, width: 40, height: 30};
+    const failures = [];
+    for (const invalid of [undefined, {...bounds, x: NaN}, {...bounds, height: 31}]) {
+      const attempt = await render(invalid);
+      failures.push(attempt.failed.length === 1 && expanded.matches('.ph:empty'));
+    }
+    const correct = await render(bounds);
+    const rect = () => {
+      const box = expanded.getBoundingClientRect(), img = expanded.firstChild.getBoundingClientRect();
+      return [box.width, box.height, img.x - box.x, img.y - box.y, img.width, img.height].map(Math.round);
+    };
+    const large = rect();
+    expanded.style.width = '32px';
+    expanded.style.height = '24px';
+    return {calls, placed, rejected, filled: [current.filled, previous.filled, correct.filled],
+      failures, large, small: rect()};
+  }, mod, png);
+  assert.deepEqual(result, {calls: [['pagx', '1:2'], ...Array(6).fill(['png', '7:8;9:2;3:4'])],
+    placed: true, rejected: Array(8).fill(true), filled: [1, 1, 1], failures: [true, true, true],
+    large: [64, 48, -10, -4, 80, 60], small: [32, 24, -5, -2, 40, 30]});
+}
+
 async function handoff(browser, [cli, out]) {
   assert(out, 'handoff PAGX_CLI OUTPUT_DIR');
   fs.mkdirSync(out, { recursive: true });
@@ -1308,6 +1409,7 @@ async function handoff(browser, [cli, out]) {
     assert.deepEqual(bridge, {stale: [true, true, true, true], unresolved: 1, filled: 1,
       wrongScale: 1, race: [1, 1], calls: [2, 1].flatMap(scale => ['', 'job-123'].map(task =>
         ['export_nodes', ['20:1'], 'png', scale, task]))});
+    await ardotHandoff(page, adapter, ardot, png);
     await sharedHandoff(browser, cli, out, resources, badge, adapter, png);
     console.log('Passed compound image handoff, shared instances, source references, geometry and blended pixels.');
   } finally { await page.close(); }

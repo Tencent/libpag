@@ -211,21 +211,46 @@ JS
 - 默认独立请求。仅在提供 `revision` 与 `appearanceKey(slot)` 并返回相同的非空外观标识时，才合并同一次调用中画板、节点、实例、来源、空间、尺寸、格式和倍率一致的请求。
 - 返回值包含 `requests`、`batches`、`filled`、`failed`、`exportMs` 和 `totalMs`。导出或解码失败时保留原占位。可对 `failed[i].slot` 重试，重复调用会跳过已成功或仍在处理的占位。
 
-[Ardot 适配器](../../../../tools/pagx2html/ardot.mjs) 按相同画板、版本、格式和倍率分批调用 `export_nodes`。支持网关的 `status: pending` 与 `taskId` 轮询、按节点 ID 返回的文件列表和结构化 `exportedFiles`。`revision` 可传实时读取版本的函数，解码后再次检查版本、实例、宿主、外观键和尺寸。文档或主题变化时先换版本，重新导出的占位可以直接发起新请求。
+### Ardot 单画板交付
+
+[画板入口](../../../../tools/pagx2html/ardot-page.mjs) 把 PAGX 和图片请求绑定到同一个 MCP 会话。编辑器按其仓库锁定的依赖生成 PAGX。宿主使用支持 D2C 的独立 CLI 转换，并在可信环境内加载 HTML。常规 HTML 导出、文档打包和动效导出继续使用原入口。
 
 ```js
-const exportNodes = createArdotExporter({
+import { exportArdotPage } from './ardot-page.mjs';
+
+const result = await exportArdotPage({
+  frameId, fileUrl, outputDir,
   callTool: request => client.callTool(request),
-  fileUrl,
-  assetURL: (path, request) => editor.importExportedAsset(path, request),
-  resolveNodeId: request => editor.resolveExportId(request),
+  revision: () => editor.revisionWithTheme(),
+  openPage: async pagx => {
+    const html = await host.convert(pagx, ['--html-profile', 'd2c']);
+    return host.mountPage(html);
+  },
+  resolveNodeId: (request, candidate) => editor.verifyOccurrence(request, candidate),
+  assetURL: (file, request) => host.persistAsset(file, request),
 });
-const result = await fillHandoff(frame, exportNodes, {
-  revision: () => editor.revision, appearanceKey: slot => editor.appearanceKey(slot), scale: 2,
-});
+if (!result.failed.length) await host.savePage(result.page);
 ```
 
-示例中的 `editor` 为宿主提供的接口。`assetURL` 只处理可信导出目录或资源服务内的文件，先校正原点、裁剪与效果外扩，再返回 URL。默认按导出框的设计尺寸乘倍率检查 PNG 像素尺寸。处理过边界的图片可以返回 `{url, width, height}` 指定解码后的预期尺寸。嵌套实例路径由宿主沿来源图解析，原生局部空间须由宿主确认坐标变换。缺少明确映射时适配器会保留这些占位。
+示例中的 `editor` 和 `host` 由接入方实现。`openPage` 接受本次导出的文件句柄，执行 `pagx export --input frame.pagx --output frame.html --html-profile d2c`，返回已挂载的单个 `.page` 元素。保留该页后的组件模板和来源模板。一次调用只处理一个画板。版本函数应返回包含文档版本、实例状态和主题的稳定值。没有版本接口时，仅在同一次导出会话内使用结果，内容变化时取消会话并重新导出。
+
+| 字段 | 含义 |
+| --- | --- |
+| `data-node-id` | 导出作用域内的 PAGX 身份，原值保留 |
+| `data-ardot-node-id` | 来源定义中的完整编辑器 ID，含分号分隔的虚拟节点路径 |
+| `data-pagx-source-ref`、`data-pagx-instance-path`、`data-pagx-owner` | 当前页的来源定义、共享实例链和出现位置 |
+| `data-component-id`、`data-component-name` | 主组件 ID 和名称，实例自己的名称在 `data-layer-name` |
+| `data-component-properties` | 按定义 ID 索引的 JSON，保存可用的 `name`、`type`、`value`、`source`、`variableId` 和 `variableKey`。缺值与 false、0、空字符串分别表示 |
+| `data-component-unresolved` | 主组件缺失时记录 `id` 或 `master` |
+| `data-css-color-source` | `web` 为原始声明，`name` 为项目命名规则生成的表达式 |
+
+已有 HTML 使用 `fillArdotPage(page, options)`。宿主确认旧稿确实来自当前 Ardot 文档后才能设置 `allowLegacyScopedIds: true`。适配器沿真实实例祖先校验每一级作用域、完整 GUID 段、数值范围和唯一性。共享定义须由宿主按实例路径解析。宿主可通过 `resolveNodeId(request, candidate)` 对照当前文档的节点索引、画板和类型，返回已确认的编辑器 ID 或拒绝。文件、节点或坐标空间不明时保留原占位。旧稿中缺失的变量和组件属性需要从编辑器重新导出。
+
+画板入口默认每批 5 个资源。网关明确指出无效节点时，将该节点记入失败项，剩余批次每次至少缩小一项。权限、网络、超时等失败直接返回。`assetURL` 接收原始请求和已确认的 `editorNodeId`。应限定到当前会话的导出目录，保存可长期访问的资源，并校正合成边界。PNG 默认按设计尺寸乘倍率检查。裁切后的结果需同时指定宽高。
+
+阴影、外描边等效果可能向四周扩展不同距离。宿主拿到与本次 PNG 对应的实际渲染矩形时，可返回 `{url, bounds: {x, y, width, height}}`。使用与占位相同的投影坐标和设计单位，原点为占位框左上角，向左、向上取负值。渲染矩形乘倍率必须与解码尺寸一致。图片在占位内按比例偏移，保留原布局、父级裁切和命中区域。拿不到准确原点时不要用宽高差猜测居中，也不要将带外扩的图片直接缩到占位大小。
+
+`failed` 中保留请求、占位元素和失败原因。重试同一页会跳过已经填充的槽位。交付前检查失败清单，避免写入临时路径或会话凭据。计时单位为毫秒。`toolMs` 包括 PAGX 和图像工具调用，`convertMs` 包括转换与挂载，`assetMs` 记录资源处理，`decodeMs` 包括解码与放置，`totalMs` 为整条流程耗时。图片阶段的 `exportMs` 与部分工具及资源处理时间重叠。
 
 ### CSS 颜色变量（#4907）
 
