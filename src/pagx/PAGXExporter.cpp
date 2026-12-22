@@ -400,9 +400,18 @@ static void WriteTypedChannel(XMLBuilder& xml, const PAGXDocument* doc,
   xml.addAttribute("type", typeName);
   xml.addAttribute("pivotInterpolation", channel->pivotInterpolation, false);
   xml.closeElementStart();
-  for (const auto& key : channel->keyframes) {
-    const auto* rawSpring =
-        detail::SpringRawMetadataAccess::GetKeyframeRaw(doc, channel, key.time, key.spring);
+  for (size_t keyIndex = 0; keyIndex < channel->keyframes.size(); ++keyIndex) {
+    const auto& key = channel->keyframes[keyIndex];
+    size_t occurrence = 0;
+    for (size_t previousIndex = 0; previousIndex < keyIndex; ++previousIndex) {
+      const auto& previous = channel->keyframes[previousIndex];
+      if (previous.time == key.time &&
+          detail::SpringRawMetadataAccess::IsSameSpring(previous.spring, key.spring)) {
+        ++occurrence;
+      }
+    }
+    const auto* rawSpring = detail::SpringRawMetadataAccess::GetKeyframeRaw(doc, channel, key.time,
+                                                                            key.spring, occurrence);
     xml.openElement("Key");
     xml.addRequiredAttribute("time", key.time);
     xml.addRequiredAttribute("value", KeyframeValueToString<T>(key.value));
@@ -519,7 +528,8 @@ static void WriteTransition(XMLBuilder& xml, const PAGXDocument* doc,
   xml.addRequiredAttribute("to", transition->to);
   xml.addRequiredAttribute("duration", transition->duration);
   xml.addAttribute("frameRate", transition->frameRate, 60.0f);
-  const auto* rawSpring = detail::SpringRawMetadataAccess::GetTransitionRaw(doc, transition);
+  const auto* rawSpring =
+      detail::SpringRawMetadataAccess::GetTransitionRaw(doc, transition, transition->spring);
   const auto interpolation =
       ResolveExportInterpolation(transition->interpolation, transition->spring, rawSpring);
   if (interpolation != KeyframeInterpolationType::Linear) {

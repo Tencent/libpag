@@ -200,7 +200,9 @@ struct Keyframe {
 
   /**
    * The spring parameters of this keyframe, used when interpolation is Spring. They describe the
-   * segment from this keyframe to the next and are ignored by other interpolation types.
+   * segment from this keyframe to the next and are ignored by other interpolation types. Invalid
+   * Spring declarations imported from PAGX retain their authored attributes for export only while
+   * the keyframe time and spring fields stay unchanged.
    */
   SpringEasing spring = {};
 };

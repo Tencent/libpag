@@ -81,6 +81,8 @@ class StateTransition : public Node {
 
   /**
    * The spring parameters for the crossfade weight curve, used when interpolation is Spring.
+   * Invalid Spring declarations imported from PAGX retain their authored attributes for export
+   * only while the spring fields stay unchanged.
    */
   SpringEasing spring = {};
 

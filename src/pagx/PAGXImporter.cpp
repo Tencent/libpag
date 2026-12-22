@@ -2176,7 +2176,8 @@ static StateTransition* ParseTransition(const DOMNode* node, PAGXDocument* doc) 
   auto springResult = ParseSpringAttributes(node, transition->interpolation);
   transition->spring = springResult.spring;
   if (springResult.raw != nullptr) {
-    detail::SpringRawMetadataAccess::SetTransitionRaw(doc, transition, springResult.raw);
+    detail::SpringRawMetadataAccess::SetTransitionRaw(doc, transition, transition->spring,
+                                                      springResult.raw);
   }
   for (const auto& message : springResult.errors) {
     ReportError(doc, node, message);

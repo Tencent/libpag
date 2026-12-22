@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
@@ -41,16 +42,20 @@ struct SpringRawMetadataStore;
 
 class SpringRawMetadataAccess {
  public:
+  static bool IsSameSpring(const SpringEasing& lhs, const SpringEasing& rhs);
   static void SetKeyframeRaw(PAGXDocument* document, const Channel* channel, Frame time,
                              const SpringEasing& spring,
                              std::shared_ptr<const SpringEasingRawDeclaration> raw);
   static const SpringEasingRawDeclaration* GetKeyframeRaw(const PAGXDocument* document,
                                                           const Channel* channel, Frame time,
-                                                          const SpringEasing& spring);
+                                                          const SpringEasing& spring,
+                                                          size_t occurrence = 0);
   static void SetTransitionRaw(PAGXDocument* document, const StateTransition* transition,
+                               const SpringEasing& spring,
                                std::shared_ptr<const SpringEasingRawDeclaration> raw);
   static const SpringEasingRawDeclaration* GetTransitionRaw(const PAGXDocument* document,
-                                                            const StateTransition* transition);
+                                                            const StateTransition* transition,
+                                                            const SpringEasing& spring);
   static void AdoptMetadata(PAGXDocument& target, PAGXDocument& source);
   static void ForgetNode(PAGXDocument& document, const Node* node);
 

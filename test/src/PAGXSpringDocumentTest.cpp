@@ -20,6 +20,7 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <vector>
 #include "PAGXSpringTestUtils.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PAGXExporter.h"
@@ -77,6 +78,21 @@ static std::string KeyElementAtTime(const std::string& xml, const std::string& t
     return {};
   }
   return xml.substr(begin, end - begin + 2);
+}
+
+static std::vector<std::string> KeyElementsAtTime(const std::string& xml, const std::string& time) {
+  std::vector<std::string> elements = {};
+  const std::string prefix = "<Key time=\"" + time + "\"";
+  size_t begin = xml.find(prefix);
+  while (begin != std::string::npos) {
+    auto end = xml.find("/>", begin);
+    if (end == std::string::npos) {
+      break;
+    }
+    elements.push_back(xml.substr(begin, end - begin + 2));
+    begin = xml.find(prefix, end + 2);
+  }
+  return elements;
 }
 
 /**
@@ -450,9 +466,9 @@ PAGX_TEST(PAGXSpringDocumentTest, NonSpringAttributesDoNotReviveAsRawSpring) {
   EXPECT_TRUE(HasSpringError(transitionDoc, "require interpolation=\"spring\""));
   auto* transition = FindFirstTransition(transitionDoc.get());
   ASSERT_NE(transition, nullptr);
-  EXPECT_EQ(
-      pagx::detail::SpringRawMetadataAccess::GetTransitionRaw(transitionDoc.get(), transition),
-      nullptr);
+  EXPECT_EQ(pagx::detail::SpringRawMetadataAccess::GetTransitionRaw(transitionDoc.get(), transition,
+                                                                    transition->spring),
+            nullptr);
   EXPECT_TRUE(transition->spring.isValid());
   transition->interpolation = pagx::KeyframeInterpolationType::Spring;
   const std::string transitionXml = pagx::PAGXExporter::ToXML(*transitionDoc);
@@ -631,6 +647,56 @@ PAGX_TEST(PAGXSpringDocumentTest, InvalidSpringRawRequiresMatchingTimeAndSpring)
   channel->keyframes[0].spring.bounce = 2.0f;
   exported = pagx::PAGXExporter::ToXML(*doc);
   EXPECT_EQ(exported.find("springBounce=\"1.5\""), std::string::npos);
+
+  auto transitionDoc = pagx::PAGXImporter::FromXML(
+      MakeSpringTransitionDocument("interpolation=\"spring\" springBounce=\"1.5\""));
+  ASSERT_NE(transitionDoc, nullptr);
+  auto* transition = FindFirstTransition(transitionDoc.get());
+  ASSERT_NE(transition, nullptr);
+  transition->spring.bounce = 2.0f;
+  auto transitionXml = pagx::PAGXExporter::ToXML(*transitionDoc);
+  EXPECT_EQ(transitionXml.find("springBounce=\"1.5\""), std::string::npos);
+}
+
+/**
+ * Test case: duplicate-time invalid spring keys with the same spring fingerprint each keep their
+ * own raw declaration in export order instead of sharing or overwriting one metadata entry.
+ */
+PAGX_TEST(PAGXSpringDocumentTest, DuplicateTimeInvalidSpringRawStaysPerKeyframe) {
+  const std::string xml = R"PAGX(<pagx width="100" height="100">
+  <Layer id="box">
+    <Rectangle position="50,50" size="80,60"/>
+    <Fill color="#00FF00"/>
+  </Layer>
+  <Animations>
+    <Animation id="a" duration="120" frameRate="60">
+      <Object target="box">
+        <Channel name="alpha" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="0.25" interpolation="spring" springBounce="1.5"/>
+          <Key time="60" value="0.75" interpolation="spring"/>
+          <Key time="120" value="1"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>
+)PAGX";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  auto* channel = FirstFloatChannel(doc);
+  ASSERT_NE(channel, nullptr);
+  ASSERT_EQ(channel->keyframes.size(), 4u);
+  EXPECT_FALSE(channel->keyframes[1].spring.isValid());
+  EXPECT_FALSE(channel->keyframes[2].spring.isValid());
+  EXPECT_TRUE(pagx::detail::SpringRawMetadataAccess::IsSameSpring(channel->keyframes[1].spring,
+                                                                  channel->keyframes[2].spring));
+
+  auto exported = pagx::PAGXExporter::ToXML(*doc);
+  auto duplicateKeys = KeyElementsAtTime(exported, "60");
+  ASSERT_EQ(duplicateKeys.size(), 2u);
+  EXPECT_NE(duplicateKeys[0].find("springBounce=\"1.5\""), std::string::npos);
+  EXPECT_EQ(duplicateKeys[1].find("springBounce"), std::string::npos);
 }
 
 }  // namespace pag
