@@ -53,9 +53,9 @@ struct PolystarSample {
 PolystarSample SamplePolystar(const Polystar* star);
 
 /**
- * Builds the star/polygon outline in parent space through the shared tgfxPath geometry, so the
- * exporter, the resolver and the renderer agree on fractional point counts, roundness, minimum
- * radii and reversed direction.
+ * Builds the star/polygon outline in parent space through the shared geometry_evaluation module,
+ * so the exporter, the resolver and the renderer agree on fractional point counts, roundness,
+ * minimum radii and reversed direction.
  */
 tgfx::Path PolystarToTGFXPath(const PolystarSample& sample);
 

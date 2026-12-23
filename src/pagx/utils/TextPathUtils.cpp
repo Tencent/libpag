@@ -19,16 +19,16 @@
 #include "pagx/utils/TextPathUtils.h"
 #include <cmath>
 #include <vector>
+#include "geometry_evaluation/TextPathGeometry.h"
 #include "pagx/nodes/TextPath.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/PathMeasure.h"
-#include "tgfxPath/TextPathGeometry.h"
 
 namespace pagx {
 namespace {
 
-tgfxPath::TextPathMatrix ToTextPathMatrix(const Matrix& matrix) {
-  tgfxPath::TextPathMatrix result = {};
+tgfx::evaluation::TextPathMatrix ToTextPathMatrix(const Matrix& matrix) {
+  tgfx::evaluation::TextPathMatrix result = {};
   result.scaleX = matrix.a;
   result.skewX = matrix.c;
   result.translateX = matrix.tx;
@@ -38,7 +38,7 @@ tgfxPath::TextPathMatrix ToTextPathMatrix(const Matrix& matrix) {
   return result;
 }
 
-Matrix ToMatrix(const tgfxPath::TextPathMatrix& matrix) {
+Matrix ToMatrix(const tgfx::evaluation::TextPathMatrix& matrix) {
   Matrix result = {};
   result.a = matrix.scaleX;
   result.c = matrix.skewX;
@@ -49,8 +49,8 @@ Matrix ToMatrix(const tgfxPath::TextPathMatrix& matrix) {
   return result;
 }
 
-bool SamplePosTan(void* context, float distance, tgfxPath::TextPathPoint* position,
-                  tgfxPath::TextPathPoint* tangent) {
+bool SamplePosTan(void* context, float distance, tgfx::evaluation::TextPathPoint* position,
+                  tgfx::evaluation::TextPathPoint* tangent) {
   auto* pathMeasure = static_cast<tgfx::PathMeasure*>(context);
   tgfx::Point pos = {};
   tgfx::Point tan = {};
@@ -99,7 +99,7 @@ bool ApplyTextPathToGlyphs(const TextPath& textPath, const std::vector<TextPathG
     return false;
   }
 
-  tgfxPath::TextPathOptions options = {};
+  tgfx::evaluation::TextPathOptions options = {};
   auto baselineOrigin = textPath.renderBaselineOrigin();
   options.baselineOrigin = {baselineOrigin.x, baselineOrigin.y};
   options.baselineAngle = textPath.baselineAngle;
@@ -109,7 +109,7 @@ bool ApplyTextPathToGlyphs(const TextPath& textPath, const std::vector<TextPathG
   options.reversed = textPath.reversed;
   options.forceAlignment = textPath.forceAlignment;
 
-  std::vector<tgfxPath::TextPathGlyph> inputs(glyphs.size());
+  std::vector<tgfx::evaluation::TextPathGlyph> inputs(glyphs.size());
   for (size_t i = 0; i < glyphs.size(); i++) {
     inputs[i].matrix = ToTextPathMatrix(glyphs[i].transform);
     inputs[i].parentMatrix = ToTextPathMatrix(glyphs[i].parentTransform);
@@ -118,14 +118,14 @@ bool ApplyTextPathToGlyphs(const TextPath& textPath, const std::vector<TextPathG
     inputs[i].advance = glyphs[i].advance;
   }
 
-  tgfxPath::TextPathMeasure measure = {};
+  tgfx::evaluation::TextPathMeasure measure = {};
   measure.length = pathLength;
   measure.closed = pathMeasure->isClosed();
   measure.context = pathMeasure.get();
   measure.getPosTan = &SamplePosTan;
 
-  std::vector<tgfxPath::TextPathMatrix> outputs = {};
-  if (!tgfxPath::EvaluateTextPath(measure, options, inputs, &outputs) ||
+  std::vector<tgfx::evaluation::TextPathMatrix> outputs = {};
+  if (!tgfx::evaluation::EvaluateTextPath(measure, options, inputs, &outputs) ||
       outputs.size() != glyphs.size()) {
     return false;
   }

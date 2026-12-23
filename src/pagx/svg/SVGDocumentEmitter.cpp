@@ -31,6 +31,8 @@
 #include <utility>
 #include <variant>
 #include "base/utils/MathUtil.h"
+#include "geometry_evaluation/PathAlgorithms.h"
+#include "geometry_evaluation/VectorScope.h"
 #include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/TextLayout.h"
@@ -82,8 +84,6 @@
 #include "tgfx/core/Path.h"
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/core/PathGeometry.h"
-#include "tgfxPath/PathGeometry.h"
-#include "tgfxPath/VectorScope.h"
 
 namespace pagx {
 
@@ -577,24 +577,24 @@ bool IsGradientSource(const ColorSource* source) {
 }
 
 struct StrokeDashPattern {
-  tgfxPath::DashPatternResult result = tgfxPath::DashPatternResult::Invalid;
-  tgfxPath::DashPattern pattern = {};
+  tgfx::evaluation::DashPatternResult result = tgfx::evaluation::DashPatternResult::Invalid;
+  tgfx::evaluation::DashPattern pattern = {};
 };
 
 StrokeDashPattern BuildStrokeDashPattern(const Stroke* stroke) {
   StrokeDashPattern resolved = {};
   if (stroke == nullptr) {
-    resolved.result = tgfxPath::DashPatternResult::NoDash;
+    resolved.result = tgfx::evaluation::DashPatternResult::NoDash;
     return resolved;
   }
-  resolved.result =
-      tgfxPath::ResolveDashPattern(stroke->dashes, stroke->width, stroke->cap == LineCap::Square,
-                                   stroke->dashAdaptive, &resolved.pattern);
-  if (resolved.result == tgfxPath::DashPatternResult::Invalid ||
+  resolved.result = tgfx::evaluation::ResolveDashPattern(stroke->dashes, stroke->width,
+                                                         stroke->cap == LineCap::Square,
+                                                         stroke->dashAdaptive, &resolved.pattern);
+  if (resolved.result == tgfx::evaluation::DashPatternResult::Invalid ||
       std::isfinite(stroke->dashOffset)) {
     return resolved;
   }
-  resolved.result = tgfxPath::DashPatternResult::Invalid;
+  resolved.result = tgfx::evaluation::DashPatternResult::Invalid;
   resolved.pattern = {};
   return resolved;
 }
@@ -605,7 +605,8 @@ bool StrokeHasDashOffsetAnimation(const SVGAnimationWriter* animator, const Stro
 }
 
 void ApplyStrokeShapeAttributes(XMLBuilder& out, const Stroke* stroke,
-                                const tgfxPath::DashPattern& dashPattern, float strokeWidth) {
+                                const tgfx::evaluation::DashPattern& dashPattern,
+                                float strokeWidth) {
   if (strokeWidth != 1.0f) {
     out.addAttribute("stroke-width", FloatToString(strokeWidth));
   }
@@ -622,7 +623,7 @@ void ApplyStrokeShapeAttributes(XMLBuilder& out, const Stroke* stroke,
   if (stroke->join == LineJoin::Miter && stroke->miterLimit != 4.0f) {
     out.addAttribute("stroke-miterlimit", FloatToString(stroke->miterLimit));
   }
-  if (dashPattern.mode == tgfxPath::DashMode::Fixed && !dashPattern.intervals.empty()) {
+  if (dashPattern.mode == tgfx::evaluation::DashMode::Fixed && !dashPattern.intervals.empty()) {
     out.addAttribute("stroke-dasharray",
                      JoinFloats(dashPattern.intervals.data(), dashPattern.intervals.size(), ','));
   }
@@ -632,17 +633,18 @@ void ApplyStrokeShapeAttributes(XMLBuilder& out, const Stroke* stroke,
 }
 
 std::shared_ptr<tgfx::PathEffect> MakeDashEffect(const Stroke* stroke,
-                                                 const tgfxPath::DashPattern& pattern) {
-  if (stroke == nullptr || pattern.mode == tgfxPath::DashMode::None || pattern.intervals.empty()) {
+                                                 const tgfx::evaluation::DashPattern& pattern) {
+  if (stroke == nullptr || pattern.mode == tgfx::evaluation::DashMode::None ||
+      pattern.intervals.empty()) {
     return nullptr;
   }
   return tgfx::PathEffect::MakeDash(pattern.intervals.data(),
                                     static_cast<int>(pattern.intervals.size()), stroke->dashOffset,
-                                    pattern.mode == tgfxPath::DashMode::Adaptive);
+                                    pattern.mode == tgfx::evaluation::DashMode::Adaptive);
 }
 
 bool ApplyDashPatternToPath(tgfx::Path* path, const Stroke* stroke,
-                            const tgfxPath::DashPattern& pattern) {
+                            const tgfx::evaluation::DashPattern& pattern) {
   if (path == nullptr) {
     return false;
   }
@@ -655,8 +657,8 @@ bool HasAdaptiveGlyphStroke(const FillStrokeInfo& fs) {
     return false;
   }
   const auto dash = BuildStrokeDashPattern(fs.stroke);
-  return dash.result == tgfxPath::DashPatternResult::Pattern &&
-         dash.pattern.mode == tgfxPath::DashMode::Adaptive;
+  return dash.result == tgfx::evaluation::DashPatternResult::Pattern &&
+         dash.pattern.mode == tgfx::evaluation::DashMode::Adaptive;
 }
 
 bool AdaptiveDashWidthChangesPattern(const Stroke* stroke, const SVGAnimationWriter* animator) {
@@ -836,11 +838,11 @@ AlignedBandStatus BuildAlignedStrokeBand(const tgfx::Path& geometry, const Strok
     return AlignedBandStatus::Empty;
   }
   const auto dash = BuildStrokeDashPattern(stroke);
-  if (dash.result == tgfxPath::DashPatternResult::Invalid) {
+  if (dash.result == tgfx::evaluation::DashPatternResult::Invalid) {
     return AlignedBandStatus::InvalidDash;
   }
   std::shared_ptr<tgfx::PathEffect> dashEffect = nullptr;
-  if (dash.result == tgfxPath::DashPatternResult::Pattern) {
+  if (dash.result == tgfx::evaluation::DashPatternResult::Pattern) {
     dashEffect = MakeDashEffect(stroke, dash.pattern);
     if (dashEffect == nullptr) {
       return AlignedBandStatus::DashMaterializeFailed;
@@ -947,8 +949,8 @@ bool HasStaticDashPathHost(const Stroke* stroke, const StrokeDashPattern& dash,
   if (stroke == nullptr || shapeGeometryAnimated || stroke->width <= 0.0f) {
     return false;
   }
-  if (dash.result != tgfxPath::DashPatternResult::Pattern ||
-      dash.pattern.mode != tgfxPath::DashMode::Fixed) {
+  if (dash.result != tgfx::evaluation::DashPatternResult::Pattern ||
+      dash.pattern.mode != tgfx::evaluation::DashMode::Fixed) {
     return false;
   }
   return animator == nullptr || !animator->HasPainterAnimates(nullptr, stroke);
@@ -1883,7 +1885,8 @@ void SVGDocumentEmitter::writeElements(XMLBuilder& out, const std::vector<Elemen
   auto savedGroupSteps = std::move(_groupSteps);
   _groupSteps.clear();
   ScopeEntryHost scopeHost = {};
-  const auto frame = tgfxPath::OpenVectorScopeFrame(&scopeHost, accumulator, transform, alpha);
+  const auto frame =
+      tgfx::evaluation::OpenVectorScopeFrame(&scopeHost, accumulator, transform, alpha);
   processVectorScope(out, walked, frame, outerAlpha, parentTextBox, accumulator, targetPlacement,
                      acceptAnyPlacement);
   flushPendingOutputs(out, accumulator);
@@ -1891,20 +1894,20 @@ void SVGDocumentEmitter::writeElements(XMLBuilder& out, const std::vector<Elemen
   _groupSteps = std::move(savedGroupSteps);
 }
 
-tgfxPath::VectorScopeRole SVGDocumentEmitter::ScopeEntryHost::scopeRole(
+tgfx::evaluation::VectorScopeRole SVGDocumentEmitter::ScopeEntryHost::scopeRole(
     const AccumulatedGeometry& entry) const {
   if (entry.element == nullptr) {
-    return tgfxPath::VectorScopeRole::Other;
+    return tgfx::evaluation::VectorScopeRole::Other;
   }
   switch (entry.element->nodeType()) {
     case NodeType::Text:
-      return tgfxPath::VectorScopeRole::Text;
+      return tgfx::evaluation::VectorScopeRole::Text;
     case NodeType::Rectangle:
     case NodeType::Ellipse:
     case NodeType::Path:
-      return tgfxPath::VectorScopeRole::Shape;
+      return tgfx::evaluation::VectorScopeRole::Shape;
     default:
-      return tgfxPath::VectorScopeRole::Other;
+      return tgfx::evaluation::VectorScopeRole::Other;
   }
 }
 
@@ -1947,7 +1950,7 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
           break;
         }
         const auto capture =
-            tgfxPath::CaptureVectorScope(accumulator, frame.begin, frame.alpha, &scopeHost);
+            tgfx::evaluation::CaptureVectorScope(accumulator, frame.begin, frame.alpha, &scopeHost);
         if (capture.empty()) {
           break;
         }
@@ -1999,8 +2002,8 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
         step.group = stepGroup;
         step.prefix = frame.matrix;
         _groupSteps.push_back(step);
-        const auto boxFrame = tgfxPath::EnterVectorChildScope(&scopeHost, accumulator, frame,
-                                                              BuildGroupMatrix(box), box->alpha);
+        const auto boxFrame = tgfx::evaluation::EnterVectorChildScope(
+            &scopeHost, accumulator, frame, BuildGroupMatrix(box), box->alpha);
         processVectorScope(out, box->elements, boxFrame, outerAlpha, box, accumulator,
                            targetPlacement, acceptAnyPlacement);
         _groupSteps.pop_back();
@@ -2009,9 +2012,9 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
       case NodeType::TextModifier: {
         auto* modifier = static_cast<const TextModifier*>(element);
         ScopeTextCollector collector = {};
-        tgfxPath::VisitVectorScopeSlots(accumulator, frame.begin,
-                                        tgfxPath::VectorScopeSelection::TextOnly, &scopeHost,
-                                        &collector);
+        tgfx::evaluation::VisitVectorScopeSlots(accumulator, frame.begin,
+                                                tgfx::evaluation::VectorScopeSelection::TextOnly,
+                                                &scopeHost, &collector);
         size_t totalGlyphs = 0;
         bool validGlyphCounts = true;
         for (const auto index : collector.indices) {
@@ -2052,9 +2055,9 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
           std::vector<GlyphPlacement> placements = {};
         };
         ScopeTextCollector collector = {};
-        tgfxPath::VisitVectorScopeSlots(accumulator, frame.begin,
-                                        tgfxPath::VectorScopeSelection::TextOnly, &scopeHost,
-                                        &collector);
+        tgfx::evaluation::VisitVectorScopeSlots(accumulator, frame.begin,
+                                                tgfx::evaluation::VectorScopeSelection::TextOnly,
+                                                &scopeHost, &collector);
         std::vector<ScopeGlyphs> scopeGlyphs = {};
         std::vector<TextPathGlyphInput> inputs = {};
         Matrix frameInverse = {};
@@ -2146,7 +2149,7 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
           _activeCopies.push_back({copyRepeater, copyIndex});
         }
         _groupSteps.push_back(step);
-        const auto groupFrame = tgfxPath::EnterVectorChildScope(
+        const auto groupFrame = tgfx::evaluation::EnterVectorChildScope(
             &scopeHost, accumulator, frame, BuildGroupMatrix(group), groupAlpha);
         processVectorScope(out, group->elements, groupFrame, outerAlpha, localTextBox, accumulator,
                            targetPlacement, acceptAnyPlacement);
@@ -2757,11 +2760,11 @@ void SVGDocumentEmitter::applyStrokeAttributes(XMLBuilder& out, const Stroke* st
   applyPaintColor(out, "stroke", stroke->color, stroke->alpha, stroke->blendMode, shapeBounds,
                   alphaMultiplier, p3Style);
   const auto dash = BuildStrokeDashPattern(stroke);
-  if (dash.result == tgfxPath::DashPatternResult::Invalid) {
+  if (dash.result == tgfx::evaluation::DashPatternResult::Invalid) {
     report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
            _currentEntry == nullptr ? nullptr : _currentEntry->source);
-  } else if (dash.result == tgfxPath::DashPatternResult::Pattern &&
-             dash.pattern.mode == tgfxPath::DashMode::Adaptive) {
+  } else if (dash.result == tgfx::evaluation::DashPatternResult::Pattern &&
+             dash.pattern.mode == tgfx::evaluation::DashMode::Adaptive) {
     if (_rejectUnsupported || _bakeUnsupported) {
       report("adaptive stroke dash was not materialized.", "stroke-dash-materialize",
              SVGDiagnosticAction::Rejected,
@@ -2922,7 +2925,7 @@ void SVGDocumentEmitter::writeAlignedStrokeBand(XMLBuilder& out, const tgfx::Pat
     return;
   }
   const auto dash = BuildStrokeDashPattern(stroke);
-  if (dash.result == tgfxPath::DashPatternResult::Invalid) {
+  if (dash.result == tgfx::evaluation::DashPatternResult::Invalid) {
     report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
            _currentEntry == nullptr ? nullptr : _currentEntry->source);
     return;
@@ -3255,14 +3258,14 @@ void SVGDocumentEmitter::writeRectangle(XMLBuilder& out, const Rectangle* rect,
 
   const bool strokePositive = fs.stroke != nullptr && fs.stroke->width > 0.0f;
   const auto strokeDash = BuildStrokeDashPattern(fs.stroke);
-  if (strokePositive && strokeDash.result == tgfxPath::DashPatternResult::Invalid) {
+  if (strokePositive && strokeDash.result == tgfx::evaluation::DashPatternResult::Invalid) {
     report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
            _currentEntry == nullptr ? nullptr : _currentEntry->source);
     return;
   }
   const bool adaptiveDash = strokePositive &&
-                            strokeDash.result == tgfxPath::DashPatternResult::Pattern &&
-                            strokeDash.pattern.mode == tgfxPath::DashMode::Adaptive;
+                            strokeDash.result == tgfx::evaluation::DashPatternResult::Pattern &&
+                            strokeDash.pattern.mode == tgfx::evaluation::DashMode::Adaptive;
   const bool alignedStroke = strokePositive && fs.stroke->align != StrokeAlign::Center;
   const bool strokeAnimated =
       _animator != nullptr && _animator->HasPainterAnimates(nullptr, fs.stroke);
@@ -3619,14 +3622,14 @@ void SVGDocumentEmitter::writeEllipse(XMLBuilder& out, const Ellipse* ellipse,
 
   const bool strokePositive = fs.stroke != nullptr && fs.stroke->width > 0.0f;
   const auto strokeDash = BuildStrokeDashPattern(fs.stroke);
-  if (strokePositive && strokeDash.result == tgfxPath::DashPatternResult::Invalid) {
+  if (strokePositive && strokeDash.result == tgfx::evaluation::DashPatternResult::Invalid) {
     report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
            _currentEntry == nullptr ? nullptr : _currentEntry->source);
     return;
   }
   const bool adaptiveDash = strokePositive &&
-                            strokeDash.result == tgfxPath::DashPatternResult::Pattern &&
-                            strokeDash.pattern.mode == tgfxPath::DashMode::Adaptive;
+                            strokeDash.result == tgfx::evaluation::DashPatternResult::Pattern &&
+                            strokeDash.pattern.mode == tgfx::evaluation::DashMode::Adaptive;
   const bool alignedStroke = strokePositive && fs.stroke->align != StrokeAlign::Center;
   const bool strokeAnimated =
       _animator != nullptr && _animator->HasPainterAnimates(nullptr, fs.stroke);
@@ -4358,14 +4361,14 @@ void SVGDocumentEmitter::writePath(XMLBuilder& out, const Path* path, const Fill
 
   const bool strokePositive = fs.stroke != nullptr && fs.stroke->width > 0.0f;
   const auto strokeDash = BuildStrokeDashPattern(fs.stroke);
-  if (strokePositive && strokeDash.result == tgfxPath::DashPatternResult::Invalid) {
+  if (strokePositive && strokeDash.result == tgfx::evaluation::DashPatternResult::Invalid) {
     report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
            _currentEntry == nullptr ? nullptr : _currentEntry->source);
     return;
   }
   const bool adaptiveDash = strokePositive &&
-                            strokeDash.result == tgfxPath::DashPatternResult::Pattern &&
-                            strokeDash.pattern.mode == tgfxPath::DashMode::Adaptive;
+                            strokeDash.result == tgfx::evaluation::DashPatternResult::Pattern &&
+                            strokeDash.pattern.mode == tgfx::evaluation::DashMode::Adaptive;
   const bool alignedStroke = strokePositive && fs.stroke->align != StrokeAlign::Center;
   const bool strokeAnimated =
       _animator != nullptr && _animator->HasPainterAnimates(nullptr, fs.stroke);
@@ -4696,7 +4699,7 @@ void ApplyGlyphStrokeGeometryAttributes(XMLBuilder& out, const Stroke* stroke, f
 }
 
 bool BuildAdaptiveGlyphStrokeData(const GlyphDrawItem& item, const Stroke* stroke,
-                                  const tgfxPath::DashPattern& pattern, std::string* data,
+                                  const tgfx::evaluation::DashPattern& pattern, std::string* data,
                                   bool* empty) {
   if (data == nullptr || empty == nullptr || stroke == nullptr || item.pathData == nullptr) {
     return false;
@@ -5941,13 +5944,13 @@ bool SVGDocumentEmitter::writeGlyphDrawItems(XMLBuilder& out, const Text* text,
   bool adaptiveGlyphDash = false;
   bool freezeAdaptiveStrokeAnimations = false;
   if (strokePositive) {
-    if (glyphDash.result == tgfxPath::DashPatternResult::Invalid) {
+    if (glyphDash.result == tgfx::evaluation::DashPatternResult::Invalid) {
       report("stroke dash pattern is invalid.", "stroke-dash-invalid",
              SVGDiagnosticAction::Rejected, glyphSource);
       return false;
     }
-    if (glyphDash.result == tgfxPath::DashPatternResult::Pattern &&
-        glyphDash.pattern.mode == tgfxPath::DashMode::Adaptive) {
+    if (glyphDash.result == tgfx::evaluation::DashPatternResult::Pattern &&
+        glyphDash.pattern.mode == tgfx::evaluation::DashMode::Adaptive) {
       adaptiveGlyphDash = true;
       if (strokeAligned) {
         if (strokeAnimated) {
@@ -6353,8 +6356,8 @@ bool SVGDocumentEmitter::writeGlyphDrawItems(XMLBuilder& out, const Text* text,
           const auto styledDash = BuildStrokeDashPattern(&styledStroke);
           std::string dashedData = {};
           bool strokeEmpty = true;
-          bool materialized = styledDash.result == tgfxPath::DashPatternResult::Pattern &&
-                              styledDash.pattern.mode == tgfxPath::DashMode::Adaptive &&
+          bool materialized = styledDash.result == tgfx::evaluation::DashPatternResult::Pattern &&
+                              styledDash.pattern.mode == tgfx::evaluation::DashMode::Adaptive &&
                               BuildAdaptiveGlyphStrokeData(item, &styledStroke, styledDash.pattern,
                                                            &dashedData, &strokeEmpty);
           if (!materialized) {
@@ -6536,8 +6539,9 @@ void SVGDocumentEmitter::writeGlyphOutlinePath(XMLBuilder& out, const GlyphDrawI
           out.addAttribute("stroke-miterlimit", FloatToString(stroke->miterLimit));
         }
         const auto dash = BuildStrokeDashPattern(stroke);
-        if (dash.result == tgfxPath::DashPatternResult::Pattern &&
-            dash.pattern.mode == tgfxPath::DashMode::Fixed && !dash.pattern.intervals.empty()) {
+        if (dash.result == tgfx::evaluation::DashPatternResult::Pattern &&
+            dash.pattern.mode == tgfx::evaluation::DashMode::Fixed &&
+            !dash.pattern.intervals.empty()) {
           out.addAttribute("stroke-dasharray", JoinFloats(dash.pattern.intervals.data(),
                                                           dash.pattern.intervals.size(), ','));
         }

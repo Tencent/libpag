@@ -27,6 +27,8 @@
 #include <string_view>
 #include <utility>
 #include "base/utils/MathUtil.h"
+#include "geometry_evaluation/PathAlgorithms.h"
+#include "geometry_evaluation/RepeaterGeometry.h"
 #include "pagx/LayoutContext.h"
 #include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDocument.h"
@@ -70,8 +72,6 @@
 #include "pagx/utils/TextUtils.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "tgfx/core/PathGeometry.h"
-#include "tgfxPath/PathGeometry.h"
-#include "tgfxPath/RepeaterGeometry.h"
 
 namespace pagx {
 
@@ -500,37 +500,38 @@ bool ResolveTiming(const SVGAnimationBinding& binding, SmilTiming* timing) {
 }
 
 bool ResolveStrokeDashState(const Stroke* stroke, float width,
-                            tgfxPath::DashPatternResult* result,
-                            tgfxPath::DashPattern* pattern) {
+                            tgfx::evaluation::DashPatternResult* result,
+                            tgfx::evaluation::DashPattern* pattern) {
   if (stroke == nullptr || result == nullptr || pattern == nullptr) {
     return false;
   }
   *pattern = {};
-  *result = tgfxPath::ResolveDashPattern(stroke->dashes, width, stroke->cap == LineCap::Square,
-                                         stroke->dashAdaptive, pattern);
-  return *result != tgfxPath::DashPatternResult::Invalid;
+  *result = tgfx::evaluation::ResolveDashPattern(
+      stroke->dashes, width, stroke->cap == LineCap::Square, stroke->dashAdaptive, pattern);
+  return *result != tgfx::evaluation::DashPatternResult::Invalid;
 }
 
-bool SameStrokeDashState(tgfxPath::DashPatternResult leftResult,
-                         const tgfxPath::DashPattern& left, tgfxPath::DashPatternResult rightResult,
-                         const tgfxPath::DashPattern& right) {
+bool SameStrokeDashState(tgfx::evaluation::DashPatternResult leftResult,
+                         const tgfx::evaluation::DashPattern& left,
+                         tgfx::evaluation::DashPatternResult rightResult,
+                         const tgfx::evaluation::DashPattern& right) {
   return leftResult == rightResult && left.mode == right.mode &&
          left.intervals == right.intervals;
 }
 
-std::string StrokeDashArrayValue(tgfxPath::DashPatternResult result,
-                                 const tgfxPath::DashPattern& pattern, bool* valid) {
+std::string StrokeDashArrayValue(tgfx::evaluation::DashPatternResult result,
+                                 const tgfx::evaluation::DashPattern& pattern, bool* valid) {
   if (valid == nullptr) {
     return {};
   }
   *valid = false;
-  if (result == tgfxPath::DashPatternResult::NoCutout ||
-      result == tgfxPath::DashPatternResult::NoDash) {
+  if (result == tgfx::evaluation::DashPatternResult::NoCutout ||
+      result == tgfx::evaluation::DashPatternResult::NoDash) {
     *valid = true;
     return "none";
   }
-  if (result != tgfxPath::DashPatternResult::Pattern ||
-      pattern.mode != tgfxPath::DashMode::Fixed || pattern.intervals.empty()) {
+  if (result != tgfx::evaluation::DashPatternResult::Pattern ||
+      pattern.mode != tgfx::evaluation::DashMode::Fixed || pattern.intervals.empty()) {
     return {};
   }
   std::string value;
@@ -735,9 +736,9 @@ bool BuildFixedStrokeDashSequence(const SVGAnimationWriter* writer, const Stroke
     return false;
   }
   // Negative sentinel disables square-cap merging so the shared resolver exposes every gap intact.
-  tgfxPath::DashPattern rawPattern = {};
-  if (tgfxPath::ResolveDashPattern(stroke->dashes, -1.0f, true, false, &rawPattern) !=
-      tgfxPath::DashPatternResult::Pattern) {
+  tgfx::evaluation::DashPattern rawPattern = {};
+  if (tgfx::evaluation::ResolveDashPattern(stroke->dashes, -1.0f, true, false, &rawPattern) !=
+      tgfx::evaluation::DashPatternResult::Pattern) {
     return false;
   }
   std::vector<float> gaps;
@@ -822,8 +823,8 @@ bool BuildFixedStrokeDashSequence(const SVGAnimationWriter* writer, const Stroke
     if (!EvaluateStrokeWidthAtTick(binding->channel, clock, tick, &width)) {
       return false;
     }
-    tgfxPath::DashPatternResult result = tgfxPath::DashPatternResult::Invalid;
-    tgfxPath::DashPattern pattern = {};
+    tgfx::evaluation::DashPatternResult result = tgfx::evaluation::DashPatternResult::Invalid;
+    tgfx::evaluation::DashPattern pattern = {};
     if (!ResolveStrokeDashState(stroke, width, &result, &pattern)) {
       return false;
     }
@@ -2391,14 +2392,14 @@ bool RepeaterCopyAlphaValue(const Repeater* repeater, size_t copyIndex, double c
   if (repeater == nullptr || factor == nullptr) {
     return false;
   }
-  tgfxPath::RepeaterCopyAlphaValues values = {};
+  tgfx::evaluation::RepeaterCopyAlphaValues values = {};
   values.copies = copies;
   values.offset = offset;
   values.startAlpha = startAlpha;
   values.endAlpha = endAlpha;
-  const auto result = tgfxPath::EvaluateRepeaterCopyAlpha(values, copyIndex);
-  if (result.state != tgfxPath::RepeaterCopyState::Ready &&
-      result.state != tgfxPath::RepeaterCopyState::Absent) {
+  const auto result = tgfx::evaluation::EvaluateRepeaterCopyAlpha(values, copyIndex);
+  if (result.state != tgfx::evaluation::RepeaterCopyState::Ready &&
+      result.state != tgfx::evaluation::RepeaterCopyState::Absent) {
     return false;
   }
   *factor = result.alpha;
@@ -2964,12 +2965,13 @@ bool SVGAnimationWriter::HasPainterAnimates(const Fill* fill, const Stroke* stro
     const auto widthChange = ClassifyStrokeDashWidth(stroke);
     suppressWidth = widthChange == SVGStrokeDashWidthChange::FixedUnsupported;
     if (widthChange == SVGStrokeDashWidthChange::AdaptiveConflict) {
-      tgfxPath::DashPatternResult templateResult = tgfxPath::DashPatternResult::Invalid;
-      tgfxPath::DashPattern templatePattern = {};
+      tgfx::evaluation::DashPatternResult templateResult =
+          tgfx::evaluation::DashPatternResult::Invalid;
+      tgfx::evaluation::DashPattern templatePattern = {};
       suppressWidth =
           ResolveStrokeDashState(stroke, stroke->width, &templateResult, &templatePattern) &&
-          !(templateResult == tgfxPath::DashPatternResult::Pattern &&
-            templatePattern.mode == tgfxPath::DashMode::Adaptive);
+          !(templateResult == tgfx::evaluation::DashPatternResult::Pattern &&
+            templatePattern.mode == tgfx::evaluation::DashMode::Adaptive);
     }
   }
   const auto* bindings = BindingsFor(stroke);
@@ -2995,10 +2997,10 @@ SVGStrokeDashWidthChange SVGAnimationWriter::ClassifyStrokeDashWidth(const Strok
   if (binding == nullptr || binding->channel == nullptr || binding->animation == nullptr) {
     return SVGStrokeDashWidthChange::None;
   }
-  tgfxPath::DashPatternResult templateResult = tgfxPath::DashPatternResult::Invalid;
-  tgfxPath::DashPattern templatePattern = {};
+  tgfx::evaluation::DashPatternResult templateResult = tgfx::evaluation::DashPatternResult::Invalid;
+  tgfx::evaluation::DashPattern templatePattern = {};
   if (!ResolveStrokeDashState(stroke, stroke->width, &templateResult, &templatePattern) ||
-      templateResult == tgfxPath::DashPatternResult::NoDash) {
+      templateResult == tgfx::evaluation::DashPatternResult::NoDash) {
     return SVGStrokeDashWidthChange::None;
   }
   SVGInterval range = {};
@@ -3007,10 +3009,10 @@ SVGStrokeDashWidthChange SVGAnimationWriter::ClassifyStrokeDashWidth(const Strok
     return stroke->dashAdaptive ? SVGStrokeDashWidthChange::AdaptiveConflict
                                 : SVGStrokeDashWidthChange::FixedUnsupported;
   }
-  tgfxPath::DashPatternResult lowResult = tgfxPath::DashPatternResult::Invalid;
-  tgfxPath::DashPattern lowPattern = {};
-  tgfxPath::DashPatternResult highResult = tgfxPath::DashPatternResult::Invalid;
-  tgfxPath::DashPattern highPattern = {};
+  tgfx::evaluation::DashPatternResult lowResult = tgfx::evaluation::DashPatternResult::Invalid;
+  tgfx::evaluation::DashPattern lowPattern = {};
+  tgfx::evaluation::DashPatternResult highResult = tgfx::evaluation::DashPatternResult::Invalid;
+  tgfx::evaluation::DashPattern highPattern = {};
   if (!ResolveStrokeDashState(stroke, static_cast<float>(range.low), &lowResult, &lowPattern) ||
       !ResolveStrokeDashState(stroke, static_cast<float>(range.high), &highResult, &highPattern)) {
     return stroke->dashAdaptive ? SVGStrokeDashWidthChange::AdaptiveConflict
@@ -3549,14 +3551,14 @@ ContinuousTrackResult BuildContinuousRepeaterCopyAlphaTrack(
     if (!ReadContinuousCopies(source.channel, frame, &copies)) {
       return ContinuousTrackResult::Unsupported;
     }
-    tgfxPath::RepeaterCopyAlphaValues alphaValues = {};
+    tgfx::evaluation::RepeaterCopyAlphaValues alphaValues = {};
     alphaValues.copies = copies;
     alphaValues.offset = source.offset;
     alphaValues.startAlpha = source.alpha;
     alphaValues.endAlpha = source.alpha;
-    const auto alpha = tgfxPath::EvaluateRepeaterCopyAlpha(alphaValues, copyIndex);
-    if (alpha.state != tgfxPath::RepeaterCopyState::Ready &&
-        alpha.state != tgfxPath::RepeaterCopyState::Absent) {
+    const auto alpha = tgfx::evaluation::EvaluateRepeaterCopyAlpha(alphaValues, copyIndex);
+    if (alpha.state != tgfx::evaluation::RepeaterCopyState::Ready &&
+        alpha.state != tgfx::evaluation::RepeaterCopyState::Absent) {
       return ContinuousTrackResult::Unsupported;
     }
     double factor = alpha.alpha;
@@ -4064,8 +4066,8 @@ bool SVGAnimationWriter::BuildRepeaterAlphaExpression(const Repeater* repeater, 
     values[i] = binding == nullptr ? model.Constant(defaults[i]) : model.Keyframe(*binding);
   }
   RepeaterAlphaExpressionOps ops = {&model};
-  *value = tgfxPath::BuildRepeaterCopyAlphaFormula(&ops, values[0], values[1], values[2], values[3],
-                                                   copyIndex);
+  *value = tgfx::evaluation::BuildRepeaterCopyAlphaFormula(&ops, values[0], values[1], values[2],
+                                                           values[3], copyIndex);
   return true;
 }
 
@@ -5488,11 +5490,11 @@ void AppendRepeaterExpression(TransformExpressionEvaluator* evaluator,
                                  documentClock);
   }
   RepeaterTransformExpressionOps ops = {evaluator, expression};
-  const auto progress = tgfxPath::BuildRepeaterCopyProgress(&ops, copyIndex, values[0]);
-  const auto terms =
-      tgfxPath::BuildRepeaterCopyTransformTerms(&ops, values[1], values[2], values[3], values[4],
-                                                values[5], values[6], values[7], progress.progress);
-  tgfxPath::EmitRepeaterCopyTransform(terms, &ops);
+  const auto progress = tgfx::evaluation::BuildRepeaterCopyProgress(&ops, copyIndex, values[0]);
+  const auto terms = tgfx::evaluation::BuildRepeaterCopyTransformTerms(
+      &ops, values[1], values[2], values[3], values[4], values[5], values[6], values[7],
+      progress.progress);
+  tgfx::evaluation::EmitRepeaterCopyTransform(terms, &ops);
 }
 
 std::string ComponentValues(const std::vector<double>& values, size_t first, size_t count) {

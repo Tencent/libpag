@@ -22,6 +22,7 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include "geometry_evaluation/VectorScope.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGDocumentEffectPlan.h"
 #include "pagx/svg/SVGDocumentTypes.h"
@@ -32,7 +33,6 @@
 #include "pagx/utils/TextPaintUtils.h"
 #include "pagx/utils/TextUtils.h"
 #include "tgfx/core/PathGeometry.h"
-#include "tgfxPath/VectorScope.h"
 
 namespace pagx {
 
@@ -196,7 +196,7 @@ class SVGDocumentEmitter {
     using Scope = std::vector<AccumulatedGeometry>;
     using Matrix = ::pagx::Matrix;
 
-    tgfxPath::VectorScopeRole scopeRole(const AccumulatedGeometry& entry) const;
+    tgfx::evaluation::VectorScopeRole scopeRole(const AccumulatedGeometry& entry) const;
     size_t scopeBoundary(const Scope& scope) const {
       return scope.size();
     }
@@ -205,7 +205,7 @@ class SVGDocumentEmitter {
     }
   };
 
-  using ScopeFrame = tgfxPath::VectorScopeFrame<ScopeEntryHost>;
+  using ScopeFrame = tgfx::evaluation::VectorScopeFrame<ScopeEntryHost>;
 
   struct ScopeTextCollector {
     std::vector<size_t> indices = {};

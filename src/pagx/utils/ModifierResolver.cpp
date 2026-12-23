@@ -22,6 +22,9 @@
 #include <limits>
 #include <unordered_map>
 #include <vector>
+#include "geometry_evaluation/PathAlgorithms.h"
+#include "geometry_evaluation/RepeaterGeometry.h"
+#include "geometry_evaluation/VectorScope.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/GlyphRun.h"
@@ -48,9 +51,6 @@
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/core/PathGeometry.h"
 #include "tgfx/core/PathTypes.h"
-#include "tgfxPath/PathGeometry.h"
-#include "tgfxPath/RepeaterGeometry.h"
-#include "tgfxPath/VectorScope.h"
 
 namespace pagx {
 
@@ -265,45 +265,45 @@ static bool IsFiniteTGFXPoint(const tgfx::Point& point) {
 }
 
 static bool TGFXFillTypeToPathGeometry(tgfx::PathFillType fillType,
-                                       tgfxPath::FillRule* outFillRule) {
+                                       tgfx::evaluation::FillRule* outFillRule) {
   switch (fillType) {
     case tgfx::PathFillType::Winding:
-      *outFillRule = tgfxPath::FillRule::Winding;
+      *outFillRule = tgfx::evaluation::FillRule::Winding;
       return true;
     case tgfx::PathFillType::EvenOdd:
-      *outFillRule = tgfxPath::FillRule::EvenOdd;
+      *outFillRule = tgfx::evaluation::FillRule::EvenOdd;
       return true;
     case tgfx::PathFillType::InverseWinding:
-      *outFillRule = tgfxPath::FillRule::InverseWinding;
+      *outFillRule = tgfx::evaluation::FillRule::InverseWinding;
       return true;
     case tgfx::PathFillType::InverseEvenOdd:
-      *outFillRule = tgfxPath::FillRule::InverseEvenOdd;
+      *outFillRule = tgfx::evaluation::FillRule::InverseEvenOdd;
       return true;
   }
   return false;
 }
 
-static bool PathGeometryFillRuleToTGFX(tgfxPath::FillRule fillRule,
+static bool PathGeometryFillRuleToTGFX(tgfx::evaluation::FillRule fillRule,
                                        tgfx::PathFillType* outFillType) {
   switch (fillRule) {
-    case tgfxPath::FillRule::Winding:
+    case tgfx::evaluation::FillRule::Winding:
       *outFillType = tgfx::PathFillType::Winding;
       return true;
-    case tgfxPath::FillRule::EvenOdd:
+    case tgfx::evaluation::FillRule::EvenOdd:
       *outFillType = tgfx::PathFillType::EvenOdd;
       return true;
-    case tgfxPath::FillRule::InverseWinding:
+    case tgfx::evaluation::FillRule::InverseWinding:
       *outFillType = tgfx::PathFillType::InverseWinding;
       return true;
-    case tgfxPath::FillRule::InverseEvenOdd:
+    case tgfx::evaluation::FillRule::InverseEvenOdd:
       *outFillType = tgfx::PathFillType::InverseEvenOdd;
       return true;
   }
   return false;
 }
 
-static bool AppendPathGeometryPoints(tgfxPath::PathGeometry* geometry, const tgfx::Point* points,
-                                     size_t count) {
+static bool AppendPathGeometryPoints(tgfx::evaluation::PathGeometry* geometry,
+                                     const tgfx::Point* points, size_t count) {
   for (size_t i = 0; i < count; ++i) {
     if (!IsFiniteTGFXPoint(points[i])) {
       return false;
@@ -317,11 +317,12 @@ static bool AppendPathGeometryPoints(tgfxPath::PathGeometry* geometry, const tgf
 
 // The public tgfx::Path iterator emits an explicit closing Line before Close when a closed contour
 // ends away from its start point. Keeping both verbs preserves the contour order and direction.
-static bool TGFXPathToPathGeometry(const tgfx::Path& path, tgfxPath::PathGeometry* outGeometry) {
+static bool TGFXPathToPathGeometry(const tgfx::Path& path,
+                                   tgfx::evaluation::PathGeometry* outGeometry) {
   if (outGeometry == nullptr) {
     return false;
   }
-  tgfxPath::PathGeometry geometry;
+  tgfx::evaluation::PathGeometry geometry;
   if (!TGFXFillTypeToPathGeometry(path.getFillType(), &geometry.fillRule)) {
     return false;
   }
@@ -333,7 +334,7 @@ static bool TGFXPathToPathGeometry(const tgfx::Path& path, tgfxPath::PathGeometr
         if (!AppendPathGeometryPoints(&geometry, segment.points, 1)) {
           return false;
         }
-        geometry.verbs.push_back(tgfxPath::PathVerb::Move);
+        geometry.verbs.push_back(tgfx::evaluation::PathVerb::Move);
         currentPoint = segment.points[0];
         hasCurrentPoint = true;
         break;
@@ -342,7 +343,7 @@ static bool TGFXPathToPathGeometry(const tgfx::Path& path, tgfxPath::PathGeometr
             !AppendPathGeometryPoints(&geometry, segment.points, 2)) {
           return false;
         }
-        geometry.verbs.push_back(tgfxPath::PathVerb::Line);
+        geometry.verbs.push_back(tgfx::evaluation::PathVerb::Line);
         currentPoint = segment.points[1];
         break;
       case tgfx::PathVerb::Quad:
@@ -350,7 +351,7 @@ static bool TGFXPathToPathGeometry(const tgfx::Path& path, tgfxPath::PathGeometr
             !AppendPathGeometryPoints(&geometry, segment.points, 3)) {
           return false;
         }
-        geometry.verbs.push_back(tgfxPath::PathVerb::Quad);
+        geometry.verbs.push_back(tgfx::evaluation::PathVerb::Quad);
         currentPoint = segment.points[2];
         break;
       case tgfx::PathVerb::Conic:
@@ -359,7 +360,7 @@ static bool TGFXPathToPathGeometry(const tgfx::Path& path, tgfxPath::PathGeometr
             !AppendPathGeometryPoints(&geometry, segment.points, 3)) {
           return false;
         }
-        geometry.verbs.push_back(tgfxPath::PathVerb::Conic);
+        geometry.verbs.push_back(tgfx::evaluation::PathVerb::Conic);
         geometry.conicWeights.push_back(segment.conicWeight);
         currentPoint = segment.points[2];
         break;
@@ -368,14 +369,14 @@ static bool TGFXPathToPathGeometry(const tgfx::Path& path, tgfxPath::PathGeometr
             !AppendPathGeometryPoints(&geometry, segment.points, 4)) {
           return false;
         }
-        geometry.verbs.push_back(tgfxPath::PathVerb::Cubic);
+        geometry.verbs.push_back(tgfx::evaluation::PathVerb::Cubic);
         currentPoint = segment.points[3];
         break;
       case tgfx::PathVerb::Close:
         if (!hasCurrentPoint) {
           return false;
         }
-        geometry.verbs.push_back(tgfxPath::PathVerb::Close);
+        geometry.verbs.push_back(tgfx::evaluation::PathVerb::Close);
         hasCurrentPoint = false;
         break;
       default:
@@ -386,8 +387,8 @@ static bool TGFXPathToPathGeometry(const tgfx::Path& path, tgfxPath::PathGeometr
   return true;
 }
 
-static bool ReadPathGeometryPoint(const tgfxPath::PathGeometry& geometry, size_t* pointIndex,
-                                  tgfx::Point* outPoint) {
+static bool ReadPathGeometryPoint(const tgfx::evaluation::PathGeometry& geometry,
+                                  size_t* pointIndex, tgfx::Point* outPoint) {
   if (pointIndex == nullptr || outPoint == nullptr || *pointIndex >= geometry.points.size()) {
     return false;
   }
@@ -401,7 +402,8 @@ static bool ReadPathGeometryPoint(const tgfxPath::PathGeometry& geometry, size_t
   return true;
 }
 
-static bool PathGeometryToTGFXPath(const tgfxPath::PathGeometry& geometry, tgfx::Path* outPath) {
+static bool PathGeometryToTGFXPath(const tgfx::evaluation::PathGeometry& geometry,
+                                   tgfx::Path* outPath) {
   if (outPath == nullptr) {
     return false;
   }
@@ -421,7 +423,7 @@ static bool PathGeometryToTGFXPath(const tgfxPath::PathGeometry& geometry, tgfx:
     tgfx::Point p2 = {};
     tgfx::Point p3 = {};
     switch (verb) {
-      case tgfxPath::PathVerb::Move:
+      case tgfx::evaluation::PathVerb::Move:
         if (!ReadPathGeometryPoint(geometry, &pointIndex, &p0)) {
           return false;
         }
@@ -429,7 +431,7 @@ static bool PathGeometryToTGFXPath(const tgfxPath::PathGeometry& geometry, tgfx:
         currentPoint = p0;
         hasCurrentPoint = true;
         break;
-      case tgfxPath::PathVerb::Line:
+      case tgfx::evaluation::PathVerb::Line:
         if (!hasCurrentPoint || !ReadPathGeometryPoint(geometry, &pointIndex, &p0) ||
             !ReadPathGeometryPoint(geometry, &pointIndex, &p1) ||
             !SameTGFXPoint(p0, currentPoint)) {
@@ -438,7 +440,7 @@ static bool PathGeometryToTGFXPath(const tgfxPath::PathGeometry& geometry, tgfx:
         path.lineTo(p1);
         currentPoint = p1;
         break;
-      case tgfxPath::PathVerb::Quad:
+      case tgfx::evaluation::PathVerb::Quad:
         if (!hasCurrentPoint || !ReadPathGeometryPoint(geometry, &pointIndex, &p0) ||
             !ReadPathGeometryPoint(geometry, &pointIndex, &p1) ||
             !ReadPathGeometryPoint(geometry, &pointIndex, &p2) ||
@@ -448,7 +450,7 @@ static bool PathGeometryToTGFXPath(const tgfxPath::PathGeometry& geometry, tgfx:
         path.quadTo(p1, p2);
         currentPoint = p2;
         break;
-      case tgfxPath::PathVerb::Conic:
+      case tgfx::evaluation::PathVerb::Conic:
         if (!hasCurrentPoint || weightIndex >= geometry.conicWeights.size() ||
             !ReadPathGeometryPoint(geometry, &pointIndex, &p0) ||
             !ReadPathGeometryPoint(geometry, &pointIndex, &p1) ||
@@ -463,7 +465,7 @@ static bool PathGeometryToTGFXPath(const tgfxPath::PathGeometry& geometry, tgfx:
         ++weightIndex;
         currentPoint = p2;
         break;
-      case tgfxPath::PathVerb::Cubic:
+      case tgfx::evaluation::PathVerb::Cubic:
         if (!hasCurrentPoint || !ReadPathGeometryPoint(geometry, &pointIndex, &p0) ||
             !ReadPathGeometryPoint(geometry, &pointIndex, &p1) ||
             !ReadPathGeometryPoint(geometry, &pointIndex, &p2) ||
@@ -474,7 +476,7 @@ static bool PathGeometryToTGFXPath(const tgfxPath::PathGeometry& geometry, tgfx:
         path.cubicTo(p1, p2, p3);
         currentPoint = p3;
         break;
-      case tgfxPath::PathVerb::Close:
+      case tgfx::evaluation::PathVerb::Close:
         if (!hasCurrentPoint) {
           return false;
         }
@@ -512,23 +514,23 @@ Element* ModifierResolver::applyTrimToElement(Element* shape, const TrimPath* tr
     _status = ResolveStatus::Failed;
     return nullptr;
   }
-  tgfxPath::PathGeometry geometry;
+  tgfx::evaluation::PathGeometry geometry;
   if (!TGFXPathToPathGeometry(tp, &geometry)) {
     _status = ResolveStatus::Failed;
     return nullptr;
   }
-  tgfxPath::PathGeometry trimmed;
-  const auto trimResult = tgfxPath::TrimPathByLength(geometry, start, end, &trimmed);
+  tgfx::evaluation::PathGeometry trimmed;
+  const auto trimResult = tgfx::evaluation::TrimPathByLength(geometry, start, end, &trimmed);
   switch (trimResult) {
-    case tgfxPath::TrimPathResult::Invalid:
+    case tgfx::evaluation::TrimPathResult::Invalid:
       _status = ResolveStatus::Failed;
       return nullptr;
-    case tgfxPath::TrimPathResult::Unchanged:
+    case tgfx::evaluation::TrimPathResult::Unchanged:
       return shape;
-    case tgfxPath::TrimPathResult::Empty:
+    case tgfx::evaluation::TrimPathResult::Empty:
       tp.reset();
       break;
-    case tgfxPath::TrimPathResult::Path:
+    case tgfx::evaluation::TrimPathResult::Path:
       if (!PathGeometryToTGFXPath(trimmed, &tp)) {
         _status = ResolveStatus::Failed;
         return nullptr;
@@ -567,12 +569,12 @@ void ModifierResolver::applyContinuousTrim(const std::vector<GeometrySlot>& shap
       const auto& slot = (*shapeSlots)[index];
       auto path = ElementToTGFXPath((*slot.elements)[slot.index], resolver->shapeOverrides,
                                     &resolver->pathSidecars);
-      tgfxPath::PathGeometry geometry;
+      tgfx::evaluation::PathGeometry geometry;
       if (!TGFXPathToPathGeometry(path, &geometry)) {
         return false;
       }
       float length = 0.0f;
-      if (!tgfxPath::MeasureTrimLength(geometry, &length) || !std::isfinite(length) ||
+      if (!tgfx::evaluation::MeasureTrimLength(geometry, &length) || !std::isfinite(length) ||
           length < 0.0f) {
         return false;
       }
@@ -602,21 +604,22 @@ void ModifierResolver::applyContinuousTrim(const std::vector<GeometrySlot>& shap
 
     bool apply(size_t index, float localStart, float localEnd) {
       auto& path = paths[index];
-      tgfxPath::PathGeometry geometry;
+      tgfx::evaluation::PathGeometry geometry;
       if (!TGFXPathToPathGeometry(path, &geometry)) {
         return false;
       }
-      tgfxPath::PathGeometry trimmed;
-      const auto trimResult = tgfxPath::TrimPathByLength(geometry, localStart, localEnd, &trimmed);
+      tgfx::evaluation::PathGeometry trimmed;
+      const auto trimResult =
+          tgfx::evaluation::TrimPathByLength(geometry, localStart, localEnd, &trimmed);
       switch (trimResult) {
-        case tgfxPath::TrimPathResult::Invalid:
+        case tgfx::evaluation::TrimPathResult::Invalid:
           return false;
-        case tgfxPath::TrimPathResult::Unchanged:
+        case tgfx::evaluation::TrimPathResult::Unchanged:
           break;
-        case tgfxPath::TrimPathResult::Empty:
+        case tgfx::evaluation::TrimPathResult::Empty:
           path.reset();
           break;
-        case tgfxPath::TrimPathResult::Path:
+        case tgfx::evaluation::TrimPathResult::Path:
           if (!PathGeometryToTGFXPath(trimmed, &path)) {
             return false;
           }
@@ -630,7 +633,7 @@ void ModifierResolver::applyContinuousTrim(const std::vector<GeometrySlot>& shap
   host.resolver = this;
   host.shapeSlots = &shapeSlots;
   host.paths.resize(shapeSlots.size());
-  if (!tgfxPath::ApplyContinuousTrim(&host, start, end)) {
+  if (!tgfx::evaluation::ApplyContinuousTrim(&host, start, end)) {
     _status = ResolveStatus::Failed;
     return;
   }
@@ -708,7 +711,7 @@ struct ResolverRepeaterCopyHost {
   std::unordered_map<const Element*, RepeaterIdentity>* identities = nullptr;
   std::vector<Element*>* generated = nullptr;
 
-  void visitCopy(const tgfxPath::RepeaterCopyResult& copy, size_t copyIndex) {
+  void visitCopy(const tgfx::evaluation::RepeaterCopyResult& copy, size_t copyIndex) {
     auto* g = MakeCopyGroup(storage, *body, copy.pose.translationX, copy.pose.translationY,
                             copy.pose.rotation, copy.pose.scaleX, copy.pose.scaleY,
                             copy.pose.anchorX, copy.pose.anchorY, copy.alpha);
@@ -1105,31 +1108,31 @@ std::vector<Element*> ModifierResolver::resolveWithOverrides(
   return result;
 }
 
-static tgfxPath::VectorScopeRole ResolverElementRole(const Element* element) {
+static tgfx::evaluation::VectorScopeRole ResolverElementRole(const Element* element) {
   if (element == nullptr) {
-    return tgfxPath::VectorScopeRole::Other;
+    return tgfx::evaluation::VectorScopeRole::Other;
   }
   switch (element->nodeType()) {
     case NodeType::Rectangle:
     case NodeType::Ellipse:
     case NodeType::Path:
     case NodeType::Polystar:
-      return tgfxPath::VectorScopeRole::Shape;
+      return tgfx::evaluation::VectorScopeRole::Shape;
     case NodeType::Text:
-      return tgfxPath::VectorScopeRole::Text;
+      return tgfx::evaluation::VectorScopeRole::Text;
     case NodeType::Fill:
     case NodeType::Stroke:
-      return tgfxPath::VectorScopeRole::Paint;
+      return tgfx::evaluation::VectorScopeRole::Paint;
     case NodeType::Group:
     case NodeType::TextBox:
-      return tgfxPath::VectorScopeRole::Group;
+      return tgfx::evaluation::VectorScopeRole::Group;
     default:
-      return tgfxPath::VectorScopeRole::Other;
+      return tgfx::evaluation::VectorScopeRole::Other;
   }
 }
 
 struct ResolverScopeRoleHost {
-  tgfxPath::VectorScopeRole scopeRole(Element* element) const {
+  tgfx::evaluation::VectorScopeRole scopeRole(Element* element) const {
     return ResolverElementRole(element);
   }
 };
@@ -1153,7 +1156,7 @@ struct ResolverScopeSlotHost {
   Mode mode = Mode::CollectSlots;
   std::vector<ModifierResolver::GeometrySlot> slots = {};
 
-  tgfxPath::VectorScopeRole scopeRole(Element* element) const {
+  tgfx::evaluation::VectorScopeRole scopeRole(Element* element) const {
     return ResolverElementRole(element);
   }
 
@@ -1233,7 +1236,7 @@ struct ResolverScopeMergeHost {
   bool firstPath = true;
   Element* mergedPath = nullptr;
 
-  tgfxPath::VectorScopeRole scopeRole(Element* element) const {
+  tgfx::evaluation::VectorScopeRole scopeRole(Element* element) const {
     return ResolverElementRole(element);
   }
 
@@ -1276,14 +1279,14 @@ struct ResolverScopeMergeHost {
     return combined.addPath(path, op);
   }
 
-  tgfxPath::VectorScopeSlotMerge scopeMergeSlot(Element* element, const Matrix& transform) {
+  tgfx::evaluation::VectorScopeSlotMerge scopeMergeSlot(Element* element, const Matrix& transform) {
     if (resolver == nullptr || element == nullptr || overrides == nullptr) {
-      return tgfxPath::VectorScopeSlotMerge::Empty;
+      return tgfx::evaluation::VectorScopeSlotMerge::Empty;
     }
     if (element->nodeType() == NodeType::Text) {
       auto* text = static_cast<const Text*>(element);
       if (text->glyphRuns.empty()) {
-        return tgfxPath::VectorScopeSlotMerge::Empty;
+        return tgfx::evaluation::VectorScopeSlotMerge::Empty;
       }
       auto origin = text->renderPosition();
       auto items = ComputeGlyphDrawItems(*text, origin.x, origin.y);
@@ -1299,22 +1302,22 @@ struct ResolverScopeMergeHost {
           continue;
         }
         if (!addPath(path)) {
-          return tgfxPath::VectorScopeSlotMerge::Failed;
+          return tgfx::evaluation::VectorScopeSlotMerge::Failed;
         }
         mergedAny = true;
       }
-      return mergedAny ? tgfxPath::VectorScopeSlotMerge::Merged
-                       : tgfxPath::VectorScopeSlotMerge::Empty;
+      return mergedAny ? tgfx::evaluation::VectorScopeSlotMerge::Merged
+                       : tgfx::evaluation::VectorScopeSlotMerge::Empty;
     }
     auto path = PrimitiveToTGFXPath(element, *overrides, &resolver->pathSidecars);
     if (path.isEmpty()) {
-      return tgfxPath::VectorScopeSlotMerge::Empty;
+      return tgfx::evaluation::VectorScopeSlotMerge::Empty;
     }
     path.transform(transform);
     if (!addPath(path)) {
-      return tgfxPath::VectorScopeSlotMerge::Failed;
+      return tgfx::evaluation::VectorScopeSlotMerge::Failed;
     }
-    return tgfxPath::VectorScopeSlotMerge::Merged;
+    return tgfx::evaluation::VectorScopeSlotMerge::Merged;
   }
 
   void scopeClearScope(size_t begin) {
@@ -1524,8 +1527,8 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
           slotHost.resolver = this;
           slotHost.trim = trim;
           slotHost.mode = ResolverScopeSlotHost::Mode::TrimSeparate;
-          if (!tgfxPath::VisitMutableVectorScopeSlots<ResolverScopeSlotHost>(
-                  &output, 0, tgfxPath::VectorScopeSelection::LiveGeometry, &slotHost)) {
+          if (!tgfx::evaluation::VisitMutableVectorScopeSlots<ResolverScopeSlotHost>(
+                  &output, 0, tgfx::evaluation::VectorScopeSelection::LiveGeometry, &slotHost)) {
             _status = ResolveStatus::Failed;
             return {};
           }
@@ -1533,8 +1536,8 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
           ResolverScopeSlotHost slotHost = {};
           slotHost.resolver = this;
           slotHost.mode = ResolverScopeSlotHost::Mode::CollectSlots;
-          if (!tgfxPath::VisitMutableVectorScopeSlots<ResolverScopeSlotHost>(
-                  &output, 0, tgfxPath::VectorScopeSelection::LiveGeometry, &slotHost)) {
+          if (!tgfx::evaluation::VisitMutableVectorScopeSlots<ResolverScopeSlotHost>(
+                  &output, 0, tgfx::evaluation::VectorScopeSelection::LiveGeometry, &slotHost)) {
             _status = ResolveStatus::Failed;
             return {};
           }
@@ -1555,8 +1558,8 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
         slotHost.resolver = this;
         slotHost.corner = rc;
         slotHost.mode = ResolverScopeSlotHost::Mode::RoundCorner;
-        if (!tgfxPath::VisitMutableVectorScopeSlots<ResolverScopeSlotHost>(
-                &output, 0, tgfxPath::VectorScopeSelection::LiveGeometry, &slotHost)) {
+        if (!tgfx::evaluation::VisitMutableVectorScopeSlots<ResolverScopeSlotHost>(
+                &output, 0, tgfx::evaluation::VectorScopeSelection::LiveGeometry, &slotHost)) {
           _status = ResolveStatus::Failed;
           return {};
         }
@@ -1592,12 +1595,12 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
         mergeHost.overrides = &shapeOverrides;
         mergeHost.op = MergeModeToPathOp(mp->mode);
         const auto mergeStatus =
-            tgfxPath::MergeVectorScope<ResolverScopeMergeHost>(&mergeHost, &output, 0);
-        if (mergeStatus == tgfxPath::VectorScopeMergeStatus::Failed) {
+            tgfx::evaluation::MergeVectorScope<ResolverScopeMergeHost>(&mergeHost, &output, 0);
+        if (mergeStatus == tgfx::evaluation::VectorScopeMergeStatus::Failed) {
           _status = ResolveStatus::Failed;
           return {};
         }
-        if (mergeStatus == tgfxPath::VectorScopeMergeStatus::NoGeometry) {
+        if (mergeStatus == tgfx::evaluation::VectorScopeMergeStatus::NoGeometry) {
           break;
         }
         auto* path = mergeHost.mergedPath;
@@ -1615,7 +1618,7 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
       }
       case NodeType::Repeater: {
         auto* rep = static_cast<const Repeater*>(element);
-        tgfxPath::RepeaterCopyValues values = {};
+        tgfx::evaluation::RepeaterCopyValues values = {};
         values.copies = rep->copies;
         if (auto override = repeaterCopiesOverrides.find(rep);
             override != repeaterCopiesOverrides.end()) {
@@ -1631,22 +1634,23 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
         values.scaleY = rep->scale.y;
         values.startAlpha = rep->startAlpha;
         values.endAlpha = rep->endAlpha;
-        if (!tgfxPath::RepeaterCopyValuesAreFinite(values)) {
+        if (!tgfx::evaluation::RepeaterCopyValuesAreFinite(values)) {
           _status = ResolveStatus::Failed;
           return {};
         }
-        const auto copies = tgfxPath::ResolveRepeaterCopies(static_cast<double>(values.copies));
-        if (copies.kind == tgfxPath::RepeaterCopiesKind::Negative) {
+        const auto copies =
+            tgfx::evaluation::ResolveRepeaterCopies(static_cast<double>(values.copies));
+        if (copies.kind == tgfx::evaluation::RepeaterCopiesKind::Negative) {
           break;
         }
-        if (copies.kind == tgfxPath::RepeaterCopiesKind::Zero) {
+        if (copies.kind == tgfx::evaluation::RepeaterCopiesKind::Zero) {
           output.clear();
           break;
         }
         if (output.empty()) {
           break;
         }
-        if (copies.kind != tgfxPath::RepeaterCopiesKind::Positive) {
+        if (copies.kind != tgfx::evaluation::RepeaterCopiesKind::Positive) {
           _status = ResolveStatus::Failed;
           return {};
         }
@@ -1663,16 +1667,17 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
         std::vector<Element*> body = output;
         std::vector<Element*> generated;
         generated.reserve(static_cast<size_t>(maxCount));
-        const tgfxPath::RepeaterOrder order = rep->order == RepeaterOrder::BelowOriginal
-                                                  ? tgfxPath::RepeaterOrder::BelowOriginal
-                                                  : tgfxPath::RepeaterOrder::AboveOriginal;
+        const tgfx::evaluation::RepeaterOrder order =
+            rep->order == RepeaterOrder::BelowOriginal
+                ? tgfx::evaluation::RepeaterOrder::BelowOriginal
+                : tgfx::evaluation::RepeaterOrder::AboveOriginal;
         ResolverRepeaterCopyHost copyHost = {};
         copyHost.storage = _storage.get();
         copyHost.body = &body;
         copyHost.repeater = rep;
         copyHost.identities = &repeaterIdentities;
         copyHost.generated = &generated;
-        tgfxPath::VisitRepeaterCopies(values, order, maxCount, &copyHost);
+        tgfx::evaluation::VisitRepeaterCopies(values, order, maxCount, &copyHost);
         output = std::move(generated);
         break;
       }
@@ -1693,8 +1698,8 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
         }
         ResolverScopeRoleHost scopeHost = {};
         ResolverScopeTextCollector collector = {};
-        tgfxPath::VisitVectorScopeSlots(output, 0, tgfxPath::VectorScopeSelection::TextOnly,
-                                        &scopeHost, &collector);
+        tgfx::evaluation::VisitVectorScopeSlots(
+            output, 0, tgfx::evaluation::VectorScopeSelection::TextOnly, &scopeHost, &collector);
         bool bakeGeometry = HasGeometryChannels(modifier);
         if (bakedAll && bakeGeometry) {
           for (const auto index : collector.indices) {

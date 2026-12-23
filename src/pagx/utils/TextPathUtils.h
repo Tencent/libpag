@@ -41,8 +41,8 @@ struct TextPathGlyphInput {
 
 /**
  * Applies `textPath` to the supplied glyphs and writes one final matrix per input. Shared with
- * tgfxPath so both libpag and tgfx use one placement implementation. Returns false when the path
- * or its measured length is degenerate, in which case the glyphs stay unmodified.
+ * geometry_evaluation so both libpag and tgfx use one placement implementation. Returns false when
+ * the path or its measured length is degenerate, in which case the glyphs stay unmodified.
  */
 bool ApplyTextPathToGlyphs(const TextPath& textPath, const std::vector<TextPathGlyphInput>& glyphs,
                            std::vector<Matrix>* outTransforms);

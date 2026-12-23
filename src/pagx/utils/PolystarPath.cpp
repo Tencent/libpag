@@ -17,14 +17,14 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/utils/PolystarPath.h"
+#include "geometry_evaluation/PolystarGeometry.h"
 #include "pagx/nodes/Polystar.h"
-#include "tgfxPath/PolystarGeometry.h"
 
 namespace pagx {
 
 namespace {
 
-class TGFXPathPolystarWriter final : public tgfxPath::PolystarPathWriter {
+class TGFXPathPolystarWriter final : public tgfx::evaluation::PolystarPathWriter {
  public:
   explicit TGFXPathPolystarWriter(tgfx::Path* path) : _path(path) {
   }
@@ -71,7 +71,7 @@ PolystarSample SamplePolystar(const Polystar* star) {
 }
 
 tgfx::Path PolystarToTGFXPath(const PolystarSample& sample) {
-  tgfxPath::PolystarGeometry geometry = {};
+  tgfx::evaluation::PolystarGeometry geometry = {};
   geometry.polygon = sample.polygon;
   geometry.pointCount = sample.pointCount;
   geometry.rotation = sample.rotation;
@@ -85,7 +85,7 @@ tgfx::Path PolystarToTGFXPath(const PolystarSample& sample) {
   geometry.forceCurves = sample.forceCurves;
   tgfx::Path path = {};
   TGFXPathPolystarWriter writer(&path);
-  if (!tgfxPath::BuildPolystarOutline(geometry, &writer)) {
+  if (!tgfx::evaluation::BuildPolystarOutline(geometry, &writer)) {
     return {};
   }
   return path;
