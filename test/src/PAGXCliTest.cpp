@@ -1701,6 +1701,32 @@ CLI_TEST(PAGXCliTest, Verify_FlexNoParentLayout) {
   EXPECT_TRUE(output.find("flex has no effect") != std::string::npos);
 }
 
+CLI_TEST(PAGXCliTest, Verify_BoundMask) {
+  for (const std::string binding :
+       {R"(<DataBind source="$vm.r" target="@R" channel="topLeftRadius"/>)",
+        R"(<DataBind source="$vm.tint" target="@C" channel="color"/>)"}) {
+    SCOPED_TRACE(binding);
+    auto path = WriteTempRenderFile("verify_bound_mask.pagx",
+                                    R"(<pagx width="400" height="300" viewModel="@VM">
+      <Resources><ViewModel id="VM">
+        <Property name="r" type="Number" default="12"/>
+        <Property name="tint" type="Color" default="#FFFFFF"/>
+      </ViewModel></Resources>
+      <Layer id="maskLayer" visible="false">
+        <Rectangle id="R" width="400" height="300" position="200,150"/>
+        <Fill><SolidColor id="C" color="#FFFFFF"/></Fill>
+      </Layer>
+      <Layer id="masked" mask="@maskLayer"><Rectangle width="200" height="100"/><Fill color="#FF0000"/></Layer>)" +
+                                        binding + "</pagx>");
+    std::ostringstream output;
+    auto* old = std::cerr.rdbuf(output.rdbuf());
+    auto ret = CallRun(pagx::cli::RunVerify, {"verify", "--skip-render", "--skip-layout", path});
+    std::cerr.rdbuf(old);
+    EXPECT_EQ(ret, 0) << output.str();
+    EXPECT_EQ(output.str().find("mask covers entire canvas"), std::string::npos);
+  }
+}
+
 CLI_TEST(PAGXCliTest, Verify_FullCanvasClipMask) {
   auto inputPath = TestResourcePath("verify_full_canvas_clip.pagx");
   std::streambuf* old = std::cerr.rdbuf();

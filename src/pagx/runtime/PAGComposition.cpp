@@ -104,7 +104,7 @@ std::shared_ptr<PAGComposition> PAGComposition::MakeChild(
   }
   auto* externalDoc = ownerLayer->externalDoc.get();
   auto* document = externalDoc != nullptr ? externalDoc : parentScene->document.get();
-  auto buildResult = LayerBuilder::BuildCompositionSubtree(ownerLayer->composition, document);
+  auto buildResult = LayerBuilder::BuildCompositionSubtree(ownerLayer->composition);
   auto composition = std::shared_ptr<PAGComposition>(
       new PAGComposition(ownerLayer, std::move(buildResult.root), parentScene));
   *composition->binding = std::move(buildResult.binding);

@@ -1559,7 +1559,7 @@ class LayerBuilderContext {
     return true;
   }
 
-  // Rectangle roundness: the PAGX node carries a single float but tgfx exposes a 4-corner array, so
+  // The uniform roundness channel supplies one float but tgfx exposes a 4-corner array, so
   // this cannot use WriteMixedFloat. Mix against the first corner and apply uniformly.
   static void WriteRectangleRoundness(void* object, const KeyValue& value, float mix) {
     const auto* v = std::get_if<float>(&value);
@@ -3803,9 +3803,8 @@ LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document, bool vali
   return context.buildWithMap(*document);
 }
 
-LayerBuildResult LayerBuilder::BuildCompositionSubtree(const Composition* composition,
-                                                       const PAGXDocument* document) {
-  if (composition == nullptr || !ValidateDocumentChannels(document)) {
+LayerBuildResult LayerBuilder::BuildCompositionSubtree(const Composition* composition) {
+  if (composition == nullptr) {
     return {};
   }
   RuntimeLayerBuilderContext context;
@@ -3815,7 +3814,7 @@ LayerBuildResult LayerBuilder::BuildCompositionSubtree(const Composition* compos
 
 bool LayerBuilder::RefreshLayerInPlace(const Layer* node, RuntimeBinding* binding,
                                        const PAGXDocument* document) {
-  if (node == nullptr || binding == nullptr || !ValidateDocumentChannels(document)) {
+  if (node == nullptr || binding == nullptr) {
     return false;
   }
   RuntimeLayerBuilderContext context;
@@ -3826,7 +3825,7 @@ bool LayerBuilder::RefreshLayerInPlace(const Layer* node, RuntimeBinding* bindin
 std::shared_ptr<tgfx::Layer> LayerBuilder::BuildLayerInto(const Layer* node,
                                                           RuntimeBinding* binding,
                                                           const PAGXDocument* document) {
-  if (node == nullptr || binding == nullptr || !ValidateDocumentChannels(document)) {
+  if (node == nullptr || binding == nullptr) {
     return nullptr;
   }
   RuntimeLayerBuilderContext context;

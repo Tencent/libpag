@@ -4320,7 +4320,7 @@ static bool NodeAvailable() {
 // `feedback_puppeteer_screenshot_hang.md`), which fails this test after just a few
 // per-sample Puppeteer launches. Reusing one browser sidesteps that entirely.
 static bool BatchCaptureHtmlScreenshots(
-    const std::vector<std::tuple<std::string, std::string, int, int>>& tasks) {
+    const std::vector<std::tuple<std::string, std::string, int, int>>& tasks, int seekMs = -1) {
   if (tasks.empty()) {
     return true;
   }
@@ -4339,7 +4339,11 @@ static bool BatchCaptureHtmlScreenshots(
       }
       const auto& [html, png, w, h] = tasks[i];
       tasksFile << "{\"html\":\"" << html << "\",\"png\":\"" << png << "\",\"width\":" << w
-                << ",\"height\":" << h << ",\"scale\":1}";
+                << ",\"height\":" << h << ",\"scale\":1";
+      if (seekMs >= 0) {
+        tasksFile << ",\"seekMs\":" << seekMs;
+      }
+      tasksFile << "}";
     }
     tasksFile << "]";
   }
@@ -12759,6 +12763,92 @@ CLI_TEST(PAGXHtmlTest, RectangleSmoothnessHeightAnimationBrowserSeek) {
       RenderSmoothnessNativeFrame(linearNativeScene, linearSurface, "heightAnim", earlyTimeUs);
   ASSERT_FALSE(linearEarlyNative.empty());
   EXPECT_GT(SmoothnessLargePixelDiffs(bezierEarly, linearEarlyNative, 16), 100);
+}
+
+CLI_TEST(PAGXHtmlTest, RectangleSmoothnessGeometryBrowserSeek) {
+  if (!NodeAvailable()) {
+    GTEST_SKIP() << "Node.js not available";
+  }
+  const auto dir = ProjectPath::Absolute("test/out/PAGXHtmlTest/smoothness_geometry");
+  std::filesystem::create_directories(dir);
+  // A 64x64 image with distinct left/right halves and a stripe in the upper left.
+  const std::string image =
+      "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAWElEQVR4nO3PsQkAMAwEMY/"
+      "m0bK5kxkCDy4E1x+"
+      "qOR2terIBAAAAAAAAAAAAAHxX7xENAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAL4AJiIfcAfufPvQA"
+      "AAABJRU5ErkJggg==";
+  struct Case {
+    std::string name;
+    std::string mode;
+    std::string channel;
+    int from;
+    int to;
+    std::string size = "120,80";
+  };
+  const std::vector<Case> cases = {
+      {"resize", "stretch", "size.height", 80, 40},
+      {"move", "stretch", "position.x", 100, 140},
+      {"stretch", "stretch", "roundness", 16, 32},
+      {"zoom", "zoom", "roundness", 16, 32},
+      {"fit", "letterBox", "roundness", 16, 32},
+      {"expand", "", "size.height", 0, 80, "120,0"},
+      {"collapse", "", "size.height", 80, 0},
+      {"expandWidth", "", "size.width", 0, 120, "0,80"},
+      {"collapseWidth", "", "size.width", 120, 0},
+  };
+  constexpr int SeekMs = 750;
+  std::vector<std::tuple<std::string, std::string, int, int>> tasks;
+  std::vector<std::vector<uint8_t>> expected;
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto path = dir + "/" + c.name;
+    std::string fill = c.mode.empty() ? R"(<Fill color="#2758EB"/>)"
+                                      : R"(<Fill><ImagePattern image="@img" scaleMode=")" + c.mode +
+                                            R"("/></Fill>)";
+    std::string xml =
+        R"(<pagx width="200" height="100"><Layer width="200" height="100">
+      <Rectangle id="R" position="100,50" size=")" +
+        c.size + R"(" reversed=")" + (c.channel == "size.width" ? "true" : "false") +
+        R"(" roundness="16" smoothness="1"/>)" + fill +
+        R"(</Layer><Resources><Image id="img" source="data:image/png;base64,)" + image +
+        R"("/></Resources><Animations><Animation id="anim" duration="60" frameRate="60" loop="once">
+      <Object target="R"><Channel name=")" +
+        c.channel + R"(" type="float"><Key time="0" value=")" + std::to_string(c.from) +
+        R"("/><Key time="60" value=")" + std::to_string(c.to) +
+        R"("/></Channel></Object></Animation></Animations></pagx>)";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_TRUE(doc->errors.empty());
+    std::string error;
+    ASSERT_TRUE(WriteSmoothnessHtmlFile(*doc, path + ".html", path, &error)) << error;
+    if (c.mode.empty()) {
+      std::ifstream input(path + ".html");
+      std::string html((std::istreambuf_iterator<char>(input)), {});
+      auto start = html.find(": path(");
+      EXPECT_NE(start, std::string::npos);
+      while (start != std::string::npos) {
+        auto end = html.find(')', start);
+        ASSERT_NE(end, std::string::npos);
+        EXPECT_EQ(std::count(html.begin() + start, html.begin() + end, 'C'), 12);
+        start = html.find(": path(", end);
+      }
+    }
+    tasks.emplace_back(path + ".html", path + ".png", 200, 100);
+    auto scene = pagx::PAGScene::Make(pagx::PAGXImporter::FromXML(xml));
+    auto surface = pagx::PAGSurface::MakeOffscreen(200, 100);
+    ASSERT_NE(scene, nullptr);
+    ASSERT_NE(scene->getAnimation("anim"), nullptr);
+    expected.push_back(RenderSmoothnessNativeFrame(scene, surface, "anim", SeekMs * 1000));
+    ASSERT_FALSE(expected.back().empty());
+  }
+  ASSERT_TRUE(BatchCaptureHtmlScreenshots(tasks, SeekMs));
+  for (size_t i = 0; i < cases.size(); i++) {
+    SCOPED_TRACE(cases[i].name);
+    auto browser = DecodeSmoothnessPng(dir + "/" + cases[i].name + ".png", 200, 100);
+    ASSERT_FALSE(browser.empty());
+    EXPECT_LT(SmoothnessPixelError(browser, expected[i]), 1.0);
+    EXPECT_LT(SmoothnessLargePixelDiffs(browser, expected[i], 48), 120);
+  }
 }
 
 }  // namespace pag

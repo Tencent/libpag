@@ -1474,7 +1474,7 @@ VectorElement 按**文档顺序**依次处理，文档中靠前的元素先处�
 | `smoothness` | float | 0 | 四角共享平滑度，范围 [0, 1]；0 为普通圆角，1 为边长允许时的最大平滑。静态属性，非可动画通道 |
 | `reversed` | bool | false | 反转路径方向 |
 
-矩形支持所有约束属性（见 §4.3）。`topLeftRadius`、`topRightRadius`、`bottomRightRadius`、`bottomLeftRadius` 的顺序固定为左上、右上、右下、左下；显式设为 0 表示直角，未设置时继承 `roundness`，负值渲染时按 0 处理。XML 半径属性要求有限小数；首尾空白会被忽略，非有限值和 `px` 等单位后缀会被拒绝。`smoothness` 采用相同的严格小数解析：有限值超出 [0, 1] 时限制到 0 或 1，非法或非有限的 XML 值会输出诊断并回落到 0；C++ 直接赋值的非有限数按 0 处理、越界值按范围限制，并在消费和写出前统一规范化。有效半径全为 0 时，非零 `smoothness` 仍渲染为普通矩形，但会保留指定值，因为后续半径动画可能使其生效。
+矩形支持所有约束属性（见 §4.3）。`topLeftRadius`、`topRightRadius`、`bottomRightRadius`、`bottomLeftRadius` 的顺序固定为左上、右上、右下、左下；显式设为 0 表示直角，未设置时继承 `roundness`，负值渲染时按 0 处理。为兼容旧文件，XML 导入器仍读取 `roundness` 的数值前缀，例如 `10px` 解析为 10。四个独立圆角属性要求有限小数，首尾空白会被忽略，非有限值和 `px` 等单位后缀会被拒绝。`smoothness` 采用相同的严格小数解析：有限值超出 [0, 1] 时限制到 0 或 1，非法或非有限的 XML 值会输出诊断并回落到 0；C++ 直接赋值的非有限数按 0 处理、越界值按范围限制，并在消费和写出前统一规范化。有效半径全为 0 时，非零 `smoothness` 仍渲染为普通矩形，但会保留指定值，因为后续半径动画可能使其生效。
 
 **计算规则**：
 ```
@@ -3251,7 +3251,7 @@ Layer / Group
 
 > Path 的 `position.x/y` 仅可通过文档编辑修改，不支持动画驱动。
 >
-> 矩形四角半径通道（`topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius`）与统一 `roundness` 通道不可在同一目标上混用（含跨时间线）；具有独立静态角半径属性的矩形也不可动画统一 `roundness` 通道。静态 `roundness` 可与分角通道配合。
+> 矩形四角半径通道（`topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius`）与统一 `roundness` 通道不可在同一目标上混用（包括跨时间线、多个 Animation 和 DataBind）。具有独立静态角半径属性的矩形也不可动画或绑定统一 `roundness` 通道。静态 `roundness` 可与分角通道配合。
 
 ### D.3 Text / TextBox
 

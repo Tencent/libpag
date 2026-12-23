@@ -67,6 +67,34 @@ struct TimelineReplayAccess {
   CollectChildCompositionsFunction collectChildren;
 };
 
+// A document may back many composition slots. Validate each document once per batch before
+// syncChildren or an in-place refresh can change any runtime binding.
+bool ValidateSceneChannels(const PAGXDocument* root) {
+  std::vector<const PAGXDocument*> pending = {root};
+  std::unordered_set<const PAGXDocument*> visited;
+  while (!pending.empty()) {
+    auto* document = pending.back();
+    pending.pop_back();
+    if (!visited.insert(document).second) {
+      continue;
+    }
+    std::vector<std::string> errors;
+    if (!ValidateNodeChannels(*document, &errors, nullptr)) {
+      LOGE("PAGScene: %s", errors.empty() ? "conflicting node channels" : errors.front().c_str());
+      return false;
+    }
+    for (const auto& node : document->nodes) {
+      if (node->nodeType() == NodeType::Layer) {
+        auto* layer = static_cast<const Layer*>(node.get());
+        if (layer->externalDoc != nullptr) {
+          pending.push_back(layer->externalDoc.get());
+        }
+      }
+    }
+  }
+  return true;
+}
+
 void UnregisterCompositionDocuments(PAGComposition* root, PAGScene* scene,
                                     PAGXDocument* PAGComposition::*documentMember,
                                     CollectChildCompositionsFunction collectChildren,
@@ -194,17 +222,14 @@ std::shared_ptr<PAGScene> PAGScene::Make(std::shared_ptr<PAGXDocument> document)
     LOGE("Layer cannot declare both 'composition' and 'import' sources.");
     return nullptr;
   }
-  std::vector<std::string> channelErrors = {};
-  if (!ValidateNodeChannels(*document, &channelErrors, nullptr)) {
-    LOGE("PAGScene::Make() aborted: %s",
-         channelErrors.empty() ? "conflicting node channels" : channelErrors.front().c_str());
-    return nullptr;
-  }
   if (!document->isLayoutApplied()) {
     document->applyLayout();
   }
   if (!document->isLayoutApplied() || document->hasUnresolvedImports()) {
     LOGE("PAGScene::Make() aborted: layout failed or an active import remains unresolved.");
+    return nullptr;
+  }
+  if (!ValidateSceneChannels(document.get())) {
     return nullptr;
   }
   // A cyclic external composition reference leaves the document partially laid out: applyLayout()
@@ -252,7 +277,10 @@ void PAGScene::buildRuntimeTree(bool preResolvedOutputView, bool validateChannel
     LOGE("PAGScene runtime rebuild aborted: document layout failed.");
     return;
   }
-  auto buildResult = LayerBuilder::BuildForRuntime(document.get(), validateChannels);
+  if (validateChannels && !ValidateSceneChannels(document.get())) {
+    return;
+  }
+  auto buildResult = LayerBuilder::BuildForRuntime(document.get(), false);
   if (buildResult.root == nullptr) {
     return;
   }
@@ -1207,6 +1235,9 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
     }
   }
   if (!dirtyNodes.empty() && _rootComposition != nullptr) {
+    if (!ValidateSceneChannels(document.get())) {
+      return;
+    }
     // The root composition has no source Composition node (it represents the document body), so the
     // ancestor path begins empty. refreshNodes pushes each child composition's source as it
     // descends.

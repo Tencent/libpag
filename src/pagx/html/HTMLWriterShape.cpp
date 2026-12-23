@@ -1114,6 +1114,20 @@ void GeoToPathData(const Element* element, NodeType type, PathData& pathData,
   }
 }
 
+// The clip uses box-local coordinates so it follows the CSS box during position animation.
+std::string RectangleClipPath(const Rectangle* rect, float width, float height,
+                              const std::array<float, 4>& radii) {
+  RoundedRectPath outline = {};
+  outline.bounds = Rect::MakeXYWH(0, 0, width, height);
+  outline.radii = radii;
+  outline.smoothness = rect->resolvedSmoothness();
+  outline.reversed = rect->reversed;
+  outline.forceCurves = true;
+  PathData path = PathDataFromSVGString("");
+  AppendRoundedRectPath(&path, outline);
+  return "path('" + PathDataToSVGString(path) + "')";
+}
+
 static std::string RoundedRectanglePathData(const Rectangle* rect, bool forceCurves = false) {
   PathData pathData = PathDataFromSVGString("");
   GeoToPathData(rect, NodeType::Rectangle, pathData, nullptr, forceCurves);
@@ -1502,9 +1516,14 @@ bool HTMLWriter::canCSS(const std::vector<GeoInfo>& geos, const Fill* fill, cons
       auto size = r->renderSize();
       if (HasVisibleRoundness(ScaledRectangleRadii(r, size.width, size.height)) ||
           _ctx->animation.radiusAnimatedShapes.count(r) > 0) {
-        // CSS border-radius has no smooth corners, and an animated radius could grow smooth corners
-        // later, so neither case can stay on the CSS box route.
-        return false;
+        // Keep animated image fitting on the CSS box and animate its clip separately.
+        // A collapsed initial box also needs this route since it has no SVG viewport.
+        const bool imageFill =
+            fill && fill->color && fill->color->nodeType() == NodeType::ImagePattern;
+        if (!_ctx->animation.elementIds.count(r) ||
+            (!imageFill && size.width > 0 && size.height > 0)) {
+          return false;
+        }
       }
     }
   }
@@ -1642,7 +1661,12 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
   if (isEllipse) {
     style += ";border-radius:50%";
   } else if (HasVisibleRoundness(radii)) {
-    style += ";border-radius:" + RectangleRadiiToCss(radii);
+    auto* rect = static_cast<const Rectangle*>(geo.element);
+    if (rect->resolvedSmoothness() > 0.0f) {
+      style += ";clip-path:" + RectangleClipPath(rect, w, h, radii);
+    } else {
+      style += ";border-radius:" + RectangleRadiiToCss(radii);
+    }
   }
 
   if (fill) {
@@ -2654,12 +2678,12 @@ void HTMLWriter::renderGeo(HTMLBuilder& out, const std::vector<GeoInfo>& geos, c
       smoothnessNeedsCanvas =
           r->resolvedSmoothness() > 0.0f &&
           HasVisibleRoundness(ScaledRectangleRadii(r, size.width, size.height)) &&
-          _ctx->animation.radiusAnimatedShapes.count(r) == 0;
+          _ctx->animation.elementIds.count(r) == 0;
     }
     // Only patterns whose tile semantics have no CSS equivalent (Mirror, Clamp) or whose matrix
     // carries rotation/skew need the PNG rasterization path. Pure-scale repeat and all decal
     // variants fall through to the CSS branch below, which keeps the HTML DOM-inspectable and
-    // avoids writing PNGs for simple tiled fills. Smooth-corner rectangles also take the PNG path
+    // avoids writing PNGs for simple tiled fills. Static smooth rectangles also take the PNG path
     // so the rasterized tile keeps the smooth outline instead of falling back to CSS border-radius.
     if (p->image && (!ImagePatternCSSable(p) || smoothnessNeedsCanvas)) {
       flushPendingSVGDraws(out);

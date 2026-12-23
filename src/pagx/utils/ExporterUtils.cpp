@@ -534,7 +534,14 @@ void AppendRoundedRectPath(PathData* path, const RoundedRectPath& outline) {
     return;
   }
   const float smoothness = NormalizedSmoothness(outline.smoothness);
-  if (smoothness <= 0.0f || outline.bounds.width <= 0.0f || outline.bounds.height <= 0.0f) {
+  const auto& bounds = outline.bounds;
+  if (smoothness <= 0.0f || bounds.width <= 0 || bounds.height <= 0) {
+    if (smoothness > 0.0f && outline.forceCurves) {
+      // Keep three cubics per corner even at a collapsed keyframe.
+      auto box = tgfx::Rect::MakeXYWH(bounds.x, bounds.y, bounds.width, bounds.height);
+      AppendCanonicalFlatRoundedRectPath(path, box, {}, outline.reversed);
+      return;
+    }
     AppendLegacyRoundedRectPath(path, outline.bounds, outline.radii, outline.reversed,
                                 outline.forceCurves);
     return;

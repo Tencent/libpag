@@ -940,7 +940,7 @@ static Rectangle* ParseRectangle(const DOMNode* node, PAGXDocument* doc) {
   }
   rect->size = GetSizeAttribute(node, "size", {0, 0}, doc);
   rect->position = GetPointAttribute(node, "position", Default<Rectangle>().position, doc);
-  rect->roundness = GetRadiusAttribute(node, "roundness", Default<Rectangle>().roundness, doc);
+  rect->roundness = GetFloatAttribute(node, "roundness", Default<Rectangle>().roundness, doc);
   rect->topLeftRadius =
       GetRadiusAttribute(node, "topLeftRadius", Default<Rectangle>().topLeftRadius, doc);
   rect->topRightRadius =

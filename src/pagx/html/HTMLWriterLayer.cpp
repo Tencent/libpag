@@ -852,7 +852,10 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
     if (gt == NodeType::Rectangle || gt == NodeType::Ellipse || gt == NodeType::Path ||
         gt == NodeType::Polystar) {
       PathData pathData = PathDataFromSVGString("");
-      GeoToPathData(ge, gt, pathData);
+      // The flattened path and its geometry keyframes must use identical corner commands.
+      const bool forceCurves =
+          gt == NodeType::Rectangle && _ctx->animation.elementIds.count(ge) > 0;
+      GeoToPathData(ge, gt, pathData, nullptr, forceCurves);
       if (!pathData.isEmpty()) {
         std::string svgPath =
             gm.isIdentity() ? PathDataToSVGString(pathData) : TransformPathDataToSVG(pathData, gm);

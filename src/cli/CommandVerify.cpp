@@ -1859,7 +1859,14 @@ static void RunStaticDetectionOnLayer(const Layer* layer, float canvasWidth, flo
   auto* mask = layer->mask;
   if (mask != nullptr && animatedTargets.count(mask->id) == 0 &&
       std::none_of(mask->contents.begin(), mask->contents.end(), [&](const Element* element) {
-        return animatedTargets.count(element->id) != 0;
+        if (animatedTargets.count(element->id) != 0) {
+          return true;
+        }
+        if (element->nodeType() != NodeType::Fill) {
+          return false;
+        }
+        const auto* color = static_cast<const Fill*>(element)->color;
+        return color != nullptr && animatedTargets.count(color->id) != 0;
       })) {
     DetectFullCanvasClipMask(layer, canvasWidth, canvasHeight, matrices, diagnostics);
     DetectRectangularMask(layer, matrices, diagnostics);

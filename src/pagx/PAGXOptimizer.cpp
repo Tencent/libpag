@@ -26,6 +26,7 @@
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Composition.h"
+#include "pagx/nodes/DataBind.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Font.h"
@@ -1898,26 +1899,38 @@ int OptimizeLayerList(PAGXDocument* doc, std::vector<Layer*>& layers,
 
 }  // namespace
 
-// Collects every id referenced as an animation target (top-level animations plus any declared on
-// compositions). Path canonicalization consults this so an animated contour-mask Path keeps its id
+// Collects targets driven by animations or data bindings in the document and its compositions.
+// Path canonicalization consults this so an animated contour-mask Path keeps its id
 // and Path node type instead of being rewritten to a Rectangle/Ellipse (which would orphan the
 // per-point runtime channels that drive the mask).
 void CollectAnimatedTargets(const PAGXDocument* doc, std::unordered_set<std::string>& targets) {
-  auto collectFrom = [&targets](const std::vector<Node*>& animations) {
+  auto addTarget = [&targets](const std::string& target) {
+    if (!target.empty() && target != "@") {
+      targets.insert(target.front() == '@' ? target.substr(1) : target);
+    }
+  };
+  auto collectFrom = [&](const std::vector<Node*>& animations,
+                         const std::vector<DataBind*>& binds) {
+    for (const auto* bind : binds) {
+      if (bind != nullptr) {
+        addTarget(bind->target);
+      }
+    }
     for (const auto* node : animations) {
       if (node == nullptr || node->nodeType() != NodeType::Animation) continue;
       const auto* animation = static_cast<const Animation*>(node);
       for (const auto* object : animation->objects) {
-        if (object != nullptr && !object->target.empty()) {
-          targets.insert(object->target);
+        if (object != nullptr) {
+          addTarget(object->target);
         }
       }
     }
   };
-  collectFrom(doc->animations);
+  collectFrom(doc->animations, doc->dataBinds);
   for (auto& node : doc->nodes) {
     if (node->nodeType() == NodeType::Composition && !doc->isMountedComposition(node.get())) {
-      collectFrom(static_cast<Composition*>(node.get())->animations);
+      auto* composition = static_cast<const Composition*>(node.get());
+      collectFrom(composition->animations, composition->dataBinds);
     }
   }
 }

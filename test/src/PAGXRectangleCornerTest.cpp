@@ -36,6 +36,8 @@
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
+#include "pagx/nodes/Composition.h"
+#include "pagx/nodes/DataBind.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Keyframe.h"
 #include "pagx/nodes/Layer.h"
@@ -518,13 +520,15 @@ PAGX_TEST(PAGXRectangleCornerTest, RectangleRadiusParsingTrimsWhitespace) {
   EXPECT_FLOAT_EQ(trimmed->bottomLeftRadius, 7.0f);
 
   auto unitDoc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
-    <Layer id="L"><Rectangle id="R" position="50,50" size="80,60" roundness="10px"/></Layer>
+    <Layer id="L"><Rectangle id="R" position="50,50" size="80,60" roundness="10px" topLeftRadius="5px"/></Layer>
   </pagx>)");
   ASSERT_NE(unitDoc, nullptr);
-  EXPECT_TRUE(HasErrorContaining(unitDoc->errors, "roundness"));
+  EXPECT_FALSE(HasErrorContaining(unitDoc->errors, "roundness"));
+  EXPECT_TRUE(HasErrorContaining(unitDoc->errors, "topLeftRadius"));
   auto* unitRect = unitDoc->findNode<pagx::Rectangle>("R");
   ASSERT_NE(unitRect, nullptr);
-  EXPECT_FLOAT_EQ(unitRect->roundness, 0.0f);
+  EXPECT_FLOAT_EQ(unitRect->roundness, 10.0f);
+  EXPECT_TRUE(std::isnan(unitRect->topLeftRadius));
 }
 
 /**
@@ -1077,6 +1081,82 @@ PAGX_TEST(PAGXRectangleCornerTest, RectangleCornerAnimationPreservesFlattenedGro
   EXPECT_NE(html.find("0% { d: path(\"M170 120"), std::string::npos) << html;
   EXPECT_NE(html.find("100% { d: path(\"M170 120"), std::string::npos) << html;
   EXPECT_EQ(html.find("d: path(\"M140 80"), std::string::npos) << html;
+}
+
+PAGX_TEST(PAGXRectangleCornerTest, FlattenedZeroRadiusUsesKeyframeTopology) {
+  for (const std::string smoothness : {"0", "1"}) {
+    auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="300" height="300">
+      <Layer width="300" height="300"><Group position="30,40">
+        <Rectangle id="R" position="100,100" size="80,60" smoothness=")" +
+                                           smoothness +
+                                           R"("/><Fill color="#2758EB"/></Group></Layer>
+      <Animations><Animation id="a" duration="60"><Object target="R">
+        <Channel name="topLeftRadius" type="float">
+          <Key time="0" value="0"/><Key time="60" value="20"/>
+        </Channel>
+      </Object></Animation></Animations></pagx>)");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_TRUE(doc->errors.empty());
+    auto html = pagx::HTMLExporter::ToHTML(
+        *doc, ProjectPath::Absolute("test/out/PAGXTest/corner_export_html_group"),
+        pagx::HTMLOutputMode::Fragment, {}, true, nullptr);
+    auto start = html.find(" d=\"M170 110");
+    ASSERT_NE(start, std::string::npos) << html;
+    start += 4;
+    auto end = html.find('"', start);
+    ASSERT_NE(end, std::string::npos);
+    EXPECT_NE(html.find("0% { d: path(\"" + html.substr(start, end - start) + "\")"),
+              std::string::npos)
+        << html;
+    EXPECT_EQ(std::count(html.begin() + start, html.begin() + end, 'C'),
+              smoothness == "0" ? 4 : 12);
+  }
+}
+
+PAGX_TEST(PAGXRectangleCornerTest, ValidateBeforeRefreshingLayerBatch) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer><Rectangle id="R" size="40,40"/><Fill color="#FF0000"/></Layer>
+    <Layer/><Layer/><Layer/>
+    <Animations><Animation id="a" duration="60"><Object target="R">
+      <Channel name="roundness" type="float"><Key time="0" value="5"/></Channel>
+    </Object></Animation></Animations></pagx>)");
+  ASSERT_NE(doc, nullptr);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto root = scene->rootComposition();
+  ASSERT_NE(root, nullptr);
+  ASSERT_EQ(root->getChildren().size(), 4u);
+  auto* rect = doc->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(rect, nullptr);
+  std::vector<pagx::Node*> dirty(doc->layers.begin(), doc->layers.end());
+  doc->notifyChange(dirty, false);
+  // Reject a conflicting edit before syncing the child list, then accept the corrected batch.
+  doc->layers.pop_back();
+  dirty.pop_back();
+  rect->topLeftRadius = 8;
+  doc->notifyChange(dirty, false);
+  EXPECT_EQ(root->getChildren().size(), 4u);
+  rect->topLeftRadius = NAN;
+  doc->notifyChange(dirty, false);
+  EXPECT_EQ(root->getChildren().size(), 3u);
+}
+
+PAGX_TEST(PAGXRectangleCornerTest, ValidateExternalBatchChannels) {
+  auto doc = pagx::PAGXDocument::Make(200, 150);
+  auto* host = doc->makeNode<pagx::Layer>("host");
+  doc->layers.push_back(host);
+  auto child = MakeCornerAnimationDocument({"topLeftRadius"}, false);
+  auto* comp = doc->makeNode<pagx::Composition>("comp");
+  comp->width = child->width;
+  comp->height = child->height;
+  comp->layers = child->layers;
+  comp->animations = child->animations;
+  host->composition = comp;
+  host->externalDoc = child;
+  ASSERT_NE(pagx::PAGScene::Make(doc), nullptr);
+  auto* animation = static_cast<pagx::Animation*>(child->animations.front());
+  animation->objects.front()->channels.front()->name = "roundness";
+  EXPECT_EQ(pagx::PAGScene::Make(doc), nullptr);
 }
 
 PAGX_TEST(PAGXRectangleCornerTest, RectangleCornerDataBindConflicts) {
@@ -2303,6 +2383,38 @@ PAGX_TEST(PAGXRectangleCornerTest, RectangleSmoothnessOptimizerMask) {
   ASSERT_NE(animatedOwner, nullptr);
   EXPECT_NE(animatedOwner->mask, nullptr);
   EXPECT_FALSE(animatedOwner->hasScrollRect);
+}
+
+PAGX_TEST(PAGXRectangleCornerTest, BoundMaskPreservesDynamicTargets) {
+  for (const std::string target : {"maskRect", "maskFill", "maskColor"}) {
+    SCOPED_TRACE(target);
+    auto doc = MakeSmoothMaskOptimizerDocument(0, 1, false);
+    auto* owner = doc->findNode<pagx::Layer>("owner");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(owner->mask, nullptr);
+    auto* fill = static_cast<pagx::Fill*>(owner->mask->contents[1]);
+    fill->id = "maskFill";
+    fill->color->id = "maskColor";
+    auto* bind = doc->makeNode<pagx::DataBind>();
+    bind->target = "@" + target;
+    bind->channel = target == "maskRect"   ? "topLeftRadius"
+                    : target == "maskFill" ? "alpha"
+                                           : "color";
+    bind->source = "$vm.value";
+    if (target == "maskColor") {
+      auto* comp = doc->makeNode<pagx::Composition>("comp");
+      comp->layers.swap(doc->layers);
+      comp->dataBinds.push_back(bind);
+      auto* host = doc->makeNode<pagx::Layer>();
+      host->composition = comp;
+      doc->layers.push_back(host);
+    } else {
+      doc->dataBinds.push_back(bind);
+    }
+    pagx::PAGXOptimizer::Optimize(doc.get());
+    EXPECT_NE(owner->mask, nullptr);
+    EXPECT_FALSE(owner->hasScrollRect);
+  }
 }
 
 #endif

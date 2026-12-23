@@ -433,10 +433,9 @@ class LayerBuilder {
    * PAGComposition slot to obtain its own per-slot binding, masks, and tgfx layer instances.
    * @param composition The Composition to build. Must reference layers from a document that has
    *                    had applyLayout() called.
-   * @param document The owning document used to validate node channels, or null when unavailable.
+   * The scene validates channels once before building or refreshing its runtime tree.
    */
-  static LayerBuildResult BuildCompositionSubtree(const Composition* composition,
-                                                  const PAGXDocument* document = nullptr);
+  static LayerBuildResult BuildCompositionSubtree(const Composition* composition);
 
   /**
    * Re-applies the current state of a single Layer node onto its existing tgfx::Layer in place,

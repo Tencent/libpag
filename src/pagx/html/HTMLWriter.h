@@ -125,6 +125,8 @@ std::string GetPathSVGString(const Path* path);
 // Used for counter-clockwise stroke-clip paths that require inverted winding.
 std::string ReversePathDataToSVGString(const PathData& pathData);
 std::string RectToPathData(const Rectangle* r);
+std::string RectangleClipPath(const Rectangle* rect, float width, float height,
+                              const std::array<float, 4>& radii);
 std::string EllipseToPathData(const Ellipse* e);
 // Formats corner radii in [top-left, top-right, bottom-right, bottom-left] order as a CSS
 // border-radius value: a single "<r>px" when uniform, otherwise "<tl>px <tr>px <br>px <bl>px".

@@ -374,12 +374,16 @@ void EmitRectangleBoxCss(const Rectangle* rect, const std::string& tagName,
     movesExtent = true;
     return;
   }
-  if (hasRoundnessChannel) {
+  float width = EvalFloatChannel(chSet.geometryWidthCh, t, box.staticWidth);
+  float height = EvalFloatChannel(chSet.geometryHeightCh, t, box.staticHeight);
+  if (tagName == "div" && rect->resolvedSmoothness() > 0.0f &&
+      (hasRoundnessChannel || chSet.geometryWidthCh || chSet.geometryHeightCh)) {
+    AppendCssDecl(decls, "clip-path",
+                  RectangleClipPath(rect, width, height, ResolveRectangleRadii(rect, chSet, t)));
+  } else if (hasRoundnessChannel) {
     auto radii = ResolveRectangleRadii(rect, chSet, t);
     if (tagName == "rect") {
       if (chSet.roundnessCh != nullptr) {
-        auto width = EvalFloatChannel(chSet.geometryWidthCh, t, box.staticWidth);
-        auto height = EvalFloatChannel(chSet.geometryHeightCh, t, box.staticHeight);
         auto scaled = ScaledRectangleRadii(radii, width, height);
         AppendCssDecl(decls, "rx", CssFloatToString(scaled[0]) + "px");
         AppendCssDecl(decls, "ry", CssFloatToString(scaled[0]) + "px");
@@ -391,8 +395,6 @@ void EmitRectangleBoxCss(const Rectangle* rect, const std::string& tagName,
   if (!hasGeometryChannels) {
     return;
   }
-  float width = EvalFloatChannel(chSet.geometryWidthCh, t, box.staticWidth);
-  float height = EvalFloatChannel(chSet.geometryHeightCh, t, box.staticHeight);
   // PAGX sizes shapes around their center. The CSS div/rect has a top-left origin, so the left/x
   // coordinate must move by half of the width delta to keep that center fixed.
   AppendCssDecl(decls, tagName == "rect" ? "x" : "left",
