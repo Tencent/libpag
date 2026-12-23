@@ -24,6 +24,7 @@
 #include <type_traits>
 #include "pagx/PAGXChannelTable.h"
 #include "pagx/runtime/AnimationEvaluator.h"
+#include "pagx/runtime/BezierEasing.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/utils/ColorSpaceUtils.h"
