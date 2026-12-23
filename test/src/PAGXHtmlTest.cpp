@@ -12308,4 +12308,88 @@ CLI_TEST(PAGXHtmlTest, LinearGradientShearAndNonSquareFitKeepSVGFallback) {
   EXPECT_NE(nonSquare.find("<linearGradient"), std::string::npos) << nonSquare;
 }
 
+CLI_TEST(PAGXHtmlTest, LinearGradientNonUniformDiagonalKeepsSVGFallback) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  const char* xml = R"(<pagx width="240" height="160">
+    <Layer width="240" height="160">
+      <Rectangle position="120,80" size="160,80"/>
+      <Fill>
+        <LinearGradient startPoint="0,0" endPoint="1,1" fitsToGeometry="false"
+                        matrix="160,0,0,80,40,40">
+          <ColorStop offset="0" color="#FF0000"/>
+          <ColorStop offset="0.5" color="#22C55E"/>
+          <ColorStop offset="1" color="#0000FF"/>
+        </LinearGradient>
+      </Fill>
+    </Layer>
+  </pagx>)";
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_EQ(html.find("background:linear-gradient("), std::string::npos) << html;
+  EXPECT_NE(html.find("<linearGradient"), std::string::npos) << html;
+  EXPECT_NE(html.find("fill=\"url(#grad"), std::string::npos) << html;
+}
+
+CLI_TEST(PAGXHtmlTest, TextLinearGradientUsesLayoutBoxForAbsoluteCoordinates) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  const char* xml = R"(<pagx width="500" height="120">
+    <Layer width="500" height="120">
+      <Text text="GRADIENT" fontFamily="Arial" fontSize="64" position="20,80"/>
+      <Fill>
+        <LinearGradient startPoint="0,0" endPoint="1,0" fitsToGeometry="false"
+                        matrix="200,0,0,1,0,0">
+          <ColorStop offset="0" color="#FF0000"/>
+          <ColorStop offset="1" color="#0000FF"/>
+        </LinearGradient>
+      </Fill>
+    </Layer>
+  </pagx>)";
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("background:linear-gradient(90deg,#FF0000 0%,#0000FF "), std::string::npos)
+      << html;
+  EXPECT_NE(html.find("#0000FF 100%)"), std::string::npos) << html;
+  EXPECT_EQ(html.find("#FF0000 0%,#0000FF 100%)"), std::string::npos) << html;
+}
+
+CLI_TEST(PAGXHtmlTest, GroupWrappedLinearGradientTilesExportAsCSS) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  const char* xml = R"(<pagx width="80" height="40">
+    <Layer width="80" height="40">
+      <Group>
+        <Rectangle position="20,20" size="40,40"/>
+        <Fill>
+          <LinearGradient startPoint="0,0" endPoint="1,0" fitsToGeometry="false"
+                          matrix="40,0,0,40,0,0">
+            <ColorStop offset="0" color="#FF0000"/>
+            <ColorStop offset="1" color="#0000FF"/>
+          </LinearGradient>
+        </Fill>
+      </Group>
+      <Group>
+        <Rectangle position="60,20" size="40,40"/>
+        <Fill>
+          <LinearGradient startPoint="0,0" endPoint="1,0" fitsToGeometry="false"
+                          matrix="40,0,0,40,40,0">
+            <ColorStop offset="0" color="#FF0000"/>
+            <ColorStop offset="1" color="#00FF00"/>
+          </LinearGradient>
+        </Fill>
+      </Group>
+    </Layer>
+  </pagx>)";
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_EQ(html.find("<linearGradient"), std::string::npos) << html;
+  EXPECT_NE(html.find("background:linear-gradient(90deg,#FF0000 0%,#0000FF 100%)"),
+            std::string::npos)
+      << html;
+  EXPECT_NE(html.find("background:linear-gradient(90deg,#FF0000 0%,#00FF00 100%)"),
+            std::string::npos)
+      << html;
+}
+
 }  // namespace pag

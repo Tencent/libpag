@@ -119,13 +119,16 @@ std::string GetImageSrc(const Image* image, HTMLWriterContext* ctx);
 std::pair<int, int> GetImageNativeSize(const Image* image);
 
 /**
- * Returns true when a LinearGradient's matrix can be expressed equivalently by CSS
- * `linear-gradient`. Rotation, uniform or non-uniform scale, and translation are all valid
- * because the start/end points are mapped into pixel space before deriving the CSS angle and
- * stop positions. The matrix columns must stay non-degenerate and orthogonal (no shear), since
- * shear skews the gradient's iso-lines away from the direction CSS derives from those points.
+ * Returns true when a LinearGradient's transform can be expressed equivalently by CSS
+ * `linear-gradient`. CSS derives its gradient direction from the mapped start/end points, so the
+ * transform must keep the gradient direction vector parallel to its inverse-transpose image,
+ * i.e. the vector must be an eigenvector of A^T A (A = box scale * gradient matrix when
+ * fitsToGeometry applies). Rotation and uniform scale always qualify; a non-uniform linear map
+ * qualifies only when the gradient vector lies along one of its principal axes.
  */
-bool IsLinearGradientMatrixCSSable(const Matrix& matrix);
+bool IsLinearGradientCSSCompatible(const Matrix& matrix, const Point& startPoint,
+                                   const Point& endPoint, bool fitsToGeometry, float boxWidth,
+                                   float boxHeight);
 
 std::string EscapeCSSUrl(const std::string& url);
 
@@ -881,6 +884,10 @@ class HTMLWriter {
     // not its padding box). In that case we fall back to the absolute-pixel branch whose
     // left/top/width/height already reflect PAGX's padding-inset layout resolution.
     const Padding* parentPadding = nullptr;
+    // Set when flattenGroup turned an untransformed Rectangle/Ellipse into a path. The element
+    // still carries the exact geometry, so gradient-only CSS emission may use it directly while
+    // other flattened shapes keep their SVG fallback.
+    bool unmodifiedGroupShape = false;
   };
 
   struct PendingSVGDraw {

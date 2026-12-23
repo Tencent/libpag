@@ -48,14 +48,41 @@ static Point MapGradientPoint(const Point& p, bool fitsToGeometry, float boxLeft
   return {p.x * boxWidth + boxLeft, p.y * boxHeight + boxTop};
 }
 
-bool IsLinearGradientMatrixCSSable(const Matrix& matrix) {
-  float lenX = std::sqrt(matrix.a * matrix.a + matrix.b * matrix.b);
-  float lenY = std::sqrt(matrix.c * matrix.c + matrix.d * matrix.d);
+bool IsLinearGradientCSSCompatible(const Matrix& matrix, const Point& startPoint,
+                                   const Point& endPoint, bool fitsToGeometry, float boxWidth,
+                                   float boxHeight) {
+  float scaleX = 1.0f;
+  float scaleY = 1.0f;
+  if (fitsToGeometry && boxWidth > 0 && boxHeight > 0) {
+    scaleX = boxWidth;
+    scaleY = boxHeight;
+  }
+  float a = scaleX * matrix.a;
+  float b = scaleY * matrix.b;
+  float c = scaleX * matrix.c;
+  float d = scaleY * matrix.d;
+  float lenX = std::sqrt(a * a + b * b);
+  float lenY = std::sqrt(c * c + d * d);
   if (lenX <= 1e-6f || lenY <= 1e-6f) {
     return false;
   }
-  float dot = matrix.a * matrix.c + matrix.b * matrix.d;
-  return std::abs(dot) <= 1e-3f * lenX * lenY;
+  float det = a * d - b * c;
+  if (std::abs(det) <= 1e-6f * lenX * lenY) {
+    return false;
+  }
+  float vx = endPoint.x - startPoint.x;
+  float vy = endPoint.y - startPoint.y;
+  float avx = a * vx + c * vy;
+  float avy = b * vx + d * vy;
+  float atvx = d * vx - b * vy;
+  float atvy = -c * vx + a * vy;
+  float lenA = std::sqrt(avx * avx + avy * avy);
+  float lenAT = std::sqrt(atvx * atvx + atvy * atvy);
+  if (lenA <= 1e-6f || lenAT <= 1e-6f) {
+    return false;
+  }
+  float cross = avx * atvy - avy * atvx;
+  return std::abs(cross) <= 1e-3f * lenA * lenAT;
 }
 
 static bool ResolveUniformGradientColor(const Gradient* gradient, Color* color) {
@@ -85,7 +112,20 @@ static bool ResolveUniformGradientColor(const Gradient* gradient, Color* color) 
 
 std::string HTMLWriter::buildLinearGradientCSS(const LinearGradient* g, float boxLeft, float boxTop,
                                                float boxWidth, float boxHeight) {
-  if (!IsLinearGradientMatrixCSSable(g->matrix)) {
+  // Callers without a geometry box (for example rich-text spans) cannot project a transformed
+  // gradient into local box coordinates, so keep the previous fallback there instead of emitting
+  // mis-scaled stops.
+  if (boxWidth <= 0 || boxHeight <= 0) {
+    bool hasTranslation = !FloatNearlyZero(g->matrix.tx) || !FloatNearlyZero(g->matrix.ty);
+    float sx = std::sqrt(g->matrix.a * g->matrix.a + g->matrix.b * g->matrix.b);
+    float sy = std::sqrt(g->matrix.c * g->matrix.c + g->matrix.d * g->matrix.d);
+    bool hasScale = !FloatNearlyZero(sx - 1.0f) || !FloatNearlyZero(sy - 1.0f);
+    if (hasTranslation || hasScale) {
+      return {};
+    }
+  }
+  if (!IsLinearGradientCSSCompatible(g->matrix, g->startPoint, g->endPoint, g->fitsToGeometry,
+                                     boxWidth, boxHeight)) {
     return {};
   }
   Point s = MapGradientPoint(g->matrix.mapPoint(g->startPoint), g->fitsToGeometry, boxLeft, boxTop,

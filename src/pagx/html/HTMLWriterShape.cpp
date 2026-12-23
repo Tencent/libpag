@@ -1489,7 +1489,12 @@ bool HTMLWriter::canCSS(const std::vector<GeoInfo>& geos, const Fill* fill, cons
     }
   }
   if (!geos[0].modifiedPathData.empty()) {
-    return false;
+    bool groupLinearGradient = geos[0].unmodifiedGroupShape && fill != nullptr &&
+                               fill->color != nullptr &&
+                               fill->color->nodeType() == NodeType::LinearGradient;
+    if (!groupLinearGradient) {
+      return false;
+    }
   }
   auto t = geos[0].type;
   if (t != NodeType::Rectangle && t != NodeType::Ellipse) {
@@ -1522,7 +1527,8 @@ bool HTMLWriter::canCSS(const std::vector<GeoInfo>& geos, const Fill* fill, cons
     bool bboxNonSquare = boxW > 0 && boxH > 0 && !FloatNearlyZero(boxW - boxH);
     if (fill->color && fill->color->nodeType() == NodeType::LinearGradient) {
       auto g = static_cast<const LinearGradient*>(fill->color);
-      if (!IsLinearGradientMatrixCSSable(g->matrix)) {
+      if (!IsLinearGradientCSSCompatible(g->matrix, g->startPoint, g->endPoint, g->fitsToGeometry,
+                                         boxW, boxH)) {
         return false;
       }
       if (g->fitsToGeometry && bboxNonSquare) {

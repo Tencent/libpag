@@ -624,6 +624,7 @@ void HTMLWriter::writeElements(HTMLBuilder& out, const std::vector<Element*>& el
               PathData rounded = PathDataFromSVGString("");
               ApplyRoundCorner(pathData, roundCornerRadius, rounded);
               g.modifiedPathData = PathDataToSVGString(rounded);
+              g.unmodifiedGroupShape = false;
             }
           }
         }
@@ -862,6 +863,8 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
           _ctx->animation.bakedShapeMatrices[ge] = gm;
         }
         GeoInfo info = {gt, ge, svgPath, groupPadding};
+        info.unmodifiedGroupShape =
+            gm.isIdentity() && (gt == NodeType::Rectangle || gt == NodeType::Ellipse);
         state.geos.push_back(info);
         groupGeos.push_back(info);
       }
@@ -994,6 +997,7 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
                                         ? PathDataToSVGString(pathData)
                                         : TransformPathDataToSVG(pathData, combined);
           }
+          copy.unmodifiedGroupShape = false;
           groupGeos.push_back(copy);
           state.geos.push_back(copy);
         }
@@ -1059,6 +1063,7 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
             std::string svgPath = gm.isIdentity() ? PathDataToSVGString(rounded)
                                                   : TransformPathDataToSVG(rounded, gm);
             g.modifiedPathData = svgPath;
+            g.unmodifiedGroupShape = false;
           }
         }
         // `geos` mirrors groupGeos — keep them in sync so the later paintGeos sees
@@ -1066,6 +1071,7 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
         size_t headSize = state.geos.size() - groupGeos.size();
         for (size_t i = 0; i < groupGeos.size(); i++) {
           state.geos[headSize + i].modifiedPathData = groupGeos[i].modifiedPathData;
+          state.geos[headSize + i].unmodifiedGroupShape = groupGeos[i].unmodifiedGroupShape;
         }
       }
     } else if (gt == NodeType::MergePath) {
