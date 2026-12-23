@@ -26,6 +26,7 @@
 #include <vector>
 #include "TypefaceHolder.h"
 #include "pagx/FontConfig.h"
+#include "pagx/utils/CSSFontStyle.h"
 
 namespace tgfx {
 class Typeface;
@@ -43,10 +44,17 @@ class LayoutContext {
  public:
   explicit LayoutContext(FontConfig* fontConfig);
 
+  // Importers may need final bounds before the tree is complete. Do not publish derived clips.
+  bool measureOnly = false;
+
   // Finds a typeface for the given family/style. Searches user-registered fonts first,
   // then falls back to system font lookup via MakeFromName.
   std::shared_ptr<tgfx::Typeface> findTypeface(const std::string& fontFamily,
                                                const std::string& fontStyle);
+  // CSS selection returns a document registration key when one exists, preserving aliases.
+  std::shared_ptr<tgfx::Typeface> matchTypeface(const std::string& family,
+                                                const CSSFontStyle& request,
+                                                std::string* resolvedStyle = nullptr);
 
   // Finds a fallback typeface that contains the given codepoint. Searches user fallback
   // fonts first, then system fallback fonts. Typefaces are created on demand.

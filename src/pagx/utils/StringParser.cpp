@@ -21,6 +21,7 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1017,67 +1018,49 @@ std::string FloatToString(float value) {
     return "0";
   }
   char buf[64] = {};
-  // Nine significant digits round-trip every float. The exponent is expanded by hand so the
-  // result stays in fixed notation and ignores the locale's decimal separator.
-  snprintf(buf, sizeof(buf), "%.8e", static_cast<double>(value));
-  const char* ptr = buf;
-  bool negative = false;
-  if (*ptr == '-') {
-    negative = true;
-    ++ptr;
-  } else if (*ptr == '+') {
-    ++ptr;
+  snprintf(buf, sizeof(buf), "%g", value);
+  // Keep common values compact, but use enough significant digits to recover the original float
+  // whenever the default six digits lose precision.
+  if (strtof(buf, nullptr) != value) {
+    snprintf(buf, sizeof(buf), "%.*g", std::numeric_limits<float>::max_digits10, value);
   }
-  std::string digits;
-  digits.reserve(16);
-  while (*ptr != '\0' && *ptr != 'e' && *ptr != 'E') {
-    if (*ptr >= '0' && *ptr <= '9') {
-      digits.push_back(*ptr);
-    }
-    ++ptr;
-  }
-  int exponent = 0;
-  if (*ptr == 'e' || *ptr == 'E') {
-    ++ptr;
-    bool exponentNegative = false;
-    if (*ptr == '-') {
-      exponentNegative = true;
-      ++ptr;
-    } else if (*ptr == '+') {
-      ++ptr;
-    }
-    while (*ptr >= '0' && *ptr <= '9') {
-      exponent = exponent * 10 + (*ptr - '0');
-      ++ptr;
-    }
-    if (exponentNegative) {
-      exponent = -exponent;
+  std::string s(buf);
+  // snprintf/strtof agree on the current locale, but PAGX always uses a decimal point.
+  std::string decimalPoint = std::localeconv()->decimal_point;
+  if (decimalPoint != ".") {
+    auto dot = s.find(decimalPoint);
+    if (dot != std::string::npos) {
+      s.replace(dot, decimalPoint.size(), ".");
     }
   }
-  while (!digits.empty() && digits.back() == '0') {
-    digits.pop_back();
+
+  auto exponentAt = s.find_first_of("eE");
+  if (exponentAt == std::string::npos) {
+    return s;
   }
-  if (digits.empty()) {
-    return "0";
+  // Expand the exponent by moving the decimal point, without rounding again. A fixed number of
+  // fractional digits would erase sufficiently small values, including subnormals.
+  int exponent = static_cast<int>(strtol(s.c_str() + exponentAt + 1, nullptr, 10));
+  bool negative = s.front() == '-';
+  size_t signLength = negative ? 1 : 0;
+  std::string digits = s.substr(signLength, exponentAt - signLength);
+  auto dot = digits.find('.');
+  int decimal = static_cast<int>(dot == std::string::npos ? digits.size() : dot) + exponent;
+  if (dot != std::string::npos) {
+    digits.erase(dot, 1);
   }
-  std::string result;
-  if (negative) {
-    result.push_back('-');
-  }
-  const int pointPos = exponent + 1;
-  if (pointPos <= 0) {
-    result += "0.";
-    result.append(static_cast<size_t>(-pointPos), '0');
-    result += digits;
-  } else if (pointPos >= static_cast<int>(digits.size())) {
-    result += digits;
-    result.append(static_cast<size_t>(pointPos - static_cast<int>(digits.size())), '0');
+  if (decimal <= 0) {
+    s = "0." + std::string(static_cast<size_t>(-decimal), '0') + digits;
+  } else if (decimal >= static_cast<int>(digits.size())) {
+    s = digits + std::string(static_cast<size_t>(decimal) - digits.size(), '0');
   } else {
-    result.append(digits, 0, static_cast<size_t>(pointPos));
-    result.push_back('.');
-    result.append(digits, static_cast<size_t>(pointPos), std::string::npos);
+    s = digits;
+    s.insert(static_cast<size_t>(decimal), ".");
   }
-  return result;
+  if (negative) {
+    s.insert(s.begin(), '-');
+  }
+  return s;
 }
 
 bool ParseFiniteFloat(const std::string& text, float* value) {

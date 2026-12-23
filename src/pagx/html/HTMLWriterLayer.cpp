@@ -1936,9 +1936,9 @@ std::string PaintOpacityCss(const std::vector<std::string>& fadeVars, float valu
 
 void HTMLWriter::writeLayerContents(HTMLBuilder& out, const Layer* layer, float alpha,
                                     bool distribute, LayerPlacement targetPlacement) {
-  // Forward the layer's padding (when non-zero) so inner GeoInfo carries it. Skipping the
-  // pointer when padding is zero keeps downstream fast paths unchanged for the common case.
-  const Padding* layerPadding = layer->padding.isZero() ? nullptr : &layer->padding;
+  // Vector contents may use a different frame from the layer's child layout.
+  const auto contentsPadding = layer->contentsPadding.value_or(layer->padding);
+  const Padding* layerPadding = contentsPadding.isZero() ? nullptr : &contentsPadding;
   // A layer that fades its children one by one keeps them apart: merging their draws into one <svg>
   // would give the whole paint a single opacity, so an overlap would lose the extra opacity its
   // second paint adds. `distribute` already says the children carry the alpha; an animated alpha

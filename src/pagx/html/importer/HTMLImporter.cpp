@@ -29,21 +29,51 @@ namespace pagx {
 // HTMLValueParser.cpp).
 //==================================================================================================
 
+static void ReportParseResult(std::string* error, const HTMLParserContext& parser, bool success) {
+  if (!error) return;
+  if (success) {
+    error->clear();
+  } else {
+    *error = parser.firstError().empty() ? "html: failed to parse HTML input" : parser.firstError();
+  }
+}
+
 std::shared_ptr<PAGXDocument> HTMLImporter::Parse(const std::string& filePath,
                                                   const Options& options) {
+  return Parse(filePath, options, nullptr);
+}
+
+std::shared_ptr<PAGXDocument> HTMLImporter::Parse(const std::string& filePath,
+                                                  const Options& options, std::string* error) {
   HTMLParserContext parser(options);
-  return parser.parseFile(filePath);
+  auto doc = parser.parseFile(filePath);
+  ReportParseResult(error, parser, doc != nullptr);
+  return doc;
 }
 
 std::shared_ptr<PAGXDocument> HTMLImporter::Parse(const uint8_t* data, size_t length,
                                                   const Options& options) {
+  return Parse(data, length, options, nullptr);
+}
+
+std::shared_ptr<PAGXDocument> HTMLImporter::Parse(const uint8_t* data, size_t length,
+                                                  const Options& options, std::string* error) {
   HTMLParserContext parser(options);
-  return parser.parse(data, length);
+  auto doc = parser.parse(data, length);
+  ReportParseResult(error, parser, doc != nullptr);
+  return doc;
 }
 
 std::shared_ptr<PAGXDocument> HTMLImporter::ParseString(const std::string& htmlContent,
                                                         const Options& options) {
-  return Parse(reinterpret_cast<const uint8_t*>(htmlContent.data()), htmlContent.size(), options);
+  return ParseString(htmlContent, options, nullptr);
+}
+
+std::shared_ptr<PAGXDocument> HTMLImporter::ParseString(const std::string& htmlContent,
+                                                        const Options& options,
+                                                        std::string* error) {
+  return Parse(reinterpret_cast<const uint8_t*>(htmlContent.data()), htmlContent.size(), options,
+               error);
 }
 
 }  // namespace pagx

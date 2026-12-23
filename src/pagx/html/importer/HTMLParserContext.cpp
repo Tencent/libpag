@@ -20,8 +20,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <functional>
+#include <set>
 #include <utility>
 #include "pagx/FontConfig.h"
+#include "pagx/LayoutContext.h"
 #include "pagx/SystemFonts.h"
 #include "pagx/html/importer/HTMLDetail.h"
 #include "pagx/html/importer/HTMLSubsetTransformer.h"
@@ -35,8 +38,12 @@
 #include "pagx/nodes/StateRegion.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
+#include "pagx/utils/Base64.h"
+#include "pagx/utils/CSSFontStyle.h"
+#include "pagx/utils/FontFileLoader.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLDOM.h"
+#include "tgfx/core/Data.h"
 #include "tgfx/core/Typeface.h"
 
 namespace pagx {
@@ -228,20 +235,21 @@ bool HTMLParserContext::IsFontFamilyAvailableThunk(void* userData, const std::st
 }
 
 void HTMLParserContext::ResolveFontFaceNamesThunk(void* userData, std::string& family,
-                                                  std::string& style) {
-  static_cast<HTMLParserContext*>(userData)->resolveFontFaceNames(family, style);
+                                                  std::string& style, const CSSFontStyle& request) {
+  static_cast<HTMLParserContext*>(userData)->resolveFontFaceNames(family, style, request);
 }
 
 HTMLParserContext::HTMLParserContext(const HTMLImporter::Options& options) : _options(options) {
   _diagnostics = std::make_unique<HTMLDiagnosticSink>(_options.strict);
   _idAllocator = std::make_unique<HTMLIdAllocator>();
   _valueParser = std::make_unique<HTMLValueParser>(*_diagnostics, _canvasWidth, _canvasHeight);
-  _imageResources = std::make_unique<HTMLImageResources>(*_idAllocator);
+  _imageResources = std::make_unique<HTMLImageResources>(*_idAllocator, _options.resourcePolicy);
   _svgEmitter = std::make_unique<HTMLInlineSvgEmitter>();
   _styleCascade = std::make_unique<HTMLStyleCascade>(*_diagnostics, *_valueParser);
   _animationBuilder =
       std::make_unique<HTMLAnimationBuilder>(*_diagnostics, *_valueParser, *_idAllocator);
-  _layerBuilder = std::make_unique<HTMLLayerBuilder>(*_diagnostics, *_valueParser, *_svgEmitter);
+  _layerBuilder =
+      std::make_unique<HTMLLayerBuilder>(*_diagnostics, *_valueParser, *_svgEmitter, *_idAllocator);
   _textFragmentBuilder = std::make_unique<HTMLTextFragmentBuilder>(
       *_diagnostics, *_valueParser, *_layerBuilder, *_styleCascade, *_idAllocator);
   // Forward cascade-discovered font-family chains into the document-wide fallback pool.
@@ -279,6 +287,10 @@ bool HTMLParserContext::isFontFamilyAvailable(const std::string& family) {
   // it must not be served from — or written to — the spacing/case-insensitive cache below: two
   // variants sharing a normalised key can disagree on the exact match (only one is registered),
   // and caching one variant's verdict under the shared key would wrongly answer the other.
+  // Web font families follow the same exact-match rule, since layout registers them the same way.
+  if (_webFontFamilies.count(family) > 0) {
+    return true;
+  }
   if (_document != nullptr && _document->fontConfig().containsFamily(family)) {
     return true;
   }
@@ -291,26 +303,29 @@ bool HTMLParserContext::isFontFamilyAvailable(const std::string& family) {
   if (cached != _fontAvailabilityCache.end()) {
     return cached->second;
   }
-  // Probe through SystemFonts::FindFont rather than Typeface::MakeFromName: on web,
-  // MakeFromName unconditionally returns a WebTypeface that echoes the requested family name
-  // verbatim, so the FontNamesMatch comparison below would succeed for any name (including
-  // families the renderer will silently substitute). FindFont is backed by the real platform
-  // font manager (empty on web, where browser fonts cannot be probed synchronously), so an
-  // unavailable family yields an empty location and the stack falls through to the next entry.
-  auto location = SystemFonts::FindFont(family, "");
-  bool available = !location.path.empty();
+#ifdef PAG_BUILD_FOR_WEB
+  // Browser font availability cannot be probed synchronously. WebTypeface echoes any family name.
+  bool available = false;
+#else
+  auto typeface = SystemFonts::ResolveTypeface(family, "Regular");
+  bool available =
+      typeface != nullptr && SystemFonts::FontNamesMatch(family, typeface->fontFamily());
+#endif
   _fontAvailabilityCache.emplace(std::move(cacheKey), available);
   return available;
 }
 
-void HTMLParserContext::resolveFontFaceNames(std::string& family, std::string& style) {
+void HTMLParserContext::resolveFontFaceNames(std::string& family, std::string& style,
+                                             const CSSFontStyle& request) {
   if (family.empty()) {
     return;
   }
-  // Registered/embedded families are resolved by `LayoutContext` through an exact (family, style)
-  // key, so their names must stay verbatim — renaming them would miss the registration and fall
-  // through to a system face instead.
-  if (_document != nullptr && _document->fontConfig().containsFamily(family)) {
+  // A family carried by a loaded `@font-face` file is registered by the layout under the authored
+  // CSS name, and the cascade already labelled the text with the face that file provides. Resolving
+  // it against the document's registered faces would overwrite that label with the registration
+  // style key — a family whose only file is a 700 face would lose the weight the request just
+  // raised to it, and a variable face would collapse onto one of its registered instances.
+  if (_webFontFamilies.count(family) > 0) {
     return;
   }
   // The cache is keyed on the exact pair rather than a case-insensitive normalisation: the style
@@ -325,7 +340,15 @@ void HTMLParserContext::resolveFontFaceNames(std::string& family, std::string& s
   }
   std::string resolvedFamily = family;
   std::string resolvedStyle = style;
-  auto typeface = SystemFonts::ResolveTypeface(family, style);
+  if (_document && _document->fontConfig().containsFamily(family)) {
+    // Return the registration key, not the physical font's name: aliases are document-local.
+    LayoutContext context(&_document->fontConfig());
+    context.matchTypeface(family, request, &resolvedStyle);
+    _fontFaceNameCache.emplace(cacheKey, std::make_pair(family, resolvedStyle));
+    style = std::move(resolvedStyle);
+    return;
+  }
+  auto typeface = SystemFonts::MatchTypeface(family, request);
   // A family mismatch means the platform substituted a different face, so the authored name is
   // kept instead of baking the substitution into the exported document.
   if (typeface != nullptr && SystemFonts::FontNamesMatch(family, typeface->fontFamily())) {
@@ -348,7 +371,10 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parseFile(const std::string& fi
   if (!dom) {
     return nullptr;
   }
-  _imageResources->setBasePath(DirectoryOf(filePath));
+  auto base = DirectoryOf(filePath);
+  if (base.empty() && _options.resourcePolicy == HTMLImporter::ResourcePolicy::BaseDirectory)
+    base = "./";
+  _imageResources->setBasePath(base);
   return parseDOM(dom);
 }
 
@@ -364,6 +390,11 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parse(const uint8_t* data, size
 }
 
 std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<XMLDOM>& dom) {
+  std::string replacementError;
+  if (!_styleCascade->setFontReplacements(_options.fontReplacements, &replacementError)) {
+    hardError("html: " + replacementError);
+    return nullptr;
+  }
   auto root = dom->getRootNode();
   if (!root) {
     return nullptr;
@@ -377,7 +408,18 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<
   // subset-compliant HTML. The transformer mutates `root` in place; diagnostics are forwarded
   // through `_diagnostics` so they end up on PAGXDocument::errors once the document exists.
   if (_options.autoNormalize) {
-    auto report = HTMLSubsetTransformer::Transform(root, DeriveTransformerOptions(_options));
+    auto transformOptions = DeriveTransformerOptions(_options);
+    // Current-state snapshots already contain measured positions. Inferring responsive flex
+    // from them can move scrolled/fixed/overlapping content away from the captured state.
+    for (auto node = root->getFirstChild(); node; node = node->getNextSibling()) {
+      if (node->name != "body") continue;
+      for (const auto& attr : node->attributes) {
+        if (attr.name == "data-pagx-capture-mode" && attr.value == "current-state") {
+          transformOptions.inferFlexFromAbsolute = false;
+        }
+      }
+    }
+    auto report = HTMLSubsetTransformer::Transform(root, transformOptions);
     for (auto& diag : report.diagnostics) {
       std::string formatted = diag.message;
       if (!diag.code.empty()) {
@@ -445,9 +487,12 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<
   _valueParser->bindDocument(_document.get());
   _imageResources->bindDocument(_document.get());
   _layerBuilder->bindDocument(_document.get());
+  _layerBuilder->setBackgroundImageResolver(
+      std::bind(&HTMLParserContext::resolveBackgroundImage, this, std::placeholders::_1));
   _textFragmentBuilder->bindDocument(_document.get());
   _animationBuilder->bindDocument(_document.get());
   _animationBuilder->setKeyframes(&_styleCascade->keyframes());
+  loadWebFontFiles();
 
   // Title -> data-title on the document (PAGX has no top-level title node; the
   // exporter writes data-* on the root <pagx>).
@@ -476,6 +521,8 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<
   if (bodyLayer) {
     _document->layers.push_back(bodyLayer);
   }
+  finishImageLayouts();
+  if (_diagnostics->hadHardError()) return nullptr;
   // Plan a provisional nonnegative origin before generating keyframes or fill-mode baselines. SVG
   // shapes and ordinary elements can belong to the same timing group. Discarded candidates may
   // affect this origin; finalizeTiming corrects it after the playable objects have been emitted.
@@ -486,10 +533,13 @@ std::shared_ptr<PAGXDocument> HTMLParserContext::parseDOM(const std::shared_ptr<
     _animationBuilder->prepareTiming(shape.style, true);
   }
   // Build PAGX animations for every recorded animated element now that the full layer tree
-  // (including background fills consumed by `color` channels) exists. See spec §13.
+  // (including the semantic paints bound to color channels) exists. See spec §13.
   for (auto& entry : _pendingAnimations) {
     const auto& style = _styleCascade->getResolvedStyle(entry.element);
-    _animationBuilder->buildForElement(style, entry.layer,
+    HTMLPaintTargets paints;
+    paints.background = _layerBuilder->backgroundPaint(entry.element.get());
+    paints.text = _textFragmentBuilder->animatedTextColor(entry.element.get());
+    _animationBuilder->buildForElement(style, entry.layer, paints,
                                        _styleCascade->getTransformReferenceSize(entry.element));
   }
   // Inline-SVG shape animations (`fill` / `stroke` / `stroke-dashoffset` on `<path>` etc.). Their
@@ -662,6 +712,88 @@ void HTMLParserContext::flushFontFallbacksToDocument() {
   }
 }
 
+// Inline font bytes are registered for import-time font matching and layout.
+static bool IsInlineFontSource(const std::string& source) {
+  return ToLower(source.substr(0, 5)) == "data:";
+}
+
+// Import-time registration reads local files; remote URLs require browser capture.
+static bool IsLocalFontSource(const std::string& source) {
+  return !IsInlineFontSource(source) && source.find("://") == std::string::npos;
+}
+
+bool HTMLParserContext::loadFontSource(const std::string& family, const std::string& source) {
+  std::vector<std::shared_ptr<tgfx::Typeface>> faces;
+  if (IsInlineFontSource(source)) {
+    auto bytes = DecodeBase64DataURI(source);
+    if (!bytes) {
+      warn("html: @font-face '" + family +
+           "' inlined source is not a base64 data URI; skipped (subset:font-face-unloadable)");
+      return false;
+    }
+    faces = MakeTypefacesFromBytes(bytes->data(), bytes->size());
+  } else {
+    if (!IsLocalFontSource(source)) return false;
+    bool denied = false;
+    auto path = _imageResources->resolveSource(source, &denied);
+    if (denied) {
+      warn("html: @font-face '" + family +
+           "' local source blocked by resource policy (subset:font-face-blocked)");
+      return false;
+    }
+    if (!path.empty()) faces = MakeTypefacesFromFile(path);
+  }
+  if (faces.empty()) {
+    warn("html: @font-face '" + family +
+         "' source cannot be loaded as a font; skipped "
+         "(subset:font-face-unloadable)");
+    return false;
+  }
+  auto& config = _document->fontConfig();
+  // Each unicode-range subset also joins the fallback chain, even when the primary key repeats.
+  for (const auto& face : faces) {
+    FontFileLoader::RegisterFace(config, face, family, face->fontStyle());
+    std::set<std::pair<std::string, std::string>> aliases = {{family, face->fontStyle()}};
+    for (const auto& replacement : _options.fontReplacements) {
+      if (SystemFonts::FontNamesMatch(replacement.targetFamily, face->fontFamily()) &&
+          SystemFonts::FontNamesMatch(replacement.targetStyle, face->fontStyle()) &&
+          aliases.emplace(replacement.targetFamily, replacement.targetStyle).second) {
+        FontFileLoader::RegisterFace(config, face, replacement.targetFamily,
+                                     replacement.targetStyle);
+      }
+    }
+  }
+  return true;
+}
+
+void HTMLParserContext::loadWebFontFiles() {
+  const auto& fontFaces = _styleCascade->fontFaces();
+  for (size_t index = 0; index < fontFaces.size(); index++) {
+    const auto& rule = fontFaces[index];
+    bool registered = false;
+    for (const auto& source : rule.sources) {
+      if (loadFontSource(rule.family, source)) {
+        registered = true;
+        break;
+      }
+    }
+    if (!registered) {
+      warn("html: @font-face '" + rule.family +
+           "' has no loadable font source; text using it falls back to other fonts "
+           "(subset:font-face-no-local-source)");
+      continue;
+    }
+    // Layout resolves registered fonts by the exact (family, style) key, so the set has to carry
+    // the CSS name the rule declares rather than the family stored inside the file: a page may
+    // alias a face (`MaShanZheng` for a file whose family is "Ma Shan Zheng"), and only the
+    // authored name ever appears in a Text's fontFamily.
+    _webFontFamilies.insert(rule.family);
+    // Only a rule whose source loaded describes a face the text can render with, so only it may
+    // redirect the exported weight/style to the face it declares.
+    _styleCascade->markFontFaceUsable(index);
+  }
+}
+
 //==================================================================================================
 // Diagnostics — short forwarders to `_diagnostics`, kept for the very common warn/hardError
 // call sites where the unique_ptr-deref boilerplate would dominate the surrounding code.
@@ -726,6 +858,18 @@ void HTMLParserContext::assignElementId(Layer* layer, const std::shared_ptr<DOMN
       _pendingAnimations.push_back({element, layer});
     }
   }
+}
+
+void HTMLParserContext::appendElementChild(Layer* parent, Layer* child,
+                                           const std::shared_ptr<DOMNode>& element,
+                                           const HTMLBoxAttributes& box) {
+  _layerBuilder->appendCSSChild(parent, child, box);
+  auto pending = _pendingChildCamera.find(element.get());
+  if (pending == _pendingChildCamera.end()) return;
+  const auto& entry = pending->second;
+  parent->children.back() = wrapInCameraLayer(parent, child, element, entry.camera,
+                                              entry.referenceWidthPx, entry.referenceHeightPx);
+  _pendingChildCamera.erase(pending);
 }
 
 // Places `child` inside a layer that carries the parent camera at the parent's `perspective-origin`.
@@ -798,6 +942,10 @@ Layer* HTMLParserContext::wrapInCameraLayer(Layer* parent, Layer* child,
   wrapper->percentWidth = NAN;
   wrapper->percentHeight = NAN;
   wrapper->includeInLayout = false;
+  // The camera origin is relative to the border box. Its child keeps the CSS containing
+  // block it had before the wrapper was inserted.
+  if (!parent->padding.isZero()) wrapper->referencePadding = Padding{};
+  wrapper->padding = child->referencePadding.value_or(parent->padding);
   wrapper->left = camera.localOrigin.x;
   wrapper->top = camera.localOrigin.y;
   wrapper->perspective = camera.distancePx;
@@ -826,10 +974,6 @@ Layer* HTMLParserContext::convertBody(const std::shared_ptr<DOMNode>& body, floa
   bool hasBgVisuals = HTMLLayerBuilder::hasBackgroundVisuals(box);
   if (hasBgVisuals) {
     _layerBuilder->applyBackgroundVisuals(layer, box);
-    if (!box.backgroundImage.empty() &&
-        ToLower(box.backgroundImage).find("url(") != std::string::npos) {
-      applyBackgroundImageFill(box, layer);
-    }
   }
   _layerBuilder->applyLayerAttributes(layer, body, box);
 
@@ -837,13 +981,7 @@ Layer* HTMLParserContext::convertBody(const std::shared_ptr<DOMNode>& body, floa
   // shadow. `wrapper` is `layer` when no split happens.
   Layer* wrapper = _layerBuilder->maybeSplitBoxShadowFromClip(layer);
 
-  Layer* contentHost = layer;
-  bool needsInnerHost = hasBgVisuals && HTMLLayerBuilder::requiresInnerHost(box);
-  if (needsInnerHost) {
-    contentHost = _layerBuilder->createInnerHost(layer, box);
-  } else {
-    _layerBuilder->applyLayoutAttributes(layer, box);
-  }
+  _layerBuilder->applyLayoutAttributes(layer, box);
 
   HTMLInheritedStyle childInherited = inherited;
   forwardParentCamera(box, childInherited);
@@ -853,15 +991,7 @@ Layer* HTMLParserContext::convertBody(const std::shared_ptr<DOMNode>& body, floa
     if (child->type == DOMNodeType::Element) {
       auto* childLayer = convertElement(child, childInherited, 1);
       if (childLayer) {
-        auto pending = _pendingChildCamera.find(child.get());
-        const PendingCamera entry =
-            pending == _pendingChildCamera.end() ? PendingCamera{} : pending->second;
-        if (pending != _pendingChildCamera.end()) {
-          _pendingChildCamera.erase(pending);
-        }
-        contentHost->children.push_back(wrapInCameraLayer(contentHost, childLayer, child,
-                                                          entry.camera, entry.referenceWidthPx,
-                                                          entry.referenceHeightPx));
+        appendElementChild(layer, childLayer, child, box);
       }
     } else if (child->type == DOMNodeType::Text) {
       // Stray text directly under <body> — match convertContainer's behaviour so authors
@@ -873,7 +1003,7 @@ Layer* HTMLParserContext::convertBody(const std::shared_ptr<DOMNode>& body, floa
         auto anon = MakeStrayTextSpan(trimmed);
         Layer* leaf = convertTextLeaf(anon, leafBox, childInherited);
         if (leaf) {
-          contentHost->children.push_back(leaf);
+          layer->children.push_back(leaf);
         }
       }
     }
@@ -1054,21 +1184,14 @@ Layer* HTMLParserContext::convertContainer(const std::shared_ptr<DOMNode>& eleme
                                            const HTMLBoxAttributes& box,
                                            const HTMLInheritedStyle& inherited, int depth) {
   bool hasBgVisuals = HTMLLayerBuilder::hasBackgroundVisuals(box);
-  bool needsInner = hasBgVisuals && HTMLLayerBuilder::requiresInnerHost(box);
 
   auto layer = _document->makeNode<Layer>();
   _layerBuilder->applySizeAndPosition(layer, box);
   _layerBuilder->applyLayerAttributes(layer, element, box);
 
+  const bool deferClip = box.borderRadiusSet && HTMLLayerBuilder::needsLayoutSize(layer, box);
   if (hasBgVisuals) {
     _layerBuilder->applyBackgroundVisuals(layer, box);
-    // A `url(...)` background is recovered as an ImagePattern fill here (it needs the image
-    // registry + native-size decoding the layer builder has no access to). Runs right after the
-    // background geometry is emitted so the fill stacks on top of it.
-    if (!box.backgroundImage.empty() &&
-        ToLower(box.backgroundImage).find("url(") != std::string::npos) {
-      applyBackgroundImageFill(box, layer);
-    }
   }
 
   _layerBuilder->applyBoxTransform(layer, box, element->name);
@@ -1085,12 +1208,7 @@ Layer* HTMLParserContext::convertContainer(const std::shared_ptr<DOMNode>& eleme
   // inner of the split).
   Layer* wrapper = _layerBuilder->maybeSplitBoxShadowFromClip(layer);
 
-  Layer* contentHost = layer;
-  if (needsInner) {
-    contentHost = _layerBuilder->createInnerHost(layer, box);
-  } else {
-    _layerBuilder->applyLayoutAttributes(layer, box);
-  }
+  _layerBuilder->applyLayoutAttributes(layer, box);
 
   HTMLInheritedStyle childInherited = inherited;
   forwardParentCamera(box, childInherited);
@@ -1099,25 +1217,7 @@ Layer* HTMLParserContext::convertContainer(const std::shared_ptr<DOMNode>& eleme
     if (child->type == DOMNodeType::Element) {
       auto* childLayer = convertElement(child, childInherited, depth + 1);
       if (childLayer) {
-        // CSS border-box: position:absolute descendants are positioned relative to the
-        // parent's padding box, which sits inside the border. Shift their explicit
-        // left/right/top/bottom offsets by the border width so they don't overlap the
-        // border stroke.
-        if (box.borderSet && box.borderWidthPx > 0 && !childLayer->includeInLayout) {
-          if (!std::isnan(childLayer->left)) childLayer->left += box.borderWidthPx;
-          if (!std::isnan(childLayer->right)) childLayer->right += box.borderWidthPx;
-          if (!std::isnan(childLayer->top)) childLayer->top += box.borderWidthPx;
-          if (!std::isnan(childLayer->bottom)) childLayer->bottom += box.borderWidthPx;
-        }
-        auto pending = _pendingChildCamera.find(child.get());
-        const PendingCamera entry =
-            pending == _pendingChildCamera.end() ? PendingCamera{} : pending->second;
-        if (pending != _pendingChildCamera.end()) {
-          _pendingChildCamera.erase(pending);
-        }
-        contentHost->children.push_back(wrapInCameraLayer(contentHost, childLayer, child,
-                                                          entry.camera, entry.referenceWidthPx,
-                                                          entry.referenceHeightPx));
+        appendElementChild(layer, childLayer, child, box);
       }
     } else if (child->type == DOMNodeType::Text) {
       std::string trimmed = Trim(child->name);
@@ -1127,7 +1227,7 @@ Layer* HTMLParserContext::convertContainer(const std::shared_ptr<DOMNode>& eleme
         auto anon = MakeStrayTextSpan(trimmed);
         Layer* leaf = convertTextLeaf(anon, leafBox, inherited);
         if (leaf) {
-          contentHost->children.push_back(leaf);
+          layer->children.push_back(leaf);
         }
       }
     }
@@ -1140,7 +1240,7 @@ Layer* HTMLParserContext::convertContainer(const std::shared_ptr<DOMNode>& eleme
   // Reshape the rectangular `overflow: hidden` clip into the border-radius outline so descendants
   // are rounded-clipped. Runs after `applyMaskOrClip` so its single-mask-slot check is accurate,
   // and is skipped for the folded single-image case (which returned early above).
-  applyRoundedOverflowClip(layer, box);
+  if (!deferClip) applyRoundedOverflowClip(layer, box);
   assignElementId(wrapper, element);
   return wrapper;
 }

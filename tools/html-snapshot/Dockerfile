@@ -12,8 +12,8 @@
 #     graceful shutdown path baked into server.js
 #
 # The `pagx` binary is NOT bundled. Building it would drag in the full
-# libpag C++ toolchain. The server boots fine without it — only
-# `format=pagx`/`format=both` requests fail until you provide one of:
+# libpag C++ toolchain. ZIP imports and single-page PAGX outputs require
+# a compatible Linux binary for the image architecture. Two options are
 #   • bind-mount: `-v /host/path/to/pagx:/usr/local/bin/pagx:ro`
 #   • derived image: `FROM html-snapshot-server` then `COPY pagx /usr/local/bin/`
 # Either way the default $PAGX_BIN below (=/usr/local/bin/pagx) picks it up
@@ -22,16 +22,16 @@
 # Build (from tools/html-snapshot/):
 #   docker build -t html-snapshot-server .
 #
-# Run:
-#   docker run --rm -p 8787:8787 --init --shm-size=1g html-snapshot-server
-#   # then: curl http://127.0.0.1:8787/health
-#
-# Run with a host-built pagx binary mounted in:
-#   docker run --rm -p 8787:8787 --init --shm-size=1g \
-#     -v "$(pwd)/../../cmake-build-debug/pagx:/usr/local/bin/pagx:ro" \
+# Run from this directory with an executable Linux pagx and Chromium user namespaces.
+#   node docker/chromium-seccomp.js > chromium.json
+#   docker run --rm -p 127.0.0.1:8787:8787 --shm-size=1g \
+#     --security-opt seccomp=chromium.json \
+#     -v "$PWD/../../out/release/linux/x64/pagx:/usr/local/bin/pagx:ro" \
 #     html-snapshot-server
+# See README.md for the ZIP conversion check, host prerequisites and ARM64 mounts.
 
-FROM node:22-bookworm-slim
+# Keep the runtime libc compatible with the Linux CLI built on Ubuntu 24.04.
+FROM node:22-trixie-slim
 
 # Headless Chromium + its runtime deps + fonts + tini.
 # Mirrors the bench Dockerfile's package list; `tini` is added because
@@ -39,14 +39,8 @@ FROM node:22-bookworm-slim
 # the signal (otherwise `docker stop` will hang until the 10s force-exit
 # timer fires).
 #
-# `libegl1` + `libgles2` + `libfontconfig1` are the runtime libs the
-# Linux `pagx` binary itself links against (see top-level CMakeLists.txt
-# where the pagx-cli target pulls in EGL + GLESv2 + Fontconfig on Linux).
-# These ship only the versioned SONAMEs (`libEGL.so.1`, `libGLESv2.so.2`)
-# — the unversioned `.so` symlinks the pagx binary actually asks for are
-# recreated in a follow-up RUN below. They're cheap (<2 MB combined) and
-# harmless if pagx is never used, so we install them unconditionally to
-# keep the "drop in a pagx binary and it works" UX promised above.
+# The Linux CLI uses EGL, GLES and Fontconfig. Mesa's software rasterizer
+# supplies a headless EGL device when the container has no GPU.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       chromium \
       ca-certificates \
@@ -67,6 +61,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libfontconfig1 \
       libgbm1 \
       libgles2 \
+      libgl1-mesa-dri \
       libglib2.0-0 \
       libgtk-3-0 \
       libnspr4 \
@@ -91,18 +86,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       xdg-utils \
   && rm -rf /var/lib/apt/lists/*
 
-# The libpag Linux build emits a `pagx` binary whose DT_NEEDED entries are
-# the unversioned `libEGL.so` / `libGLESv2.so` (this matches the vendored
-# SwiftShader SONAMEs used by the libpag build setup, not the versioned
-# `libEGL.so.1` / `libGLESv2.so.2` that Debian's runtime `libegl1` and
-# `libgles2` packages ship). Without the unversioned symlinks the bind-
-# mounted pagx aborts at startup with
-# `error while loading shared libraries: libEGL.so: cannot open shared
-# object file`. The dev packages (`libegl-dev`/`libgles-dev`) would
-# provide these symlinks but also drag in headers and pkgconfig files we
-# don't need, so we just create the two symlinks ourselves. `uname -m`
-# resolves to `x86_64` on amd64 and `aarch64` on arm64, matching Debian's
-# multiarch dir layout on both architectures.
+# Also support binaries linked against unversioned EGL and GLES names.
 RUN set -eux; \
     libdir="/usr/lib/$(uname -m)-linux-gnu"; \
     ln -sf libEGL.so.1 "$libdir/libEGL.so"; \
@@ -128,8 +112,8 @@ ENV PUPPETEER_SKIP_DOWNLOAD=true \
 # back to `npm install` otherwise so the image still builds in a fresh
 # clone where the lockfile is gitignored. Optional deps (playwright) are
 # kept so `--browser-engine playwright` works out of the box.
-RUN if [ -f package-lock.json ]; then npm ci --omit=dev --no-audit --no-fund; \
-    else npm install --omit=dev --no-audit --no-fund; fi \
+RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; \
+    else npm install --no-audit --no-fund; fi \
  && npm cache clean --force
 
 # Copy the runtime sources. snapshot.js is included for parity with the
@@ -137,6 +121,10 @@ RUN if [ -f package-lock.json ]; then npm ci --omit=dev --no-audit --no-fund; \
 COPY lib ./lib
 COPY server.js ./server.js
 COPY snapshot.js ./snapshot.js
+COPY import.js ensure-built.js tsconfig.json ./
+
+# Compile the Node runtime before dropping development dependencies.
+RUN npm run build && npm prune --omit=dev --no-audit --no-fund
 
 # Server defaults: bind to all interfaces so the published port is
 # reachable from outside the container; expose 8787 (the server's default
@@ -145,7 +133,12 @@ COPY snapshot.js ./snapshot.js
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=8787 \
+    EGL_PLATFORM=surfaceless \
     PAGX_BIN=/usr/local/bin/pagx
+
+# Untrusted ZIP pages use the Chromium sandbox and a per-user profile.
+USER node
+ENV HOME=/home/node
 
 EXPOSE 8787
 

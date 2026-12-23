@@ -234,6 +234,20 @@ describe('pagxSampleTimeline', () => {
     expect(seen.has(mover)).toBe(true);
   });
 
+  test('drops only inherited color across a seen opacity target, preserving other channels', () => {
+    const root = {}, middle = { parentElement: root }, leaf = { parentElement: middle };
+    const independent = { parentElement: middle };
+    let progress = 0;
+    global.document = { body: { offsetHeight: 0, querySelectorAll: () => [root, middle, leaf, independent] } };
+    global.getComputedStyle = el => ({ ...makeCS(el === leaf ? progress : 1),
+      color: el === independent && progress === .5 ? 'red' : 'rgb(' + progress * 100 + ', 0, 0)' });
+    const captured = [{ el: root, keyframes: [{ props: { color: 'blue' } }] },
+      { el: middle, keyframes: [{ props: { opacity: '1' } }] }];
+    pagxSampleTimeline(captured, new Set([root, middle]), 1000, p => { progress = p; }, 1, 5, 100, 'normal', 0);
+    expect(captured.find(c => c.el === leaf).keyframes[0].props).toEqual({ opacity: '0' });
+    expect(captured.find(c => c.el === independent).keyframes[0].props).toHaveProperty('color');
+  });
+
   test('forwards the direction and iterations onto the descriptor', () => {
     const mover = { __mover: true };
     let progress = 0;

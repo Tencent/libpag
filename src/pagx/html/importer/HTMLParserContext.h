@@ -36,14 +36,17 @@
 #include "pagx/html/importer/HTMLImageResources.h"
 #include "pagx/html/importer/HTMLInlineSvgEmitter.h"
 #include "pagx/html/importer/HTMLLayerBuilder.h"
+#include "pagx/html/importer/HTMLObjectLayout.h"
 #include "pagx/html/importer/HTMLStyleCascade.h"
 #include "pagx/html/importer/HTMLTextFragmentBuilder.h"
 #include "pagx/html/importer/HTMLValueParser.h"
 #include "pagx/types/Color.h"
+#include "pagx/types/ScaleMode.h"
 
 namespace pagx {
 
 class Image;
+class ImagePattern;
 class Layer;
 struct DOMNode;
 class XMLDOM;
@@ -55,6 +58,10 @@ class XMLDOM;
 class HTMLParserContext {
  public:
   explicit HTMLParserContext(const HTMLImporter::Options& options);
+
+  const std::string& firstError() const {
+    return _diagnostics->firstError();
+  }
 
   /**
    * Parses HTML bytes. Returns nullptr on hard error.
@@ -103,32 +110,20 @@ class HTMLParserContext {
   // <img> conversion.
   Layer* convertImage(const std::shared_ptr<DOMNode>& element, const HTMLBoxAttributes& box);
 
-  // Recovers a CSS `url(...)` background into an `ImagePattern` Fill appended to `layer`
-  // (the inverse of `HTMLWriter`'s ImagePattern emission). `background-size` selects the
-  // scaleMode (contain/cover/100% 100% → LetterBox/Zoom/Stretch); any explicit pixel size or a
-  // tiling `background-repeat` falls back to ScaleMode::None with the pattern matrix carrying the
-  // per-axis scale and the position offset. Returns true when a fill was emitted. The layer's
-  // background geometry must already be present (added by `applyBackgroundVisuals`).
-  bool applyBackgroundImageFill(const HTMLBoxAttributes& box, Layer* layer);
+  ImagePattern* makeObjectPattern(Image* image, ScaleMode scaleMode);
+  struct ImageMetadata {
+    HTMLImageIntrinsicSize size;
+    // A valid dimensionless SVG also has no intrinsic size, so track syntax separately.
+    bool invalidInlineSVG = false;
+  };
+  ImageMetadata readImageMetadata(const std::shared_ptr<DOMNode>& element, Image* image,
+                                  const std::string& svgSource, const std::string& svgContent);
+  void emitImageContent(Layer* layer, const HTMLBoxAttributes& box,
+                        const HTMLImageIntrinsicSize& intrinsic, Image* image,
+                        const std::string& svgSource, const std::string& svgContent);
+  void finishImageLayouts();
 
-  // Recovers a CSS `url(...)` background whose source is an SVG — an inline `data:image/svg+xml`
-  // URI (`svgContent` carries the decoded payload) or an external `.svg` reference
-  // (`svgContent` empty, `svgSource` the path) — as an inline-`<svg>` import directive instead of
-  // a raster `ImagePattern`. `<Image>` only carries the formats every renderer is required to
-  // decode (PNG/JPEG/WebP/GIF), so an SVG registered as an image would never paint anywhere;
-  // routing it through the directive keeps the icon as editable vector nodes after `pagx resolve`.
-  // `background-size` / `background-position` replay onto the directive host with the same CSS
-  // model as the raster path. A tiling `background-repeat` whose tile is smaller than the element
-  // box needs repeated copies that a single directive cannot express, and returns false so the
-  // caller falls back to the raster path. Returns true when the directive was emitted. The layer's
-  // background geometry must already be present (added by `applyBackgroundVisuals`).
-  bool applyVectorBackgroundImageFill(const HTMLBoxAttributes& box, Layer* layer,
-                                      const std::string& svgSource, const std::string& svgContent);
-
-  // Intrinsic size in CSS pixels of an SVG payload or local file, or {NaN, NaN} when the source
-  // does not parse or carries no resolvable size. `sourceIsFile` selects SVGImporter::Parse()
-  // instead of ParseString(); results are memoised by source kind and value.
-  std::pair<float, float> resolveSvgIntrinsicSize(const std::string& svgSource, bool sourceIsFile);
+  HTMLBackgroundImage resolveBackgroundImage(const std::string& value);
 
   // Folds the standard CSS rounded-image wrapper pattern (a container whose only role is
   // to round-clip a single <img> child via `border-radius` + `overflow: hidden`) into a
@@ -242,6 +237,9 @@ class HTMLParserContext {
 
   // Resolves a raw `<img src>` URL via `_imageResources->resolveSource`.
   std::string resolveImageSource(const std::string& src) const;
+  // Seal nested references before SVG is stored for a later resolve or mount.
+  std::string restrictSvg(const std::string& content, const std::string& file = {});
+  bool resolveSvgSource(const std::string& src, std::string& file, std::string& content);
 
   // Inline SVG capture -----------------------------------------------------------------
   // Serialises the given <svg> DOM node back into XML so that we can use it as a PAGX
@@ -321,6 +319,8 @@ class HTMLParserContext {
   };
   std::unordered_map<const DOMNode*, PendingCamera> _pendingChildCamera = {};
 
+  void appendElementChild(Layer* parent, Layer* child, const std::shared_ptr<DOMNode>& element,
+                          const HTMLBoxAttributes& box);
   Layer* wrapInCameraLayer(Layer* parent, Layer* child, const std::shared_ptr<DOMNode>& element,
                            const HTMLParentCamera& camera, float referenceWidthPx,
                            float referenceHeightPx);
@@ -332,6 +332,18 @@ class HTMLParserContext {
     Layer* layer = nullptr;
   };
   std::vector<PendingAnimation> _pendingAnimations = {};
+
+  struct PendingImageLayout {
+    Layer* layer = nullptr;
+    std::shared_ptr<DOMNode> element;
+    HTMLBoxAttributes box;
+    HTMLImageIntrinsicSize intrinsic;
+    Image* image = nullptr;
+    std::string svgSource;
+    std::string svgContent;
+  };
+  std::vector<PendingImageLayout> _pendingImageLayouts;
+  std::unordered_map<std::string, ImageMetadata> _imageMetadata;
 
   // Inline-SVG shape descendants (`<path>`, `<rect>`, …) that declare a CSS animation. The wrapping
   // `<svg>` is serialised into a single import directive that is expanded (resolved) only after the
@@ -377,6 +389,10 @@ class HTMLParserContext {
   std::vector<std::string> _fallbackFamilyNames = {};
   std::unordered_set<std::string> _fallbackFamilyNameSet = {};
 
+  // CSS family names declared by the loaded @font-face rules. Layout registers every source under
+  // its own rule's family, so a font-family stack that names one of them resolves at render time
+  // regardless of the family name stored inside the file.
+  std::unordered_set<std::string> _webFontFamilies = {};
   // Memoises `isFontFamilyAvailable` (family name -> resolvable) so each distinct CSS family is
   // probed against the font system at most once during traversal.
   std::unordered_map<std::string, bool> _fontAvailabilityCache = {};
@@ -384,10 +400,6 @@ class HTMLParserContext {
   // Memoises `resolveFontFaceNames` (family + '\n' + style -> the resolved pair) so each distinct
   // authored pair pays for the platform font lookup at most once.
   std::unordered_map<std::string, std::pair<std::string, std::string>> _fontFaceNameCache = {};
-
-  // Memoises `resolveSvgIntrinsicSize` so a payload or local file shared by many background layers
-  // is parsed once.
-  std::unordered_map<std::string, std::pair<float, float>> _svgIntrinsicSizeCache = {};
 
   float _canvasWidth = 0;
   float _canvasHeight = 0;
@@ -401,8 +413,8 @@ class HTMLParserContext {
   static void RecordFontFallbacksThunk(void* userData, const std::vector<std::string>& chain);
 
   // Reports whether `family` will resolve at render time without triggering system font
-  // substitution: it is registered/embedded in the document's FontConfig, or it is a genuinely
-  // installed system font (the family the platform resolves matches the request). A name the
+  // substitution: it is carried by a loaded `@font-face` file, it is registered/embedded in the
+  // document's FontConfig, or it is a genuinely installed system font (the family the platform resolves matches the request). A name the
   // renderer would silently swap for a mismatched default (e.g. the hidden "SF Mono" system font,
   // which `MakeFromName` replaces with a proportional face) counts as unavailable. Results are
   // memoised in `_fontAvailabilityCache`.
@@ -414,18 +426,25 @@ class HTMLParserContext {
   // Rewrites `family` / `style` in place to the names the platform resolves for the pair, so the
   // exported PAGX carries names a host process can look up with an exact-matching font lookup
   // (`pingfang SC` -> `PingFang SC`, an absent style -> the face the family actually ships).
-  // Families registered or embedded in the document's FontConfig keep their names verbatim,
-  // because `LayoutContext` resolves those through an exact key; a family the platform substitutes
-  // with a different one also keeps the authored name. Results are memoised in `_fontFaceNameCache`.
-  void resolveFontFaceNames(std::string& family, std::string& style);
+  // Families carried by a loaded `@font-face` file keep their names verbatim: the layout registers
+  // them under the authored CSS name, and the exported label already names the face the loaded file
+  // provides. A family registered in the document's FontConfig retains its alias and reports the
+  // registration style key the request selects; a family the platform substitutes with a different
+  // one keeps the authored name. Results are memoised in `_fontFaceNameCache`.
+  void resolveFontFaceNames(std::string& family, std::string& style, const CSSFontStyle& request);
 
   // Static trampoline adapting the cascade's `FontFaceNameThunk` to `resolveFontFaceNames`.
-  static void ResolveFontFaceNamesThunk(void* userData, std::string& family, std::string& style);
+  static void ResolveFontFaceNamesThunk(void* userData, std::string& family, std::string& style,
+                                        const CSSFontStyle& request);
 
   // Flushes `_fallbackFamilyNames` into `_document->fontConfig()` as deferred user
   // fallback fonts. Called once at the tail of `parseDOM` so every font-family stack
   // discovered during the walk is available for per-glyph fallback at layout time.
   void flushFontFallbacksToDocument();
+
+  // Registers local or inline @font-face sources before matching text against their descriptors.
+  void loadWebFontFiles();
+  bool loadFontSource(const std::string& family, const std::string& source);
 };
 
 }  // namespace pagx

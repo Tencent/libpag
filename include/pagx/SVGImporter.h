@@ -48,18 +48,17 @@ class SVGImporter {
     bool flattenTransforms = false;
 
     /**
-     * Target width for the output document. When not NaN, overrides the SVG element's explicit
-     * width attribute. Both targetWidth and targetHeight must be set (non-NaN) to take effect;
-     * content is then uniformly scaled to fit within the target dimensions.
+     * Output dimensions. When both are finite, the imported SVG viewport is uniformly
+     * scaled and centered in this box. A single target dimension is ignored.
      */
     float targetWidth = NAN;
+    float targetHeight = NAN;
 
     /**
-     * Target height for the output document. When not NaN, overrides the SVG element's explicit
-     * height attribute. Both targetWidth and targetHeight must be set (non-NaN) to take effect;
-     * content is then uniformly scaled to fit within the target dimensions.
+     * Use the target dimensions as the SVG viewport, as for a CSS-sized image.
+     * User units and percentages then follow the SVG's native viewBox mapping.
      */
-    float targetHeight = NAN;
+    bool useTargetAsViewport = false;
 
     Options() {
     }

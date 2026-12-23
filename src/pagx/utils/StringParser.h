@@ -339,9 +339,9 @@ const char* SkipWhitespaceAndComma(const char* ptr, const char* end);
 std::vector<float> ParseFloatList(const std::string& str);
 
 /**
- * Formats a float as a locale-independent fixed-decimal string with up to nine significant
- * digits so every finite float round-trips exactly. Both zeros and non-finite values format as
- * "0"; scientific notation is never emitted.
+ * Formats a finite float as a round-trippable decimal without exponent notation, using '.'
+ * regardless of the current locale. Zero (including negative zero) and non-finite values become
+ * "0".
  */
 std::string FloatToString(float value);
 
@@ -377,7 +377,7 @@ bool ParseCSSColorFunction(const std::string& value, Color& out);
 
 /**
  * Formats a float as a pixel coordinate or size with at most two decimal places. Unlike
- * FloatToString (which keeps full float precision in fixed notation), this trims sub-pixel
+ * FloatToString (which preserves full float precision), this trims sub-pixel
  * noise that only adds visual clutter to HTML/CSS output. Use this for left/top/width/height
  * /translate/line-height-style numbers. Do not use for SVG path data, transform matrices,
  * color channels, or other precision-sensitive values.
@@ -385,9 +385,9 @@ bool ParseCSSColorFunction(const std::string& value, Color& out);
 std::string CoordToString(float value);
 
 /**
- * Formats a float for CSS/HTML output using at most three decimal places, with trailing
- * zeros and a bare trailing dot stripped. Unlike FloatToString (which keeps full float
- * precision in fixed notation), this gives uniform fractional precision suitable for
+ * Formats a float for CSS/HTML output using at most four decimal places, with trailing
+ * zeros and a bare trailing dot stripped. Unlike FloatToString (which preserves full float
+ * precision), this gives uniform fractional precision suitable for
  * transform matrix coefficients, rotation degrees, scale factors, alpha values, gradient
  * stop percentages, SVG path data, and other CSS numerics. Px coordinates should still
  * use CoordToString (two decimal places). PAGX serialization and SVG export keep

@@ -26,9 +26,10 @@ Spec rules, techniques, and common pitfalls for writing correct PAGX files.
 ```
 
 - `width`, `height` are **required**.
-- **`<pagx>` direct children: ONLY `<Layer>` and `<Resources>`** — no other elements.
+- `<pagx>` accepts `<Layer>`, `<Resources>`, `<Animations>` and `<DataBind>` as direct children.
   VectorElements must be inside a `<Layer>`. `<Group>` as a direct child causes a parse error.
-- `<Composition>` has the same rule — top-level children must be `<Layer>` only.
+- `<Composition>` accepts `<Layer>`, `<Animations>` and `<DataBind>`; shared resources belong in
+  the document's `<Resources>`.
 - Layers render in document order: earlier = below, later = above.
 - `<Resources>` may appear anywhere; parsers support forward references.
 
@@ -39,6 +40,35 @@ Spec rules, techniques, and common pitfalls for writing correct PAGX files.
 - **Canvas clipping**: the `<pagx>` `width`/`height` define the rendering boundary — any
   content extending beyond it is clipped. Allow margin for drop shadows, blurs, and
   stroke half-widths that fall outside their geometry.
+
+## Layer Transforms
+
+Layout and local transforms serve different purposes. Layout/constraints assign a Layer's
+position and size; authored `x`/`y` add a local translation to that position instead of being
+replaced. The final transform is `T(layoutPosition) * local`. Rotation, scale, skew, perspective
+and `z` affect rendering without rearranging siblings or changing the parent layout.
+
+Without a non-identity matrix, the local transform combines perspective, translation, rotation,
+skew and scale as `P * T * R * K * S` (column vectors), with `R = Rz * Ry * Rx`.
+Scalar attributes are `x`/`y`/`z`, `rotationX/Y/Z`, `scaleX/Y/Z`, `skewX/Y` and `perspective`.
+Layer transforms act around the local origin; use a positioned parent/child structure to place
+a pivot when needed. These are Layer attributes; Group has its own `anchor`/`position`/
+`rotation`/`scale` model.
+
+- A non-identity `matrix` overrides `x`/`y` and the rotation/scale/skew/perspective components;
+  `z` still applies.
+- A non-identity `matrix3D` overrides `matrix` and all scalar transform components, including `z`.
+- `matrix3D` has 16 column-major values and must be finite and invertible when authored.
+  `preserve3D="true"` preserves child transforms in a shared 3D space; the default flattens them
+  into the parent's plane.
+- Skew angles must be strictly between −90° and 90°; perspective distance must be nonnegative
+  (0 means none). Invalid static components can fall back to translation only; correct them
+  instead of relying on that fallback.
+
+Use [Attributes](attributes.md#layer) for defaults and
+[Native transform animation](animation.md#native-pagx-transform-animation) for channel names,
+DataBind support and matrix/scalar precedence during playback. Native 3D animation support does
+not imply that the HTML importer captures CSS 3D animation.
 
 ## Color Formats
 
@@ -60,6 +90,7 @@ Spec rules, techniques, and common pitfalls for writing correct PAGX files.
 | **Modifiers** | `TrimPath`, `RoundCorner`, `MergePath`, `TextModifier`, `RangeSelector`, `TextPath`, `Repeater` |
 | **Painters** | `Fill`, `Stroke` |
 | **Import Directives** | `<svg>` (inline SVG), `import` attribute |
+| **Animation and Binding** | `Animations`, `Animation`, `Object`, `Channel`, `Key`, `Timelines`, `DataBind` |
 
 ### Containment Hierarchy
 
@@ -70,8 +101,11 @@ pagx (required: width, height)
 │   ├── <svg>* (import directive)
 │   ├── LayerStyles* (DropShadowStyle, InnerShadowStyle, BackgroundBlurStyle)
 │   ├── LayerFilters* (BlurFilter, DropShadowFilter, ...)
+│   ├── Timelines? (activate animations/state machines on a referenced Composition)
 │   └── Layer* (child layers, recursive)
 │
+├── Animations? (animation/state-machine definitions)
+├── DataBind*
 └── Resources (optional)
     ├── Image, PathData, SolidColor
     ├── LinearGradient/RadialGradient/ConicGradient/DiamondGradient → ColorStop*
@@ -119,24 +153,22 @@ pagx (required: width, height)
 **Layer arrangement = CSS Flexbox.** Never fall back to constraint positioning when the
 layout is expressible as nested flex containers.
 
-`padding` works on **all Layers, Groups, and TextBoxes** — it insets the layout content
-area and the constraint reference frame for all contents. This means `left="0" top="0"`
-inside a padded container resolves to the padding inner edge, not the Layer edge.
+`padding` insets the layout area on Layers, Groups, and TextBoxes. By default,
+`left="0" top="0"` resolves to the inner edge of the padding.
 
-**Nested container structure**: When a container needs both edge-to-edge elements
-(background fills, dividers, borders that span the full bounds) and padded content, split
-them across an outer and inner container. The outer container holds edge elements without
-padding; the inner container carries `padding` for content. Either container can be a
-Layer or Group — use Layer when it needs `layout` or child Layers, use Group otherwise.
+A Layer can give its vector contents a separate reference rectangle. Set
+`contentsPadding="0"` for an edge-to-edge background while the child Layers
+use `padding`. A child outside flex flow can use `referencePadding` to override
+the parent padding for its own constraints and percentage sizes. Both overrides
+accept the same one, two or four values as `padding`. Each replaces the default
+inset for its reference rectangle.
 
 ```xml
-<!-- Outer: background (no padding). Inner: padded layout content. -->
-<Layer>
+<Layer width="300" height="200" layout="vertical" gap="8" padding="16" contentsPadding="0">
   <Rectangle width="100%" height="100%" roundness="12"/>
   <Fill color="#FFF"/>
-  <Layer width="100%" height="100%" layout="vertical" gap="8" padding="16">
-    <!-- content here -->
-  </Layer>
+  <Layer width="100%" height="40"/>
+  <Layer width="100%" height="20"/>
 </Layer>
 
 <!-- Button: outer background, inner Group for padded text -->
@@ -157,7 +189,7 @@ Layer or Group — use Layer when it needs `layout` or child Layers, use Group o
 | `flex-direction` | `layout` | `row` → `horizontal`, `column` → `vertical` |
 | `flex` / `flex-grow` | `flex` | Same semantics |
 | `gap` | `gap` | Same semantics |
-| `padding` | `padding` | Insets all content constraints. Same shorthand (`"20"`, `"10,20"`, `"10,20,10,20"`) |
+| `padding` | `padding` | Sets the default insets for content constraints. Same shorthand (`"20"`, `"10,20"`, `"10,20,10,20"`) |
 | `align-items` | `alignment` | `stretch`/`flex-start`/`center`/`flex-end` → `stretch`/`start`/`center`/`end` |
 | `justify-content` | `arrangement` | `flex-start`/`center`/... → `start`/`center`/`end`/`spaceBetween`/`spaceEvenly`/`spaceAround` |
 
@@ -789,27 +821,16 @@ finalizing any PAGX output, verify that none of these anti-patterns appear in yo
   </Layer>
   ```
 
-- **NEVER** put `padding` on a Layer that also has stretch-fill background VectorElements
-  (`width="100%" height="100%"`) — `padding` insets the constraint reference
-  frame for **all contents** including VectorElements, so the background shrinks away from
-  the Layer edges instead of filling them. MUST use nested container structure: outer Layer
-  for edge-to-edge background (no padding), inner Layer for padded content layout.
+- **Check which padding applies to a background.** A 100% Rectangle uses the
+  Layer's `padding` by default. Set `contentsPadding="0"` to fill the Layer
+  while keeping its child layout inset. Use a nested Group for a separate
+  vector paint scope or a child Layer for independent clipping or effects.
 
   ```xml
-  <!-- ❌ padding shrinks the Rectangle — background has 12px gap around all edges -->
-  <Layer layout="vertical" gap="8" padding="12">
+  <Layer width="320" height="80" layout="vertical" padding="12" contentsPadding="0">
     <Rectangle width="100%" height="100%" roundness="8"/>
     <Fill color="#F8F9FA"/>
-    <!-- content starts at same offset as background — no visual padding -->
-  </Layer>
-
-  <!-- ✅ Outer holds background, inner carries padding -->
-  <Layer>
-    <Rectangle width="100%" height="100%" roundness="8"/>
-    <Fill color="#F8F9FA"/>
-    <Layer width="100%" height="100%" layout="vertical" gap="8" padding="12">
-      <!-- content has 12px visual padding inside the background -->
-    </Layer>
+    <Layer width="100%" height="56"/>
   </Layer>
   ```
 
