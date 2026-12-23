@@ -102,15 +102,18 @@ std::vector<SVGChannelEntry> BuildLedger() {
       {NodeType::Polystar, "innerRoundness", S, "d track on the baked path, fixed topology"});
 
   // Text
-  entries.push_back({NodeType::Text, "text", S, "prepared text variant dictionary"});
+  entries.push_back({NodeType::Text, "text", S,
+                     "finite hold text variants with mutually exclusive opacity tracks"});
   entries.push_back({NodeType::Text, "x", S, "wrapping g translate, no reshape"});
   entries.push_back({NodeType::Text, "y", S, "wrapping g translate, no reshape"});
-  entries.push_back({NodeType::Text, "fontFamily", S, "prepared text variant dictionary"});
-  entries.push_back({NodeType::Text, "fontStyle", S, "prepared text variant dictionary"});
-  entries.push_back({NodeType::Text, "fontSize", S, "prepared glyph placement with font scale"});
-  entries.push_back({NodeType::Text, "letterSpacing", S, "prepared glyph placement track"});
-  entries.push_back({NodeType::Text, "fauxBold", S, "prepared text variant dictionary"});
-  entries.push_back({NodeType::Text, "fauxItalic", S, "prepared text variant dictionary"});
+  const char* const shapingUnsupported =
+      "no SVG text-shaping emitter; rejected or frozen at the template pose";
+  entries.push_back({NodeType::Text, "fontFamily", P, shapingUnsupported});
+  entries.push_back({NodeType::Text, "fontStyle", P, shapingUnsupported});
+  entries.push_back({NodeType::Text, "fontSize", P, shapingUnsupported});
+  entries.push_back({NodeType::Text, "letterSpacing", P, shapingUnsupported});
+  entries.push_back({NodeType::Text, "fauxBold", P, shapingUnsupported});
+  entries.push_back({NodeType::Text, "fauxItalic", P, shapingUnsupported});
 
   // Fill / Stroke
   entries.push_back({NodeType::Fill, "color", S, "animate fill and fill-opacity (solid only)"});

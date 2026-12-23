@@ -19,6 +19,7 @@
 #include "pagx/utils/ExporterUtils.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include "base/utils/MathUtil.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
@@ -31,6 +32,62 @@ namespace pagx {
 
 using pag::DegreesToRadians;
 using pag::FloatNearlyZero;
+
+namespace {
+
+float OutwardLowerFloat(double value) {
+  float result = static_cast<float>(value);
+  if (!std::isfinite(result)) {
+    return result;
+  }
+  if (static_cast<double>(result) > value) {
+    result = std::nextafter(result, -std::numeric_limits<float>::infinity());
+  }
+  return result;
+}
+
+float OutwardUpperFloat(double value) {
+  float result = static_cast<float>(value);
+  if (!std::isfinite(result)) {
+    return result;
+  }
+  if (static_cast<double>(result) < value) {
+    result = std::nextafter(result, std::numeric_limits<float>::infinity());
+  }
+  return result;
+}
+
+}  // namespace
+
+bool MakeOutwardRect(double minX, double minY, double maxX, double maxY, Rect* out) {
+  if (out == nullptr || !std::isfinite(minX) || !std::isfinite(minY) || !std::isfinite(maxX) ||
+      !std::isfinite(maxY) || maxX < minX || maxY < minY) {
+    return false;
+  }
+  const float x = OutwardLowerFloat(minX);
+  const float y = OutwardLowerFloat(minY);
+  if (!std::isfinite(x) || !std::isfinite(y)) {
+    return false;
+  }
+  const double widthValue = maxX - static_cast<double>(x);
+  const double heightValue = maxY - static_cast<double>(y);
+  if (!std::isfinite(widthValue) || !std::isfinite(heightValue) || widthValue < 0.0 ||
+      heightValue < 0.0) {
+    return false;
+  }
+  const float width = OutwardUpperFloat(widthValue);
+  const float height = OutwardUpperFloat(heightValue);
+  if (!std::isfinite(width) || !std::isfinite(height) || width < 0.0f || height < 0.0f) {
+    return false;
+  }
+  const double right = static_cast<double>(x) + static_cast<double>(width);
+  const double bottom = static_cast<double>(y) + static_cast<double>(height);
+  if (!std::isfinite(right) || !std::isfinite(bottom) || right < maxX || bottom < maxY) {
+    return false;
+  }
+  *out = Rect::MakeXYWH(x, y, width, height);
+  return true;
+}
 
 FillStrokeInfo CollectFillStroke(const std::vector<Element*>& contents) {
   FillStrokeInfo info = {};

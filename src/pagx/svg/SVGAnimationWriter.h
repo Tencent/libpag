@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "pagx/TextLayout.h"
 #include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGCoverageLedger.h"
@@ -68,6 +69,14 @@ struct SVGLeafTiming {
   bool repeatIndefinite = false;
   bool mirror = false;
   bool paused = false;
+};
+
+/** How an animated Stroke.width interacts with the shared square-cap dash normalization. */
+enum class SVGStrokeDashWidthChange : uint8_t {
+  None,
+  AdaptiveConflict,
+  FixedNative,
+  FixedUnsupported,
 };
 
 /**
@@ -124,6 +133,26 @@ struct SVGShapeBakeContext {
 struct SVGSourceKeySpan {
   bool valid = false;
   std::vector<double> times = {};
+};
+
+/** One pre-shaped Text.text hold value and whether its visibility track switches keys. */
+struct SVGTextVariant {
+  std::string text = {};
+  std::vector<TextLayoutGlyphRun> layoutRuns = {};
+  bool empty = false;
+  bool mixed = false;
+};
+
+/** Finite pre-shaped Text.text variants plus their shared discrete schedule. */
+struct SVGTextVariantAnimation {
+  const Text* source = nullptr;
+  std::string instancePath = {};
+  std::vector<SVGTextVariant> variants = {};
+  std::vector<double> keyTimes = {};
+  std::vector<size_t> activeVariant = {};
+  double durationSeconds = 0;
+  int64_t durationUs = 0;
+  bool valid = false;
 };
 
 /** Simplified numeric transform operations that can be emitted inline or into independent hosts. */
@@ -320,6 +349,14 @@ class SVGAnimationWriter {
   bool HasPainterAnimates(const Fill* fill, const Stroke* stroke) const;
 
   /**
+   * Classifies whether an animated Stroke.width changes the square-cap dash pattern resolved by the
+   * shared normalization, including the initial NoCutout to Pattern transition. Exact native
+   * dasharray keys require one finite linear/hold width binding on a forward once clock; adaptive
+   * changes and other width clocks report the conflict policies.
+   */
+  SVGStrokeDashWidthChange ClassifyStrokeDashWidth(const Stroke* stroke) const;
+
+  /**
    * Returns true when the ImagePattern's `image` channel selects between typed image resources.
    */
   bool HasImagePatternAnimates(const Node* pattern) const;
@@ -404,6 +441,26 @@ class SVGAnimationWriter {
    */
   bool WritePathDataAnimates(XMLBuilder& out, const Node* path, const Point& renderPosition,
                              float renderScale);
+
+  /** Reports whether the active instance scope binds the Text.text channel. */
+  bool HasTextContentAnimates(const Node* text) const;
+
+  /**
+   * Pre-shapes every hold key value of a validated Text.text driver in a private layout pass.
+   * Returns a cached plan, or null when the animation is rejected (strict) or frozen (best-effort).
+   */
+  const SVGTextVariantAnimation* PrepareTextVariantAnimation(const Text* text);
+
+  /**
+   * Emits the single discrete opacity animate that gates one pre-shaped variant.
+   */
+  bool WriteTextVariantOpacityAnimate(XMLBuilder& out, const SVGTextVariantAnimation& animation,
+                                      size_t variantIndex);
+
+  /**
+   * Reports a Text.text scope rejection using the actual animation policy.
+   */
+  bool RejectTextVariantScope(const Text* text, const std::string& reason);
 
   /**
    * Returns true when the Text drives an `x` / `y` channel. Those channels translate the shaped
@@ -571,10 +628,37 @@ class SVGAnimationWriter {
   bool HasNativeShapeGeometryFastPath(const Node* element) const;
 
   /**
-   * Returns the union of an ellipse's static bounds and the extents covered by its animated
-   * position / size channels, so clip and mask rects can cover every sampled frame.
+   * Returns true when a Rectangle or Ellipse is driven only by certified position.x / position.y
+   * geometry bindings, so the materialized contour moves by translation only.
+   */
+  bool HasShapeTranslationAnimates(const Node* element) const;
+
+  /**
+   * Emits the position delta from the static shape position as an animateTransform translate.
+   * Returns false when HasShapeTranslationAnimates(element) does not hold or the track fails.
+   */
+  bool WriteShapeTranslationAnimates(XMLBuilder& out, const Node* element);
+
+  /**
+   * Returns the union of an ellipse's static bounds and the continuous bounds covered by its
+   * animated position / size channels, so clip and mask rects can cover every frame.
    */
   Rect EllipseAnimationBounds(const Ellipse* ellipse) const;
+
+  /**
+   * Returns the union of a Rectangle or Ellipse static bounds and the continuous axis bounds of
+   * its animated geometry channels, using SVGTrackCompiler::Range on every key interval.
+   * Returns false when a channel range cannot be proved.
+   */
+  bool ShapeAnimationBounds(const Node* shape, Rect* bounds) const;
+
+  /**
+   * Returns the continuous value range of a float channel over [0, duration]. Every key interval
+   * goes through SVGTrackCompiler::Range, whose curve hull encloses Bezier control extrema and
+   * time-mapping error; returns false when the range cannot be proved.
+   */
+  static bool ChannelValueRange(const Channel* channel, double duration, SVGInterval* range);
+  bool ChannelValueRange(const Node* node, const char* channelName, SVGInterval* range) const;
 
   /**
    * Returns true when the Repeater has at least one animated channel that changes a copy's actual
@@ -697,6 +781,7 @@ class SVGAnimationWriter {
   double _transformExtent = 1.0;
   double _positionTolerance = 0.25;
   std::unique_ptr<LayerTransformPlan> _pendingLayerTransform;
+  std::vector<std::unique_ptr<SVGTextVariantAnimation>> _textVariantAnimations = {};
 
   size_t MaxSamplesForTrack() const;
 
@@ -730,6 +815,9 @@ class SVGAnimationWriter {
 
   bool BuildLayerOrderedTransformPlan(const Layer* layer, LayerTransformPlan* plan);
 
+  bool BuildTextVariantAnimation(const Text* text, SVGTextVariantAnimation* animation,
+                                 std::string* failure);
+
   bool EmitLayerTransformHosts(XMLBuilder& out, const LayerTransformPlan& plan, size_t* hostCount);
 
   bool WriteVisibilityAnimate(XMLBuilder& out, const Node* target);
@@ -739,6 +827,8 @@ class SVGAnimationWriter {
 
   bool WriteChannelAnimateClamped(XMLBuilder& out, const Node* target, const char* channelName,
                                   const char* attributeName, float minValue, float maxValue);
+
+  bool WriteStrokeDashArrayAnimates(XMLBuilder& out, const Stroke* stroke);
 
   bool WritePaintAnimates(XMLBuilder& out, const Node* painter, const char* paintAttribute,
                           float alphaMultiplier);
@@ -756,6 +846,8 @@ class SVGAnimationWriter {
   // Latches a failure for an effective dependency that has no equivalent output, so a Strict
   // export cannot silently emit the static template instead of the animation.
   void RejectTrack(const std::string& message, const Node* source = nullptr);
+
+  void RejectTrack(const std::string& message, const Node* source, const char* channelName);
 
   // Fatal track failures are never a BestEffort loss: a track that cannot identify its actual
   // resources or preserve its discrete boundaries must fail instead of emitting a wrong reference.

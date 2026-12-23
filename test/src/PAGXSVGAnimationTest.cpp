@@ -16,10 +16,13 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
 #include "pagx/PAGXDocument.h"
+#include "pagx/PAGXImporter.h"
+#include "pagx/SVGExporter.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Group.h"
@@ -489,6 +492,53 @@ class QuadraticEvaluator : public pagx::SVGNumericTrackEvaluator {
                           std::numeric_limits<double>::infinity());
   }
 };
+
+std::vector<std::string> CollectRectElements(const std::string& svg) {
+  std::vector<std::string> result = {};
+  size_t pos = 0;
+  while ((pos = svg.find("<rect", pos)) != std::string::npos) {
+    auto openEnd = svg.find('>', pos);
+    if (openEnd == std::string::npos) {
+      break;
+    }
+    if (svg[openEnd - 1] == '/') {
+      pos = openEnd + 1;
+      continue;
+    }
+    auto close = svg.find("</rect>", openEnd);
+    if (close == std::string::npos) {
+      break;
+    }
+    result.push_back(svg.substr(pos, close - pos + 7));
+    pos = close + 7;
+  }
+  return result;
+}
+
+std::vector<SMILTestElement> OpacityElements(const std::string& elementXml) {
+  std::vector<SMILTestElement> result = {};
+  for (const auto& element : SMILElements(elementXml)) {
+    if (SMILAttribute(element, "attributeName") == "fill-opacity") {
+      result.push_back(element);
+    }
+  }
+  return result;
+}
+
+double OpacityValueInElement(const std::string& elementXml, int64_t elapsedUs) {
+  auto elements = SMILElements(elementXml);
+  std::string result = "1";
+  for (const auto& element : elements) {
+    if (SMILAttribute(element, "attributeName") != "fill-opacity") {
+      continue;
+    }
+    std::string value;
+    if (SMILValueAt(element, elements, elapsedUs, &value)) {
+      result = value;
+    }
+  }
+  return std::strtod(result.c_str(), nullptr);
+}
 
 }  // namespace
 
@@ -2662,6 +2712,115 @@ TEST(PAGXSVGAnimationTest, BothAnimatedAxesKeepGenericTransformPath) {
     EXPECT_NEAR(actual.tx, std::get<float>(x->evaluateAt(elapsedUs, 60)), 0.1) << elapsedUs << xml;
     EXPECT_NEAR(actual.ty, std::get<float>(y->evaluateAt(elapsedUs, 60)), 0.1) << elapsedUs << xml;
   }
+}
+
+TEST(PAGXSVGAnimationTest, ContinuousRepeaterCopiesOpacityUsesSingleTrackPerCopy) {
+  auto document = pagx::PAGXImporter::FromFile(
+      ProjectPath::Absolute("resources/pagx_to_html/animations/single/04_repeater_from_zero.pagx"));
+  ASSERT_NE(document, nullptr);
+  pagx::SVGExportOptions options = {};
+  options.animation.selection = pagx::SVGAnimationSelection::All;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(svg.find("pagx_clock_"), std::string::npos) << svg;
+  auto copies = CollectRectElements(svg);
+  ASSERT_EQ(copies.size(), 4u) << svg;
+  for (const auto& copy : copies) {
+    auto opacityTracks = OpacityElements(copy);
+    ASSERT_EQ(opacityTracks.size(), 1u) << copy;
+    const auto& track = opacityTracks.front();
+    EXPECT_EQ(track.tag, "animate");
+    EXPECT_EQ(SMILAttribute(track, "calcMode"), "linear");
+    EXPECT_EQ(SMILAttribute(track, "dur"), "1s");
+    EXPECT_EQ(SMILAttribute(track, "fill"), "freeze");
+    EXPECT_EQ(SMILAttribute(track, "repeatCount"), "");
+    auto values = SMILSplit(SMILAttribute(track, "values"), ';');
+    auto keyTimes = SMILSplit(SMILAttribute(track, "keyTimes"), ';');
+    ASSERT_EQ(values.size(), keyTimes.size()) << track.attributes;
+    ASSERT_GE(values.size(), 3u) << track.attributes;
+    EXPECT_EQ(keyTimes.front(), "0");
+    EXPECT_EQ(keyTimes.back(), "1");
+    double previous = -1;
+    for (const auto& keyTime : keyTimes) {
+      double parsed = std::strtod(keyTime.c_str(), nullptr);
+      EXPECT_GT(parsed, previous) << track.attributes;
+      previous = parsed;
+    }
+  }
+  struct OpacitySample {
+    int64_t elapsedUs;
+    std::vector<double> expected;
+  };
+  const OpacitySample samples[] = {
+      {0, {0, 0, 0, 0}},        {125000, {0.5, 0, 0, 0}}, {250000, {1, 0, 0, 0}},
+      {375000, {1, 0.5, 0, 0}}, {500000, {1, 1, 0, 0}},   {625000, {1, 1, 0.5, 0}},
+      {750000, {1, 1, 1, 0}},   {875000, {1, 1, 1, 0.5}}, {1000000, {1, 1, 1, 1}},
+  };
+  for (const auto& sample : samples) {
+    std::vector<double> actual = {};
+    for (const auto& copy : copies) {
+      actual.push_back(OpacityValueInElement(copy, sample.elapsedUs));
+    }
+    std::vector<double> expected = sample.expected;
+    std::sort(actual.begin(), actual.end());
+    std::sort(expected.begin(), expected.end());
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+      EXPECT_NEAR(actual[i], expected[i], 1e-4) << sample.elapsedUs << svg;
+    }
+  }
+  size_t visibleAtHalf = 0;
+  for (const auto& copy : copies) {
+    double opacity = OpacityValueInElement(copy, 500000);
+    if (opacity > 0.5) {
+      ++visibleAtHalf;
+    }
+    EXPECT_TRUE(opacity < 1e-4 || opacity > 1.0 - 1e-4) << copy;
+  }
+  EXPECT_EQ(visibleAtHalf, 2u) << svg;
+}
+
+TEST(PAGXSVGAnimationTest, RepeaterCopyAlphaKeepsTrueCeilJumpGates) {
+  auto document = pagx::PAGXDocument::Make(300, 100);
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  auto* group = document->makeNode<pagx::Group>("group");
+  auto* rect = document->makeNode<pagx::Rectangle>("rect");
+  rect->position = {30, 50};
+  rect->size = {20, 20};
+  rect->updateSize(nullptr);
+  auto* fill = document->makeNode<pagx::Fill>("fill");
+  auto* solid = document->makeNode<pagx::SolidColor>("color");
+  solid->color = {0.2f, 0.4f, 1.0f, 1.0f};
+  fill->color = solid;
+  group->elements = {rect, fill};
+  auto* repeater = document->makeNode<pagx::Repeater>("rep");
+  repeater->copies = 1;
+  repeater->offset = 0;
+  repeater->position = {50, 0};
+  repeater->startAlpha = 0;
+  repeater->endAlpha = 1;
+  repeater->order = pagx::RepeaterOrder::AboveOriginal;
+  layer->contents = {group, repeater};
+  document->layers = {layer};
+  auto* channel = MakeTestChannel<float>(document.get());
+  channel->name = "copies";
+  channel->keyframes = {{0, 1, pagx::KeyframeInterpolationType::Linear, {}, {}},
+                        {60, 3, pagx::KeyframeInterpolationType::Linear, {}, {}}};
+  document->animations = {MakeSceneAnimation(document.get(), "anim", "rep", {channel}, 60, 60)};
+  document->applyLayout();
+  pagx::SVGExportOptions options = {};
+  options.animation.selection = pagx::SVGAnimationSelection::All;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty());
+  auto copies = CollectRectElements(svg);
+  ASSERT_EQ(copies.size(), 3u) << svg;
+  EXPECT_NE(svg.find("pagx_clock_"), std::string::npos) << svg;
+  EXPECT_GT(OpacityElements(copies[1]).size(), 1u) << copies[1];
+  double before = OpacityValueInElement(copies[1], 499999);
+  double after = OpacityValueInElement(copies[1], 500002);
+  EXPECT_NEAR(before, 0.5, 1e-3) << copies[1];
+  EXPECT_NEAR(after, 1.0 / 3.0, 1e-3) << copies[1];
+  EXPECT_GT(before - after, 0.1) << copies[1];
 }
 
 }  // namespace pag

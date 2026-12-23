@@ -37,6 +37,7 @@
 #include "pagx/nodes/RadialGradient.h"
 #include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/Stroke.h"
+#include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/runtime/AnimationEvaluator.h"
@@ -51,11 +52,16 @@ namespace pagx {
 
 namespace {
 
-void AddWarning(std::vector<std::string>* warnings, const SVGAnimationDriver& driver,
+void AddWarning(std::vector<std::string>* warnings, const std::string& instancePath,
                 const std::string& message) {
   if (warnings != nullptr) {
-    warnings->push_back(driver.instancePath + ": " + message);
+    warnings->push_back(instancePath + ": " + message);
   }
+}
+
+void AddWarning(std::vector<std::string>* warnings, const SVGAnimationDriver& driver,
+                const std::string& message) {
+  AddWarning(warnings, driver.instancePath, message);
 }
 
 static bool IsMountedElement(const Element* element, const Node* target,
@@ -178,18 +184,18 @@ static bool IsMountedInScope(const Node* target, const LayerBuildResult* actors)
   return false;
 }
 
-void AddPlanDiagnostic(std::vector<SVGDiagnostic>* diagnostics, const SVGAnimationDriver& driver,
-                       const char* code, const std::string& channel, const std::string& message,
-                       SVGDiagnosticAction action, const Node* target = nullptr) {
+void AddPlanDiagnostic(std::vector<SVGDiagnostic>* diagnostics, const std::string& instancePath,
+                       const Animation* animation, const char* code, const std::string& channel,
+                       const std::string& message, SVGDiagnosticAction action,
+                       const Node* target = nullptr) {
   if (diagnostics == nullptr) {
     return;
   }
   SVGDiagnostic diagnostic = {};
   diagnostic.reasonCode = code;
-  diagnostic.instancePath = driver.instancePath;
-  diagnostic.nodeId = target != nullptr
-                          ? target->id
-                          : (driver.animation != nullptr ? driver.animation->id : std::string());
+  diagnostic.instancePath = instancePath;
+  diagnostic.nodeId =
+      target != nullptr ? target->id : (animation != nullptr ? animation->id : std::string());
   diagnostic.sourceLine = target == nullptr ? -1 : target->sourceLine;
   diagnostic.channelOrOutput = channel;
   diagnostic.outputClass = action == SVGDiagnosticAction::Rejected ? "none" : "native";
@@ -200,6 +206,13 @@ void AddPlanDiagnostic(std::vector<SVGDiagnostic>* diagnostics, const SVGAnimati
     diagnostic.consumedRangeOrFreezeTime = "template-static:t=0";
   }
   diagnostics->push_back(std::move(diagnostic));
+}
+
+void AddPlanDiagnostic(std::vector<SVGDiagnostic>* diagnostics, const SVGAnimationDriver& driver,
+                       const char* code, const std::string& channel, const std::string& message,
+                       SVGDiagnosticAction action, const Node* target = nullptr) {
+  AddPlanDiagnostic(diagnostics, driver.instancePath, driver.animation, code, channel, message,
+                    action, target);
 }
 
 bool ImageReferencesExist(const Channel* channel, const SVGAnimationDriver& driver,
@@ -342,7 +355,114 @@ bool InactiveNoise(const std::vector<SVGAnimationDriver>& drivers, const SVGAnim
           ScalarNeverPositive(drivers, driver.instancePath, target, "opacity", opacity));
 }
 
+bool SetTextHoldReason(std::string* reason, const std::string& message) {
+  if (reason != nullptr) {
+    *reason = message;
+  }
+  return false;
+}
+
+std::string TextHoldNodeName(const Text* target) {
+  if (target == nullptr || target->id.empty()) {
+    return "(unnamed)";
+  }
+  return target->id;
+}
+
 }  // namespace
+
+bool ValidateSVGTextTextHold(const Text* target, const SVGAnimationBinding& binding,
+                             std::string* reason) {
+  if (reason != nullptr) {
+    reason->clear();
+  }
+  if (target == nullptr || target->nodeType() != NodeType::Text) {
+    return SetTextHoldReason(reason, "Text.text animation requires a Text target.");
+  }
+  const auto name = TextHoldNodeName(target);
+  if (binding.channel == nullptr || binding.channel->name != "text" ||
+      binding.channel->valueType() != ChannelValueType::String || binding.animation == nullptr) {
+    return SetTextHoldReason(
+        reason, "Text.text animation on '" + name + "' has no typed string channel or animation.");
+  }
+  if (!target->glyphRuns.empty()) {
+    return SetTextHoldReason(
+        reason, "Text.text animation on '" + name + "' cannot reshape authored GlyphRun content.");
+  }
+  if (target->hasConstraints() || std::isfinite(target->width) || std::isfinite(target->height)) {
+    return SetTextHoldReason(reason, "Text.text animation on '" + name +
+                                         "' is inside a constrained or fixed-size layout.");
+  }
+  if (!std::isfinite(target->fontSize) || target->fontSize <= 0.0f) {
+    return SetTextHoldReason(reason, "Text.text animation on '" + name +
+                                         "' has a non-positive or non-finite font size.");
+  }
+  const float renderSize = target->renderFontSize();
+  if (!std::isfinite(renderSize) || renderSize <= 0.0f ||
+      std::fabs(renderSize - target->fontSize) > 1e-4f * std::max(1.0f, target->fontSize)) {
+    return SetTextHoldReason(
+        reason, "Text.text animation on '" + name + "' cannot preserve layout-scaled text.");
+  }
+  const Point origin = target->renderPosition();
+  if (!std::isfinite(origin.x) || !std::isfinite(origin.y)) {
+    return SetTextHoldReason(reason,
+                             "Text.text animation on '" + name + "' has no finite runtime origin.");
+  }
+  if (binding.animation->loop != LoopMode::Once) {
+    return SetTextHoldReason(
+        reason, "Text.text animation on '" + name + "' requires a once animation clock.");
+  }
+  if (!binding.playing || binding.offsetUs != 0) {
+    return SetTextHoldReason(reason, "Text.text animation on '" + name +
+                                         "' requires a playing forward clock with zero offset.");
+  }
+  if (binding.timeline != nullptr &&
+      (binding.timeline->evaluationOffset != 0 || !binding.timeline->playing)) {
+    return SetTextHoldReason(reason, "Text.text animation on '" + name +
+                                         "' timeline must start at frame zero while playing.");
+  }
+  SVGTrackClock clock = SVGTrackCompiler::Clock(binding);
+  int64_t durationUs = 0;
+  int64_t offsetUs = 0;
+  if (!clock.resolve(&durationUs, &offsetUs) || durationUs <= 0 || offsetUs != 0 ||
+      clock.loop != LoopMode::Once || !clock.playing || clock.repeatStartUs != 0 ||
+      clock.evaluationOffset != 0 || !std::isfinite(clock.frameRate) || clock.frameRate <= 0.0f) {
+    return SetTextHoldReason(
+        reason, "Text.text animation on '" + name + "' has an invalid forward zero-offset clock.");
+  }
+  const auto* channel = static_cast<const TypedChannel<std::string>*>(binding.channel);
+  const auto& keys = channel->keyframes;
+  if (keys.size() < 2) {
+    return SetTextHoldReason(
+        reason, "Text.text animation on '" + name + "' requires at least two hold keyframes.");
+  }
+  const double durationFrames = static_cast<double>(binding.animation->duration);
+  for (size_t index = 0; index < keys.size(); ++index) {
+    const auto& key = keys[index];
+    if (key.interpolation != KeyframeInterpolationType::Hold &&
+        key.interpolation != KeyframeInterpolationType::None) {
+      return SetTextHoldReason(
+          reason, "Text.text animation on '" + name + "' only supports hold keyframes.");
+    }
+    if (key.time < 0 || static_cast<double>(key.time) > durationFrames) {
+      return SetTextHoldReason(reason, "Text.text animation on '" + name +
+                                           "' has a key outside the animation duration.");
+    }
+    if (index == 0 && key.time != 0) {
+      return SetTextHoldReason(
+          reason, "Text.text animation on '" + name + "' must start with a key at frame zero.");
+    }
+    if (index > 0 && key.time <= keys[index - 1].time) {
+      return SetTextHoldReason(
+          reason, "Text.text animation on '" + name + "' requires strictly increasing key times.");
+    }
+    if (key.value.find('\n') != std::string::npos || key.value.find('\r') != std::string::npos) {
+      return SetTextHoldReason(
+          reason, "Text.text animation on '" + name + "' cannot switch multiline text content.");
+    }
+  }
+  return true;
+}
 
 bool SVGAnimationPlan::IsTransformChannel(NodeType type, const std::string& name) {
   auto descriptor = DescribeSVGChannel(type, name);
@@ -655,6 +775,63 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
         auto& bindings = plan->_instanceBindings[driver.instancePath][target.first];
         bindings.push_back(std::move(binding));
         plan->_bindingCount++;
+      }
+    }
+  }
+  for (auto scope = plan->_instanceBindings.begin(); scope != plan->_instanceBindings.end();
+       ++scope) {
+    auto& nodes = scope->second;
+    for (auto node = nodes.begin(); node != nodes.end();) {
+      if (node->first == nullptr || node->first->nodeType() != NodeType::Text) {
+        ++node;
+        continue;
+      }
+      size_t textCount = 0;
+      const SVGAnimationBinding* textBinding = nullptr;
+      for (const auto& binding : node->second) {
+        if (binding.channel != nullptr && binding.channel->name == "text") {
+          ++textCount;
+          textBinding = &binding;
+        }
+      }
+      if (textCount == 0) {
+        ++node;
+        continue;
+      }
+      std::string reason;
+      if (textCount != 1) {
+        reason = "channel 'text' on '" + node->first->id + "' has " + std::to_string(textCount) +
+                 " ordered bindings; a single independent Text.text hold driver is supported.";
+      } else if (!ValidateSVGTextTextHold(static_cast<const Text*>(node->first), *textBinding,
+                                          &reason)) {
+        reason = "channel 'text' on '" + node->first->id + "' is not representable: " + reason;
+      }
+      if (reason.empty()) {
+        ++node;
+        continue;
+      }
+      const Animation* failedAnimation = textBinding == nullptr ? nullptr : textBinding->animation;
+      const Node* failedTarget = node->first;
+      size_t removed = 0;
+      for (auto binding = node->second.begin(); binding != node->second.end();) {
+        if (binding->channel != nullptr && binding->channel->name == "text") {
+          binding = node->second.erase(binding);
+          ++removed;
+        } else {
+          ++binding;
+        }
+      }
+      plan->_bindingCount = plan->_bindingCount > removed ? plan->_bindingCount - removed : 0;
+      plan->_rejected = plan->_rejected || strict;
+      AddWarning(warnings, scope->first, reason);
+      AddPlanDiagnostic(diagnostics, scope->first, failedAnimation,
+                        strict ? "animation-rejected" : "animation-frozen", "text", reason,
+                        strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen,
+                        failedTarget);
+      if (node->second.empty()) {
+        node = nodes.erase(node);
+      } else {
+        ++node;
       }
     }
   }

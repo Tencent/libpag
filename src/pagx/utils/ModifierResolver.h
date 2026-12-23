@@ -27,19 +27,19 @@
 #include "pagx/types/Matrix.h"
 #include "pagx/types/Point.h"
 #include "pagx/types/Size.h"
-
-namespace tgfx {
-class Path;
-}
+#include "tgfx/core/Path.h"
 
 namespace pagx {
 
+class Path;
 class PathData;
 class Repeater;
 class RoundCorner;
 class Text;
 class TextModifier;
 class TrimPath;
+struct ResolverScopeSlotHost;
+struct ResolverScopeMergeHost;
 
 /**
  * Per-frame geometry values for one authored shape. The resolver substitutes these values when it
@@ -175,6 +175,9 @@ class ModifierResolver {
   }
 
  private:
+  friend struct ResolverScopeSlotHost;
+  friend struct ResolverScopeMergeHost;
+
   struct GeometrySlot {
     std::vector<Element*>* elements = nullptr;
     size_t index = 0;
@@ -190,7 +193,6 @@ class ModifierResolver {
   bool consumeElements(size_t count);
   Element* makePathFromTGFX(const tgfx::Path& path);
   Element* makePathFromData(PathData* data);
-  void collectGeometrySlots(std::vector<Element*>& elements, std::vector<GeometrySlot>& slots);
   std::vector<Element*> resolveElements(const std::vector<Element*>& elements);
   Element* applyTrimToElement(Element* shape, const TrimPath* trim);
   void applyContinuousTrim(const std::vector<GeometrySlot>& shapeSlots, const TrimPath* trim);
@@ -210,6 +212,9 @@ class ModifierResolver {
   std::unordered_map<const Repeater*, float> repeaterCopiesOverrides = {};
   std::unordered_map<const TrimPath*, std::array<float, 3>> trimOverrides = {};
   std::unordered_map<const RoundCorner*, float> cornerRadiusOverrides = {};
+  // Lossless tgfx::Path snapshots for resolver-created Path nodes, so chained modifier passes keep
+  // conics that PathData cannot store without approximation. Authored PathData stays untouched.
+  std::unordered_map<const Path*, tgfx::Path> pathSidecars = {};
   std::vector<ShapeGeometryOverride> shapeOverrides = {};
 };
 

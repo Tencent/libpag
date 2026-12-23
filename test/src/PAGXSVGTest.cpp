@@ -986,12 +986,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextureComplexChainsBakeByDefault) {
 PAGX_TEST(PAGXSVGTest, SVGExport_TextureComplexChainWithoutBakeWarns) {
   auto doc = MakeTextureComplexChainDocument(0);
   pagx::SVGExportOptions options;
-  options.bakeUnsupported = false;
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
   std::vector<std::string> warnings;
   auto svg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
   EXPECT_NE(svg.find("<feTurbulence"), std::string::npos) << svg;
   EXPECT_TRUE(std::any_of(warnings.begin(), warnings.end(), [](const std::string& warning) {
-    return warning.find("bakeUnsupported is false") != std::string::npos;
+    return warning.find("static policy keeps vector output") != std::string::npos;
   }));
 }
 
@@ -3778,14 +3778,62 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterFractionalCopies) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  // 3 generated copies => at least 3 <rect>.
-  size_t pos = 0;
-  int rectCount = 0;
-  while ((pos = svg.find("<rect", pos)) != std::string::npos) {
-    ++rectCount;
-    ++pos;
+  auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  ASSERT_NE(dom, nullptr) << svg;
+  auto root = dom->getRootNode();
+  ASSERT_NE(root, nullptr) << svg;
+  std::vector<const pagx::DOMNode*> rects = {};
+  std::vector<const pagx::DOMNode*> stack = {root.get()};
+  while (!stack.empty()) {
+    const pagx::DOMNode* node = stack.back();
+    stack.pop_back();
+    if (node != root.get() && node->type == pagx::DOMNodeType::Element && node->name == "rect") {
+      rects.push_back(node);
+    }
+    std::vector<const pagx::DOMNode*> children = {};
+    for (auto child = node->firstChild; child != nullptr; child = child->nextSibling) {
+      if (child->type == pagx::DOMNodeType::Element) {
+        children.push_back(child.get());
+      }
+    }
+    for (auto it = children.rbegin(); it != children.rend(); ++it) {
+      stack.push_back(*it);
+    }
   }
-  EXPECT_GE(rectCount, 3);
+  ASSERT_EQ(rects.size(), 3u) << svg;
+  const float expectedX[] = {190.0f, 110.0f, 30.0f};
+  const double expectedOpacity[] = {1.0 / 6.0, 2.0 / 3.0, 1.0};
+  for (size_t index = 0; index < rects.size(); ++index) {
+    const pagx::DOMNode* node = rects[index];
+    const auto* xAttribute = node->findAttribute("x");
+    const auto* yAttribute = node->findAttribute("y");
+    float x = xAttribute == nullptr ? 0.0f : std::strtof(xAttribute->c_str(), nullptr);
+    float y = yAttribute == nullptr ? 0.0f : std::strtof(yAttribute->c_str(), nullptr);
+    float transform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    const auto* transformAttribute = node->findAttribute("transform");
+    if (transformAttribute != nullptr) {
+      const char* raw = std::strchr(transformAttribute->c_str(), '(');
+      ASSERT_NE(raw, nullptr) << svg;
+      raw += 1;
+      for (float& value : transform) {
+        char* next = nullptr;
+        value = std::strtof(raw, &next);
+        ASSERT_NE(next, raw) << svg;
+        raw = next;
+      }
+    }
+    const auto* opacityAttribute = node->findAttribute("fill-opacity");
+    double opacity =
+        opacityAttribute == nullptr ? 1.0 : std::strtod(opacityAttribute->c_str(), nullptr);
+    EXPECT_NEAR(transform[0], 1.0f, 1e-4f) << svg;
+    EXPECT_NEAR(transform[1], 0.0f, 1e-4f) << svg;
+    EXPECT_NEAR(transform[2], 0.0f, 1e-4f) << svg;
+    EXPECT_NEAR(transform[3], 1.0f, 1e-4f) << svg;
+    EXPECT_NEAR(static_cast<double>(x + transform[4]), static_cast<double>(expectedX[index]), 1e-3)
+        << svg;
+    EXPECT_NEAR(static_cast<double>(y + transform[5]), 80.0, 1e-3) << svg;
+    EXPECT_NEAR(opacity, expectedOpacity[index], 1e-3) << svg;
+  }
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterNegativeScaleFractionalOffset) {
@@ -6393,7 +6441,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AlphaMaskBakesUnsupportedChainWithoutScrollRect
   EXPECT_LT(imagePos, maskEnd) << svg;
 
   pagx::SVGExportOptions options;
-  options.bakeUnsupported = false;
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
   std::vector<std::string> warnings;
   auto vectorSvg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
   EXPECT_NE(vectorSvg.find("<feTurbulence"), std::string::npos) << vectorSvg;
@@ -6705,6 +6753,231 @@ static std::vector<std::string> SplitSvgSemicolonList(const std::string& value) 
     start = end + 1;
   }
   return result;
+}
+
+struct TextVariantGroupInfo {
+  std::string opacity = {};
+  std::string values = {};
+  std::string keyTimes = {};
+  std::string dur = {};
+  std::string calcMode = {};
+  std::string fill = {};
+  std::string attributeName = {};
+  std::string text = {};
+  std::string x = {};
+  std::string y = {};
+  size_t pathCount = 0;
+  bool hasAnimate = false;
+  bool hasText = false;
+};
+
+static std::string TextVariantDomText(const pagx::DOMNode& node) {
+  if (node.type == pagx::DOMNodeType::Text) {
+    return node.name;
+  }
+  std::string result = {};
+  for (auto child = node.firstChild; child != nullptr; child = child->nextSibling) {
+    result += TextVariantDomText(*child);
+  }
+  return result;
+}
+
+static void CollectTextVariantDescendants(const pagx::DOMNode& node, TextVariantGroupInfo* info) {
+  for (auto child = node.firstChild; child != nullptr; child = child->nextSibling) {
+    if (child->type != pagx::DOMNodeType::Element) {
+      continue;
+    }
+    if (child->name == "text") {
+      info->hasText = true;
+      info->text += TextVariantDomText(*child);
+      if (info->x.empty()) {
+        const auto* x = child->findAttribute("x");
+        info->x = x == nullptr ? std::string() : *x;
+      }
+      if (info->y.empty()) {
+        const auto* y = child->findAttribute("y");
+        info->y = y == nullptr ? std::string() : *y;
+      }
+      continue;
+    }
+    if (child->name == "path") {
+      ++info->pathCount;
+    }
+    CollectTextVariantDescendants(*child, info);
+  }
+}
+
+static void CollectTextVariantGroupsInNode(const pagx::DOMNode& node,
+                                           std::vector<TextVariantGroupInfo>* groups) {
+  for (auto child = node.firstChild; child != nullptr; child = child->nextSibling) {
+    if (child->type != pagx::DOMNodeType::Element) {
+      continue;
+    }
+    if (child->name == "g") {
+      TextVariantGroupInfo info = {};
+      for (auto inner = child->firstChild; inner != nullptr; inner = inner->nextSibling) {
+        if (inner->type != pagx::DOMNodeType::Element || inner->name != "animate") {
+          continue;
+        }
+        const auto* attributeName = inner->findAttribute("attributeName");
+        if (attributeName == nullptr ||
+            (*attributeName != "opacity" && *attributeName != "visibility")) {
+          continue;
+        }
+        info.hasAnimate = true;
+        info.attributeName = *attributeName;
+        const auto* values = inner->findAttribute("values");
+        info.values = values == nullptr ? std::string() : *values;
+        const auto* keyTimes = inner->findAttribute("keyTimes");
+        info.keyTimes = keyTimes == nullptr ? std::string() : *keyTimes;
+        const auto* dur = inner->findAttribute("dur");
+        info.dur = dur == nullptr ? std::string() : *dur;
+        const auto* calcMode = inner->findAttribute("calcMode");
+        info.calcMode = calcMode == nullptr ? std::string() : *calcMode;
+        const auto* fill = inner->findAttribute("fill");
+        info.fill = fill == nullptr ? std::string() : *fill;
+        break;
+      }
+      if (info.hasAnimate) {
+        const auto* opacity = child->findAttribute("opacity");
+        info.opacity = opacity == nullptr ? std::string() : *opacity;
+        CollectTextVariantDescendants(*child, &info);
+        groups->push_back(std::move(info));
+      }
+    }
+    CollectTextVariantGroupsInNode(*child, groups);
+  }
+}
+
+static std::vector<TextVariantGroupInfo> CollectTextVariantGroups(const std::string& svg) {
+  std::vector<TextVariantGroupInfo> groups = {};
+  auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  if (dom == nullptr) {
+    return groups;
+  }
+  auto root = dom->getRootNode();
+  if (root == nullptr) {
+    return groups;
+  }
+  CollectTextVariantGroupsInNode(*root, &groups);
+  return groups;
+}
+
+static double EvaluateTextVariantOpacity(const TextVariantGroupInfo& group, double elapsedSeconds) {
+  if (!group.hasAnimate) {
+    return group.opacity.empty() ? 1.0 : std::strtod(group.opacity.c_str(), nullptr);
+  }
+  const double duration = std::strtod(group.dur.c_str(), nullptr);
+  auto values = SplitSvgSemicolonList(group.values);
+  auto keyTimes = SplitSvgSemicolonList(group.keyTimes);
+  if (!(duration > 0.0) || values.empty() || values.size() != keyTimes.size()) {
+    return -1.0;
+  }
+  const double clamped = std::max(0.0, elapsedSeconds);
+  const double normalized = clamped >= duration ? 1.0 : clamped / duration;
+  size_t active = 0;
+  for (size_t index = 0; index < keyTimes.size(); ++index) {
+    const double keyTime = std::strtod(keyTimes[index].c_str(), nullptr);
+    if (keyTime <= normalized + 1e-12) {
+      active = index;
+    } else {
+      break;
+    }
+  }
+  if (clamped >= duration) {
+    active = values.size() - 1;
+  }
+  return std::strtod(values[active].c_str(), nullptr);
+}
+
+static const TextVariantGroupInfo* FindTextVariantGroup(
+    const std::vector<TextVariantGroupInfo>& groups, const std::string& text) {
+  for (const auto& group : groups) {
+    if (group.hasText && group.text == text) {
+      return &group;
+    }
+  }
+  return nullptr;
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeTextHoldFixtureDocument(
+    pagx::LoopMode loop, int64_t evaluationOffset, bool playing,
+    pagx::Animation** outAnimation = nullptr,
+    pagx::TypedChannel<std::string>** outChannel = nullptr) {
+  auto doc = pagx::PAGXDocument::Make(300, 120);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* text = doc->makeNode<pagx::Text>("text");
+  text->text = "Hello";
+  text->position = {20, 70};
+  text->fontFamily = "Arial";
+  text->fontSize = 24;
+  auto* fill = MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 0.0f);
+  layer->contents = {text, fill};
+  doc->layers = {layer};
+  auto* animation = MakeAnimation(doc.get(), 120, loop);
+  auto* object = MakeAnimationObject(doc.get(), animation, "text");
+  auto* channel = MakeChannel<std::string>(doc.get(), object, "text");
+  channel->keyframes.push_back(
+      {0, std::string("Hello"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+  channel->keyframes.push_back(
+      {60, std::string("Animated"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+  AttachTimeline(layer, "anim", evaluationOffset, playing);
+  if (outAnimation != nullptr) {
+    *outAnimation = animation;
+  }
+  if (outChannel != nullptr) {
+    *outChannel = channel;
+  }
+  return doc;
+}
+
+static void ExpectTextHoldPolicyRejects(const std::shared_ptr<pagx::PAGXDocument>& doc,
+                                        const std::string& reasonToken) {
+  std::vector<std::string> strictWarnings = {};
+  std::vector<pagx::SVGDiagnostic> strictDiagnostics = {};
+  pagx::SVGExportOptions strict = {};
+  strict.textMode = pagx::SVGTextExportMode::Fidelity;
+  strict.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  strict.diagnostics = &strictDiagnostics;
+  auto strictSvg = pagx::SVGExporter::ToSVG(*doc, strict, &strictWarnings);
+  EXPECT_TRUE(strictSvg.empty()) << strictSvg;
+  bool strictWarning = false;
+  for (const auto& warning : strictWarnings) {
+    strictWarning = strictWarning || warning.find(reasonToken) != std::string::npos;
+  }
+  EXPECT_TRUE(strictWarning) << (strictWarnings.empty() ? "no warnings" : strictWarnings.front());
+  bool strictRejected = false;
+  for (const auto& diagnostic : strictDiagnostics) {
+    strictRejected = strictRejected || (diagnostic.action == pagx::SVGDiagnosticAction::Rejected &&
+                                        diagnostic.channelOrOutput == "text" &&
+                                        diagnostic.message.find(reasonToken) != std::string::npos);
+  }
+  EXPECT_TRUE(strictRejected) << reasonToken;
+
+  std::vector<std::string> bestWarnings = {};
+  std::vector<pagx::SVGDiagnostic> bestDiagnostics = {};
+  pagx::SVGExportOptions best = {};
+  best.textMode = pagx::SVGTextExportMode::Fidelity;
+  best.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  best.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+  best.diagnostics = &bestDiagnostics;
+  auto bestSvg = pagx::SVGExporter::ToSVG(*doc, best, &bestWarnings);
+  ASSERT_FALSE(bestSvg.empty());
+  EXPECT_EQ(bestSvg.find("<animate"), std::string::npos) << bestSvg;
+  EXPECT_TRUE(CollectTextVariantGroups(bestSvg).empty()) << bestSvg;
+  bool bestWarning = false;
+  for (const auto& warning : bestWarnings) {
+    bestWarning = bestWarning || warning.find(reasonToken) != std::string::npos;
+  }
+  EXPECT_TRUE(bestWarning) << (bestWarnings.empty() ? "no warnings" : bestWarnings.front());
+  bool frozen = false;
+  for (const auto& diagnostic : bestDiagnostics) {
+    frozen = frozen || (diagnostic.action == pagx::SVGDiagnosticAction::Frozen &&
+                        diagnostic.channelOrOutput == "text" &&
+                        diagnostic.consumedRangeOrFreezeTime == "template-static:t=0" &&
+                        diagnostic.message.find(reasonToken) != std::string::npos);
+  }
+  EXPECT_TRUE(frozen) << reasonToken;
 }
 
 static std::shared_ptr<pagx::PAGXDocument> MakeRectDocument(pagx::Rectangle** outRect = nullptr,
@@ -7842,8 +8115,299 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextFromEmptyGainsGlyphs) {
   opts.textMode = pagx::SVGTextExportMode::Fidelity;
   auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
   ASSERT_FALSE(svg.empty()) << svg;
-  // The non-empty variant must carry the shaped glyphs rather than an empty element.
-  EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+  auto groups = CollectTextVariantGroups(svg);
+  ASSERT_EQ(groups.size(), 1u) << svg;
+  const auto& group = groups.front();
+  EXPECT_FALSE(group.hasText);
+  EXPECT_GT(group.pathCount, 0u);
+  EXPECT_EQ(group.opacity, "0");
+  EXPECT_EQ(group.attributeName, "opacity");
+  EXPECT_EQ(group.values, "0;1;1");
+  EXPECT_EQ(group.keyTimes, "0;0.5;1");
+  EXPECT_EQ(group.dur, "1s");
+  EXPECT_EQ(group.calcMode, "discrete");
+  EXPECT_EQ(group.fill, "freeze");
+  EXPECT_EQ(CountOccurrences(svg, "<animate"), 1u);
+  // Every glyph path stays inside the gated variant; no static final-frame path remains.
+  EXPECT_EQ(CountOccurrences(svg, "<path"), group.pathCount);
+  EXPECT_NEAR(EvaluateTextVariantOpacity(group, 0.0), 0.0, 1e-6);
+  EXPECT_NEAR(EvaluateTextVariantOpacity(group, 0.499), 0.0, 1e-6);
+  EXPECT_NEAR(EvaluateTextVariantOpacity(group, 0.5), 1.0, 1e-6);
+  EXPECT_NEAR(EvaluateTextVariantOpacity(group, 1.0), 1.0, 1e-6);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextHoldSwitchesFixtureVariants) {
+  auto doc =
+      pagx::PAGXImporter::FromFile(ProjectPath::Absolute("resources/text/text_reshape_demo.pagx"));
+  ASSERT_NE(doc, nullptr);
+  pagx::FontConfig fontConfig;
+  fontConfig.registerFont(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"), 0,
+                          "NotoSansSC", "Regular");
+  pagx::SVGExportOptions nativeOptions = {};
+  nativeOptions.fontConfig = &fontConfig;
+  auto nativeSvg = pagx::SVGExporter::ToSVG(*doc, nativeOptions);
+  ASSERT_FALSE(nativeSvg.empty());
+  auto nativeGroups = CollectTextVariantGroups(nativeSvg);
+  ASSERT_EQ(nativeGroups.size(), 2u) << nativeSvg;
+  const auto* hello = FindTextVariantGroup(nativeGroups, "Hello");
+  const auto* animated = FindTextVariantGroup(nativeGroups, "Animated");
+  ASSERT_NE(hello, nullptr) << nativeSvg;
+  ASSERT_NE(animated, nullptr) << nativeSvg;
+  EXPECT_EQ(hello->values, "1;0;0");
+  EXPECT_EQ(animated->values, "0;1;1");
+  EXPECT_EQ(hello->opacity, "1");
+  EXPECT_EQ(animated->opacity, "0");
+  EXPECT_EQ(hello->keyTimes, "0;0.5;1");
+  EXPECT_EQ(animated->keyTimes, "0;0.5;1");
+  EXPECT_EQ(hello->dur, "2s");
+  EXPECT_EQ(animated->dur, "2s");
+  EXPECT_EQ(hello->calcMode, "discrete");
+  EXPECT_EQ(animated->calcMode, "discrete");
+  EXPECT_EQ(hello->fill, "freeze");
+  EXPECT_EQ(animated->fill, "freeze");
+  EXPECT_FALSE(hello->x.empty()) << nativeSvg;
+  EXPECT_FALSE(animated->x.empty()) << nativeSvg;
+  EXPECT_NE(hello->x, animated->x) << nativeSvg;
+  EXPECT_NE(hello->y, animated->y) << nativeSvg;
+  EXPECT_EQ(CountOccurrences(nativeSvg, "<animate"), 2u) << nativeSvg;
+  const double sampleTimes[] = {0.0, 0.5, 0.999, 1.0, 1.5, 2.0, 2.5};
+  for (double time : sampleTimes) {
+    const double helloOpacity = EvaluateTextVariantOpacity(*hello, time);
+    const double animatedOpacity = EvaluateTextVariantOpacity(*animated, time);
+    const bool helloVisible = helloOpacity > 0.5;
+    const bool animatedVisible = animatedOpacity > 0.5;
+    EXPECT_NE(helloVisible, animatedVisible) << time << nativeSvg;
+    EXPECT_EQ(helloVisible, time < 1.0) << time << nativeSvg;
+    EXPECT_EQ(animatedVisible, time >= 1.0) << time << nativeSvg;
+  }
+
+  pagx::SVGExportOptions fidelityOptions = nativeOptions;
+  fidelityOptions.textMode = pagx::SVGTextExportMode::Fidelity;
+  auto fidelitySvg = pagx::SVGExporter::ToSVG(*doc, fidelityOptions);
+  ASSERT_FALSE(fidelitySvg.empty());
+  auto fidelityGroups = CollectTextVariantGroups(fidelitySvg);
+  ASSERT_EQ(fidelityGroups.size(), 2u) << fidelitySvg;
+  EXPECT_EQ(fidelityGroups[0].values, "1;0;0");
+  EXPECT_EQ(fidelityGroups[1].values, "0;1;1");
+  EXPECT_EQ(fidelityGroups[0].keyTimes, "0;0.5;1");
+  EXPECT_EQ(fidelityGroups[1].keyTimes, "0;0.5;1");
+  EXPECT_EQ(fidelityGroups[0].dur, "2s");
+  EXPECT_EQ(fidelityGroups[1].dur, "2s");
+  EXPECT_EQ(fidelityGroups[0].calcMode, "discrete");
+  EXPECT_EQ(fidelityGroups[1].calcMode, "discrete");
+  EXPECT_EQ(fidelityGroups[0].fill, "freeze");
+  EXPECT_EQ(fidelityGroups[1].fill, "freeze");
+  EXPECT_GT(fidelityGroups[0].pathCount, 0u) << fidelitySvg;
+  EXPECT_GT(fidelityGroups[1].pathCount, 0u) << fidelitySvg;
+  EXPECT_FALSE(fidelityGroups[0].hasText);
+  EXPECT_FALSE(fidelityGroups[1].hasText);
+  for (double time : sampleTimes) {
+    const double first = EvaluateTextVariantOpacity(fidelityGroups[0], time);
+    const double second = EvaluateTextVariantOpacity(fidelityGroups[1], time);
+    EXPECT_NEAR(first + second, 1.0, 1e-6) << time;
+    EXPECT_EQ(first > 0.5, time < 1.0) << time;
+    EXPECT_EQ(second > 0.5, time >= 1.0) << time;
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextHoldNativeMergesSameRunPainters) {
+  auto doc = pagx::PAGXDocument::Make(240, 120);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* text = doc->makeNode<pagx::Text>("text");
+  text->text = "Hello";
+  text->position = {20, 70};
+  text->fontFamily = "Arial";
+  text->fontSize = 24;
+  auto* fill = MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 0.0f);
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* strokeColor = doc->makeNode<pagx::SolidColor>();
+  strokeColor->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  stroke->color = strokeColor;
+  stroke->width = 2;
+  stroke->align = pagx::StrokeAlign::Center;
+  layer->contents = {text, fill, stroke};
+  doc->layers = {layer};
+  auto* animation = MakeAnimation(doc.get(), 120, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "text");
+  auto* channel = MakeChannel<std::string>(doc.get(), object, "text");
+  channel->keyframes.push_back(
+      {0, std::string("Hello"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+  channel->keyframes.push_back(
+      {60, std::string("Animated"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  auto groups = CollectTextVariantGroups(svg);
+  ASSERT_EQ(groups.size(), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<text"), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "fill=\"#000000\""), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "stroke=\"#FF0000\""), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<animate"), 2u) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_TextShapingChannelsRejectOrFreeze) {
+  const char* const channels[] = {"fontFamily",    "fontStyle", "fontSize",
+                                  "letterSpacing", "fauxBold",  "fauxItalic"};
+  for (const auto* channelName : channels) {
+    auto doc = pagx::PAGXDocument::Make(200, 100);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* text = doc->makeNode<pagx::Text>("text");
+    text->text = "Hi";
+    text->position = {20, 60};
+    text->fontFamily = "Arial";
+    text->fontSize = 20;
+    layer->contents = {text, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 0.0f)};
+    doc->layers = {layer};
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "text");
+    if (std::strcmp(channelName, "fontSize") == 0 ||
+        std::strcmp(channelName, "letterSpacing") == 0) {
+      auto* channel = MakeChannel<float>(doc.get(), object, channelName);
+      channel->keyframes.push_back({0, 12.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+      channel->keyframes.push_back({60, 24.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    } else if (std::strcmp(channelName, "fauxBold") == 0 ||
+               std::strcmp(channelName, "fauxItalic") == 0) {
+      auto* channel = MakeChannel<bool>(doc.get(), object, channelName);
+      channel->keyframes.push_back({0, false, pagx::KeyframeInterpolationType::Hold, {}, {}});
+      channel->keyframes.push_back({60, true, pagx::KeyframeInterpolationType::Hold, {}, {}});
+    } else if (std::strcmp(channelName, "fontFamily") == 0) {
+      auto* channel = MakeChannel<std::string>(doc.get(), object, channelName);
+      channel->keyframes.push_back(
+          {0, std::string("Arial"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+      channel->keyframes.push_back(
+          {60, std::string("Helvetica"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+    } else {
+      auto* channel = MakeChannel<std::string>(doc.get(), object, channelName);
+      channel->keyframes.push_back(
+          {0, std::string("Regular"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+      channel->keyframes.push_back(
+          {60, std::string("Bold"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+    }
+    AttachTimeline(layer, "anim");
+    ExpectStrictChannelRejected(doc, channelName, "has no SMIL equivalent");
+
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions best = {};
+    best.textMode = pagx::SVGTextExportMode::Fidelity;
+    best.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+    best.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, best);
+    ASSERT_FALSE(svg.empty()) << channelName;
+    EXPECT_EQ(svg.find("<animate"), std::string::npos) << channelName << svg;
+    bool frozen = false;
+    for (const auto& diagnostic : diagnostics) {
+      frozen = frozen || (diagnostic.action == pagx::SVGDiagnosticAction::Frozen &&
+                          diagnostic.channelOrOutput == channelName &&
+                          diagnostic.consumedRangeOrFreezeTime == "template-static:t=0");
+    }
+    EXPECT_TRUE(frozen) << channelName;
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_TextHoldRejectsUnsupportedVariantShapes) {
+  {
+    pagx::Animation* animation = nullptr;
+    auto doc = MakeTextHoldFixtureDocument(pagx::LoopMode::Once, 0, true, &animation);
+    ASSERT_NE(animation, nullptr);
+    ASSERT_FALSE(animation->objects.empty());
+    auto* second = MakeChannel<std::string>(doc.get(), animation->objects.front(), "text");
+    second->keyframes.push_back(
+        {0, std::string("Other"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+    second->keyframes.push_back(
+        {60, std::string("Hello"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+    ExpectTextHoldPolicyRejects(doc, "ordered bindings");
+  }
+  {
+    auto doc = MakeTextHoldFixtureDocument(pagx::LoopMode::Loop, 0, true);
+    ExpectTextHoldPolicyRejects(doc, "once animation clock");
+  }
+  {
+    auto doc = MakeTextHoldFixtureDocument(pagx::LoopMode::Once, 30, true);
+    ExpectTextHoldPolicyRejects(doc, "zero offset");
+  }
+  {
+    auto doc = MakeTextHoldFixtureDocument(pagx::LoopMode::Once, 0, false);
+    ExpectTextHoldPolicyRejects(doc, "playing forward clock");
+  }
+  {
+    pagx::TypedChannel<std::string>* channel = nullptr;
+    auto doc = MakeTextHoldFixtureDocument(pagx::LoopMode::Once, 0, true, nullptr, &channel);
+    ASSERT_NE(channel, nullptr);
+    channel->keyframes.front().interpolation = pagx::KeyframeInterpolationType::Linear;
+    ExpectTextHoldPolicyRejects(doc, "hold keyframes");
+  }
+  {
+    pagx::TypedChannel<std::string>* channel = nullptr;
+    auto doc = MakeTextHoldFixtureDocument(pagx::LoopMode::Once, 0, true, nullptr, &channel);
+    ASSERT_NE(channel, nullptr);
+    channel->keyframes.back().value = "Line\nBreak";
+    ExpectTextHoldPolicyRejects(doc, "multiline text content");
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(240, 120);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* box = doc->makeNode<pagx::TextBox>("box");
+    box->width = 220;
+    box->height = 100;
+    auto* text = doc->makeNode<pagx::Text>("text");
+    text->text = "Hello";
+    text->fontFamily = "Arial";
+    text->fontSize = 20;
+    auto* fill = MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 0.0f);
+    box->elements = {text, fill};
+    layer->contents = {box};
+    doc->layers = {layer};
+    auto* animation = MakeAnimation(doc.get(), 120, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "text");
+    auto* channel = MakeChannel<std::string>(doc.get(), object, "text");
+    channel->keyframes.push_back(
+        {0, std::string("Hello"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+    channel->keyframes.push_back(
+        {60, std::string("Animated"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+    AttachTimeline(layer, "anim");
+    ExpectTextHoldPolicyRejects(doc, "TextBox");
+  }
+  {
+    pagx::TypedChannel<std::string>* channel = nullptr;
+    auto doc = MakeTextHoldFixtureDocument(pagx::LoopMode::Once, 0, true, nullptr, &channel);
+    auto* text = doc->findNode("text");
+    ASSERT_NE(text, nullptr);
+    ASSERT_EQ(text->nodeType(), pagx::NodeType::Text);
+    static_cast<pagx::Text*>(text)->text.clear();
+    ASSERT_NE(channel, nullptr);
+    channel->keyframes.front().value = std::string();
+    auto* modifier = doc->makeNode<pagx::TextModifier>("modifier");
+    modifier->fillColor = pagx::Color{1, 0, 0, 1};
+    ASSERT_FALSE(doc->layers.empty());
+    ASSERT_NE(doc->layers.front(), nullptr);
+    doc->layers.front()->contents.push_back(modifier);
+    ExpectTextHoldPolicyRejects(doc, "TextModifier");
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(240, 120);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* text = doc->makeNode<pagx::Text>("text");
+    text->text = "Hello";
+    text->position = {20, 70};
+    text->fontFamily = "Arial";
+    text->fontSize = 20;
+    auto* textPath = doc->makeNode<pagx::TextPath>("path");
+    textPath->path = doc->makeNode<pagx::PathData>();
+    *textPath->path = pagx::PathDataFromSVGString("M0 0 L200 0");
+    auto* fill = MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 0.0f);
+    layer->contents = {text, textPath, fill};
+    doc->layers = {layer};
+    auto* animation = MakeAnimation(doc.get(), 120, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "text");
+    auto* channel = MakeChannel<std::string>(doc.get(), object, "text");
+    channel->keyframes.push_back(
+        {0, std::string("Hello"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+    channel->keyframes.push_back(
+        {60, std::string("Animated"), pagx::KeyframeInterpolationType::Hold, {}, {}});
+    AttachTimeline(layer, "anim");
+    ExpectTextHoldPolicyRejects(doc, "TextPath");
+  }
 }
 
 // A14: an animated Rectangle re-resolves through the static TrimPath with an explicit geometry
@@ -8979,6 +9543,148 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimGroupAlpha) {
   EXPECT_NE(svg.find("values=\"1;0\""), std::string::npos);
 }
 
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimGroupAlphaKeepsOuterPainterConstant) {
+  for (int modeIndex = 0; modeIndex < 2; ++modeIndex) {
+    const bool animated = modeIndex != 0;
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* group = doc->makeNode<pagx::Group>("group");
+    group->alpha = 0.5f;
+    group->scale = {2.0f, 2.0f};
+    auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+    rect->position = {100, 100};
+    rect->size = {80, 80};
+    group->elements = {rect, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f)};
+    layer->contents = {group, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f, 0.4f)};
+    doc->layers.push_back(layer);
+    if (animated) {
+      auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+      auto* object = MakeAnimationObject(doc.get(), animation, "group");
+      auto* channel = MakeChannel<float>(doc.get(), object, "alpha");
+      channel->keyframes.push_back({0, 0.5f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+      channel->keyframes.push_back({60, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+      AttachTimeline(layer, "anim");
+    }
+
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+    ASSERT_NE(dom, nullptr) << svg;
+    auto root = dom->getRootNode();
+    ASSERT_NE(root, nullptr) << svg;
+    std::vector<const pagx::DOMNode*> rects = {};
+    std::vector<const pagx::DOMNode*> stack = {root.get()};
+    while (!stack.empty()) {
+      const pagx::DOMNode* node = stack.back();
+      stack.pop_back();
+      if (node != root.get() && node->type == pagx::DOMNodeType::Element && node->name == "rect") {
+        rects.push_back(node);
+      }
+      std::vector<const pagx::DOMNode*> children = {};
+      for (auto child = node->firstChild; child != nullptr; child = child->nextSibling) {
+        if (child->type == pagx::DOMNodeType::Element) {
+          children.push_back(child.get());
+        }
+      }
+      for (auto it = children.rbegin(); it != children.rend(); ++it) {
+        stack.push_back(*it);
+      }
+    }
+    ASSERT_EQ(rects.size(), 2u) << svg;
+    const pagx::DOMNode* innerRect = nullptr;
+    const pagx::DOMNode* outerRect = nullptr;
+    for (const auto* node : rects) {
+      const auto* fill = node->findAttribute("fill");
+      if (fill != nullptr && *fill == "#FF0000") {
+        innerRect = node;
+      } else if (fill != nullptr && *fill == "#0000FF") {
+        outerRect = node;
+      }
+    }
+    ASSERT_NE(innerRect, nullptr) << svg;
+    ASSERT_NE(outerRect, nullptr) << svg;
+    const auto* innerTransform = innerRect->findAttribute("transform");
+    const auto* outerTransform = outerRect->findAttribute("transform");
+    ASSERT_NE(innerTransform, nullptr) << svg;
+    ASSERT_NE(outerTransform, nullptr) << svg;
+    EXPECT_EQ(*innerTransform, *outerTransform) << svg;
+    const auto* innerOpacity = innerRect->findAttribute("fill-opacity");
+    const auto* outerOpacity = outerRect->findAttribute("fill-opacity");
+    ASSERT_NE(innerOpacity, nullptr) << svg;
+    ASSERT_NE(outerOpacity, nullptr) << svg;
+    EXPECT_EQ(*innerOpacity, "0.5") << svg;
+    EXPECT_EQ(*outerOpacity, "0.4") << svg;
+    size_t innerAnimates = 0;
+    for (auto child = innerRect->firstChild; child != nullptr; child = child->nextSibling) {
+      if (child->type != pagx::DOMNodeType::Element || child->name != "animate") {
+        continue;
+      }
+      ++innerAnimates;
+      const auto* attributeName = child->findAttribute("attributeName");
+      ASSERT_NE(attributeName, nullptr) << svg;
+      EXPECT_EQ(*attributeName, "fill-opacity") << svg;
+      const auto* values = child->findAttribute("values");
+      ASSERT_NE(values, nullptr) << svg;
+      EXPECT_EQ(*values, "0.5;0") << svg;
+    }
+    size_t outerAnimates = 0;
+    for (auto child = outerRect->firstChild; child != nullptr; child = child->nextSibling) {
+      if (child->type == pagx::DOMNodeType::Element && child->name == "animate") {
+        ++outerAnimates;
+      }
+    }
+    const size_t opacityTracks = CountOccurrences(svg, "attributeName=\"fill-opacity\"");
+    if (animated) {
+      EXPECT_EQ(opacityTracks, 1u) << svg;
+      EXPECT_EQ(innerAnimates, 1u) << svg;
+      EXPECT_EQ(outerAnimates, 0u) << svg;
+    } else {
+      EXPECT_EQ(opacityTracks, 0u) << svg;
+      EXPECT_EQ(innerAnimates, 0u) << svg;
+      EXPECT_EQ(outerAnimates, 0u) << svg;
+    }
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimGroupAlphaNativeTextFillStrokeKeepsOuterScope) {
+  auto doc = pagx::PAGXDocument::Make(240, 120);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* group = doc->makeNode<pagx::Group>("group");
+  group->alpha = 0.5f;
+  auto* text = doc->makeNode<pagx::Text>("text");
+  text->text = "Hello";
+  text->position = {20, 70};
+  text->fontFamily = "Arial";
+  text->fontSize = 24;
+  group->elements = {text};
+  auto* fill = MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 0.0f);
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* strokeColor = doc->makeNode<pagx::SolidColor>();
+  strokeColor->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  stroke->color = strokeColor;
+  stroke->width = 2;
+  stroke->align = pagx::StrokeAlign::Center;
+  layer->contents = {group, fill, stroke};
+  doc->layers = {layer};
+
+  auto* animation = MakeAnimation(doc.get(), 120, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "group");
+  auto* channel = MakeChannel<float>(doc.get(), object, "alpha");
+  channel->keyframes.push_back({0, 0.5f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({120, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(CountOccurrences(svg, "<text"), 1u) << svg;
+  EXPECT_EQ(svg.find("<animate"), std::string::npos) << svg;
+  auto textTag = FindSvgOpenTag(svg, "text", "fill=\"#000000\"");
+  ASSERT_FALSE(textTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(textTag, "stroke"), "#FF0000") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(textTag, "fill-opacity"), "1") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(textTag, "stroke-opacity"), "1") << svg;
+}
+
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimRectWidth) {
   auto doc = MakeRectDocument();
   auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
@@ -9228,6 +9934,94 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimEllipseWidthFastPath) {
   EXPECT_EQ(svg.find("attributeName=\"cx\""), std::string::npos) << svg;
   EXPECT_EQ(svg.find("attributeName=\"cy\""), std::string::npos) << svg;
   EXPECT_EQ(svg.find("attributeName=\"r\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimDegenerateEllipseCrossesSharedExtent) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* ellipse = doc->makeNode<pagx::Ellipse>("ellipse");
+  ellipse->position = {100, 100};
+  ellipse->size = {0.001f, 60.0f};
+  layer->contents = {ellipse, MakeSolidFillSVG(doc.get(), 1, 0, 0)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "ellipse");
+  auto* width = MakeChannel<float>(doc.get(), object, "size.width");
+  width->keyframes.push_back({0, 0.001f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto ellipseTag = FindSvgOpenTag(svg, "ellipse", "rx=\"");
+  ASSERT_FALSE(ellipseTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(ellipseTag, "rx"), "0.0025");
+  EXPECT_EQ(SvgOpenTagAttribute(ellipseTag, "ry"), "30");
+  auto rxTag = FindSvgOpenTag(svg, "animate", "attributeName=\"rx\"");
+  ASSERT_FALSE(rxTag.empty()) << svg;
+  auto values = SplitSvgSemicolonList(SvgOpenTagAttribute(rxTag, "values"));
+  auto keyTimes = SplitSvgSemicolonList(SvgOpenTagAttribute(rxTag, "keyTimes"));
+  ASSERT_EQ(values.size(), keyTimes.size());
+  EXPECT_GT(values.size(), 2u);
+  EXPECT_NEAR(std::stof(values.front()), 0.0025f, 1e-6f);
+  EXPECT_NEAR(std::stof(values.back()), 10.0f, 1e-3f);
+  for (const auto& value : values) {
+    float number = std::stof(value);
+    EXPECT_TRUE(std::isfinite(number));
+    EXPECT_GE(number, 0.0024999f);
+    EXPECT_LE(number, 10.001f);
+  }
+  EXPECT_EQ(svg.find("attributeName=\"ry\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<circle"), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AnimDegenerateEllipseMultiTrackCrossesSharedExtent) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* ellipse = doc->makeNode<pagx::Ellipse>("ellipse");
+  ellipse->position = {100, 100};
+  ellipse->size = {0.001f, 60.0f};
+  layer->contents = {ellipse, MakeSolidFillSVG(doc.get(), 1, 0, 0)};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "ellipse");
+  auto* width = MakeChannel<float>(doc.get(), object, "size.width");
+  width->keyframes.push_back({0, 0.001f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* positionX = MakeChannel<float>(doc.get(), object, "position.x");
+  positionX->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  positionX->keyframes.push_back({60, 120.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto ellipseTag = FindSvgOpenTag(svg, "ellipse", "rx=\"");
+  ASSERT_FALSE(ellipseTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(ellipseTag, "rx"), "0.0025");
+  EXPECT_EQ(SvgOpenTagAttribute(ellipseTag, "ry"), "30");
+  auto rxTag = FindSvgOpenTag(svg, "animate", "attributeName=\"rx\"");
+  ASSERT_FALSE(rxTag.empty()) << svg;
+  auto values = SplitSvgSemicolonList(SvgOpenTagAttribute(rxTag, "values"));
+  auto keyTimes = SplitSvgSemicolonList(SvgOpenTagAttribute(rxTag, "keyTimes"));
+  ASSERT_EQ(values.size(), keyTimes.size());
+  EXPECT_GT(values.size(), 2u);
+  EXPECT_NEAR(std::stof(values.front()), 0.0025f, 1e-6f);
+  EXPECT_NEAR(std::stof(values.back()), 10.0f, 1e-3f);
+  for (const auto& value : values) {
+    float number = std::stof(value);
+    EXPECT_TRUE(std::isfinite(number));
+    EXPECT_GE(number, 0.0024999f);
+    EXPECT_LE(number, 10.001f);
+  }
+  auto cxTag = FindSvgOpenTag(svg, "animate", "attributeName=\"cx\"");
+  ASSERT_FALSE(cxTag.empty()) << svg;
+  auto cxValues = SplitSvgSemicolonList(SvgOpenTagAttribute(cxTag, "values"));
+  ASSERT_FALSE(cxValues.empty()) << svg;
+  EXPECT_NEAR(std::stof(cxValues.front()), 100.0f, 1e-3f);
+  EXPECT_NEAR(std::stof(cxValues.back()), 120.0f, 1e-3f);
+  EXPECT_NE(svg.find("attributeName=\"ry\""), std::string::npos) << svg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AnimEllipseHeightFastPath) {
@@ -9764,11 +10558,17 @@ PAGX_TEST(PAGXSVGTest, SVGCoverageLedgerIsComplete) {
   EXPECT_EQ(pagx::SVGClassifiedNodeTypeCount(), 30u);
 
   // The reverse direction: a stale ledger row would claim a channel the model no longer has.
+  size_t supported = 0;
+  size_t planned = 0;
   for (const auto& entry : pagx::SVGChannelLedger()) {
     EXPECT_TRUE(pagx::IsAnimatableChannel(entry.type, entry.channel))
         << "stale ledger row: " << pagx::NodeTypeName(entry.type) << "." << entry.channel;
     EXPECT_NE(entry.note, nullptr);
+    supported += entry.status == pagx::SVGChannelStatus::Supported ? 1 : 0;
+    planned += entry.status == pagx::SVGChannelStatus::Planned ? 1 : 0;
   }
+  EXPECT_EQ(supported, 120u);
+  EXPECT_EQ(planned, 55u);
 }
 
 // The capability document is generated from the ledger. Regenerate it by running this test and
@@ -10320,6 +11120,33 @@ PAGX_TEST(PAGXSVGTest, SVGChannelDescriptorMatchesLedger) {
   auto supported = pagx::DescribeSVGChannel(pagx::NodeType::Layer, "blendMode");
   EXPECT_EQ(supported.capability, pagx::SVGCapabilityClass::Native);
   EXPECT_TRUE(pagx::IsSVGChannelSupported(pagx::NodeType::Layer, "blendMode"));
+
+  // A Supported ledger row alone does not prove an emitter exists; the Text channels are pinned
+  // here and the Strict/BestEffort export tests exercise their actual output contract.
+  auto text = pagx::DescribeSVGChannel(pagx::NodeType::Text, "text");
+  EXPECT_EQ(text.status, pagx::SVGChannelStatus::Supported);
+  EXPECT_EQ(text.capability, pagx::SVGCapabilityClass::Generated);
+  EXPECT_EQ(text.representation, pagx::SVGChannelRepresentation::SampledData);
+  EXPECT_EQ(text.consumer, pagx::SVGChannelConsumer::PreparedText);
+  EXPECT_TRUE(pagx::IsSVGChannelSupported(pagx::NodeType::Text, "text"));
+  EXPECT_TRUE(pagx::ValidateSVGChannelOutput(text, pagx::SVGChannelConsumer::PreparedText,
+                                             pagx::SVGChannelRepresentation::SampledData,
+                                             pagx::ChannelValueType::String, nullptr));
+  EXPECT_TRUE(pagx::IsSVGChannelSupported(pagx::NodeType::Text, "x"));
+  EXPECT_TRUE(pagx::IsSVGChannelSupported(pagx::NodeType::Text, "y"));
+  const char* const shapingChannels[] = {"fontFamily",    "fontStyle", "fontSize",
+                                         "letterSpacing", "fauxBold",  "fauxItalic"};
+  for (const auto* channelName : shapingChannels) {
+    auto shaping = pagx::DescribeSVGChannel(pagx::NodeType::Text, channelName);
+    EXPECT_EQ(shaping.status, pagx::SVGChannelStatus::Planned);
+    EXPECT_EQ(shaping.capability, pagx::SVGCapabilityClass::Unsupported);
+    EXPECT_EQ(shaping.representation, pagx::SVGChannelRepresentation::None);
+    EXPECT_FALSE(pagx::IsSVGChannelSupported(pagx::NodeType::Text, channelName));
+    EXPECT_FALSE(pagx::SVGAnimationPlan::SupportsChannel(pagx::NodeType::Text, channelName));
+    EXPECT_FALSE(pagx::ValidateSVGChannelOutput(shaping, pagx::SVGChannelConsumer::PreparedText,
+                                                pagx::SVGChannelRepresentation::SampledData,
+                                                pagx::ChannelValueType::Float, nullptr));
+  }
 }
 
 // An animation that cannot produce a track must be reported, not silently treated as animated.
@@ -10651,10 +11478,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FilterChainAdvancesAfterDropShadow) {
   EXPECT_LT(resultPos, blurPos) << svg;
 }
 
-// ST4 remainder: a stroke-only contour mask cannot become a clip region, because <clipPath> uses
-// the filled area. It is emitted as an alpha mask so the stroke ring stays visible.
-// tgfx ignores a hidden mask root, so the owner renders unmasked and no mask def is emitted.
-PAGX_TEST(PAGXSVGTest, SVGExport_HiddenMaskRootIsIgnored) {
+// A hidden authored mask root is forced visible and bound by the runtime, so the Alpha mask applies
+// to its owner while the mask layer itself is not painted as ordinary content.
+PAGX_TEST(PAGXSVGTest, SVGExport_HiddenMaskRootMasksOwnerWithoutContent) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* mask = doc->makeNode<pagx::Layer>("hiddenMask");
   mask->visible = false;
@@ -10674,9 +11500,60 @@ PAGX_TEST(PAGXSVGTest, SVGExport_HiddenMaskRootIsIgnored) {
   doc->layers.push_back(owner);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_EQ(svg.find("<mask"), std::string::npos);
-  EXPECT_EQ(svg.find("mask=\"url(#"), std::string::npos);
-  EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos);
+  auto maskStart = svg.find("<mask id=\"hiddenMask_a\"");
+  ASSERT_NE(maskStart, std::string::npos) << svg;
+  auto maskEnd = svg.find("</mask>", maskStart);
+  ASSERT_NE(maskEnd, std::string::npos) << svg;
+  EXPECT_NE(svg.find("mask=\"url(#hiddenMask_a)\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos) << svg;
+  auto whitePos = svg.find("fill=\"#FFFFFF\"");
+  ASSERT_NE(whitePos, std::string::npos) << svg;
+  EXPECT_GT(whitePos, maskStart) << svg;
+  EXPECT_LT(whitePos, maskEnd) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "fill=\"#FFFFFF\""), 1u) << svg;
+  EXPECT_EQ(svg.find("id=\"hiddenMask\""), std::string::npos) << svg;
+}
+
+// The hidden contour mask root is forced visible and bound by the runtime, so its path point
+// animation stays inside the referenced <clipPath> and a static export keeps the clipPath.
+PAGX_TEST(PAGXSVGTest, SVGExport_HiddenContourMaskPathPointsAnimation) {
+  auto doc = pagx::PAGXImporter::FromFile(
+      ProjectPath::Absolute("resources/pagx_to_html/animations/mask/01_path_points.pagx"));
+  ASSERT_NE(doc, nullptr);
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto clipStart = svg.find("<clipPath");
+  ASSERT_NE(clipStart, std::string::npos) << svg;
+  auto clipTagEnd = svg.find('>', clipStart);
+  ASSERT_NE(clipTagEnd, std::string::npos) << svg;
+  auto clipTag = svg.substr(clipStart, clipTagEnd - clipStart + 1);
+  auto clipId = SvgOpenTagAttribute(clipTag, "id");
+  ASSERT_FALSE(clipId.empty()) << svg;
+  EXPECT_NE(svg.find("clip-path=\"url(#" + clipId + ")\""), std::string::npos) << svg;
+  auto clipEnd = svg.find("</clipPath>", clipStart);
+  ASSERT_NE(clipEnd, std::string::npos) << svg;
+  auto clipContent = svg.substr(clipStart, clipEnd - clipStart);
+  auto valuesList = CollectAnimateValues(clipContent, "attributeName=\"d\"");
+  ASSERT_FALSE(valuesList.empty()) << svg;
+  auto values = JoinAnimateValues(valuesList);
+  auto separator = values.find(';');
+  ASSERT_NE(separator, std::string::npos) << values;
+  auto initialData = pagx::PathDataFromSVGString(values.substr(0, separator));
+  auto finalData = pagx::PathDataFromSVGString(values.substr(values.rfind(';') + 1));
+  ASSERT_GE(initialData.points().size(), 3u) << values;
+  ASSERT_GE(finalData.points().size(), 3u) << values;
+  EXPECT_FLOAT_EQ(initialData.points()[1].x, 280.0f) << values;
+  EXPECT_FLOAT_EQ(initialData.points()[2].x, 280.0f) << values;
+  EXPECT_FLOAT_EQ(finalData.points()[1].x, 40.0f) << values;
+  EXPECT_FLOAT_EQ(finalData.points()[2].x, 40.0f) << values;
+
+  pagx::SVGExportOptions staticOptions = {};
+  staticOptions.exportAnimation = false;
+  auto staticSvg = pagx::SVGExporter::ToSVG(*doc, staticOptions);
+  ASSERT_FALSE(staticSvg.empty()) << staticSvg;
+  EXPECT_NE(staticSvg.find("<clipPath id=\"" + clipId + "\""), std::string::npos) << staticSvg;
+  EXPECT_NE(staticSvg.find("clip-path=\"url(#" + clipId + ")\""), std::string::npos) << staticSvg;
+  EXPECT_EQ(staticSvg.find("attributeName=\"d\""), std::string::npos) << staticSvg;
 }
 
 // The mask root layer's own alpha and filters contribute to the mask body; dropping them would
@@ -12325,7 +13202,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathEmitsPlacedGlyphs) {
   *textPath->path = pagx::PathDataFromSVGString("M0 0 L100 0");
   textPath->firstMargin = 10;
   auto* layer = doc->makeNode<pagx::Layer>();
-  layer->contents = {text, textPath, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  auto* fill = MakeSolidFillSVG(doc.get(), 0, 0, 1);
+  layer->contents = {text, textPath, fill};
   doc->layers.push_back(layer);
 
   // Fidelity owns the final placed positions and the embedded face for the pre-shaped run.
@@ -12340,6 +13218,32 @@ PAGX_TEST(PAGXSVGTest, SVGExport_TextPathEmitsPlacedGlyphs) {
   EXPECT_NE(svg.find(">AAA</text>"), std::string::npos) << svg;
   EXPECT_NE(svg.find("x=\"10 30 50"), std::string::npos) << svg;
   EXPECT_NE(svg.find("font-family=\"pagx-font-"), std::string::npos) << svg;
+
+  // A translated, non-uniformly scaled group moves the final glyphs with the group while the
+  // TextPath layout stays in scope-local coordinates.
+  auto* group = doc->makeNode<pagx::Group>();
+  group->position = {30, 20};
+  group->scale = {2, 3};
+  group->elements = {text, textPath, fill};
+  layer->contents = {group};
+  auto groupedSvg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(groupedSvg.empty()) << groupedSvg;
+  EXPECT_NE(groupedSvg.find("x=\"10 30 50"), std::string::npos) << groupedSvg;
+  EXPECT_NE(groupedSvg.find("<text transform=\"matrix(2 0 0 3 30 20)\""), std::string::npos)
+      << groupedSvg;
+
+  // An enclosing group composes its transform after the inner group without changing the local
+  // TextPath layout.
+  auto* outer = doc->makeNode<pagx::Group>();
+  outer->position = {5, 7};
+  outer->scale = {2, 2};
+  outer->elements = {group};
+  layer->contents = {outer};
+  auto nestedSvg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(nestedSvg.empty()) << nestedSvg;
+  EXPECT_NE(nestedSvg.find("x=\"10 30 50"), std::string::npos) << nestedSvg;
+  EXPECT_NE(nestedSvg.find("<text transform=\"matrix(4 0 0 6 65 47)\""), std::string::npos)
+      << nestedSvg;
 }
 
 // BestEffort has no authored fallback: an animated scope whose prepared chain cannot host TextPath
@@ -12431,6 +13335,53 @@ PAGX_TEST(PAGXSVGTest, SVGExport_NegativeAxisEllipseKeepsStrokeMicroContour) {
   EXPECT_NE(svg.find("<circle"), std::string::npos);
   EXPECT_NE(svg.find("stroke=\"#0000FF\""), std::string::npos);
   EXPECT_NE(svg.find("r=\"0.0025"), std::string::npos);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_DegenerateEllipseFillSkippedStrokeUsesSharedExtent) {
+  auto fillDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* fillLayer = fillDoc->makeNode<pagx::Layer>();
+  auto* fillEllipse = fillDoc->makeNode<pagx::Ellipse>();
+  fillEllipse->position = {50, 50};
+  fillEllipse->size = {0, -10};
+  fillLayer->contents = {fillEllipse, MakeSolidFillSVG(fillDoc.get(), 1, 0, 0)};
+  fillDoc->layers.push_back(fillLayer);
+  auto fillSvg = pagx::SVGExporter::ToSVG(*fillDoc);
+  EXPECT_EQ(fillSvg.find("<ellipse"), std::string::npos) << fillSvg;
+  EXPECT_EQ(fillSvg.find("<circle"), std::string::npos) << fillSvg;
+
+  auto strokeDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* strokeLayer = strokeDoc->makeNode<pagx::Layer>();
+  auto* strokeEllipse = strokeDoc->makeNode<pagx::Ellipse>();
+  strokeEllipse->position = {50, 50};
+  strokeEllipse->size = {0, -10};
+  auto* stroke = strokeDoc->makeNode<pagx::Stroke>();
+  stroke->color = strokeDoc->makeNode<pagx::SolidColor>();
+  static_cast<pagx::SolidColor*>(stroke->color)->color = {1, 0, 0, 1};
+  stroke->width = 2.0f;
+  strokeLayer->contents = {strokeEllipse, stroke};
+  strokeDoc->layers.push_back(strokeLayer);
+  auto strokeSvg = pagx::SVGExporter::ToSVG(*strokeDoc);
+  EXPECT_NE(strokeSvg.find("<circle"), std::string::npos) << strokeSvg;
+  EXPECT_NE(strokeSvg.find("r=\"0.0025"), std::string::npos) << strokeSvg;
+  EXPECT_NE(strokeSvg.find("stroke=\"#FF0000\""), std::string::npos) << strokeSvg;
+
+  auto trimDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* trimLayer = trimDoc->makeNode<pagx::Layer>();
+  auto* trimEllipse = trimDoc->makeNode<pagx::Ellipse>();
+  trimEllipse->position = {50, 50};
+  trimEllipse->size = {0.004f, 60.0f};
+  auto* trim = trimDoc->makeNode<pagx::TrimPath>();
+  trim->start = 0.0f;
+  trim->end = 0.5f;
+  auto* trimStroke = trimDoc->makeNode<pagx::Stroke>();
+  trimStroke->color = trimDoc->makeNode<pagx::SolidColor>();
+  static_cast<pagx::SolidColor*>(trimStroke->color)->color = {0, 0, 1, 1};
+  trimStroke->width = 2.0f;
+  trimLayer->contents = {trimEllipse, trim, trimStroke};
+  trimDoc->layers.push_back(trimLayer);
+  auto trimSvg = pagx::SVGExporter::ToSVG(*trimDoc);
+  EXPECT_NE(trimSvg.find("<path"), std::string::npos) << trimSvg;
+  EXPECT_NE(trimSvg.find("d=\"M"), std::string::npos) << trimSvg;
 }
 
 static std::string ExportReversedPathData(bool reversed) {
@@ -22132,6 +23083,1778 @@ PAGX_TEST(PAGXSVGTest, SVGExport_BackdropCompositeBudgetFailureReportsBudgetExce
                             diagnostic.action == pagx::SVGDiagnosticAction::Rejected);
   }
   EXPECT_TRUE(rejected);
+}
+
+static std::string FirstSvgAttributeValue(const std::string& svg,
+                                          const std::string& attributeName) {
+  const std::string prefix = " " + attributeName + "=\"";
+  auto pos = svg.find(prefix);
+  if (pos == std::string::npos) {
+    return {};
+  }
+  pos += prefix.size();
+  auto end = svg.find('"', pos);
+  if (end == std::string::npos) {
+    return {};
+  }
+  return svg.substr(pos, end - pos);
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeDashedRectDocument(
+    const std::vector<float>& dashes, float width, pagx::LineCap cap, bool adaptive,
+    float dashOffset = 0.0f, pagx::StrokeAlign align = pagx::StrokeAlign::Center) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 100};
+  rect->size = {100, 100};
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {1, 0, 0, 1};
+  stroke->color = color;
+  stroke->width = width;
+  stroke->cap = cap;
+  stroke->dashes = dashes;
+  stroke->dashOffset = dashOffset;
+  stroke->dashAdaptive = adaptive;
+  stroke->align = align;
+  layer->contents = {rect, stroke};
+  doc->layers.push_back(layer);
+  return doc;
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeDashedPathDocument(const std::vector<float>& dashes,
+                                                                  float width, pagx::LineCap cap,
+                                                                  bool adaptive) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* path = doc->makeNode<pagx::Path>();
+  path->data = doc->makeNode<pagx::PathData>();
+  *path->data = pagx::PathDataFromSVGString("M20 20 L180 20 L180 180 L20 180 Z");
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {1, 0, 0, 1};
+  stroke->color = color;
+  stroke->width = width;
+  stroke->cap = cap;
+  stroke->dashes = dashes;
+  stroke->dashAdaptive = adaptive;
+  layer->contents = {path, stroke};
+  doc->layers.push_back(layer);
+  return doc;
+}
+
+static bool HasRejectedDiagnostic(const std::vector<pagx::SVGDiagnostic>& diagnostics,
+                                  const char* reasonCode) {
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.action == pagx::SVGDiagnosticAction::Rejected &&
+        diagnostic.reasonCode == reasonCode) {
+      return true;
+    }
+  }
+  return false;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedDashPatternKeepsNativeDashArray) {
+  struct NativeDashCase {
+    std::vector<float> dashes = {};
+    std::string expected = {};
+  };
+  const std::vector<NativeDashCase> cases = {
+      {{4.0f, 1.0f, 4.0f, 5.0f}, "9,5"},
+      {{4.0f, 3.0f, 4.0f, 5.0f}, "4,3,4,5"},
+      {{5.0f}, "5,5"},
+  };
+  for (const auto& nativeCase : cases) {
+    auto doc = MakeDashedRectDocument(nativeCase.dashes, 2.0f, pagx::LineCap::Square, false, 3.0f);
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("stroke-dasharray=\"" + nativeCase.expected + "\""), std::string::npos)
+        << svg;
+    EXPECT_NE(svg.find("stroke-dashoffset=\"3\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("<rect"), std::string::npos) << svg;
+  }
+
+  {
+    auto doc = MakeDashedRectDocument({10.0f, 1.0f}, 2.0f, pagx::LineCap::Square, false);
+    std::vector<std::string> warnings;
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke=\"#FF0000\""), std::string::npos) << svg;
+    EXPECT_TRUE(warnings.empty());
+    EXPECT_TRUE(diagnostics.empty());
+  }
+  {
+    auto doc = MakeDashedRectDocument({}, 2.0f, pagx::LineCap::Square, false);
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+  }
+  {
+    auto doc = MakeDashedRectDocument({10.0f, 1.0f}, 2.0f, pagx::LineCap::Square, true);
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke=\"#FF0000\""), std::string::npos) << svg;
+  }
+  {
+    auto doc = MakeDashedRectDocument({10.0f, 1.0f}, 2.0f, pagx::LineCap::Square, false, 0.0f,
+                                      pagx::StrokeAlign::Inside);
+    std::vector<std::string> warnings;
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+    EXPECT_TRUE(warnings.empty());
+    EXPECT_TRUE(diagnostics.empty());
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedDashPatternMaterializesWithSharedRules) {
+  {
+    auto denseDoc =
+        MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    auto mergedDoc = MakeDashedRectDocument({9.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    auto denseSvg = pagx::SVGExporter::ToSVG(*denseDoc);
+    auto mergedSvg = pagx::SVGExporter::ToSVG(*mergedDoc);
+    ASSERT_FALSE(denseSvg.empty()) << denseSvg;
+    ASSERT_FALSE(mergedSvg.empty()) << mergedSvg;
+    EXPECT_EQ(denseSvg.find("stroke-dasharray"), std::string::npos) << denseSvg;
+    auto denseData = FirstSvgAttributeValue(denseSvg, "d");
+    auto mergedData = FirstSvgAttributeValue(mergedSvg, "d");
+    EXPECT_FALSE(denseData.empty());
+    EXPECT_EQ(denseData, mergedData);
+  }
+  {
+    auto denseDoc =
+        MakeDashedPathDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    auto mergedDoc = MakeDashedPathDocument({9.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    auto denseSvg = pagx::SVGExporter::ToSVG(*denseDoc);
+    auto mergedSvg = pagx::SVGExporter::ToSVG(*mergedDoc);
+    ASSERT_FALSE(denseSvg.empty()) << denseSvg;
+    ASSERT_FALSE(mergedSvg.empty()) << mergedSvg;
+    EXPECT_EQ(denseSvg.find("stroke-dasharray"), std::string::npos) << denseSvg;
+    auto denseData = FirstSvgAttributeValue(denseSvg, "d");
+    auto mergedData = FirstSvgAttributeValue(mergedSvg, "d");
+    EXPECT_FALSE(denseData.empty());
+    EXPECT_EQ(denseData, mergedData);
+  }
+  {
+    auto fixedDoc = MakeDashedRectDocument({10.0f, 5.0f}, 2.0f, pagx::LineCap::Butt, false, 0.0f,
+                                           pagx::StrokeAlign::Inside);
+    auto adaptiveDoc = MakeDashedRectDocument({10.0f, 5.0f}, 2.0f, pagx::LineCap::Butt, true, 0.0f,
+                                              pagx::StrokeAlign::Inside);
+    auto fixedSvg = pagx::SVGExporter::ToSVG(*fixedDoc);
+    auto adaptiveSvg = pagx::SVGExporter::ToSVG(*adaptiveDoc);
+    ASSERT_FALSE(fixedSvg.empty()) << fixedSvg;
+    ASSERT_FALSE(adaptiveSvg.empty()) << adaptiveSvg;
+    EXPECT_EQ(fixedSvg.find("stroke-dasharray"), std::string::npos) << fixedSvg;
+    auto fixedData = FirstSvgAttributeValue(fixedSvg, "d");
+    auto adaptiveData = FirstSvgAttributeValue(adaptiveSvg, "d");
+    EXPECT_FALSE(fixedData.empty());
+    EXPECT_FALSE(adaptiveData.empty());
+    EXPECT_NE(fixedData, adaptiveData);
+  }
+  {
+    auto denseDoc = MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square,
+                                           false, 0.0f, pagx::StrokeAlign::Inside);
+    auto mergedDoc = MakeDashedRectDocument({9.0f, 5.0f}, 2.0f, pagx::LineCap::Square, false, 0.0f,
+                                            pagx::StrokeAlign::Inside);
+    auto keptDoc = MakeDashedRectDocument({4.0f, 3.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square,
+                                          false, 0.0f, pagx::StrokeAlign::Inside);
+    auto mergedPairDoc = MakeDashedRectDocument({11.0f, 5.0f}, 2.0f, pagx::LineCap::Square, false,
+                                                0.0f, pagx::StrokeAlign::Inside);
+    auto denseSvg = pagx::SVGExporter::ToSVG(*denseDoc);
+    auto mergedSvg = pagx::SVGExporter::ToSVG(*mergedDoc);
+    auto keptSvg = pagx::SVGExporter::ToSVG(*keptDoc);
+    auto mergedPairSvg = pagx::SVGExporter::ToSVG(*mergedPairDoc);
+    ASSERT_FALSE(denseSvg.empty()) << denseSvg;
+    ASSERT_FALSE(mergedSvg.empty()) << mergedSvg;
+    ASSERT_FALSE(keptSvg.empty()) << keptSvg;
+    ASSERT_FALSE(mergedPairSvg.empty()) << mergedPairSvg;
+    EXPECT_EQ(FirstSvgAttributeValue(denseSvg, "d"), FirstSvgAttributeValue(mergedSvg, "d"));
+    EXPECT_NE(FirstSvgAttributeValue(keptSvg, "d"), FirstSvgAttributeValue(mergedPairSvg, "d"));
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedDashPatternKeepsDashOffsetAnimation) {
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, false);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* channel = MakeChannel<float>(doc.get(), object, "dashOffset");
+    channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    channel->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("stroke-dasharray=\"9,5\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("attributeName=\"stroke-dashoffset\""), std::string::npos) << svg;
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* channel = MakeChannel<float>(doc.get(), object, "dashOffset");
+    channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    channel->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty());
+    EXPECT_TRUE(HasRejectedDiagnostic(diagnostics, "stroke-dash-materialize"));
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedDashPatternRejectsInvalidAndFailedMaterialization) {
+  {
+    auto doc = MakeDashedRectDocument({-1.0f, 2.0f}, 2.0f, pagx::LineCap::Butt, false);
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty());
+    EXPECT_TRUE(HasRejectedDiagnostic(diagnostics, "stroke-dash-invalid"));
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 2.0f}, 2.0f, pagx::LineCap::Butt, false,
+                                      std::numeric_limits<float>::quiet_NaN());
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty());
+    EXPECT_TRUE(HasRejectedDiagnostic(diagnostics, "stroke-dash-invalid"));
+  }
+  {
+    auto doc = MakeDashedRectDocument({0.0001f, 0.0001f}, 1.0f, pagx::LineCap::Butt, true);
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty());
+    EXPECT_TRUE(HasRejectedDiagnostic(diagnostics, "stroke-dash-materialize"));
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_FixedSquareDashWidthThresholdUsesNativeDiscreteDashArray) {
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 3.0f}, 2.0f, pagx::LineCap::Square, false);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* width = MakeChannel<float>(doc.get(), object, "width");
+    width->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << diagnostics.size();
+    EXPECT_TRUE(diagnostics.empty()) << svg;
+    EXPECT_NE(svg.find("stroke-dasharray=\"4,3\""), std::string::npos) << svg;
+    auto dashTag = FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dasharray\"");
+    ASSERT_FALSE(dashTag.empty()) << svg;
+    EXPECT_EQ(SvgOpenTagAttribute(dashTag, "values"), "4,3;none") << dashTag;
+    EXPECT_EQ(SvgOpenTagAttribute(dashTag, "keyTimes"), "0;0.5") << dashTag;
+    EXPECT_EQ(SvgOpenTagAttribute(dashTag, "calcMode"), "discrete") << dashTag;
+    auto widthTag = FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-width\"");
+    ASSERT_FALSE(widthTag.empty()) << svg;
+    EXPECT_EQ(SvgOpenTagAttribute(widthTag, "values"), "2;4") << widthTag;
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 3.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, false);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* width = MakeChannel<float>(doc.get(), object, "width");
+    width->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("stroke-dasharray=\"4,3,4,5\""), std::string::npos) << svg;
+    auto dashTag = FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dasharray\"");
+    ASSERT_FALSE(dashTag.empty()) << svg;
+    EXPECT_EQ(SvgOpenTagAttribute(dashTag, "values"), "4,3,4,5;11,5") << dashTag;
+    EXPECT_EQ(SvgOpenTagAttribute(dashTag, "keyTimes"), "0;0.5") << dashTag;
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 0.0f, 4.0f, 3.0f}, 2.0f, pagx::LineCap::Square, false);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* width = MakeChannel<float>(doc.get(), object, "width");
+    width->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("stroke-dasharray=\"8,3\""), std::string::npos) << svg;
+    auto dashTag = FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dasharray\"");
+    ASSERT_FALSE(dashTag.empty()) << svg;
+    EXPECT_EQ(SvgOpenTagAttribute(dashTag, "values"), "8,3;none") << dashTag;
+    EXPECT_EQ(SvgOpenTagAttribute(dashTag, "keyTimes"), "0;0.5") << dashTag;
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 3.0f, 2.0f, 3.0f}, 2.0f, pagx::LineCap::Square, false);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* width = MakeChannel<float>(doc.get(), object, "width");
+    width->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("stroke-dasharray=\"4,3,2,3\""), std::string::npos) << svg;
+    auto dashTag = FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dasharray\"");
+    ASSERT_FALSE(dashTag.empty()) << svg;
+    EXPECT_EQ(SvgOpenTagAttribute(dashTag, "values"), "4,3,2,3;none") << dashTag;
+    EXPECT_EQ(SvgOpenTagAttribute(dashTag, "keyTimes"), "0;0.5") << dashTag;
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_FixedSquareDashInitialNoCutoutTransitionsToPattern) {
+  auto doc = MakeDashedRectDocument({4.0f, 3.0f}, 4.0f, pagx::LineCap::Square, false);
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+  auto* width = MakeChannel<float>(doc.get(), object, "width");
+  width->keyframes.push_back({0, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({60, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << diagnostics.size();
+  EXPECT_TRUE(diagnostics.empty()) << svg;
+  EXPECT_EQ(svg.find(" stroke-dasharray=\""), std::string::npos) << svg;
+  auto dashTag = FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dasharray\"");
+  ASSERT_FALSE(dashTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(dashTag, "values"), "none;4,3") << dashTag;
+  EXPECT_EQ(SvgOpenTagAttribute(dashTag, "keyTimes"), "0;0.500001") << dashTag;
+  EXPECT_EQ(SvgOpenTagAttribute(dashTag, "calcMode"), "discrete") << dashTag;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_FixedSquareDashConstantValueSetsDifferingTemplate) {
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 3.0f}, 2.0f, pagx::LineCap::Square, false);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* width = MakeChannel<float>(doc.get(), object, "width");
+    width->keyframes.push_back({0, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 6.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << diagnostics.size();
+    EXPECT_TRUE(diagnostics.empty()) << svg;
+    EXPECT_NE(svg.find("stroke-dasharray=\"4,3\""), std::string::npos) << svg;
+    auto setTag = FindSvgOpenTag(svg, "set", "attributeName=\"stroke-dasharray\"");
+    ASSERT_FALSE(setTag.empty()) << svg;
+    EXPECT_EQ(SvgOpenTagAttribute(setTag, "to"), "none") << setTag;
+    EXPECT_EQ(SvgOpenTagAttribute(setTag, "begin"), "0s") << setTag;
+    EXPECT_EQ(SvgOpenTagAttribute(setTag, "fill"), "freeze") << setTag;
+    EXPECT_TRUE(FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dasharray\"").empty())
+        << svg;
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 3.0f}, 4.0f, pagx::LineCap::Square, false);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* width = MakeChannel<float>(doc.get(), object, "width");
+    width->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 2.5f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << diagnostics.size();
+    EXPECT_TRUE(diagnostics.empty()) << svg;
+    EXPECT_EQ(svg.find(" stroke-dasharray=\""), std::string::npos) << svg;
+    auto setTag = FindSvgOpenTag(svg, "set", "attributeName=\"stroke-dasharray\"");
+    ASSERT_FALSE(setTag.empty()) << svg;
+    EXPECT_EQ(SvgOpenTagAttribute(setTag, "to"), "4,3") << setTag;
+    EXPECT_EQ(SvgOpenTagAttribute(setTag, "begin"), "0s") << setTag;
+    EXPECT_EQ(SvgOpenTagAttribute(setTag, "fill"), "freeze") << setTag;
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_FixedSquareDashWidthWithoutThresholdKeepsNativeTracks) {
+  auto doc = MakeDashedRectDocument({4.0f, 6.0f, 4.0f, 7.0f}, 2.0f, pagx::LineCap::Square, false);
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+  auto* width = MakeChannel<float>(doc.get(), object, "width");
+  width->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* phase = MakeChannel<float>(doc.get(), object, "dashOffset");
+  phase->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  phase->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << diagnostics.size();
+  EXPECT_TRUE(diagnostics.empty()) << svg;
+  EXPECT_NE(svg.find("stroke-dasharray=\"4,6,4,7\""), std::string::npos) << svg;
+  auto widthTag = FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-width\"");
+  ASSERT_FALSE(widthTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(widthTag, "values"), "2;4") << widthTag;
+  auto phaseTag = FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dashoffset\"");
+  ASSERT_FALSE(phaseTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(phaseTag, "values"), "0;20") << phaseTag;
+  EXPECT_TRUE(FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dasharray\"").empty()) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_FixedSquareDashUnprovableWidthRejectsOrFreezes) {
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 3.0f}, 2.0f, pagx::LineCap::Square, false);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* width = MakeChannel<float>(doc.get(), object, "width");
+    width->keyframes.push_back(
+        {0, 2.0f, pagx::KeyframeInterpolationType::Bezier, {0.25f, 0.25f}, {0.75f, 0.75f}});
+    width->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.animation.policy = pagx::SVGAnimationPolicy::Strict;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty());
+    EXPECT_TRUE(HasRejectedDiagnostic(diagnostics, "stroke-dash-materialize"));
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 3.0f}, 2.0f, pagx::LineCap::Square, false);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Loop);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* width = MakeChannel<float>(doc.get(), object, "width");
+    width->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.animation.policy = pagx::SVGAnimationPolicy::Strict;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty());
+    EXPECT_TRUE(HasRejectedDiagnostic(diagnostics, "stroke-dash-materialize"));
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 3.0f}, 2.0f, pagx::LineCap::Square, false);
+    doc->layers[0]->contents.insert(doc->layers[0]->contents.begin() + 1,
+                                    MakeSolidFillSVG(doc.get(), 0, 0, 1));
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Loop);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* width = MakeChannel<float>(doc.get(), object, "width");
+    width->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 4.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    auto* phase = MakeChannel<float>(doc.get(), object, "dashOffset");
+    phase->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    phase->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+    options.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << diagnostics.size();
+    EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke=\"#FF0000\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke-dasharray=\"4,3\""), std::string::npos) << svg;
+    EXPECT_TRUE(FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-width\"").empty()) << svg;
+    EXPECT_FALSE(
+        FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dashoffset\"").empty()) << svg;
+    bool frozen = false;
+    for (const auto& diagnostic : diagnostics) {
+      frozen = frozen || (diagnostic.action == pagx::SVGDiagnosticAction::Frozen &&
+                          diagnostic.reasonCode == "stroke-dash-materialize");
+    }
+    EXPECT_TRUE(frozen) << svg;
+  }
+}
+
+static pagx::Rect FirstEvenOddPathBounds(const std::string& svg) {
+  size_t position = 0;
+  while ((position = svg.find("<path", position)) != std::string::npos) {
+    auto end = svg.find('>', position);
+    if (end == std::string::npos) {
+      break;
+    }
+    auto tag = svg.substr(position, end - position + 1);
+    if (tag.find("fill-rule=\"evenodd\"") != std::string::npos) {
+      auto data = SvgOpenTagAttribute(tag, "d");
+      if (!data.empty()) {
+        return pagx::PathDataFromSVGString(data).getBounds();
+      }
+    }
+    position = end + 1;
+  }
+  return {};
+}
+
+static std::string SvgElementContaining(const std::string& svg, const std::string& openTag,
+                                        const std::string& closeTag) {
+  auto start = svg.find(openTag);
+  if (start == std::string::npos) {
+    return {};
+  }
+  auto end = svg.find(closeTag, start);
+  if (end == std::string::npos) {
+    return {};
+  }
+  return svg.substr(start, end + closeTag.size() - start);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignmentExactTwoPixelBand) {
+  for (int shape = 0; shape < 3; ++shape) {
+    for (int ai = 0; ai < 3; ++ai) {
+      const auto align = ai == 0   ? pagx::StrokeAlign::Center
+                         : ai == 1 ? pagx::StrokeAlign::Inside
+                                   : pagx::StrokeAlign::Outside;
+      auto doc = pagx::PAGXDocument::Make(200, 200);
+      auto* layer = doc->makeNode<pagx::Layer>();
+      if (shape == 0) {
+        auto* rect = doc->makeNode<pagx::Rectangle>();
+        rect->position = {100, 100};
+        rect->size = {100, 100};
+        layer->contents.push_back(rect);
+      } else if (shape == 1) {
+        auto* ellipse = doc->makeNode<pagx::Ellipse>();
+        ellipse->position = {100, 100};
+        ellipse->size = {100, 100};
+        layer->contents.push_back(ellipse);
+      } else {
+        auto* path = doc->makeNode<pagx::Path>();
+        path->data = doc->makeNode<pagx::PathData>();
+        *path->data = pagx::PathDataFromSVGString("M50 50 L150 50 L150 150 L50 150 Z");
+        layer->contents.push_back(path);
+      }
+      auto* stroke = doc->makeNode<pagx::Stroke>();
+      auto* color = doc->makeNode<pagx::SolidColor>();
+      color->color = {1, 0, 0, 1};
+      stroke->color = color;
+      stroke->width = 2.0f;
+      stroke->align = align;
+      layer->contents.push_back(stroke);
+      doc->layers.push_back(layer);
+
+      auto svg = pagx::SVGExporter::ToSVG(*doc);
+      ASSERT_FALSE(svg.empty());
+      if (align == pagx::StrokeAlign::Center) {
+        if (shape == 0) {
+          auto tag = FindSvgOpenTag(svg, "rect", "width=");
+          ASSERT_FALSE(tag.empty()) << svg;
+          float width = std::stof(SvgOpenTagAttribute(tag, "width"));
+          float strokeWidth = std::stof(SvgOpenTagAttribute(tag, "stroke-width"));
+          EXPECT_NEAR(width + strokeWidth, 102.0f, 1e-3f) << svg;
+        } else if (shape == 1) {
+          auto tag = FindSvgOpenTag(svg, "circle", "r=");
+          ASSERT_FALSE(tag.empty()) << svg;
+          float radius = std::stof(SvgOpenTagAttribute(tag, "r"));
+          float strokeWidth = std::stof(SvgOpenTagAttribute(tag, "stroke-width"));
+          EXPECT_NEAR(radius * 2.0f + strokeWidth, 102.0f, 1e-3f) << svg;
+        } else {
+          auto tag = FindSvgOpenTag(svg, "path", "stroke-width=\"2\"");
+          ASSERT_FALSE(tag.empty()) << svg;
+          auto bounds = FirstEmittedPathBounds(svg);
+          EXPECT_NEAR(bounds.width + 2.0f, 102.0f, 1e-3f) << svg;
+          EXPECT_NEAR(bounds.height + 2.0f, 102.0f, 1e-3f) << svg;
+        }
+        continue;
+      }
+      EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+      EXPECT_EQ(svg.find("stroke-width="), std::string::npos) << svg;
+      auto bounds = FirstEmittedPathBounds(svg);
+      const float expected = align == pagx::StrokeAlign::Inside ? 100.0f : 104.0f;
+      const float tolerance = shape == 1 ? 0.05f : 1e-3f;
+      EXPECT_NEAR(bounds.width, expected, tolerance) << svg;
+      EXPECT_NEAR(bounds.height, expected, tolerance) << svg;
+    }
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_GlyphStrokeAlignmentTwoPixelBand) {
+  auto insideDoc = MakeVectorGlyphRunDocSVG();
+  auto* insideGroup = static_cast<pagx::Group*>(insideDoc->layers[0]->contents[0]);
+  ASSERT_NE(insideGroup, nullptr);
+  auto* insideStroke = insideDoc->makeNode<pagx::Stroke>();
+  insideStroke->width = 2.0f;
+  insideStroke->align = pagx::StrokeAlign::Inside;
+  auto* insideColor = insideDoc->makeNode<pagx::SolidColor>();
+  insideColor->color = {1, 0, 0, 1};
+  insideStroke->color = insideColor;
+  insideGroup->elements.push_back(insideStroke);
+  pagx::SVGExporter::Options opts;
+  opts.embedFontsAsWoff2 = false;
+  auto insideSvg = pagx::SVGExporter::ToSVG(*insideDoc, opts);
+  ASSERT_FALSE(insideSvg.empty()) << insideSvg;
+  EXPECT_NE(insideSvg.find("fill-rule=\"evenodd\""), std::string::npos) << insideSvg;
+  auto insideBounds = FirstEvenOddPathBounds(insideSvg);
+  ASSERT_FALSE(insideBounds.isEmpty()) << insideSvg;
+
+  auto outsideDoc = MakeVectorGlyphRunDocSVG();
+  auto* outsideGroup = static_cast<pagx::Group*>(outsideDoc->layers[0]->contents[0]);
+  ASSERT_NE(outsideGroup, nullptr);
+  auto* outsideStroke = outsideDoc->makeNode<pagx::Stroke>();
+  outsideStroke->width = 2.0f;
+  outsideStroke->align = pagx::StrokeAlign::Outside;
+  auto* outsideColor = outsideDoc->makeNode<pagx::SolidColor>();
+  outsideColor->color = {1, 0, 0, 1};
+  outsideStroke->color = outsideColor;
+  outsideGroup->elements.push_back(outsideStroke);
+  auto outsideSvg = pagx::SVGExporter::ToSVG(*outsideDoc, opts);
+  ASSERT_FALSE(outsideSvg.empty()) << outsideSvg;
+  EXPECT_NE(outsideSvg.find("fill-rule=\"evenodd\""), std::string::npos) << outsideSvg;
+  auto outsideBounds = FirstEvenOddPathBounds(outsideSvg);
+  ASSERT_FALSE(outsideBounds.isEmpty()) << outsideSvg;
+  EXPECT_NEAR(outsideBounds.width - insideBounds.width, 4.0f, 0.05f) << insideSvg << outsideSvg;
+  EXPECT_NEAR(outsideBounds.height - insideBounds.height, 4.0f, 0.05f) << insideSvg << outsideSvg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AlignedFixedDashNormalizesAtAuthorWidth) {
+  auto keptDoc = MakeDashedRectDocument({4.0f, 3.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square,
+                                        false, 0.0f, pagx::StrokeAlign::Inside);
+  auto mergedDoc = MakeDashedRectDocument({11.0f, 5.0f}, 2.0f, pagx::LineCap::Square, false, 0.0f,
+                                          pagx::StrokeAlign::Inside);
+  auto keptSvg = pagx::SVGExporter::ToSVG(*keptDoc);
+  auto mergedSvg = pagx::SVGExporter::ToSVG(*mergedDoc);
+  ASSERT_FALSE(keptSvg.empty()) << keptSvg;
+  ASSERT_FALSE(mergedSvg.empty()) << mergedSvg;
+  EXPECT_EQ(keptSvg.find("stroke-dasharray"), std::string::npos) << keptSvg;
+  auto keptData = FirstSvgAttributeValue(keptSvg, "d");
+  auto mergedData = FirstSvgAttributeValue(mergedSvg, "d");
+  EXPECT_FALSE(keptData.empty());
+  EXPECT_NE(keptData, mergedData);
+
+  auto doc = MakeDashedRectDocument({4.0f, 3.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, false,
+                                    0.0f, pagx::StrokeAlign::Inside);
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+  auto* channel = MakeChannel<float>(doc.get(), object, "dashOffset");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << diagnostics.size();
+  EXPECT_EQ(diagnostics.size(), 0u);
+  EXPECT_NE(svg.find("stroke-dasharray=\"4,3,4,5\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("stroke-dasharray=\"11,5\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("clip-path=\"url(#"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("attributeName=\"stroke-dashoffset\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AlignedFixedDashOffsetAnimationUsesNativeClipMask) {
+  for (int ai = 0; ai < 2; ++ai) {
+    const auto align = ai == 0 ? pagx::StrokeAlign::Inside : pagx::StrokeAlign::Outside;
+    auto doc = MakeDashedRectDocument({4.0f, 3.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, false,
+                                      0.0f, align);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+    auto* width = MakeChannel<float>(doc.get(), object, "width");
+    width->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 6.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    auto* phase = MakeChannel<float>(doc.get(), object, "dashOffset");
+    phase->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    phase->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << diagnostics.size();
+    EXPECT_EQ(diagnostics.size(), 0u);
+    EXPECT_NE(svg.find("stroke-dasharray=\"4,3,4,5\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << svg;
+    auto widthTag = FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-width\"");
+    ASSERT_FALSE(widthTag.empty()) << svg;
+    EXPECT_EQ(SvgOpenTagAttribute(widthTag, "values"), "4;12") << svg;
+    EXPECT_NE(svg.find("attributeName=\"stroke-dashoffset\""), std::string::npos) << svg;
+    if (align == pagx::StrokeAlign::Inside) {
+      EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+      EXPECT_EQ(svg.find("<mask"), std::string::npos) << svg;
+    } else {
+      EXPECT_NE(svg.find("<mask"), std::string::npos) << svg;
+      EXPECT_EQ(svg.find("<clipPath"), std::string::npos) << svg;
+    }
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_ShapeGeometryAnimationKeepsFixedDashAndPhase) {
+  auto doc = MakeDashedRectDocument({4.0f, 3.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, false,
+                                    0.0f, pagx::StrokeAlign::Inside);
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* rectObject = MakeAnimationObject(doc.get(), animation, "rect");
+  auto* width = MakeChannel<float>(doc.get(), rectObject, "size.width");
+  width->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({60, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* strokeObject = MakeAnimationObject(doc.get(), animation, "stroke");
+  auto* phase = MakeChannel<float>(doc.get(), strokeObject, "dashOffset");
+  phase->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  phase->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << diagnostics.size();
+  EXPECT_EQ(diagnostics.size(), 0u);
+  EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("clip-path=\"url(#"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke-dasharray=\"4,3,4,5\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("attributeName=\"stroke-dashoffset\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("attributeName=\"width\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AlignedAnimatedPathDataSyncsMaskClipContour) {
+  for (int ai = 0; ai < 2; ++ai) {
+    const auto align = ai == 0 ? pagx::StrokeAlign::Inside : pagx::StrokeAlign::Outside;
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* path = doc->makeNode<pagx::Path>("path");
+    path->data = doc->makeNode<pagx::PathData>();
+    *path->data = pagx::PathDataFromSVGString("M20 20 L80 20 L80 80 L20 80 Z");
+    auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+    auto* color = doc->makeNode<pagx::SolidColor>();
+    color->color = {1, 0, 0, 1};
+    stroke->color = color;
+    stroke->width = 2.0f;
+    stroke->align = align;
+    layer->contents = {path, stroke};
+    doc->layers.push_back(layer);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "path");
+    auto* channel = MakeChannel<float>(doc.get(), object, "point1.x");
+    channel->keyframes.push_back({0, 80.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    channel->keyframes.push_back({60, 140.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(layer, "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << diagnostics.size();
+    EXPECT_EQ(diagnostics.size(), 0u);
+    EXPECT_GT(CountOccurrences(svg, "attributeName=\"d\""), 1u) << svg;
+    if (align == pagx::StrokeAlign::Inside) {
+      auto clip = SvgElementContaining(svg, "<clipPath", "</clipPath>");
+      ASSERT_FALSE(clip.empty()) << svg;
+      EXPECT_NE(clip.find("attributeName=\"d\""), std::string::npos) << svg;
+    } else {
+      auto mask = SvgElementContaining(svg, "<mask ", "</mask>");
+      ASSERT_FALSE(mask.empty()) << svg;
+      EXPECT_NE(mask.find("attributeName=\"d\""), std::string::npos) << svg;
+      auto rectTag = FindSvgOpenTag(mask, "rect", "fill=\"#FFFFFF\"");
+      ASSERT_FALSE(rectTag.empty()) << svg;
+      EXPECT_GT(std::stof(SvgOpenTagAttribute(rectTag, "width")), 130.0f) << svg;
+    }
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AlignedAnimatedMaskWindowCoversFullStroke) {
+  auto doc = pagx::PAGXDocument::Make(400, 400);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {100, 100};
+  rect->size = {100, 100};
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {1, 0, 0, 1};
+  stroke->color = color;
+  stroke->width = 2.0f;
+  stroke->align = pagx::StrokeAlign::Outside;
+  stroke->join = pagx::LineJoin::Miter;
+  stroke->miterLimit = 8.0f;
+  layer->contents = {rect, stroke};
+  doc->layers.push_back(layer);
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* rectObject = MakeAnimationObject(doc.get(), animation, "rect");
+  auto* positionX = MakeChannel<float>(doc.get(), rectObject, "position.x");
+  positionX->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  positionX->keyframes.push_back({60, 300.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* strokeObject = MakeAnimationObject(doc.get(), animation, "stroke");
+  auto* width = MakeChannel<float>(doc.get(), strokeObject, "width");
+  width->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  width->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << diagnostics.size();
+  EXPECT_EQ(diagnostics.size(), 0u);
+
+  auto mask = SvgElementContaining(svg, "<mask ", "</mask>");
+  ASSERT_FALSE(mask.empty()) << svg;
+  auto maskTag = FindSvgOpenTag(mask, "mask", "id=");
+  ASSERT_FALSE(maskTag.empty()) << svg;
+  EXPECT_NE(maskTag.find("maskUnits=\"userSpaceOnUse\""), std::string::npos) << maskTag;
+  auto maskId = SvgOpenTagAttribute(maskTag, "id");
+  ASSERT_FALSE(maskId.empty()) << svg;
+  auto whiteTag = FindSvgOpenTag(mask, "rect", "fill=\"#FFFFFF\"");
+  ASSERT_FALSE(whiteTag.empty()) << svg;
+  const float x = std::stof(SvgOpenTagAttribute(whiteTag, "x"));
+  const float y = std::stof(SvgOpenTagAttribute(whiteTag, "y"));
+  const float w = std::stof(SvgOpenTagAttribute(whiteTag, "width"));
+  const float h = std::stof(SvgOpenTagAttribute(whiteTag, "height"));
+  // Geometry spans x 50..350 and y 50..150; max display width is 20*2 = 40 and miter reach is
+  // (40/2)*8 = 160, so the white window spans x -110..510 and y -110..310.
+  EXPECT_LE(x, -110.0f);
+  EXPECT_LE(y, -110.0f);
+  EXPECT_GE(x + w, 510.0f);
+  EXPECT_GE(y + h, 310.0f);
+  EXPECT_NEAR(w, 620.0f, 0.05f);
+  EXPECT_NEAR(h, 420.0f, 0.05f);
+
+  auto strokeTag = FindSvgOpenTag(svg, "rect", "mask=\"url(#");
+  ASSERT_FALSE(strokeTag.empty()) << svg;
+  EXPECT_NE(strokeTag.find("mask=\"url(#" + maskId + ")\""), std::string::npos) << strokeTag;
+  EXPECT_EQ(SvgOpenTagAttribute(strokeTag, "stroke-width"), "4") << strokeTag;
+  auto strokeElement = SvgElementContaining(svg, strokeTag, "</rect>");
+  ASSERT_FALSE(strokeElement.empty()) << svg;
+  auto widthAnimate = FindSvgOpenTag(strokeElement, "animate", "attributeName=\"stroke-width\"");
+  ASSERT_FALSE(widthAnimate.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(widthAnimate, "values"), "4;40") << svg;
+
+  auto blackTag = FindSvgOpenTag(mask, "rect", "fill=\"#000000\"");
+  ASSERT_FALSE(blackTag.empty()) << svg;
+  auto blackElement = SvgElementContaining(mask, blackTag, "</rect>");
+  ASSERT_FALSE(blackElement.empty()) << svg;
+  auto blackXAnimate = FindSvgOpenTag(blackElement, "animate", "attributeName=\"x\"");
+  auto strokeXAnimate = FindSvgOpenTag(strokeElement, "animate", "attributeName=\"x\"");
+  ASSERT_FALSE(blackXAnimate.empty()) << svg;
+  ASSERT_FALSE(strokeXAnimate.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(blackXAnimate, "values"), "50;250") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(strokeXAnimate, "values"), "50;250") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(blackXAnimate, "dur"), SvgOpenTagAttribute(strokeXAnimate, "dur"))
+      << svg;
+
+  stroke->join = pagx::LineJoin::Bevel;
+  stroke->cap = pagx::LineCap::Square;
+  auto capSvg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(capSvg.empty()) << capSvg;
+  auto capMask = SvgElementContaining(capSvg, "<mask ", "</mask>");
+  ASSERT_FALSE(capMask.empty()) << capSvg;
+  auto capWhiteTag = FindSvgOpenTag(capMask, "rect", "fill=\"#FFFFFF\"");
+  ASSERT_FALSE(capWhiteTag.empty()) << capSvg;
+  const float capWidth = std::stof(SvgOpenTagAttribute(capWhiteTag, "width"));
+  const float capHeight = std::stof(SvgOpenTagAttribute(capWhiteTag, "height"));
+  const float capReach = 20.0f * std::sqrt(2.0f);
+  EXPECT_NEAR(capWidth, 300.0f + 2.0f * capReach, 0.05f) << capSvg;
+  EXPECT_NEAR(capHeight, 100.0f + 2.0f * capReach, 0.05f) << capSvg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AlignedAnimatedRotatedPolystarMaskCoversOutline) {
+  auto doc = pagx::PAGXDocument::Make(300, 300);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* star = doc->makeNode<pagx::Polystar>("star");
+  star->type = pagx::PolystarType::Star;
+  star->pointCount = 5;
+  star->outerRadius = 60;
+  star->innerRadius = 30;
+  star->outerRoundness = 0.5f;
+  star->innerRoundness = 0.5f;
+  star->position = {150, 150};
+  auto* fill = MakeSolidFillSVG(doc.get(), 0.2f, 0.4f, 1.0f);
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* strokeColor = doc->makeNode<pagx::SolidColor>("strokeColor");
+  strokeColor->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  stroke->color = strokeColor;
+  stroke->width = 4.0f;
+  stroke->align = pagx::StrokeAlign::Outside;
+  layer->contents = {star, fill, stroke};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "star");
+  auto* rotation = MakeChannel<float>(doc.get(), object, "rotation");
+  rotation->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  rotation->keyframes.push_back({60, 180.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << diagnostics.size();
+  EXPECT_EQ(diagnostics.size(), 0u);
+  auto mask = SvgElementContaining(svg, "<mask ", "</mask>");
+  ASSERT_FALSE(mask.empty()) << svg;
+  auto whiteTag = FindSvgOpenTag(mask, "rect", "fill=\"#FFFFFF\"");
+  ASSERT_FALSE(whiteTag.empty()) << svg;
+  const float x = std::stof(SvgOpenTagAttribute(whiteTag, "x"));
+  const float y = std::stof(SvgOpenTagAttribute(whiteTag, "y"));
+  const float w = std::stof(SvgOpenTagAttribute(whiteTag, "width"));
+  const float h = std::stof(SvgOpenTagAttribute(whiteTag, "height"));
+  // Full-rotation containment: roundness offsets can extend beyond the authored outer radius,
+  // and the outside stroke adds at least its authored width around every frame.
+  const double halfAngleStep = 3.14159265358979323846 / (2.0 * 5.0);
+  const double radialExtent = 60.0 * (1.0 + 0.5 * halfAngleStep) + 4.0;
+  EXPECT_LE(static_cast<double>(x), 150.0 - radialExtent) << svg;
+  EXPECT_LE(static_cast<double>(y), 150.0 - radialExtent) << svg;
+  EXPECT_GE(static_cast<double>(x) + w, 150.0 + radialExtent) << svg;
+  EXPECT_GE(static_cast<double>(y) + h, 150.0 + radialExtent) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AlignedAnimatedPolystarUnprovenBoundsDropsBand) {
+  auto doc = pagx::PAGXDocument::Make(300, 300);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* animatedGroup = doc->makeNode<pagx::Group>("animatedGroup");
+  auto* star = doc->makeNode<pagx::Polystar>("star");
+  star->type = pagx::PolystarType::Star;
+  star->pointCount = 5;
+  star->outerRadius = 40;
+  star->innerRadius = 20;
+  star->width = 80.0f;
+  star->position = {100, 100};
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* strokeColor = doc->makeNode<pagx::SolidColor>("strokeColor");
+  strokeColor->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  stroke->color = strokeColor;
+  stroke->width = 4.0f;
+  stroke->align = pagx::StrokeAlign::Outside;
+  animatedGroup->elements = {star, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f), stroke};
+  auto* siblingGroup = doc->makeNode<pagx::Group>("siblingGroup");
+  auto* sibling = doc->makeNode<pagx::Rectangle>("sibling");
+  sibling->position = {200, 100};
+  sibling->size = {30, 30};
+  siblingGroup->elements = {sibling, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f)};
+  layer->contents = {animatedGroup, siblingGroup};
+  doc->layers.push_back(layer);
+
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "star");
+  auto* rotation = MakeChannel<float>(doc.get(), object, "rotation");
+  rotation->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  rotation->keyframes.push_back({60, 180.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(layer, "anim");
+
+  pagx::SVGExportOptions strict = {};
+  std::vector<pagx::SVGDiagnostic> strictDiagnostics = {};
+  strict.diagnostics = &strictDiagnostics;
+  auto strictSvg = pagx::SVGExporter::ToSVG(*doc, strict);
+  EXPECT_TRUE(strictSvg.empty()) << strictSvg;
+  EXPECT_TRUE(HasRejectedDiagnostic(strictDiagnostics, "animation-rejected"));
+
+  pagx::SVGExportOptions bestEffort = {};
+  bestEffort.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  bestEffort.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> bestEffortDiagnostics = {};
+  bestEffort.diagnostics = &bestEffortDiagnostics;
+  auto bestEffortSvg = pagx::SVGExporter::ToSVG(*doc, bestEffort);
+  ASSERT_FALSE(bestEffortSvg.empty()) << bestEffortSvg;
+  EXPECT_NE(bestEffortSvg.find("fill=\"#0000FF\""), std::string::npos) << bestEffortSvg;
+  EXPECT_NE(bestEffortSvg.find("fill=\"#FF0000\""), std::string::npos) << bestEffortSvg;
+  bool dropped = false;
+  for (const auto& diagnostic : bestEffortDiagnostics) {
+    dropped = dropped || (diagnostic.action == pagx::SVGDiagnosticAction::Dropped &&
+                          diagnostic.reasonCode == "animation-rejected");
+  }
+  EXPECT_TRUE(dropped) << bestEffortSvg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AlignedGlyphDashOffsetAnimationUsesNativeClip) {
+  auto doc = MakeVectorGlyphRunDocSVG();
+  auto* group = static_cast<pagx::Group*>(doc->layers[0]->contents[0]);
+  ASSERT_NE(group, nullptr);
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  stroke->width = 2.0f;
+  stroke->align = pagx::StrokeAlign::Inside;
+  stroke->dashes = {4.0f, 3.0f, 4.0f, 5.0f};
+  stroke->cap = pagx::LineCap::Square;
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {1, 0, 0, 1};
+  stroke->color = color;
+  group->elements.push_back(stroke);
+  auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc.get(), animation, "stroke");
+  auto* channel = MakeChannel<float>(doc.get(), object, "dashOffset");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+  pagx::SVGExporter::Options opts;
+  opts.embedFontsAsWoff2 = false;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  opts.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, opts);
+  ASSERT_FALSE(svg.empty()) << diagnostics.size();
+  EXPECT_EQ(diagnostics.size(), 0u);
+  EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke-dasharray=\"4,3,4,5\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("attributeName=\"stroke-dashoffset\""), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_DegenerateAlignedShapesAndEmptyAdaptiveStroke) {
+  {
+    auto doc = pagx::PAGXDocument::Make(100, 100);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {50, 50};
+    rect->size = {0.0f, 0.0f};
+    auto* stroke = doc->makeNode<pagx::Stroke>();
+    auto* color = doc->makeNode<pagx::SolidColor>();
+    color->color = {1, 0, 0, 1};
+    stroke->color = color;
+    stroke->width = 2.0f;
+    stroke->align = pagx::StrokeAlign::Inside;
+    layer->contents = {rect, stroke};
+    doc->layers.push_back(layer);
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+    auto bounds = FirstEmittedPathBounds(svg);
+    EXPECT_NEAR(bounds.width, 0.005f, 1e-4f) << svg;
+    EXPECT_NEAR(bounds.height, 0.005f, 1e-4f) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(100, 100);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* ellipse = doc->makeNode<pagx::Ellipse>();
+    ellipse->position = {50, 50};
+    ellipse->size = {0.004f, -10.0f};
+    auto* stroke = doc->makeNode<pagx::Stroke>();
+    auto* color = doc->makeNode<pagx::SolidColor>();
+    color->color = {0, 0, 1, 1};
+    stroke->color = color;
+    stroke->width = 2.0f;
+    stroke->align = pagx::StrokeAlign::Outside;
+    layer->contents = {ellipse, stroke};
+    doc->layers.push_back(layer);
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("stroke-width="), std::string::npos) << svg;
+    auto bounds = FirstEmittedPathBounds(svg);
+    EXPECT_NEAR(bounds.width, 4.005f, 0.05f) << svg;
+    EXPECT_NEAR(bounds.height, 4.005f, 0.05f) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(100, 100);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* path = doc->makeNode<pagx::Path>("path");
+    path->data = doc->makeNode<pagx::PathData>();
+    *path->data = pagx::PathDataFromSVGString("M10 10");
+    auto* fill = doc->makeNode<pagx::Fill>();
+    auto* fillColor = doc->makeNode<pagx::SolidColor>();
+    fillColor->color = {1, 0, 0, 1};
+    fill->color = fillColor;
+    auto* stroke = doc->makeNode<pagx::Stroke>();
+    auto* strokeColor = doc->makeNode<pagx::SolidColor>();
+    strokeColor->color = {0, 0, 1, 1};
+    stroke->color = strokeColor;
+    stroke->width = 2.0f;
+    stroke->dashes = {4.0f, 4.0f};
+    stroke->dashAdaptive = true;
+    layer->contents = {path, fill, stroke};
+    doc->layers.push_back(layer);
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    pagx::SVGExportOptions options = {};
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty());
+    EXPECT_EQ(diagnostics.size(), 0u);
+    EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("stroke=\"#0000FF\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+  }
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeAdaptiveSquareGlyphDocument(bool adaptive) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  text->id = "text";
+  text->text = "A";
+  text->fontFamily = "Arial";
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  stroke->width = 2.0f;
+  stroke->dashes = {10.0f, 10.0f};
+  stroke->dashAdaptive = adaptive;
+  stroke->cap = pagx::LineCap::Butt;
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {1, 0, 0, 1};
+  stroke->color = color;
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->contents = {text, MakeSolidFillSVG(doc.get(), 0, 0, 1), stroke};
+  doc->layers.push_back(layer);
+  return doc;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveGlyphOutlineBakesCoordinatesAndSeparatesFillStroke) {
+  auto doc = MakeAdaptiveSquareGlyphDocument(true);
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Native;
+  options.embedFontsAsWoff2 = false;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("stroke-dashoffset"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("d=\"M20 40L30 40M40 40L40 30M40 20L30 20M20 20L20 30\""), std::string::npos)
+      << svg;
+  EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke=\"#FF0000\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke=\"none\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill=\"none\""), std::string::npos) << svg;
+  EXPECT_TRUE(diagnostics.empty()) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveGlyphNativeFixedDashAndWoff2Routing) {
+  {
+    auto doc = MakeAdaptiveSquareGlyphDocument(false);
+    pagx::SVGExportOptions options = {};
+    options.textMode = pagx::SVGTextExportMode::Native;
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+    EXPECT_NE(svg.find(">A</text>"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke-dasharray=\"10,10\""), std::string::npos) << svg;
+    EXPECT_TRUE(diagnostics.empty()) << svg;
+  }
+  {
+    auto doc = MakeAdaptiveSquareGlyphDocument(true);
+    pagx::SVGExportOptions options = {};
+    options.textMode = pagx::SVGTextExportMode::Fidelity;
+    options.embedFontsAsWoff2 = true;
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("d=\"M20 40L30 40M40 40L40 30M40 20L30 20M20 20L20 30\""), std::string::npos)
+        << svg;
+    EXPECT_TRUE(diagnostics.empty()) << svg;
+  }
+}
+
+static void AddDashOffsetAnimation(pagx::PAGXDocument* doc) {
+  auto* animation = MakeAnimation(doc, 60, pagx::LoopMode::Once);
+  auto* object = MakeAnimationObject(doc, animation, "stroke");
+  auto* channel = MakeChannel<float>(doc, object, "dashOffset");
+  channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachTimeline(doc->layers[0], "anim");
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveGlyphDashOffsetPolicy) {
+  {
+    auto doc = MakeAdaptiveSquareGlyphDocument(true);
+    AddDashOffsetAnimation(doc.get());
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty()) << svg;
+    EXPECT_TRUE(HasRejectedDiagnostic(diagnostics, "stroke-dash-materialize"));
+  }
+  {
+    auto doc = MakeAdaptiveSquareGlyphDocument(true);
+    AddDashOffsetAnimation(doc.get());
+    pagx::SVGExportOptions options = {};
+    options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+    options.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke=\"#FF0000\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("d=\"M20 40L30 40"), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("attributeName=\"stroke-dashoffset\""), std::string::npos) << svg;
+    bool frozen = false;
+    for (const auto& diagnostic : diagnostics) {
+      frozen = frozen || (diagnostic.action == pagx::SVGDiagnosticAction::Frozen &&
+                          diagnostic.reasonCode == "stroke-dash-materialize");
+    }
+    EXPECT_TRUE(frozen) << svg;
+  }
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashAnimationBestEffortKeepsFill) {
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    doc->layers[0]->contents.insert(doc->layers[0]->contents.begin() + 1,
+                                    MakeSolidFillSVG(doc.get(), 0, 0, 1));
+    AddDashOffsetAnimation(doc.get());
+    pagx::SVGExportOptions options = {};
+    options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+    options.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke=\"#FF0000\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("attributeName=\"stroke-dashoffset\""), std::string::npos) << svg;
+    bool frozen = false;
+    for (const auto& diagnostic : diagnostics) {
+      frozen = frozen || (diagnostic.action == pagx::SVGDiagnosticAction::Frozen &&
+                          diagnostic.reasonCode == "stroke-dash-materialize");
+    }
+    EXPECT_TRUE(frozen) << svg;
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    doc->layers[0]->contents.insert(doc->layers[0]->contents.begin() + 1,
+                                    MakeSolidFillSVG(doc.get(), 0, 0, 1));
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+    auto* channel = MakeChannel<float>(doc.get(), object, "size.width");
+    channel->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    channel->keyframes.push_back({60, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    pagx::SVGExportOptions options = {};
+    options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+    options.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("stroke=\"#FF0000\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("attributeName=\"width\""), std::string::npos) << svg;
+    bool dropped = false;
+    for (const auto& diagnostic : diagnostics) {
+      dropped = dropped || (diagnostic.action == pagx::SVGDiagnosticAction::Dropped &&
+                            diagnostic.reasonCode == "stroke-dash-materialize");
+    }
+    EXPECT_TRUE(dropped) << svg;
+  }
+}
+
+static const pagx::DOMNode* FindSvgDomElement(const std::vector<const pagx::DOMNode*>& elements,
+                                              const std::string& name,
+                                              const std::string& attributeName,
+                                              const std::string& attributeValue) {
+  for (const auto* element : elements) {
+    if (element->name != name) {
+      continue;
+    }
+    const auto* value = element->findAttribute(attributeName);
+    if (value != nullptr && *value == attributeValue) {
+      return element;
+    }
+  }
+  return nullptr;
+}
+
+static std::string SvgPathDataForAttribute(const std::string& svg, const std::string& attributeName,
+                                           const std::string& attributeValue) {
+  auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  if (dom == nullptr) {
+    return {};
+  }
+  auto root = dom->getRootNode();
+  if (root == nullptr) {
+    return {};
+  }
+  std::vector<const pagx::DOMNode*> elements = {};
+  CollectDomElements(*root, &elements);
+  const auto* path = FindSvgDomElement(elements, "path", attributeName, attributeValue);
+  if (path == nullptr) {
+    return {};
+  }
+  const auto* data = path->findAttribute("d");
+  return data == nullptr ? std::string() : *data;
+}
+
+static size_t CountPathDataMoves(const std::string& data) {
+  size_t moves = 0;
+  for (char character : data) {
+    if (character == 'M') {
+      ++moves;
+    }
+  }
+  return moves;
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeAdaptiveRectTranslationDocument(bool animated) {
+  auto doc = pagx::PAGXDocument::Make(240, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {120, 100};
+  rect->size = {100, 60};
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  stroke->color = color;
+  stroke->width = 2.0f;
+  stroke->cap = pagx::LineCap::Square;
+  stroke->dashes = {4.0f, 1.0f, 4.0f, 5.0f};
+  stroke->dashAdaptive = true;
+  stroke->align = pagx::StrokeAlign::Center;
+  layer->contents = {rect, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f), stroke};
+  doc->layers.push_back(layer);
+  if (animated) {
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+    auto* channel = MakeChannel<float>(doc.get(), object, "position.x");
+    channel->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    channel->keyframes.push_back({60, 180.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(layer, "anim");
+  }
+  return doc;
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeAdaptiveEllipseTranslationDocument(bool animated) {
+  auto doc = pagx::PAGXDocument::Make(240, 200);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* ellipse = doc->makeNode<pagx::Ellipse>("ellipse");
+  ellipse->position = {110, 100};
+  ellipse->size = {100, 80};
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  stroke->color = color;
+  stroke->width = 2.0f;
+  stroke->cap = pagx::LineCap::Square;
+  stroke->dashes = {4.0f, 1.0f, 4.0f, 5.0f};
+  stroke->dashAdaptive = true;
+  stroke->align = pagx::StrokeAlign::Center;
+  layer->contents = {ellipse, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f), stroke};
+  doc->layers.push_back(layer);
+  if (animated) {
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "ellipse");
+    auto* x = MakeChannel<float>(doc.get(), object, "position.x");
+    x->keyframes.push_back({0, 90.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    x->keyframes.push_back({60, 150.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    auto* y = MakeChannel<float>(doc.get(), object, "position.y");
+    y->keyframes.push_back({0, 80.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    y->keyframes.push_back({60, 120.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(layer, "anim");
+  }
+  return doc;
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeAdaptiveAlignedRectTranslationDocument(
+    bool animated) {
+  auto doc = pagx::PAGXDocument::Make(320, 280);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* group = doc->makeNode<pagx::Group>("group");
+  group->position = {30, 20};
+  group->scale = {2.0f, 2.0f};
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {50, 50};
+  rect->size = {40, 30};
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  stroke->color = color;
+  stroke->width = 2.0f;
+  stroke->cap = pagx::LineCap::Square;
+  stroke->dashes = {4.0f, 1.0f, 4.0f, 5.0f};
+  stroke->dashAdaptive = true;
+  stroke->align = pagx::StrokeAlign::Inside;
+  group->elements = {rect, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f), stroke};
+  layer->contents = {group};
+  doc->layers.push_back(layer);
+  if (animated) {
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+    auto* channel = MakeChannel<float>(doc.get(), object, "position.x");
+    channel->keyframes.push_back({0, 40.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    channel->keyframes.push_back({60, 70.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(layer, "anim");
+  }
+  return doc;
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeAdaptiveAlignedEllipseTranslationDocument(
+    bool animated) {
+  auto doc = pagx::PAGXDocument::Make(240, 220);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* ellipse = doc->makeNode<pagx::Ellipse>("ellipse");
+  ellipse->position = {100, 90};
+  ellipse->size = {80, 60};
+  auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  stroke->color = color;
+  stroke->width = 2.0f;
+  stroke->cap = pagx::LineCap::Square;
+  stroke->dashes = {4.0f, 1.0f, 4.0f, 5.0f};
+  stroke->dashAdaptive = true;
+  stroke->align = pagx::StrokeAlign::Outside;
+  layer->contents = {ellipse, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f), stroke};
+  doc->layers.push_back(layer);
+  if (animated) {
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "ellipse");
+    auto* channel = MakeChannel<float>(doc.get(), object, "position.y");
+    channel->keyframes.push_back({0, 80.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    channel->keyframes.push_back({60, 120.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(layer, "anim");
+  }
+  return doc;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashRectTranslationStaysStrict) {
+  auto staticDoc = MakeAdaptiveRectTranslationDocument(false);
+  auto staticSvg = pagx::SVGExporter::ToSVG(*staticDoc);
+  ASSERT_FALSE(staticSvg.empty()) << staticSvg;
+  auto doc = MakeAdaptiveRectTranslationDocument(true);
+  pagx::SVGExportOptions options = {};
+  options.animation.policy = pagx::SVGAnimationPolicy::Strict;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_TRUE(diagnostics.empty()) << svg;
+  EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("stroke-dashoffset"), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path "), 1u) << svg;
+
+  auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  ASSERT_NE(dom, nullptr) << svg;
+  auto root = dom->getRootNode();
+  ASSERT_NE(root, nullptr) << svg;
+  std::vector<const pagx::DOMNode*> elements = {};
+  CollectDomElements(*root, &elements);
+  const auto* fillRect = FindSvgDomElement(elements, "rect", "fill", "#0000FF");
+  ASSERT_NE(fillRect, nullptr) << svg;
+  const auto* fillX = FindSvgDomElement(elements, "animate", "attributeName", "x");
+  ASSERT_NE(fillX, nullptr) << svg;
+  EXPECT_EQ(fillX->parent, fillRect) << svg;
+  ExpectDomAttributeValue(*fillX, "values", "50;130", svg);
+
+  const auto* strokePath = FindSvgDomElement(elements, "path", "stroke", "#FF0000");
+  ASSERT_NE(strokePath, nullptr) << svg;
+  const auto* strokeData = strokePath->findAttribute("d");
+  ASSERT_NE(strokeData, nullptr) << svg;
+  EXPECT_GE(CountPathDataMoves(*strokeData), 2u) << svg;
+  EXPECT_EQ(strokeData->find('Z'), std::string::npos) << svg;
+  EXPECT_EQ(*strokeData, SvgPathDataForAttribute(staticSvg, "stroke", "#FF0000")) << svg;
+  EXPECT_EQ(strokePath->findAttribute("transform"), nullptr) << svg;
+
+  const auto* translate = FindSvgDomElement(elements, "animateTransform", "type", "translate");
+  ASSERT_NE(translate, nullptr) << svg;
+  ExpectDomAttributeValue(*translate, "attributeName", "transform", svg);
+  ExpectDomAttributeValue(*translate, "additive", "sum", svg);
+  ExpectDomAttributeValue(*translate, "values", "-20 0;60 0", svg);
+  ASSERT_NE(strokePath->parent, nullptr) << svg;
+  EXPECT_EQ(strokePath->parent->name, "g") << svg;
+  EXPECT_EQ(translate->parent, strokePath->parent) << svg;
+  EXPECT_NE(fillRect->parent, strokePath->parent) << svg;
+  size_t scopedPaths = 0;
+  size_t scopedTransforms = 0;
+  for (auto child = strokePath->parent->firstChild; child != nullptr; child = child->nextSibling) {
+    if (child->type != pagx::DOMNodeType::Element) {
+      continue;
+    }
+    if (child->name == "path") {
+      ++scopedPaths;
+    } else if (child->name == "animateTransform") {
+      ++scopedTransforms;
+    }
+  }
+  EXPECT_EQ(scopedPaths, 1u) << svg;
+  EXPECT_EQ(scopedTransforms, 1u) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashEllipseTranslationStaysStrict) {
+  auto staticDoc = MakeAdaptiveEllipseTranslationDocument(false);
+  auto staticSvg = pagx::SVGExporter::ToSVG(*staticDoc);
+  ASSERT_FALSE(staticSvg.empty()) << staticSvg;
+  auto doc = MakeAdaptiveEllipseTranslationDocument(true);
+  pagx::SVGExportOptions options = {};
+  options.animation.policy = pagx::SVGAnimationPolicy::Strict;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_TRUE(diagnostics.empty()) << svg;
+  EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("stroke-dashoffset"), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path "), 1u) << svg;
+
+  auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  ASSERT_NE(dom, nullptr) << svg;
+  auto root = dom->getRootNode();
+  ASSERT_NE(root, nullptr) << svg;
+  std::vector<const pagx::DOMNode*> elements = {};
+  CollectDomElements(*root, &elements);
+  const auto* fillEllipse = FindSvgDomElement(elements, "ellipse", "fill", "#0000FF");
+  ASSERT_NE(fillEllipse, nullptr) << svg;
+  const auto* fillCx = FindSvgDomElement(elements, "animate", "attributeName", "cx");
+  const auto* fillCy = FindSvgDomElement(elements, "animate", "attributeName", "cy");
+  ASSERT_NE(fillCx, nullptr) << svg;
+  ASSERT_NE(fillCy, nullptr) << svg;
+  EXPECT_EQ(fillCx->parent, fillEllipse) << svg;
+  EXPECT_EQ(fillCy->parent, fillEllipse) << svg;
+  ExpectDomAttributeValue(*fillCx, "values", "90;150", svg);
+  ExpectDomAttributeValue(*fillCy, "values", "80;120", svg);
+
+  const auto* strokePath = FindSvgDomElement(elements, "path", "stroke", "#FF0000");
+  ASSERT_NE(strokePath, nullptr) << svg;
+  const auto* strokeData = strokePath->findAttribute("d");
+  ASSERT_NE(strokeData, nullptr) << svg;
+  EXPECT_GE(CountPathDataMoves(*strokeData), 2u) << svg;
+  EXPECT_EQ(strokeData->find('Z'), std::string::npos) << svg;
+  EXPECT_EQ(*strokeData, SvgPathDataForAttribute(staticSvg, "stroke", "#FF0000")) << svg;
+
+  const auto* translate = FindSvgDomElement(elements, "animateTransform", "type", "translate");
+  ASSERT_NE(translate, nullptr) << svg;
+  ExpectDomAttributeValue(*translate, "attributeName", "transform", svg);
+  ExpectDomAttributeValue(*translate, "additive", "sum", svg);
+  ExpectDomAttributeValue(*translate, "values", "-20 -20;40 20", svg);
+  ASSERT_NE(strokePath->parent, nullptr) << svg;
+  EXPECT_EQ(strokePath->parent->name, "g") << svg;
+  EXPECT_EQ(translate->parent, strokePath->parent) << svg;
+  EXPECT_NE(fillEllipse->parent, strokePath->parent) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashAlignedRectTranslationComposesGroupMatrix) {
+  auto staticDoc = MakeAdaptiveAlignedRectTranslationDocument(false);
+  auto staticSvg = pagx::SVGExporter::ToSVG(*staticDoc);
+  ASSERT_FALSE(staticSvg.empty()) << staticSvg;
+  auto doc = MakeAdaptiveAlignedRectTranslationDocument(true);
+  pagx::SVGExportOptions options = {};
+  options.animation.policy = pagx::SVGAnimationPolicy::Strict;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_TRUE(diagnostics.empty()) << svg;
+  EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("stroke-width"), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path "), 1u) << svg;
+
+  auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  ASSERT_NE(dom, nullptr) << svg;
+  auto root = dom->getRootNode();
+  ASSERT_NE(root, nullptr) << svg;
+  std::vector<const pagx::DOMNode*> elements = {};
+  CollectDomElements(*root, &elements);
+  const auto* fillRect = FindSvgDomElement(elements, "rect", "fill", "#0000FF");
+  ASSERT_NE(fillRect, nullptr) << svg;
+  ExpectDomAttributeValue(*fillRect, "transform", "matrix(2 0 0 2 30 20)", svg);
+  const auto* fillX = FindSvgDomElement(elements, "animate", "attributeName", "x");
+  ASSERT_NE(fillX, nullptr) << svg;
+  EXPECT_EQ(fillX->parent, fillRect) << svg;
+  ExpectDomAttributeValue(*fillX, "values", "20;50", svg);
+
+  const auto* bandPath = FindSvgDomElement(elements, "path", "fill", "#FF0000");
+  ASSERT_NE(bandPath, nullptr) << svg;
+  ExpectDomAttributeValue(*bandPath, "fill-rule", "evenodd", svg);
+  const auto* bandData = bandPath->findAttribute("d");
+  ASSERT_NE(bandData, nullptr) << svg;
+  EXPECT_GE(CountPathDataMoves(*bandData), 2u) << svg;
+  EXPECT_NE(bandData->find('Z'), std::string::npos) << svg;
+  EXPECT_EQ(*bandData, SvgPathDataForAttribute(staticSvg, "fill", "#FF0000")) << svg;
+  EXPECT_EQ(bandPath->findAttribute("transform"), nullptr) << svg;
+
+  const auto* translate = FindSvgDomElement(elements, "animateTransform", "type", "translate");
+  ASSERT_NE(translate, nullptr) << svg;
+  ExpectDomAttributeValue(*translate, "attributeName", "transform", svg);
+  ExpectDomAttributeValue(*translate, "additive", "sum", svg);
+  ExpectDomAttributeValue(*translate, "values", "-10 0;20 0", svg);
+  ASSERT_NE(bandPath->parent, nullptr) << svg;
+  EXPECT_EQ(bandPath->parent->name, "g") << svg;
+  EXPECT_EQ(translate->parent, bandPath->parent) << svg;
+  EXPECT_EQ(bandPath->parent->findAttribute("transform"), nullptr) << svg;
+  ASSERT_NE(bandPath->parent->parent, nullptr) << svg;
+  EXPECT_EQ(bandPath->parent->parent->name, "g") << svg;
+  ExpectDomAttributeValue(*bandPath->parent->parent, "transform", "matrix(2 0 0 2 30 20)", svg);
+  EXPECT_NE(fillRect->parent, bandPath->parent) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashAlignedEllipseTranslationStaysStrict) {
+  auto staticDoc = MakeAdaptiveAlignedEllipseTranslationDocument(false);
+  auto staticSvg = pagx::SVGExporter::ToSVG(*staticDoc);
+  ASSERT_FALSE(staticSvg.empty()) << staticSvg;
+  auto doc = MakeAdaptiveAlignedEllipseTranslationDocument(true);
+  pagx::SVGExportOptions options = {};
+  options.animation.policy = pagx::SVGAnimationPolicy::Strict;
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_TRUE(diagnostics.empty()) << svg;
+  EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("stroke-width"), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path "), 1u) << svg;
+
+  auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  ASSERT_NE(dom, nullptr) << svg;
+  auto root = dom->getRootNode();
+  ASSERT_NE(root, nullptr) << svg;
+  std::vector<const pagx::DOMNode*> elements = {};
+  CollectDomElements(*root, &elements);
+  const auto* fillEllipse = FindSvgDomElement(elements, "ellipse", "fill", "#0000FF");
+  ASSERT_NE(fillEllipse, nullptr) << svg;
+  const auto* fillCy = FindSvgDomElement(elements, "animate", "attributeName", "cy");
+  ASSERT_NE(fillCy, nullptr) << svg;
+  EXPECT_EQ(fillCy->parent, fillEllipse) << svg;
+  ExpectDomAttributeValue(*fillCy, "values", "80;120", svg);
+
+  const auto* bandPath = FindSvgDomElement(elements, "path", "fill", "#FF0000");
+  ASSERT_NE(bandPath, nullptr) << svg;
+  ExpectDomAttributeValue(*bandPath, "fill-rule", "evenodd", svg);
+  const auto* bandData = bandPath->findAttribute("d");
+  ASSERT_NE(bandData, nullptr) << svg;
+  EXPECT_GE(CountPathDataMoves(*bandData), 2u) << svg;
+  EXPECT_NE(bandData->find('Z'), std::string::npos) << svg;
+  EXPECT_EQ(*bandData, SvgPathDataForAttribute(staticSvg, "fill", "#FF0000")) << svg;
+
+  const auto* translate = FindSvgDomElement(elements, "animateTransform", "type", "translate");
+  ASSERT_NE(translate, nullptr) << svg;
+  ExpectDomAttributeValue(*translate, "values", "0 -10;0 30", svg);
+  ASSERT_NE(bandPath->parent, nullptr) << svg;
+  EXPECT_EQ(bandPath->parent->name, "g") << svg;
+  EXPECT_EQ(translate->parent, bandPath->parent) << svg;
+  EXPECT_NE(fillEllipse->parent, bandPath->parent) << svg;
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashLengthAndRoundnessKeepPolicy) {
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    doc->layers[0]->contents.insert(doc->layers[0]->contents.begin() + 1,
+                                    MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f));
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+    auto* width = MakeChannel<float>(doc.get(), object, "size.width");
+    width->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions options = {};
+    options.animation.policy = pagx::SVGAnimationPolicy::Strict;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty()) << svg;
+    EXPECT_TRUE(HasRejectedDiagnostic(diagnostics, "stroke-dash-materialize")) << svg;
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    doc->layers[0]->contents.insert(doc->layers[0]->contents.begin() + 1,
+                                    MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f));
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+    auto* position = MakeChannel<float>(doc.get(), object, "position.x");
+    position->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    position->keyframes.push_back({60, 140.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    auto* width = MakeChannel<float>(doc.get(), object, "size.width");
+    width->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    width->keyframes.push_back({60, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions options = {};
+    options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+    options.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("stroke=\"#FF0000\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("attributeName=\"width\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("type=\"translate\""), std::string::npos) << svg;
+    bool dropped = false;
+    for (const auto& diagnostic : diagnostics) {
+      dropped = dropped || (diagnostic.action == pagx::SVGDiagnosticAction::Dropped &&
+                            diagnostic.reasonCode == "stroke-dash-materialize");
+    }
+    EXPECT_TRUE(dropped) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* ellipse = doc->makeNode<pagx::Ellipse>("ellipse");
+    ellipse->position = {100, 100};
+    ellipse->size = {80, 60};
+    auto* stroke = doc->makeNode<pagx::Stroke>("stroke");
+    auto* color = doc->makeNode<pagx::SolidColor>();
+    color->color = {1.0f, 0.0f, 0.0f, 1.0f};
+    stroke->color = color;
+    stroke->width = 2.0f;
+    stroke->cap = pagx::LineCap::Square;
+    stroke->dashes = {4.0f, 1.0f, 4.0f, 5.0f};
+    stroke->dashAdaptive = true;
+    stroke->align = pagx::StrokeAlign::Outside;
+    layer->contents = {ellipse, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f), stroke};
+    doc->layers.push_back(layer);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "ellipse");
+    auto* height = MakeChannel<float>(doc.get(), object, "size.height");
+    height->keyframes.push_back({0, 60.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    height->keyframes.push_back({60, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(layer, "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions options = {};
+    options.animation.policy = pagx::SVGAnimationPolicy::Strict;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty()) << svg;
+    EXPECT_TRUE(HasRejectedDiagnostic(diagnostics, "stroke-dash-materialize")) << svg;
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    doc->layers[0]->contents.insert(doc->layers[0]->contents.begin() + 1,
+                                    MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f));
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+    auto* roundness = MakeChannel<float>(doc.get(), object, "roundness");
+    roundness->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    roundness->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions options = {};
+    options.animation.policy = pagx::SVGAnimationPolicy::Strict;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty()) << svg;
+    EXPECT_TRUE(HasRejectedDiagnostic(diagnostics, "stroke-dash-materialize")) << svg;
+  }
+  {
+    auto doc = MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, true);
+    doc->layers[0]->contents.insert(doc->layers[0]->contents.begin() + 1,
+                                    MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f));
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+    auto* roundness = MakeChannel<float>(doc.get(), object, "roundness");
+    roundness->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    roundness->keyframes.push_back({60, 20.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(doc->layers[0], "anim");
+    std::vector<pagx::SVGDiagnostic> diagnostics = {};
+    pagx::SVGExportOptions options = {};
+    options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+    options.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("stroke=\"#FF0000\""), std::string::npos) << svg;
+    bool dropped = false;
+    for (const auto& diagnostic : diagnostics) {
+      dropped = dropped || (diagnostic.action == pagx::SVGDiagnosticAction::Dropped &&
+                            diagnostic.reasonCode == "stroke-dash-materialize");
+    }
+    EXPECT_TRUE(dropped) << svg;
+  }
 }
 
 }  // namespace pag

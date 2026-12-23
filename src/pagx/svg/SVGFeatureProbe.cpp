@@ -640,9 +640,9 @@ SVGFeatureFlags ProbeElementsFeaturesForSVG(const std::vector<Element*>& element
   return out;
 }
 
-SVGFeatureFlags ProbeLayerFeaturesForSVG(const Layer* layer) {
+SVGFeatureFlags ProbeLayerFeaturesForSVG(const Layer* layer, bool ignoreRootVisibility) {
   SVGFeatureFlags out;
-  if (layer == nullptr || !layer->visible) {
+  if (layer == nullptr || (!ignoreRootVisibility && !layer->visible)) {
     return out;
   }
   // Aggregating descendant flags here would force the smallest enclosing layer to bake the

@@ -16,12 +16,17 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <memory>
 #include <string>
 #include <vector>
 #include "pagx/PAGXDocument.h"
 #include "pagx/SVGExporter.h"
+#include "pagx/nodes/Animation.h"
+#include "pagx/nodes/AnimationObject.h"
+#include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/nodes/BlendFilter.h"
 #include "pagx/nodes/BlurFilter.h"
+#include "pagx/nodes/Channel.h"
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/DropShadowStyle.h"
 #include "pagx/nodes/Fill.h"
@@ -32,6 +37,7 @@
 #include "pagx/nodes/NoiseStyle.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/TextureFilter.h"
 #include "utils/TestUtils.h"
 
 namespace pag {
@@ -83,6 +89,64 @@ static std::shared_ptr<pagx::PAGXDocument> MakeEffectTestDocument() {
   document->layers = {layer};
   document->applyLayout();
   return document;
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeExcludeChildEffectsDocument() {
+  auto document = pagx::PAGXDocument::Make(200, 200);
+  auto* parent = document->makeNode<pagx::Layer>("parent");
+  auto* parentRect = document->makeNode<pagx::Rectangle>("parentRect");
+  parentRect->position = {70, 100};
+  parentRect->size = {80, 80};
+  auto* parentFill = document->makeNode<pagx::Fill>("parentFill");
+  auto* parentColor = document->makeNode<pagx::SolidColor>("parentColor");
+  parentColor->color = {1, 0, 0, 1};
+  parentFill->color = parentColor;
+  parent->contents = {parentRect, parentFill};
+  auto* style = document->makeNode<pagx::DropShadowStyle>("style");
+  style->offsetX = 2;
+  style->offsetY = 2;
+  style->blurX = 2;
+  style->blurY = 2;
+  style->color = {0, 0, 0, 0.5f};
+  style->excludeChildEffects = true;
+  parent->styles = {style};
+  auto* child = document->makeNode<pagx::Layer>("child");
+  auto* childRect = document->makeNode<pagx::Rectangle>("childRect");
+  childRect->position = {130, 100};
+  childRect->size = {60, 60};
+  auto* childFill = document->makeNode<pagx::Fill>("childFill");
+  auto* childColor = document->makeNode<pagx::SolidColor>("childColor");
+  childColor->color = {0, 0, 1, 1};
+  childFill->color = childColor;
+  auto* blur = document->makeNode<pagx::BlurFilter>("childBlur");
+  blur->blurX = 2;
+  blur->blurY = 2;
+  child->contents = {childRect, childFill};
+  child->filters = {blur};
+  parent->children = {child};
+  document->layers = {parent};
+  document->applyLayout();
+  return document;
+}
+
+static void AttachWidthAnimation(pagx::PAGXDocument* document, pagx::Layer* timelineOwner,
+                                 const std::string& targetId, float startWidth, float endWidth) {
+  auto* animation = document->makeNode<pagx::Animation>("anim");
+  animation->duration = 60;
+  animation->frameRate = 60.0f;
+  animation->loop = pagx::LoopMode::Once;
+  document->animations.push_back(animation);
+  auto* object = document->makeNode<pagx::AnimationObject>();
+  object->target = targetId;
+  animation->objects.push_back(object);
+  auto* channel = document->makeNode<pagx::TypedChannel<float>>();
+  channel->name = "size.width";
+  channel->keyframes.push_back({0, startWidth, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  channel->keyframes.push_back({60, endWidth, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  object->channels.push_back(channel);
+  auto timeline = std::make_unique<pagx::AnimationTimeline>();
+  timeline->animationId = "anim";
+  timelineOwner->timelines.push_back(std::move(timeline));
 }
 
 PAG_TEST(PAGXSVGEffectTest, OrderedBlurShadowInnerGraphKeepsCompletePreviousOutput) {
@@ -415,6 +479,156 @@ PAG_TEST(PAGXSVGEffectTest, VectorOnlyKeepsVectorEffectAndRejectsBakedEffectPlan
                             diagnostic.message.find("not provably native") != std::string::npos);
   }
   EXPECT_TRUE(rejected);
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeMaskChainDocument(bool maskVisible) {
+  auto document = pagx::PAGXDocument::Make(200, 200);
+  auto* maskLayer = document->makeNode<pagx::Layer>("mask");
+  maskLayer->visible = maskVisible;
+  auto* maskRect = document->makeNode<pagx::Rectangle>("maskRect");
+  maskRect->position = {100, 100};
+  maskRect->size = {80, 80};
+  auto* maskFill = document->makeNode<pagx::Fill>("maskFill");
+  auto* maskColor = document->makeNode<pagx::SolidColor>("maskColor");
+  maskColor->color = {1, 1, 1, 1};
+  maskFill->color = maskColor;
+  auto* texture = document->makeNode<pagx::TextureFilter>("texture");
+  texture->sizeX = 8;
+  texture->sizeY = 8;
+  texture->radius = 4;
+  auto* noise = document->makeNode<pagx::NoiseFilter>("noise");
+  noise->size = 5;
+  noise->color = {1, 1, 1, 0.5f};
+  maskLayer->contents = {maskRect, maskFill};
+  maskLayer->filters = {texture, noise};
+
+  auto* owner = document->makeNode<pagx::Layer>("owner");
+  auto* ownerRect = document->makeNode<pagx::Rectangle>("ownerRect");
+  ownerRect->position = {100, 100};
+  ownerRect->size = {120, 120};
+  auto* ownerFill = document->makeNode<pagx::Fill>("ownerFill");
+  auto* ownerColor = document->makeNode<pagx::SolidColor>("ownerColor");
+  ownerColor->color = {0.2f, 0.6f, 0.9f, 1};
+  ownerFill->color = ownerColor;
+  owner->contents = {ownerRect, ownerFill};
+  owner->children.push_back(maskLayer);
+  owner->mask = maskLayer;
+  owner->maskType = pagx::MaskType::Alpha;
+  document->layers = {owner};
+  document->applyLayout();
+  return document;
+}
+
+static bool MaskDefHasImage(const std::string& svg) {
+  auto maskStart = svg.find("<mask ");
+  if (maskStart == std::string::npos) {
+    return false;
+  }
+  auto maskEnd = svg.find("</mask>", maskStart);
+  if (maskEnd == std::string::npos) {
+    return false;
+  }
+  auto imagePos = svg.find("<image", maskStart);
+  return imagePos != std::string::npos && imagePos < maskEnd;
+}
+
+PAG_TEST(PAGXSVGEffectTest, HiddenMaskRootUsesBakedTextureChainLikeVisibleRoot) {
+  auto visibleDocument = MakeMaskChainDocument(true);
+  auto hiddenDocument = MakeMaskChainDocument(false);
+  auto visibleSvg = pagx::SVGExporter::ToSVG(*visibleDocument);
+  auto hiddenSvg = pagx::SVGExporter::ToSVG(*hiddenDocument);
+  ASSERT_FALSE(visibleSvg.empty()) << visibleSvg;
+  ASSERT_FALSE(hiddenSvg.empty()) << hiddenSvg;
+  EXPECT_NE(visibleSvg.find("mask=\"url(#mask_a)\""), std::string::npos) << visibleSvg;
+  EXPECT_NE(hiddenSvg.find("mask=\"url(#mask_a)\""), std::string::npos) << hiddenSvg;
+  EXPECT_TRUE(MaskDefHasImage(visibleSvg)) << visibleSvg;
+  EXPECT_TRUE(MaskDefHasImage(hiddenSvg)) << hiddenSvg;
+  EXPECT_EQ(hiddenSvg.find("id=\"mask\""), std::string::npos) << hiddenSvg;
+}
+
+PAG_TEST(PAGXSVGEffectTest, AnimatedExcludeChildEffectsRejectsPreserveAppearanceBake) {
+  auto staticDocument = MakeExcludeChildEffectsDocument();
+  auto staticSvg = pagx::SVGExporter::ToSVG(*staticDocument);
+  ASSERT_FALSE(staticSvg.empty()) << staticSvg;
+  EXPECT_NE(staticSvg.find("<image"), std::string::npos) << staticSvg;
+
+  auto animatedDocument = MakeExcludeChildEffectsDocument();
+  auto* parent = animatedDocument->layers.front();
+  AttachWidthAnimation(animatedDocument.get(), parent, "childRect", 60, 80);
+  pagx::SVGExportOptions options = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto rejectedSvg = pagx::SVGExporter::ToSVG(*animatedDocument, options);
+  EXPECT_TRUE(rejectedSvg.empty());
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    rejected = rejected || (diagnostic.reasonCode == "style-exclude-child-effects" &&
+                            diagnostic.action == pagx::SVGDiagnosticAction::Rejected &&
+                            diagnostic.message.find("freezing") != std::string::npos);
+  }
+  EXPECT_TRUE(rejected);
+
+  auto bestEffortDocument = MakeExcludeChildEffectsDocument();
+  auto* bestEffortParent = bestEffortDocument->layers.front();
+  AttachWidthAnimation(bestEffortDocument.get(), bestEffortParent, "childRect", 60, 80);
+  pagx::SVGExportOptions bestEffortOptions = {};
+  bestEffortOptions.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> bestEffortDiagnostics;
+  bestEffortOptions.diagnostics = &bestEffortDiagnostics;
+  auto bestEffortSvg = pagx::SVGExporter::ToSVG(*bestEffortDocument, bestEffortOptions);
+  ASSERT_FALSE(bestEffortSvg.empty()) << bestEffortSvg;
+  EXPECT_EQ(bestEffortSvg.find("<image"), std::string::npos);
+  EXPECT_NE(bestEffortSvg.find("<feGaussianBlur"), std::string::npos);
+  bool bestEffortRejected = false;
+  for (const auto& diagnostic : bestEffortDiagnostics) {
+    bestEffortRejected =
+        bestEffortRejected || (diagnostic.reasonCode == "style-exclude-child-effects" &&
+                               diagnostic.action == pagx::SVGDiagnosticAction::Rejected);
+  }
+  EXPECT_FALSE(bestEffortRejected);
+}
+
+PAG_TEST(PAGXSVGEffectTest, AnimatedTextureMaskRejectsPreserveAppearanceBake) {
+  auto animatedDocument = MakeMaskChainDocument(false);
+  auto* owner = animatedDocument->layers.front();
+  AttachWidthAnimation(animatedDocument.get(), owner, "maskRect", 80, 100);
+  pagx::SVGExportOptions options = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto rejectedSvg = pagx::SVGExporter::ToSVG(*animatedDocument, options);
+  EXPECT_TRUE(rejectedSvg.empty());
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    rejected = rejected || (diagnostic.reasonCode == "unsupported-feature" &&
+                            diagnostic.action == pagx::SVGDiagnosticAction::Rejected &&
+                            diagnostic.message.find("mask") != std::string::npos &&
+                            diagnostic.message.find("freezing") != std::string::npos);
+  }
+  EXPECT_TRUE(rejected);
+
+  auto staticDocument = MakeMaskChainDocument(false);
+  auto staticSvg = pagx::SVGExporter::ToSVG(*staticDocument);
+  ASSERT_FALSE(staticSvg.empty()) << staticSvg;
+  EXPECT_TRUE(MaskDefHasImage(staticSvg)) << staticSvg;
+
+  auto bestEffortDocument = MakeMaskChainDocument(true);
+  auto* bestEffortOwner = bestEffortDocument->layers.front();
+  AttachWidthAnimation(bestEffortDocument.get(), bestEffortOwner, "maskRect", 80, 100);
+  pagx::SVGExportOptions bestEffortOptions = {};
+  bestEffortOptions.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  std::vector<pagx::SVGDiagnostic> bestEffortDiagnostics;
+  bestEffortOptions.diagnostics = &bestEffortDiagnostics;
+  auto bestEffortSvg = pagx::SVGExporter::ToSVG(*bestEffortDocument, bestEffortOptions);
+  ASSERT_FALSE(bestEffortSvg.empty()) << bestEffortSvg;
+  EXPECT_FALSE(MaskDefHasImage(bestEffortSvg)) << bestEffortSvg;
+  EXPECT_NE(bestEffortSvg.find("<feTurbulence"), std::string::npos) << bestEffortSvg;
+  EXPECT_NE(bestEffortSvg.find("attributeName=\"width\""), std::string::npos) << bestEffortSvg;
+  bool bestEffortRejected = false;
+  for (const auto& diagnostic : bestEffortDiagnostics) {
+    bestEffortRejected =
+        bestEffortRejected || (diagnostic.action == pagx::SVGDiagnosticAction::Rejected);
+  }
+  EXPECT_FALSE(bestEffortRejected);
 }
 
 }  // namespace pag

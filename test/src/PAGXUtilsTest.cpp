@@ -76,6 +76,12 @@
 #include "tgfx/core/PathMeasure.h"
 #include "tgfx/core/Pixmap.h"
 #include "tgfx/core/Surface.h"
+#include "tgfx/layers/DisplayList.h"
+#include "tgfx/layers/VectorLayer.h"
+#include "tgfx/layers/vectors/FillStyle.h"
+#include "tgfx/layers/vectors/Rectangle.h"
+#include "tgfx/layers/vectors/SolidColor.h"
+#include "tgfx/layers/vectors/VectorGroup.h"
 #include "utils/TestUtils.h"
 
 namespace pag {
@@ -4830,6 +4836,221 @@ PAGX_TEST(PAGXUtilsTest, ResourcePathClassification) {
   EXPECT_FALSE(pagx::IsLocalFilePath("https://example.com/x.png"));
   EXPECT_FALSE(pagx::IsLocalFilePath("data:image/png;base64,AA=="));
   EXPECT_FALSE(pagx::IsLocalFilePath(""));
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_ScopeSelectionRespectsGroupBoundaryAndKinds) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* outside = doc->makeNode<pagx::Rectangle>();
+  outside->position = {30, 30};
+  outside->size = {20, 20};
+  outside->updateSize(nullptr);
+  auto* inside = doc->makeNode<pagx::Rectangle>();
+  inside->position = {80, 80};
+  inside->size = {20, 20};
+  inside->updateSize(nullptr);
+  auto* innerTrim = doc->makeNode<pagx::TrimPath>();
+  innerTrim->end = 0.5f;
+  auto* group = doc->makeNode<pagx::Group>();
+  group->alpha = 0.5f;
+  group->elements = {inside, innerTrim};
+  group->updateSize(nullptr);
+  auto* fill = doc->makeNode<pagx::Fill>();
+
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({outside, group, fill});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 3u);
+  EXPECT_EQ(resolved[0], outside);
+  EXPECT_EQ(resolved[0]->nodeType(), pagx::NodeType::Rectangle);
+  EXPECT_EQ(resolved[2], fill);
+  ASSERT_EQ(resolved[1]->nodeType(), pagx::NodeType::Group);
+  auto* resolvedGroup = static_cast<pagx::Group*>(resolved[1]);
+  EXPECT_FLOAT_EQ(resolvedGroup->alpha, 0.5f);
+  ASSERT_EQ(resolvedGroup->elements.size(), 1u);
+  ASSERT_EQ(resolvedGroup->elements[0]->nodeType(), pagx::NodeType::Path);
+  EXPECT_EQ(resolver.sourceOf(resolvedGroup->elements[0]), inside);
+  EXPECT_FALSE(static_cast<pagx::Path*>(resolvedGroup->elements[0])->data->isEmpty());
+
+  auto* corner = doc->makeNode<pagx::RoundCorner>();
+  corner->radius = 2.0f;
+  auto rounded = resolver.resolve({outside, group, corner, fill});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(rounded.size(), 3u);
+  EXPECT_EQ(rounded[0]->nodeType(), pagx::NodeType::Path);
+  EXPECT_EQ(resolver.sourceOf(rounded[0]), outside);
+  ASSERT_EQ(rounded[1]->nodeType(), pagx::NodeType::Group);
+  auto* roundedGroup = static_cast<pagx::Group*>(rounded[1]);
+  EXPECT_FLOAT_EQ(roundedGroup->alpha, 0.5f);
+  ASSERT_EQ(roundedGroup->elements.size(), 1u);
+  EXPECT_EQ(roundedGroup->elements[0]->nodeType(), pagx::NodeType::Path);
+  EXPECT_EQ(resolver.sourceOf(roundedGroup->elements[0]), inside);
+  EXPECT_EQ(rounded[2], fill);
+
+  auto textDoc = pagx::PAGXDocument::Make(100, 100);
+  auto* shape = textDoc->makeNode<pagx::Rectangle>();
+  shape->size = {20, 20};
+  shape->updateSize(nullptr);
+  auto* font = textDoc->makeNode<pagx::Font>();
+  font->unitsPerEm = 1000;
+  auto* glyph = textDoc->makeNode<pagx::Glyph>();
+  glyph->advance = 700;
+  font->glyphs.push_back(glyph);
+  auto* text = textDoc->makeNode<pagx::Text>();
+  auto* run = textDoc->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->fontSize = 1000;
+  run->glyphs = {1};
+  run->positions = {{0.0f, 0.0f}};
+  text->glyphRuns.push_back(run);
+  auto* modifier = textDoc->makeNode<pagx::TextModifier>();
+  modifier->position = {0.0f, -100.0f};
+  auto* textFill = textDoc->makeNode<pagx::Fill>();
+  pagx::ModifierResolver textResolver(textDoc.get());
+  auto baked = textResolver.resolve({shape, text, modifier, textFill});
+  ASSERT_EQ(textResolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(baked.size(), 3u);
+  EXPECT_EQ(baked[0], shape);
+  EXPECT_EQ(baked[0]->nodeType(), pagx::NodeType::Rectangle);
+  ASSERT_EQ(baked[1]->nodeType(), pagx::NodeType::Text);
+  EXPECT_NE(baked[1], text);
+  EXPECT_EQ(textResolver.sourceOf(baked[1]), text);
+  EXPECT_EQ(baked[2], textFill);
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_MergeTreatsEmptiedTrimSlotAsLiveScope) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {40, 40};
+  rect->updateSize(nullptr);
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->start = 0.0f;
+  trim->end = 0.0f;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* merge = doc->makeNode<pagx::MergePath>();
+  auto* stroke = doc->makeNode<pagx::Stroke>();
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({rect, trim, fill, merge, stroke});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::ValidEmpty);
+  ASSERT_EQ(resolved.size(), 2u);
+  ASSERT_EQ(resolved[0]->nodeType(), pagx::NodeType::Path);
+  EXPECT_TRUE(static_cast<pagx::Path*>(resolved[0])->data->isEmpty());
+  EXPECT_EQ(resolved[1], stroke);
+
+  auto paintOnly = resolver.resolve({fill, merge, rect});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(paintOnly.size(), 2u);
+  EXPECT_EQ(paintOnly[0], fill);
+  EXPECT_EQ(paintOnly[1], rect);
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_ModifierAfterFillUpdatesEarlierGeometryInPlace) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* first = doc->makeNode<pagx::Rectangle>();
+  first->position = {40, 40};
+  first->size = {40, 40};
+  first->updateSize(nullptr);
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->end = 0.5f;
+  auto* second = doc->makeNode<pagx::Rectangle>();
+  second->position = {140, 140};
+  second->size = {20, 20};
+  second->updateSize(nullptr);
+  auto* stroke = doc->makeNode<pagx::Stroke>();
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({first, fill, trim, second, stroke});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 4u);
+  ASSERT_EQ(resolved[0]->nodeType(), pagx::NodeType::Path);
+  EXPECT_EQ(resolver.sourceOf(resolved[0]), first);
+  EXPECT_FALSE(static_cast<pagx::Path*>(resolved[0])->data->isEmpty());
+  EXPECT_EQ(resolved[1], fill);
+  EXPECT_EQ(resolved[2], second);
+  EXPECT_EQ(resolved[3], stroke);
+}
+
+PAGX_TEST(PAGXUtilsTest, ModifierResolver_ConsecutiveRepeaterScopesKeepBodyAndLaterFill) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->size = {10, 10};
+  rect->updateSize(nullptr);
+  auto* innerFill = doc->makeNode<pagx::Fill>();
+  auto* innerRepeater = doc->makeNode<pagx::Repeater>();
+  innerRepeater->copies = 2;
+  innerRepeater->position = {20, 0};
+  innerRepeater->order = pagx::RepeaterOrder::AboveOriginal;
+  auto* laterFill = doc->makeNode<pagx::Fill>();
+  auto* outerRepeater = doc->makeNode<pagx::Repeater>();
+  outerRepeater->copies = 2;
+  outerRepeater->position = {0, 30};
+  outerRepeater->order = pagx::RepeaterOrder::AboveOriginal;
+  pagx::ModifierResolver resolver(doc.get());
+  auto resolved = resolver.resolve({rect, innerFill, innerRepeater, laterFill, outerRepeater});
+  ASSERT_EQ(resolver.status(), pagx::ResolveStatus::Valid);
+  ASSERT_EQ(resolved.size(), 2u);
+  for (size_t outerIndex = 0; outerIndex < resolved.size(); ++outerIndex) {
+    ASSERT_EQ(resolved[outerIndex]->nodeType(), pagx::NodeType::Group);
+    auto* outer = static_cast<pagx::Group*>(resolved[outerIndex]);
+    EXPECT_FLOAT_EQ(outer->alpha, 1.0f);
+    ASSERT_EQ(outer->elements.size(), 3u);
+    EXPECT_EQ(outer->elements[2], laterFill);
+    EXPECT_EQ(outer->elements[2]->nodeType(), pagx::NodeType::Fill);
+    for (size_t innerIndex = 0; innerIndex < 2; ++innerIndex) {
+      ASSERT_EQ(outer->elements[innerIndex]->nodeType(), pagx::NodeType::Group);
+      auto* inner = static_cast<pagx::Group*>(outer->elements[innerIndex]);
+      ASSERT_EQ(inner->elements.size(), 2u);
+      EXPECT_EQ(inner->elements[0], rect);
+      EXPECT_EQ(inner->elements[1], innerFill);
+    }
+    auto provenance = resolver.provenanceOf(resolved[outerIndex]);
+    ASSERT_EQ(provenance.size(), 2u);
+    for (const auto& entry : provenance) {
+      ASSERT_EQ(entry.copies.size(), 2u);
+      EXPECT_EQ(entry.copies[0].repeater, innerRepeater);
+      EXPECT_EQ(entry.copies[1].repeater, outerRepeater);
+      EXPECT_EQ(entry.copies[1].copyIndex, outerIndex);
+    }
+    EXPECT_FLOAT_EQ(provenance[0].transform.tx, 0.0f);
+    EXPECT_FLOAT_EQ(provenance[0].transform.ty, 30.0f * static_cast<float>(outerIndex));
+    EXPECT_FLOAT_EQ(provenance[1].transform.tx, 20.0f);
+    EXPECT_FLOAT_EQ(provenance[1].transform.ty, 30.0f * static_cast<float>(outerIndex));
+  }
+}
+
+PAGX_TEST(PAGXUtilsTest, VectorGroupAppliesMatrixToCapturedGeometryAndAlphaToChildPainters) {
+  pag::DeviceLockScope deviceLock;
+  ASSERT_TRUE(static_cast<bool>(deviceLock));
+  auto surface = tgfx::Surface::Make(deviceLock.context(), 120, 120);
+  ASSERT_NE(surface, nullptr);
+  auto outsideLayer = tgfx::VectorLayer::Make();
+  auto outsideRect = tgfx::Rectangle::Make();
+  outsideRect->setPosition(tgfx::Point{20.0f, 20.0f});
+  outsideRect->setSize(tgfx::Size{20.0f, 20.0f});
+  auto outsideFill = tgfx::FillStyle::Make(tgfx::SolidColor::Make(tgfx::Color::Blue()));
+  outsideLayer->setContents({outsideRect, outsideFill});
+  auto insideLayer = tgfx::VectorLayer::Make();
+  auto group = tgfx::VectorGroup::Make();
+  group->setPosition(tgfx::Point{80.0f, 80.0f});
+  group->setAlpha(0.5f);
+  auto groupRect = tgfx::Rectangle::Make();
+  groupRect->setPosition(tgfx::Point{0.0f, 0.0f});
+  groupRect->setSize(tgfx::Size{20.0f, 20.0f});
+  auto groupFill = tgfx::FillStyle::Make(tgfx::SolidColor::Make(tgfx::Color::Red()));
+  group->setElements({groupRect, groupFill});
+  insideLayer->setContents({group});
+  tgfx::DisplayList displayList;
+  displayList.root()->addChild(outsideLayer);
+  displayList.root()->addChild(insideLayer);
+  displayList.render(surface.get(), true);
+
+  auto outside = surface->getColor(20, 20);
+  EXPECT_NEAR(outside.blue, 1.0f, 0.02f);
+  EXPECT_NEAR(outside.alpha, 1.0f, 0.02f);
+  auto inside = surface->getColor(80, 80);
+  EXPECT_NEAR(inside.red, 0.5f, 0.02f);
+  EXPECT_NEAR(inside.alpha, 0.5f, 0.02f);
+  auto origin = surface->getColor(0, 0);
+  EXPECT_NEAR(origin.alpha, 0.0f, 0.02f);
 }
 
 }  // namespace pag

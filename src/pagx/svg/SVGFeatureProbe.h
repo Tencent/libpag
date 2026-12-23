@@ -70,9 +70,10 @@ struct SVGFeatureFlags {
 /**
  * Examines a single layer in isolation: its own elements (recursing through nested Group /
  * TextBox), filters, styles, and local transform. Composition layers and child layers are NOT
- * traversed — they are visited independently by the writer.
+ * traversed — they are visited independently by the writer. Bound masks pass
+ * `ignoreRootVisibility` because the runtime forces their authored hidden root visible.
  */
-SVGFeatureFlags ProbeLayerFeaturesForSVG(const Layer* layer);
+SVGFeatureFlags ProbeLayerFeaturesForSVG(const Layer* layer, bool ignoreRootVisibility = false);
 
 /**
  * Walks an element list (and any nested Group / TextBox elements) and returns the union of

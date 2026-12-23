@@ -23,8 +23,12 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "pagx/DocumentAccess.h"
+#include "pagx/FontConfig.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/PAGXImporter.h"
 #include "pagx/SVGExporter.h"
+#include "pagx/TextLayout.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/ConicGradient.h"
@@ -40,7 +44,10 @@
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "pagx/xml/XMLDOM.h"
+#include "renderer/LayerBuilder.h"
 #include "utils/PAGXImageTestUtils.h"
+#include "utils/ProjectPath.h"
 #include "utils/TestUtils.h"
 
 namespace pag {
@@ -219,6 +226,81 @@ ParsedSvgColor ParseSvgFillColor(const std::string& svg) {
     ParseSvgRgbColor(value, &color);
   }
   return color;
+}
+
+pagx::Layer* FindOwnerLayer(const std::vector<pagx::Layer*>& layers, const pagx::Element* target) {
+  for (auto* layer : layers) {
+    if (layer == nullptr) {
+      continue;
+    }
+    for (auto* element : layer->contents) {
+      if (element == target) {
+        return layer;
+      }
+    }
+    auto* nested = FindOwnerLayer(layer->children, target);
+    if (nested != nullptr) {
+      return nested;
+    }
+  }
+  return nullptr;
+}
+
+const pagx::DOMNode* FindSvgElementById(const pagx::DOMNode& node, const std::string& id) {
+  if (node.type == pagx::DOMNodeType::Element) {
+    const auto* value = node.findAttribute("id");
+    if (value != nullptr && *value == id) {
+      return &node;
+    }
+  }
+  for (auto child = node.firstChild; child != nullptr; child = child->nextSibling) {
+    if (child->type != pagx::DOMNodeType::Element) {
+      continue;
+    }
+    const auto* found = FindSvgElementById(*child, id);
+    if (found != nullptr) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
+size_t CountSvgLeafAttribute(const pagx::DOMNode& node, const std::string& name,
+                             const std::string& value) {
+  if (node.type != pagx::DOMNodeType::Element) {
+    return 0;
+  }
+  size_t count = 0;
+  bool hasElementChild = false;
+  for (auto child = node.firstChild; child != nullptr; child = child->nextSibling) {
+    if (child->type != pagx::DOMNodeType::Element) {
+      continue;
+    }
+    hasElementChild = true;
+    count += CountSvgLeafAttribute(*child, name, value);
+  }
+  if (hasElementChild) {
+    return count;
+  }
+  const auto* attribute = node.findAttribute(name);
+  return attribute != nullptr && *attribute == value ? 1 : 0;
+}
+
+bool SvgSubtreeHasAttribute(const pagx::DOMNode& node, const std::string& name,
+                            const std::string& value) {
+  if (node.type != pagx::DOMNodeType::Element) {
+    return false;
+  }
+  const auto* attribute = node.findAttribute(name);
+  if (attribute != nullptr && *attribute == value) {
+    return true;
+  }
+  for (auto child = node.firstChild; child != nullptr; child = child->nextSibling) {
+    if (SvgSubtreeHasAttribute(*child, name, value)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -529,6 +611,107 @@ PAGX_TEST(PAGXPreparedSVGTest, Woff2GlyphOffsetAndDesignUnitsDriveTextOrigin) {
   EXPECT_NE(svg.find(" y=\"38\""), std::string::npos) << svg;
   EXPECT_NE(svg.find(" font-size=\"40\""), std::string::npos) << svg;
   EXPECT_NE(svg.find(">A</text>"), std::string::npos) << svg;
+}
+
+PAGX_TEST(PAGXPreparedSVGTest, RuntimeLayoutModifierStrokeOverrideReplacesTransparentStroke) {
+  auto document = pagx::PAGXImporter::FromFile(
+      ProjectPath::Absolute("resources/pagx_to_html/text_modifier_advanced.pagx"));
+  ASSERT_NE(document, nullptr);
+  pagx::FontConfig fontConfig;
+  const auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  fontConfig.registerFont(fontPath, 0, "Arial", "Regular");
+  fontConfig.registerFont(fontPath, 0, "Arial", "Bold");
+  document->applyLayout(&fontConfig);
+
+  pagx::Text* strokeText = nullptr;
+  pagx::Text* diffText = nullptr;
+  for (const auto& node : document->nodes) {
+    if (node == nullptr || node->nodeType() != pagx::NodeType::Text) {
+      continue;
+    }
+    auto* text = static_cast<pagx::Text*>(node.get());
+    if (text->text == "STROKE") {
+      strokeText = text;
+    } else if (text->text == "DIFF") {
+      diffText = text;
+    }
+  }
+  ASSERT_NE(strokeText, nullptr);
+  ASSERT_NE(diffText, nullptr);
+  ASSERT_TRUE(strokeText->glyphRuns.empty());
+  ASSERT_TRUE(diffText->glyphRuns.empty());
+  const auto* strokeRuns = pagx::LayerBuilder::GetLayoutGlyphRuns(strokeText);
+  const auto* diffRuns = pagx::LayerBuilder::GetLayoutGlyphRuns(diffText);
+  ASSERT_NE(strokeRuns, nullptr);
+  ASSERT_NE(diffRuns, nullptr);
+  ASSERT_FALSE(strokeRuns->empty());
+  ASSERT_FALSE(diffRuns->empty());
+  size_t strokeGlyphCount = 0;
+  for (const auto& run : *strokeRuns) {
+    ASSERT_NE(run.font.getTypeface(), nullptr);
+    strokeGlyphCount += run.glyphs.size();
+  }
+  ASSERT_GT(strokeGlyphCount, 0u);
+  size_t diffGlyphCount = 0;
+  for (const auto& run : *diffRuns) {
+    ASSERT_NE(run.font.getTypeface(), nullptr);
+    diffGlyphCount += run.glyphs.size();
+  }
+  ASSERT_GT(diffGlyphCount, 0u);
+  auto* strokeLayer = FindOwnerLayer(document->layers, strokeText);
+  auto* diffLayer = FindOwnerLayer(document->layers, diffText);
+  ASSERT_NE(strokeLayer, nullptr);
+  ASSERT_NE(diffLayer, nullptr);
+  pagx::detail::DocumentAccess::RegisterNode(*document, strokeLayer, "stroke_case");
+  pagx::detail::DocumentAccess::RegisterNode(*document, diffLayer, "diff_case");
+
+  pagx::SVGExportOptions options = {};
+  options.exportAnimation = false;
+  options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+  options.textMode = pagx::SVGTextExportMode::Native;
+  options.fontConfig = &fontConfig;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_EQ(svg.find("<image"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+  auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  ASSERT_NE(dom, nullptr) << svg;
+  auto root = dom->getRootNode();
+  ASSERT_NE(root, nullptr) << svg;
+  const auto* bestEffortStroke = FindSvgElementById(*root, strokeLayer->id);
+  const auto* bestEffortDiff = FindSvgElementById(*root, diffLayer->id);
+  ASSERT_NE(bestEffortStroke, nullptr) << svg;
+  ASSERT_NE(bestEffortDiff, nullptr) << svg;
+  EXPECT_FALSE(SvgSubtreeHasAttribute(*bestEffortStroke, "stroke-opacity", "0")) << svg;
+  EXPECT_FALSE(SvgSubtreeHasAttribute(*bestEffortStroke, "stroke", "#000000")) << svg;
+  EXPECT_EQ(CountSvgLeafAttribute(*bestEffortStroke, "stroke", "#EF4444"), strokeGlyphCount) << svg;
+  EXPECT_GT(CountSvgLeafAttribute(*bestEffortStroke, "stroke-width", "2"), 0u) << svg;
+  EXPECT_GT(CountSvgLeafAttribute(*bestEffortStroke, "fill", "#F59E0B"), 0u) << svg;
+  EXPECT_GT(CountSvgLeafAttribute(*bestEffortDiff, "fill", "#10B981"), 0u) << svg;
+
+  pagx::SVGExportOptions defaultOptions = {};
+  defaultOptions.exportAnimation = false;
+  defaultOptions.textMode = pagx::SVGTextExportMode::Native;
+  defaultOptions.fontConfig = &fontConfig;
+  auto defaultSvg = pagx::SVGExporter::ToSVG(*document, defaultOptions);
+  ASSERT_FALSE(defaultSvg.empty());
+  auto defaultDom =
+      pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(defaultSvg.data()), defaultSvg.size());
+  ASSERT_NE(defaultDom, nullptr) << defaultSvg;
+  auto defaultRoot = defaultDom->getRootNode();
+  ASSERT_NE(defaultRoot, nullptr) << defaultSvg;
+  const auto* defaultStroke = FindSvgElementById(*defaultRoot, strokeLayer->id);
+  const auto* defaultDiff = FindSvgElementById(*defaultRoot, diffLayer->id);
+  ASSERT_NE(defaultStroke, nullptr) << defaultSvg;
+  ASSERT_NE(defaultDiff, nullptr) << defaultSvg;
+  EXPECT_FALSE(SvgSubtreeHasAttribute(*defaultStroke, "stroke-opacity", "0")) << defaultSvg;
+  EXPECT_FALSE(SvgSubtreeHasAttribute(*defaultStroke, "stroke", "#000000")) << defaultSvg;
+  EXPECT_EQ(CountSvgLeafAttribute(*defaultStroke, "stroke", "#EF4444"), strokeGlyphCount)
+      << defaultSvg;
+  EXPECT_EQ(CountSvgLeafAttribute(*defaultStroke, "stroke-width", "2"), strokeGlyphCount)
+      << defaultSvg;
+  EXPECT_GT(CountSvgLeafAttribute(*defaultStroke, "fill", "#F59E0B"), 0u) << defaultSvg;
+  EXPECT_EQ(CountSvgLeafAttribute(*defaultDiff, "fill", "#10B981"), diffGlyphCount) << defaultSvg;
 }
 
 }  // namespace pag

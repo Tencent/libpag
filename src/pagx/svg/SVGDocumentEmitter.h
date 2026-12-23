@@ -31,10 +31,8 @@
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/TextPaintUtils.h"
 #include "pagx/utils/TextUtils.h"
-
-namespace tgfx {
-class Path;
-}
+#include "tgfx/core/PathGeometry.h"
+#include "tgfxPath/VectorScope.h"
 
 namespace pagx {
 
@@ -97,6 +95,18 @@ class SVGDocumentEmitterHost {
 
   /** Returns the embedded WOFF2 face generated for an authored Font, or null. */
   virtual const Woff2FontResult* matchedWoff2Font(const Font* font) = 0;
+};
+
+/** One native <text> run with explicit per-glyph positions and resolved face style. */
+struct SVGNativeTextRunSpec {
+  std::string text = {};
+  std::string xList = {};
+  std::string yList = {};
+  std::string family = {};
+  float fontSize = 0.0f;
+  std::string weight = {};
+  std::string style = {};
+  bool overrideFamily = false;
 };
 
 /**
@@ -168,6 +178,8 @@ class SVGDocumentEmitter {
     const TextBox* textBox = nullptr;
     std::vector<GlyphPaintStyle> glyphStyles = {};
     std::vector<GlyphTransformOverride> glyphTransforms = {};
+    bool textModifierApplied = false;
+    bool textPathApplied = false;
     std::vector<SVGDocumentRepeaterCopy> copies = {};
     std::vector<SVGGroupTransformStep> groupSteps = {};
   };
@@ -177,6 +189,27 @@ class SVGDocumentEmitter {
     size_t begin = 0;
     size_t end = 0;
     float alpha = 1.0f;
+    size_t paintGroupStepCount = 0;
+  };
+
+  struct ScopeEntryHost {
+    using Scope = std::vector<AccumulatedGeometry>;
+    using Matrix = ::pagx::Matrix;
+
+    tgfxPath::VectorScopeRole scopeRole(const AccumulatedGeometry& entry) const;
+    size_t scopeBoundary(const Scope& scope) const {
+      return scope.size();
+    }
+    Matrix scopeComposeMatrix(const Matrix& outer, const Matrix& inner) const {
+      return outer * inner;
+    }
+  };
+
+  using ScopeFrame = tgfxPath::VectorScopeFrame<ScopeEntryHost>;
+
+  struct ScopeTextCollector {
+    std::vector<size_t> indices = {};
+    bool visit(size_t index, const AccumulatedGeometry& entry);
   };
 
   void report(const std::string& message, const char* reasonCode, SVGDiagnosticAction action,
@@ -189,13 +222,14 @@ class SVGDocumentEmitter {
                      const TextBox* parentTextBox, LayerPlacement targetPlacement,
                      bool acceptAnyPlacement);
   void processVectorScope(XMLBuilder& out, const std::vector<Element*>& elements,
-                          const Matrix& transform, float alpha, float outerAlpha,
-                          const TextBox* parentTextBox,
-                          std::vector<AccumulatedGeometry>& accumulator, size_t scopeStart,
+                          const ScopeFrame& frame, float outerAlpha, const TextBox* parentTextBox,
+                          std::vector<AccumulatedGeometry>& accumulator,
                           LayerPlacement targetPlacement, bool acceptAnyPlacement);
   void flushPendingOutputs(XMLBuilder& out, const std::vector<AccumulatedGeometry>& accumulator);
+  bool canMergeNativeTextFillStroke(const std::vector<PendingOutput>& outputs, size_t index,
+                                    const std::vector<AccumulatedGeometry>& accumulator) const;
   void emitGeometryWithFs(XMLBuilder& out, const AccumulatedGeometry& entry,
-                          const FillStrokeInfo& fs, float alpha);
+                          const FillStrokeInfo& fs, float alpha, size_t paintGroupStepCount);
 
   void applyPaintColor(XMLBuilder& out, const char* paintAttr, const ColorSource* color,
                        float painterAlpha, BlendMode blendMode, const Rect& shapeBounds,
@@ -222,10 +256,35 @@ class SVGDocumentEmitter {
   void writePathDataAnimates(XMLBuilder& out, const AccumulatedGeometry& entry,
                              const SVGSampledDataTrack& track, bool directPath,
                              bool directPolystar);
+  void writePathFillElement(XMLBuilder& out, const std::string& data, const Rect& bounds,
+                            const Matrix& m, const FillStrokeInfo& fs, float alpha,
+                            const Element* source, bool dataAnimated,
+                            const SVGSampledDataTrack& dataTrack, bool directPath,
+                            bool directPolystar);
   bool textNeedsChildAnimates(const Text* text, const FillStrokeInfo& fs) const;
   bool finishTextElement(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs, float alpha,
                          const std::string& textContent = {});
   std::string elementSlotPath(const Element* element) const;
+  bool emitNativeTextRuns(XMLBuilder& out, const Text* text,
+                          const std::vector<SVGNativeTextRunSpec>& runs, const FillStrokeInfo& fs,
+                          const Matrix& m, float alpha);
+  bool writeTextVariantAnimates(XMLBuilder& out, const Text* text,
+                                const SVGTextVariantAnimation& animation, const FillStrokeInfo& fs,
+                                const Matrix& m, float alpha,
+                                const std::vector<GlyphPaintStyle>& styles);
+  bool textVariantScopeFailure(const Text* text, const FillStrokeInfo& fs,
+                               const std::vector<GlyphPaintStyle>& styles,
+                               const std::vector<GlyphTransformOverride>& transforms,
+                               std::string* reason) const;
+  bool rejectTextVariantAnimation(const Text* text, const std::string& reason);
+  bool animationIsStrict() const;
+  bool reportAdaptiveDashAnimationConflict(const std::string& message, const Node* source,
+                                           bool drop);
+  bool reportAdaptiveDashMaterializeFailure(const std::string& message, const Node* source);
+  bool writeGlyphDrawItems(XMLBuilder& out, const Text* text,
+                           const std::vector<GlyphDrawItem>& items, const FillStrokeInfo& fs,
+                           float alpha, const Matrix& m,
+                           const std::vector<GlyphPaintStyle>& styles);
   void writeNativeText(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m,
                        float alpha, bool* handled);
   bool writeAuthoredNativeText(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs,
@@ -237,7 +296,8 @@ class SVGDocumentEmitter {
                               const FillStrokeInfo& fs, float alpha);
   bool hasTextGlyphAnimates(const FillStrokeInfo& fs) const;
   bool writeTextGlyphAnimates(XMLBuilder& out, const Text* text, size_t glyphIndex,
-                              const Matrix& baseTransform, const FillStrokeInfo& fs, float alpha);
+                              const Matrix& baseTransform, const FillStrokeInfo& fs, float alpha,
+                              bool relativeTransform = false);
   void writePolystarPointCountBranches(XMLBuilder& out, const class Polystar* star,
                                        const FillStrokeInfo& fs, const Matrix& m, float alpha);
   void writeWoff2Text(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m,
@@ -259,7 +319,8 @@ class SVGDocumentEmitter {
   void writePath(XMLBuilder& out, const Path* path, const FillStrokeInfo& fs, const Matrix& m,
                  float alpha);
   void writeDashedStrokePath(XMLBuilder& out, const tgfx::Path& path, const Matrix& m,
-                             const Stroke* stroke, float alpha);
+                             const Stroke* stroke, float alpha, bool animateStroke = true,
+                             const Node* shapeSource = nullptr);
   void writeText(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m,
                  float alpha, const std::vector<GlyphPaintStyle>& styles,
                  const std::vector<GlyphTransformOverride>& transforms);
@@ -269,12 +330,30 @@ class SVGDocumentEmitter {
                           const std::vector<GlyphTransformOverride>& transforms);
   void writeGlyphOutlinePath(XMLBuilder& out, const GlyphDrawItem& item, const FillStrokeInfo& fs,
                              float alpha, bool overlay, const GlyphPaintStyle* style,
-                             bool fitGradientToRun);
+                             bool fitGradientToRun, bool forceStrokeNone = false);
 
-  std::string writeStrokeAlignmentDefs(const std::string& geometryData, const Rect& bounds,
-                                       const Stroke* stroke, bool inside);
+  void writeAlignmentDefsPath(XMLBuilder& out, const std::string& data, const char* fill,
+                              const SVGSampledDataTrack* dataTrack, bool directPath,
+                              bool directPolystar);
+  bool resolveAlignedStrokeMaskWindow(const Rect* geometryBounds, const Stroke* stroke,
+                                      float widthScale, Rect* outWindow);
+  std::string writeStrokeAlignmentDefs(const std::string& geometryData, const Rect* geometryBounds,
+                                       const Stroke* stroke, float widthScale,
+                                       tgfx::StrokeClipMode clipMode,
+                                       const SVGSampledDataTrack* dataTrack, bool directPath,
+                                       bool directPolystar);
+  struct StrokeTransformHost {
+    bool wrapped = false;
+    bool savedSuppress = false;
+    bool savedGroupActive = false;
+    bool savedGroupHosted = false;
+    bool savedGroupTransformWritten = false;
+  };
+  void openStrokeTransformHost(XMLBuilder& out, const Matrix& m, StrokeTransformHost* host);
+  void closeStrokeTransformHost(XMLBuilder& out, StrokeTransformHost* host);
   void writeAlignedStrokeBand(XMLBuilder& out, const tgfx::Path& geometry, const Stroke* stroke,
-                              const Matrix& m, const FillStrokeInfo& fs, float alpha);
+                              const Matrix& m, const FillStrokeInfo& fs, float alpha,
+                              const Node* shapeSource = nullptr);
   void writeAnimatedAlignedStrokeHost(XMLBuilder& out, const Rect& localRect, float roundness,
                                       const Matrix& m, const FillStrokeInfo& fs, float alpha,
                                       bool isEllipse);
@@ -322,15 +401,18 @@ class SVGDocumentEmitter {
   const PAGXDocument* _document = nullptr;
 
   const AccumulatedGeometry* _currentEntry = nullptr;
+  size_t _currentPaintGroupStepCount = 0;
   bool _suppressElementTransform = false;
   bool _currentShapeGeometryAnimated = false;
   bool _animatedAlignedStrokeHost = false;
+  float _strokeWidthScale = 1.0f;
   SVGTransformTrackPlan _currentGroupPlan = {};
   std::vector<std::string> _currentGroupHostIds = {};
   bool _currentGroupHosted = false;
   bool _currentGroupTransformActive = false;
   bool _currentGroupTransformWritten = false;
   std::unordered_set<const Text*> _nativeFallbackReported = {};
+  std::unordered_set<std::string> _textVariantScopeReported = {};
 };
 
 }  // namespace pagx

@@ -49,6 +49,8 @@
 #include "tgfx/core/PathGeometry.h"
 #include "tgfx/core/PathTypes.h"
 #include "tgfxPath/PathGeometry.h"
+#include "tgfxPath/RepeaterGeometry.h"
+#include "tgfxPath/VectorScope.h"
 
 namespace pagx {
 
@@ -71,7 +73,9 @@ Element* ModifierResolver::makePathFromTGFX(const tgfx::Path& path) {
     return nullptr;
   }
   _generatedSegments += data->verbs().size();
-  return makePathFromData(data);
+  auto* result = makePathFromData(data);
+  pathSidecars[static_cast<const Path*>(result)] = path;
+  return result;
 }
 
 Element* ModifierResolver::makePathFromData(PathData* data) {
@@ -99,16 +103,23 @@ static const ShapeGeometryOverride* FindShapeOverride(
 }
 
 static tgfx::Path PrimitiveToTGFXPath(const Element* el,
-                                      const std::vector<ShapeGeometryOverride>& overrides) {
+                                      const std::vector<ShapeGeometryOverride>& overrides,
+                                      const std::unordered_map<const Path*, tgfx::Path>* sidecars) {
   auto type = el->nodeType();
   if (type == NodeType::Path) {
     auto* p = static_cast<const Path*>(el);
+    auto* override = FindShapeOverride(overrides, el);
+    if (sidecars != nullptr && (override == nullptr || !override->hasPoints)) {
+      auto sidecar = sidecars->find(p);
+      if (sidecar != sidecars->end()) {
+        return sidecar->second;
+      }
+    }
     if (p->data == nullptr) {
       return tgfx::Path();
     }
     auto tp = tgfx::Path();
-    if (auto* override = FindShapeOverride(overrides, el);
-        override != nullptr && override->hasPoints) {
+    if (override != nullptr && override->hasPoints) {
       tp = ToTGFX(*p->data, override->points);
     } else {
       tp = ToTGFX(*p->data);
@@ -171,14 +182,13 @@ static tgfx::Path PrimitiveToTGFXPath(const Element* el,
         renderSize = override->size;
       }
     }
-    float halfW = renderSize.width * 0.5f;
-    float halfH = renderSize.height * 0.5f;
-    tgfx::Rect rect = tgfx::Rect::MakeLTRB(renderPos.x - halfW, renderPos.y - halfH,
-                                           renderPos.x + halfW, renderPos.y + halfH);
     tgfx::Path tp = {};
-    // Mirrors tgfx Ellipse::apply: addOval with default startIndex=0 (top
-    // centre point), so the trim's start anchor matches the renderer.
-    tp.addOval(rect, e->reversed);
+    // Shared clamp, top-vertex start and direction match TGFX Ellipse::apply.
+    if (!tgfx::MakeEllipseOutline(tgfx::Point::Make(renderPos.x, renderPos.y),
+                                  tgfx::Size::Make(renderSize.width, renderSize.height),
+                                  e->reversed, &tp)) {
+      return {};
+    }
     return tp;
   }
   if (type == NodeType::Polystar) {
@@ -199,7 +209,7 @@ bool ShapeElementToTGFXPath(const Element* element,
       type != NodeType::Polystar) {
     return false;
   }
-  *result = PrimitiveToTGFXPath(element, overrides);
+  *result = PrimitiveToTGFXPath(element, overrides, nullptr);
   return true;
 }
 
@@ -234,7 +244,8 @@ static void AppendGlyphGeometry(const Text* text, const tgfx::Matrix& parent, tg
 // Returns the actual geometry of `el` in its own coordinate space. A Text contributes its
 // pre-shaped glyph outlines, matching how the renderer turns text into drawable shapes.
 static tgfx::Path ElementToTGFXPath(const Element* el,
-                                    const std::vector<ShapeGeometryOverride>& overrides) {
+                                    const std::vector<ShapeGeometryOverride>& overrides,
+                                    const std::unordered_map<const Path*, tgfx::Path>* sidecars) {
   if (el->nodeType() == NodeType::Text) {
     tgfx::Path path = {};
     bool first = true;
@@ -242,47 +253,7 @@ static tgfx::Path ElementToTGFXPath(const Element* el,
                         tgfx::PathOp::Append, &first);
     return path;
   }
-  return PrimitiveToTGFXPath(el, overrides);
-}
-
-// Appends every shape accumulated by `el` to `combined`, applying the parent matrix. Groups are
-// traversed so a MergePath can consume geometry nested under earlier Groups, matching tgfx's
-// context-wide clear/merge. Painters and non-shape content are ignored.
-static void AppendGeometryToPath(const Element* el, const tgfx::Matrix& parent,
-                                 tgfx::Path* combined, tgfx::PathOp op, bool* first,
-                                 const std::vector<ShapeGeometryOverride>& overrides) {
-  if (el == nullptr) {
-    return;
-  }
-  if (el->nodeType() == NodeType::Group || el->nodeType() == NodeType::TextBox) {
-    auto* group = static_cast<const Group*>(el);
-    auto matrix = parent;
-    matrix.postConcat(ToTGFX(BuildGroupMatrix(group)));
-    for (const auto* child : group->elements) {
-      AppendGeometryToPath(child, matrix, combined, op, first, overrides);
-    }
-    return;
-  }
-  if (el->nodeType() == NodeType::Text) {
-    AppendGlyphGeometry(static_cast<const Text*>(el), parent, combined, op, first);
-    return;
-  }
-  auto type = el->nodeType();
-  if (type != NodeType::Rectangle && type != NodeType::Ellipse && type != NodeType::Path &&
-      type != NodeType::Polystar) {
-    return;
-  }
-  auto path = PrimitiveToTGFXPath(el, overrides);
-  if (path.isEmpty()) {
-    return;
-  }
-  path.transform(parent);
-  if (*first) {
-    *combined = path;
-    *first = false;
-  } else {
-    combined->addPath(path, op);
-  }
+  return PrimitiveToTGFXPath(el, overrides, sidecars);
 }
 
 static bool SameTGFXPoint(const tgfx::Point& point, const tgfx::Point& other) {
@@ -526,7 +497,7 @@ static bool PathGeometryToTGFXPath(const tgfxPath::PathGeometry& geometry, tgfx:
 //==============================================================================
 
 Element* ModifierResolver::applyTrimToElement(Element* shape, const TrimPath* trim) {
-  auto tp = ElementToTGFXPath(shape, shapeOverrides);
+  auto tp = ElementToTGFXPath(shape, shapeOverrides, &pathSidecars);
   if (tp.isEmpty()) {
     return shape;
   }
@@ -583,82 +554,85 @@ void ModifierResolver::applyContinuousTrim(const std::vector<GeometrySlot>& shap
     return;
   }
 
-  size_t shapeCount = shapeSlots.size();
-  std::vector<tgfx::Path> paths(shapeCount);
-  std::vector<float> lengths(shapeCount, 0.0f);
-  for (size_t i = 0; i < shapeCount; ++i) {
-    const auto& slot = shapeSlots[i];
-    auto path = ElementToTGFXPath((*slot.elements)[slot.index], shapeOverrides);
-    tgfxPath::PathGeometry geometry;
-    if (!TGFXPathToPathGeometry(path, &geometry)) {
-      _status = ResolveStatus::Failed;
-      return;
+  struct ContinuousTrimHost {
+    ModifierResolver* resolver = nullptr;
+    const std::vector<GeometrySlot>* shapeSlots = nullptr;
+    std::vector<tgfx::Path> paths = {};
+
+    size_t slotCount() const {
+      return shapeSlots->size();
     }
-    float length = 0.0f;
-    if (!tgfxPath::MeasureTrimLength(geometry, &length) || !std::isfinite(length) ||
-        length < 0.0f) {
-      _status = ResolveStatus::Failed;
-      return;
+
+    bool measure(size_t index, float* outLength) {
+      const auto& slot = (*shapeSlots)[index];
+      auto path = ElementToTGFXPath((*slot.elements)[slot.index], resolver->shapeOverrides,
+                                    &resolver->pathSidecars);
+      tgfxPath::PathGeometry geometry;
+      if (!TGFXPathToPathGeometry(path, &geometry)) {
+        return false;
+      }
+      float length = 0.0f;
+      if (!tgfxPath::MeasureTrimLength(geometry, &length) || !std::isfinite(length) ||
+          length < 0.0f) {
+        return false;
+      }
+      paths[index] = std::move(path);
+      *outLength = length;
+      return true;
     }
-    lengths[i] = length;
-    paths[i] = std::move(path);
-  }
-  std::vector<tgfxPath::TrimSlotPlan> slots;
-  if (!tgfxPath::PlanContinuousTrim(lengths, start, end, &slots) || slots.size() != shapeCount) {
+
+    bool materialize(size_t index) {
+      const auto& slot = (*shapeSlots)[index];
+      auto*& element = (*slot.elements)[slot.index];
+      auto* after = resolver->makePathFromTGFX(paths[index]);
+      resolver->RecordBake(element, after);
+      element = after;
+      return resolver->_status != ResolveStatus::Failed;
+    }
+
+    bool drop(size_t index) {
+      paths[index].reset();
+      return materialize(index);
+    }
+
+    bool reverse(size_t index) {
+      paths[index].reverse();
+      return true;
+    }
+
+    bool apply(size_t index, float localStart, float localEnd) {
+      auto& path = paths[index];
+      tgfxPath::PathGeometry geometry;
+      if (!TGFXPathToPathGeometry(path, &geometry)) {
+        return false;
+      }
+      tgfxPath::PathGeometry trimmed;
+      const auto trimResult = tgfxPath::TrimPathByLength(geometry, localStart, localEnd, &trimmed);
+      switch (trimResult) {
+        case tgfxPath::TrimPathResult::Invalid:
+          return false;
+        case tgfxPath::TrimPathResult::Unchanged:
+          break;
+        case tgfxPath::TrimPathResult::Empty:
+          path.reset();
+          break;
+        case tgfxPath::TrimPathResult::Path:
+          if (!PathGeometryToTGFXPath(trimmed, &path)) {
+            return false;
+          }
+          break;
+      }
+      return materialize(index);
+    }
+  };
+
+  ContinuousTrimHost host = {};
+  host.resolver = this;
+  host.shapeSlots = &shapeSlots;
+  host.paths.resize(shapeSlots.size());
+  if (!tgfxPath::ApplyContinuousTrim(&host, start, end)) {
     _status = ResolveStatus::Failed;
     return;
-  }
-  for (size_t i = 0; i < shapeCount; ++i) {
-    const auto& plan = slots[i];
-    const auto& slot = shapeSlots[i];
-    auto& path = paths[i];
-    switch (plan.action) {
-      case tgfxPath::TrimSlotAction::Keep:
-        continue;
-      case tgfxPath::TrimSlotAction::Drop:
-        path.reset();
-        break;
-      case tgfxPath::TrimSlotAction::Apply: {
-        if (plan.reverseInput) {
-          path.reverse();
-        }
-        tgfxPath::PathGeometry geometry;
-        if (!TGFXPathToPathGeometry(path, &geometry)) {
-          _status = ResolveStatus::Failed;
-          return;
-        }
-        tgfxPath::PathGeometry trimmed;
-        const auto trimResult =
-            tgfxPath::TrimPathByLength(geometry, plan.localStart, plan.localEnd, &trimmed);
-        switch (trimResult) {
-          case tgfxPath::TrimPathResult::Invalid:
-            _status = ResolveStatus::Failed;
-            return;
-          case tgfxPath::TrimPathResult::Unchanged:
-            break;
-          case tgfxPath::TrimPathResult::Empty:
-            path.reset();
-            break;
-          case tgfxPath::TrimPathResult::Path:
-            if (!PathGeometryToTGFXPath(trimmed, &path)) {
-              _status = ResolveStatus::Failed;
-              return;
-            }
-            break;
-        }
-        break;
-      }
-      default:
-        _status = ResolveStatus::Failed;
-        return;
-    }
-    auto*& element = (*slot.elements)[slot.index];
-    auto* after = makePathFromTGFX(path);
-    RecordBake(element, after);
-    element = after;
-    if (_status == ResolveStatus::Failed) {
-      return;
-    }
   }
 }
 
@@ -667,7 +641,7 @@ Element* ModifierResolver::applyRoundCornerToElement(Element* shape, const Round
   if (radius <= 0.0f) {
     return shape;
   }
-  auto tp = ElementToTGFXPath(shape, shapeOverrides);
+  auto tp = ElementToTGFXPath(shape, shapeOverrides, &pathSidecars);
   if (tp.isEmpty()) {
     return shape;
   }
@@ -705,13 +679,13 @@ static tgfx::PathOp MergeModeToPathOp(MergePathMode mode) {
 // transform is folded into a fresh wrapping Group.
 //==============================================================================
 
-static Group* MakeCopyGroup(PAGXDocument* doc, const std::vector<Element*>& body, float tx,
-                            float ty, float rotation, float sx, float sy, float anchorX,
-                            float anchorY, float alpha) {
+static Group* MakeCopyGroup(PAGXDocument* doc, const std::vector<Element*>& body,
+                            float translationX, float translationY, float rotation, float sx,
+                            float sy, float anchorX, float anchorY, float alpha) {
   auto* g = doc->makeNode<Group>();
   g->elements = body;
   g->anchor = {anchorX, anchorY};
-  g->position = {tx + anchorX, ty + anchorY};
+  g->position = {translationX, translationY};
   g->rotation = rotation;
   g->scale = {sx, sy};
   g->alpha = alpha;
@@ -726,6 +700,27 @@ static Group* MakeCopyGroup(PAGXDocument* doc, const std::vector<Element*>& body
   g->LayoutNode::updateSize(nullptr);
   return g;
 }
+
+struct ResolverRepeaterCopyHost {
+  PAGXDocument* storage = nullptr;
+  const std::vector<Element*>* body = nullptr;
+  const Repeater* repeater = nullptr;
+  std::unordered_map<const Element*, RepeaterIdentity>* identities = nullptr;
+  std::vector<Element*>* generated = nullptr;
+
+  void visitCopy(const tgfxPath::RepeaterCopyResult& copy, size_t copyIndex) {
+    auto* g = MakeCopyGroup(storage, *body, copy.pose.translationX, copy.pose.translationY,
+                            copy.pose.rotation, copy.pose.scaleX, copy.pose.scaleY,
+                            copy.pose.anchorX, copy.pose.anchorY, copy.alpha);
+    auto matrix = BuildGroupMatrix(g);
+    if (!std::isfinite(matrix.a) || !std::isfinite(matrix.b) || !std::isfinite(matrix.c) ||
+        !std::isfinite(matrix.d) || !std::isfinite(matrix.tx) || !std::isfinite(matrix.ty)) {
+      return;
+    }
+    (*identities)[g] = {repeater, copyIndex};
+    generated->push_back(g);
+  }
+};
 
 //==============================================================================
 // resolve()
@@ -1110,37 +1105,241 @@ std::vector<Element*> ModifierResolver::resolveWithOverrides(
   return result;
 }
 
-void ModifierResolver::collectGeometrySlots(std::vector<Element*>& elements,
-                                            std::vector<GeometrySlot>& slots) {
-  for (size_t i = 0; i < elements.size(); ++i) {
-    auto* element = elements[i];
-    if (element->nodeType() == NodeType::Group || element->nodeType() == NodeType::TextBox) {
-      if (!consumeElements(1)) {
-        return;
-      }
-      Group* clone = nullptr;
-      if (element->nodeType() == NodeType::TextBox) {
-        auto* box = _storage->makeNode<TextBox>();
-        *box = *static_cast<const TextBox*>(element);
-        clone = box;
-      } else {
-        clone = _storage->makeNode<Group>();
-        *clone = *static_cast<const Group*>(element);
-      }
-      clone->id.clear();
-      RecordBake(element, clone);
-      elements[i] = clone;
-      collectGeometrySlots(clone->elements, slots);
-    } else if (element->nodeType() == NodeType::Rectangle ||
-               element->nodeType() == NodeType::Ellipse || element->nodeType() == NodeType::Path ||
-               element->nodeType() == NodeType::Polystar || element->nodeType() == NodeType::Text) {
-      slots.push_back({&elements, i});
-    }
-    if (_status == ResolveStatus::Failed) {
-      return;
-    }
+static tgfxPath::VectorScopeRole ResolverElementRole(const Element* element) {
+  if (element == nullptr) {
+    return tgfxPath::VectorScopeRole::Other;
+  }
+  switch (element->nodeType()) {
+    case NodeType::Rectangle:
+    case NodeType::Ellipse:
+    case NodeType::Path:
+    case NodeType::Polystar:
+      return tgfxPath::VectorScopeRole::Shape;
+    case NodeType::Text:
+      return tgfxPath::VectorScopeRole::Text;
+    case NodeType::Fill:
+    case NodeType::Stroke:
+      return tgfxPath::VectorScopeRole::Paint;
+    case NodeType::Group:
+    case NodeType::TextBox:
+      return tgfxPath::VectorScopeRole::Group;
+    default:
+      return tgfxPath::VectorScopeRole::Other;
   }
 }
+
+struct ResolverScopeRoleHost {
+  tgfxPath::VectorScopeRole scopeRole(Element* element) const {
+    return ResolverElementRole(element);
+  }
+};
+
+struct ResolverScopeTextCollector {
+  std::vector<size_t> indices = {};
+
+  bool visit(size_t index, Element* const&) {
+    indices.push_back(index);
+    return true;
+  }
+};
+
+struct ResolverScopeSlotHost {
+  using Entries = std::vector<Element*>;
+  enum class Mode { TrimSeparate, RoundCorner, CollectSlots };
+
+  ModifierResolver* resolver = nullptr;
+  const TrimPath* trim = nullptr;
+  const RoundCorner* corner = nullptr;
+  Mode mode = Mode::CollectSlots;
+  std::vector<ModifierResolver::GeometrySlot> slots = {};
+
+  tgfxPath::VectorScopeRole scopeRole(Element* element) const {
+    return ResolverElementRole(element);
+  }
+
+  bool scopePrepareGroup(Entries* entries, size_t index) {
+    if (resolver == nullptr || entries == nullptr || index >= entries->size()) {
+      return false;
+    }
+    auto* element = (*entries)[index];
+    if (element == nullptr) {
+      return false;
+    }
+    auto type = element->nodeType();
+    if (type != NodeType::Group && type != NodeType::TextBox) {
+      return true;
+    }
+    if (!resolver->consumeElements(1)) {
+      return false;
+    }
+    Group* clone = nullptr;
+    if (type == NodeType::TextBox) {
+      auto* box = resolver->_storage->makeNode<TextBox>();
+      *box = *static_cast<const TextBox*>(element);
+      clone = box;
+    } else {
+      clone = resolver->_storage->makeNode<Group>();
+      *clone = *static_cast<const Group*>(element);
+    }
+    clone->id.clear();
+    resolver->RecordBake(element, clone);
+    (*entries)[index] = clone;
+    return true;
+  }
+
+  Entries* scopeMutableGroupEntries(Element* element) {
+    if (element == nullptr) {
+      return nullptr;
+    }
+    auto type = element->nodeType();
+    if (type != NodeType::Group && type != NodeType::TextBox) {
+      return nullptr;
+    }
+    return &static_cast<Group*>(element)->elements;
+  }
+
+  bool scopeVisitSlot(Entries* entries, size_t index) {
+    if (resolver == nullptr || entries == nullptr || index >= entries->size()) {
+      return false;
+    }
+    if (mode == Mode::CollectSlots) {
+      slots.push_back({entries, index});
+      return true;
+    }
+    Element*& element = (*entries)[index];
+    Element* result = nullptr;
+    if (mode == Mode::TrimSeparate) {
+      result = resolver->applyTrimToElement(element, trim);
+    } else {
+      result = resolver->applyRoundCornerToElement(element, corner);
+    }
+    if (result == nullptr || resolver->_status == ResolveStatus::Failed) {
+      return false;
+    }
+    element = result;
+    return true;
+  }
+};
+
+struct ResolverScopeMergeHost {
+  using Entries = std::vector<Element*>;
+  using Matrix = tgfx::Matrix;
+
+  ModifierResolver* resolver = nullptr;
+  Entries* output = nullptr;
+  const std::vector<ShapeGeometryOverride>* overrides = nullptr;
+  tgfx::PathOp op = tgfx::PathOp::Append;
+  tgfx::Path combined = {};
+  bool firstPath = true;
+  Element* mergedPath = nullptr;
+
+  tgfxPath::VectorScopeRole scopeRole(Element* element) const {
+    return ResolverElementRole(element);
+  }
+
+  void scopePrepareEntry(Element*) const {
+  }
+
+  const Entries* scopeGroupEntries(Element* element) const {
+    if (element == nullptr) {
+      return nullptr;
+    }
+    auto type = element->nodeType();
+    if (type != NodeType::Group && type != NodeType::TextBox) {
+      return nullptr;
+    }
+    return &static_cast<const Group*>(element)->elements;
+  }
+
+  Matrix scopeIdentityMatrix() const {
+    return Matrix::I();
+  }
+
+  Matrix scopeComposeMatrix(const Matrix& outer, const Matrix& inner) const {
+    return outer * inner;
+  }
+
+  Matrix scopeGroupMatrix(Element* element) const {
+    return ToTGFX(BuildGroupMatrix(static_cast<const Group*>(element)));
+  }
+
+  Matrix scopeEntryMatrix(Element*) const {
+    return Matrix::I();
+  }
+
+  bool addPath(const tgfx::Path& path) {
+    if (firstPath) {
+      combined = path;
+      firstPath = false;
+      return true;
+    }
+    return combined.addPath(path, op);
+  }
+
+  tgfxPath::VectorScopeSlotMerge scopeMergeSlot(Element* element, const Matrix& transform) {
+    if (resolver == nullptr || element == nullptr || overrides == nullptr) {
+      return tgfxPath::VectorScopeSlotMerge::Empty;
+    }
+    if (element->nodeType() == NodeType::Text) {
+      auto* text = static_cast<const Text*>(element);
+      if (text->glyphRuns.empty()) {
+        return tgfxPath::VectorScopeSlotMerge::Empty;
+      }
+      auto origin = text->renderPosition();
+      auto items = ComputeGlyphDrawItems(*text, origin.x, origin.y);
+      bool mergedAny = false;
+      for (const auto& item : items) {
+        if (item.pathData == nullptr) {
+          continue;
+        }
+        auto path = ToTGFX(*item.pathData);
+        path.transform(ToTGFX(item.transform));
+        path.transform(transform);
+        if (path.isEmpty()) {
+          continue;
+        }
+        if (!addPath(path)) {
+          return tgfxPath::VectorScopeSlotMerge::Failed;
+        }
+        mergedAny = true;
+      }
+      return mergedAny ? tgfxPath::VectorScopeSlotMerge::Merged
+                       : tgfxPath::VectorScopeSlotMerge::Empty;
+    }
+    auto path = PrimitiveToTGFXPath(element, *overrides, &resolver->pathSidecars);
+    if (path.isEmpty()) {
+      return tgfxPath::VectorScopeSlotMerge::Empty;
+    }
+    path.transform(transform);
+    if (!addPath(path)) {
+      return tgfxPath::VectorScopeSlotMerge::Failed;
+    }
+    return tgfxPath::VectorScopeSlotMerge::Merged;
+  }
+
+  void scopeClearScope(size_t begin) {
+    if (output == nullptr) {
+      return;
+    }
+    if (begin < output->size()) {
+      output->resize(begin);
+    }
+  }
+
+  bool scopePrepareMerged(bool) {
+    if (resolver == nullptr || output == nullptr) {
+      return false;
+    }
+    mergedPath = resolver->makePathFromTGFX(combined);
+    return mergedPath != nullptr;
+  }
+
+  void scopeAppendMerged(bool) {
+    if (output != nullptr && mergedPath != nullptr) {
+      output->push_back(mergedPath);
+    }
+  }
+};
 
 static bool HasRenderableElements(const std::vector<Element*>& elements) {
   for (auto* element : elements) {
@@ -1277,7 +1476,7 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
           reversed = static_cast<const Path*>(element)->reversed;
         }
         if (reversed) {
-          auto tp = PrimitiveToTGFXPath(element, shapeOverrides);
+          auto tp = PrimitiveToTGFXPath(element, shapeOverrides, &pathSidecars);
           auto* path = makePathFromTGFX(tp);
           RecordBake(element, path);
           output.push_back(path);
@@ -1320,21 +1519,29 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
           _status = ResolveStatus::Failed;
           return {};
         }
-        std::vector<GeometrySlot> shapeSlots;
-        collectGeometrySlots(output, shapeSlots);
-        if (_status == ResolveStatus::Failed) {
-          return {};
-        }
         if (trim->type == TrimType::Separate) {
-          for (const auto& slot : shapeSlots) {
-            auto*& shape = (*slot.elements)[slot.index];
-            shape = applyTrimToElement(shape, trim);
-            if (_status == ResolveStatus::Failed) {
-              return {};
-            }
+          ResolverScopeSlotHost slotHost = {};
+          slotHost.resolver = this;
+          slotHost.trim = trim;
+          slotHost.mode = ResolverScopeSlotHost::Mode::TrimSeparate;
+          if (!tgfxPath::VisitMutableVectorScopeSlots<ResolverScopeSlotHost>(
+                  &output, 0, tgfxPath::VectorScopeSelection::LiveGeometry, &slotHost)) {
+            _status = ResolveStatus::Failed;
+            return {};
           }
         } else {
-          applyContinuousTrim(shapeSlots, trim);
+          ResolverScopeSlotHost slotHost = {};
+          slotHost.resolver = this;
+          slotHost.mode = ResolverScopeSlotHost::Mode::CollectSlots;
+          if (!tgfxPath::VisitMutableVectorScopeSlots<ResolverScopeSlotHost>(
+                  &output, 0, tgfxPath::VectorScopeSelection::LiveGeometry, &slotHost)) {
+            _status = ResolveStatus::Failed;
+            return {};
+          }
+          applyContinuousTrim(slotHost.slots, trim);
+        }
+        if (_status == ResolveStatus::Failed) {
+          return {};
         }
         break;
       }
@@ -1344,28 +1551,22 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
           _status = ResolveStatus::Failed;
           return {};
         }
-        std::vector<GeometrySlot> shapeSlots;
-        collectGeometrySlots(output, shapeSlots);
-        if (_status == ResolveStatus::Failed) {
+        ResolverScopeSlotHost slotHost = {};
+        slotHost.resolver = this;
+        slotHost.corner = rc;
+        slotHost.mode = ResolverScopeSlotHost::Mode::RoundCorner;
+        if (!tgfxPath::VisitMutableVectorScopeSlots<ResolverScopeSlotHost>(
+                &output, 0, tgfxPath::VectorScopeSelection::LiveGeometry, &slotHost)) {
+          _status = ResolveStatus::Failed;
           return {};
         }
-        for (const auto& slot : shapeSlots) {
-          auto*& shape = (*slot.elements)[slot.index];
-          shape = applyRoundCornerToElement(shape, rc);
-          if (_status == ResolveStatus::Failed) {
-            return {};
-          }
+        if (_status == ResolveStatus::Failed) {
+          return {};
         }
         break;
       }
       case NodeType::MergePath: {
         auto* mp = static_cast<const MergePath*>(element);
-        if (output.empty()) {
-          break;
-        }
-        tgfx::Path combined = {};
-        auto op = MergeModeToPathOp(mp->mode);
-        bool firstPath = true;
         std::vector<const Element*> sources;
         std::vector<ShapeProvenance> provenance;
         for (const auto* prior : output) {
@@ -1376,7 +1577,6 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
               priorType != NodeType::Text) {
             continue;
           }
-          AppendGeometryToPath(prior, tgfx::Matrix::I(), &combined, op, &firstPath, shapeOverrides);
           for (auto* source : sourcesOf(prior)) {
             if (std::find(sources.begin(), sources.end(), source) == sources.end()) {
               sources.push_back(source);
@@ -1386,96 +1586,93 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
             provenance.push_back(std::move(entry));
           }
         }
-        output.clear();
-        auto* path = makePathFromTGFX(combined);
+        ResolverScopeMergeHost mergeHost = {};
+        mergeHost.resolver = this;
+        mergeHost.output = &output;
+        mergeHost.overrides = &shapeOverrides;
+        mergeHost.op = MergeModeToPathOp(mp->mode);
+        const auto mergeStatus =
+            tgfxPath::MergeVectorScope<ResolverScopeMergeHost>(&mergeHost, &output, 0);
+        if (mergeStatus == tgfxPath::VectorScopeMergeStatus::Failed) {
+          _status = ResolveStatus::Failed;
+          return {};
+        }
+        if (mergeStatus == tgfxPath::VectorScopeMergeStatus::NoGeometry) {
+          break;
+        }
+        auto* path = mergeHost.mergedPath;
         if (path == nullptr) {
+          _status = ResolveStatus::Failed;
           return {};
         }
         bakedSources[path] = std::move(sources);
         bakedProvenance[path] = std::move(provenance);
-        output.push_back(path);
-        if (combined.getFillType() == tgfx::PathFillType::EvenOdd ||
-            combined.getFillType() == tgfx::PathFillType::InverseEvenOdd) {
+        if (mergeHost.combined.getFillType() == tgfx::PathFillType::EvenOdd ||
+            mergeHost.combined.getFillType() == tgfx::PathFillType::InverseEvenOdd) {
           scopeNeedsEvenOddFill = true;
         }
         break;
       }
       case NodeType::Repeater: {
         auto* rep = static_cast<const Repeater*>(element);
-        float copiesF = rep->copies;
+        tgfxPath::RepeaterCopyValues values = {};
+        values.copies = rep->copies;
         if (auto override = repeaterCopiesOverrides.find(rep);
             override != repeaterCopiesOverrides.end()) {
-          copiesF = override->second;
+          values.copies = override->second;
         }
-        if (!std::isfinite(copiesF) || !std::isfinite(rep->offset) ||
-            !std::isfinite(rep->position.x) || !std::isfinite(rep->position.y) ||
-            !std::isfinite(rep->rotation) || !std::isfinite(rep->scale.x) ||
-            !std::isfinite(rep->scale.y) || !std::isfinite(rep->anchor.x) ||
-            !std::isfinite(rep->anchor.y) || !std::isfinite(rep->startAlpha) ||
-            !std::isfinite(rep->endAlpha)) {
+        values.offset = rep->offset;
+        values.anchorX = rep->anchor.x;
+        values.anchorY = rep->anchor.y;
+        values.positionX = rep->position.x;
+        values.positionY = rep->position.y;
+        values.rotation = rep->rotation;
+        values.scaleX = rep->scale.x;
+        values.scaleY = rep->scale.y;
+        values.startAlpha = rep->startAlpha;
+        values.endAlpha = rep->endAlpha;
+        if (!tgfxPath::RepeaterCopyValuesAreFinite(values)) {
           _status = ResolveStatus::Failed;
           return {};
         }
-        if (copiesF < 0.0f) {
+        const auto copies = tgfxPath::ResolveRepeaterCopies(static_cast<double>(values.copies));
+        if (copies.kind == tgfxPath::RepeaterCopiesKind::Negative) {
           break;
         }
-        if (copiesF == 0.0f) {
+        if (copies.kind == tgfxPath::RepeaterCopiesKind::Zero) {
           output.clear();
           break;
         }
         if (output.empty()) {
           break;
         }
-        size_t bodySize = CountElements(output, _maxGeneratedElements);
-        size_t remaining = _maxGeneratedElements - _generatedElements;
-        double count = std::ceil(static_cast<double>(copiesF));
-        if (remaining <= bodySize || count > std::numeric_limits<int>::max() ||
-            count > static_cast<double>(remaining / (bodySize + 1))) {
+        if (copies.kind != tgfxPath::RepeaterCopiesKind::Positive) {
           _status = ResolveStatus::Failed;
           return {};
         }
-        int maxCount = static_cast<int>(count);
+        size_t bodySize = CountElements(output, _maxGeneratedElements);
+        size_t remaining = _maxGeneratedElements - _generatedElements;
+        const int maxCount = copies.count;
+        if (remaining <= bodySize || static_cast<size_t>(maxCount) > remaining / (bodySize + 1)) {
+          _status = ResolveStatus::Failed;
+          return {};
+        }
         if (!consumeElements((bodySize + 1) * static_cast<size_t>(maxCount))) {
           return {};
         }
         std::vector<Element*> body = output;
         std::vector<Element*> generated;
         generated.reserve(static_cast<size_t>(maxCount));
-        for (int i = 0; i < maxCount; ++i) {
-          float progress = static_cast<float>(i) + rep->offset;
-          float sx = std::pow(rep->scale.x, progress);
-          float sy = std::pow(rep->scale.y, progress);
-          float rotation = rep->rotation * progress;
-          float tx = rep->position.x * progress;
-          float ty = rep->position.y * progress;
-          float frac = progress / static_cast<float>(maxCount);
-          float copyAlpha = rep->startAlpha + (rep->endAlpha - rep->startAlpha) * frac;
-          if (i == maxCount - 1 && static_cast<float>(maxCount) != copiesF) {
-            copyAlpha *= (copiesF - static_cast<float>(i));
-          }
-          // A negative scale raised to a fractional progress has no real power, so the copy has
-          // no finite matrix and renders nothing. Drop it like the renderer instead of failing
-          // the whole scope.
-          if (!std::isfinite(progress) || !std::isfinite(sx) || !std::isfinite(sy) ||
-              !std::isfinite(rotation) || !std::isfinite(tx) || !std::isfinite(ty) ||
-              !std::isfinite(copyAlpha)) {
-            continue;
-          }
-          auto* g = MakeCopyGroup(_storage.get(), body, tx, ty, rotation, sx, sy, rep->anchor.x,
-                                  rep->anchor.y, copyAlpha);
-          auto matrix = BuildGroupMatrix(g);
-          if (!std::isfinite(matrix.a) || !std::isfinite(matrix.b) || !std::isfinite(matrix.c) ||
-              !std::isfinite(matrix.d) || !std::isfinite(matrix.tx) || !std::isfinite(matrix.ty)) {
-            continue;
-          }
-          repeaterIdentities[g] = {rep, static_cast<size_t>(i)};
-          generated.push_back(g);
-        }
-
-        if (rep->order == RepeaterOrder::BelowOriginal) {
-          std::reverse(generated.begin(), generated.end());
-        }
-
+        const tgfxPath::RepeaterOrder order = rep->order == RepeaterOrder::BelowOriginal
+                                                  ? tgfxPath::RepeaterOrder::BelowOriginal
+                                                  : tgfxPath::RepeaterOrder::AboveOriginal;
+        ResolverRepeaterCopyHost copyHost = {};
+        copyHost.storage = _storage.get();
+        copyHost.body = &body;
+        copyHost.repeater = rep;
+        copyHost.identities = &repeaterIdentities;
+        copyHost.generated = &generated;
+        tgfxPath::VisitRepeaterCopies(values, order, maxCount, &copyHost);
         output = std::move(generated);
         break;
       }
@@ -1494,11 +1691,15 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
             break;
           }
         }
+        ResolverScopeRoleHost scopeHost = {};
+        ResolverScopeTextCollector collector = {};
+        tgfxPath::VisitVectorScopeSlots(output, 0, tgfxPath::VectorScopeSelection::TextOnly,
+                                        &scopeHost, &collector);
         bool bakeGeometry = HasGeometryChannels(modifier);
         if (bakedAll && bakeGeometry) {
-          for (const auto* prior : output) {
-            if (prior->nodeType() == NodeType::Text &&
-                !CanBakeTextModifier(static_cast<const Text*>(prior), modifier)) {
+          for (const auto index : collector.indices) {
+            auto* prior = output[index];
+            if (!CanBakeTextModifier(static_cast<const Text*>(prior), modifier)) {
               bakedAll = false;
               break;
             }
@@ -1510,27 +1711,22 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
         }
         size_t totalGlyphs = 0;
         if (bakeGeometry) {
-          for (const auto* prior : output) {
-            if (prior->nodeType() == NodeType::Text) {
-              totalGlyphs += GlyphCount(static_cast<const Text*>(prior));
-            }
+          for (const auto index : collector.indices) {
+            totalGlyphs += GlyphCount(static_cast<const Text*>(output[index]));
           }
         }
         size_t baseIndex = 0;
         bool geometryBaked = true;
         if (bakeGeometry) {
-          for (auto*& slot : output) {
-            if (slot->nodeType() != NodeType::Text) {
-              continue;
-            }
-            auto* text = static_cast<const Text*>(slot);
+          for (const auto index : collector.indices) {
+            auto* text = static_cast<const Text*>(output[index]);
             auto count = GlyphCount(text);
             auto* baked = bakeTextModifier(text, modifier, baseIndex, totalGlyphs);
             if (baked == nullptr) {
               geometryBaked = false;
               break;
             }
-            slot = baked;
+            output[index] = baked;
             baseIndex += count;
           }
         }

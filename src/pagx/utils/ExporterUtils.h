@@ -32,6 +32,7 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/types/Matrix.h"
+#include "pagx/types/Rect.h"
 #include "pagx/utils/LayerTransformUtils.h"
 
 namespace pagx {
@@ -92,6 +93,14 @@ struct GroupChannelOverride {
 struct LayerChannelOverride {
   const Matrix* matrix = nullptr;
 };
+
+/**
+ * Builds a Rect that encloses the double-precision bounds while stored in float fields. The origin
+ * rounds outward to float, then width and height round upward from the stored origin to maxX /
+ * maxY. Returns false without modifying `out` when the inputs are invalid or the stored
+ * x + width / y + height no longer covers the requested max edge.
+ */
+bool MakeOutwardRect(double minX, double minY, double maxX, double maxY, Rect* out);
 
 FillStrokeInfo CollectFillStroke(const std::vector<Element*>& contents);
 

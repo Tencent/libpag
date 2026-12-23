@@ -40,6 +40,7 @@ struct PolystarSample {
   float innerRoundness = 0;
   bool reversed = false;
   Point center = {};
+  // Uniform scale applied to the radii once by the shared outline builder.
   float scale = 1.0f;
   // When true, every segment is emitted as a cubic even at zero roundness. A `d` track needs one
   // stable verb list across frames, and a zero-roundness cubic collapses onto the straight line.
@@ -52,9 +53,9 @@ struct PolystarSample {
 PolystarSample SamplePolystar(const Polystar* star);
 
 /**
- * Builds the star/polygon outline in parent space. Mirrors tgfx/src/layers/vectors/Polystar.cpp
- * so the exporter, the resolver and the renderer agree on fractional point counts, roundness and
- * reversed direction.
+ * Builds the star/polygon outline in parent space through the shared tgfxPath geometry, so the
+ * exporter, the resolver and the renderer agree on fractional point counts, roundness, minimum
+ * radii and reversed direction.
  */
 tgfx::Path PolystarToTGFXPath(const PolystarSample& sample);
 

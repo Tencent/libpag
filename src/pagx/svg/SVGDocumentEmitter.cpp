@@ -31,9 +31,9 @@
 #include <utility>
 #include <variant>
 #include "base/utils/MathUtil.h"
+#include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/TextLayout.h"
-#include "pagx/utils/TextSelectorUtils.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/ConicGradient.h"
@@ -51,8 +51,8 @@
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/PathData.h"
 #include "pagx/nodes/Polystar.h"
-#include "pagx/nodes/RangeSelector.h"
 #include "pagx/nodes/RadialGradient.h"
+#include "pagx/nodes/RangeSelector.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/Repeater.h"
 #include "pagx/nodes/SolidColor.h"
@@ -64,15 +64,15 @@
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGExportBudget.h"
-#include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/svg/SVGPathParser.h"
+#include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/utils/ImageFormatUtils.h"
 #include "pagx/utils/ModifierResolver.h"
 #include "pagx/utils/PolystarPath.h"
 #include "pagx/utils/StringParser.h"
-#include "pagx/utils/StrokeGeometryUtils.h"
 #include "pagx/utils/TextPaintUtils.h"
 #include "pagx/utils/TextPathUtils.h"
+#include "pagx/utils/TextSelectorUtils.h"
 #include "pagx/utils/TextUtils.h"
 #include "pagx/utils/Woff2FontGenerator.h"
 #include "pagx/xml/XMLBuilder.h"
@@ -82,6 +82,8 @@
 #include "tgfx/core/Path.h"
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/core/PathGeometry.h"
+#include "tgfxPath/PathGeometry.h"
+#include "tgfxPath/VectorScope.h"
 
 namespace pagx {
 
@@ -290,6 +292,15 @@ std::string ElementPathFor(const std::vector<Element*>& elements, const Element*
 bool HasDirectGlyphStyle(const GlyphPaintStyle& style) {
   return style.fillColor.alpha > 0.0f || style.strokeColor.alpha > 0.0f ||
          style.strokeWidth != 0.0f || style.strokeWidthFactor != 0.0f || style.alpha != 1.0f;
+}
+
+bool HasGlyphPaintOverrides(const std::vector<GlyphPaintStyle>& styles) {
+  for (const auto& style : styles) {
+    if (HasDirectGlyphStyle(style)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool IsPrivateUseCodePoint(uint32_t codePoint) {
@@ -565,36 +576,38 @@ bool IsGradientSource(const ColorSource* source) {
   }
 }
 
-std::vector<float> BuildStrokeDashPattern(const Stroke* stroke) {
-  std::vector<float> pattern = stroke->dashes;
-  if (pattern.empty()) {
-    return pattern;
+struct StrokeDashPattern {
+  tgfxPath::DashPatternResult result = tgfxPath::DashPatternResult::Invalid;
+  tgfxPath::DashPattern pattern = {};
+};
+
+StrokeDashPattern BuildStrokeDashPattern(const Stroke* stroke) {
+  StrokeDashPattern resolved = {};
+  if (stroke == nullptr) {
+    resolved.result = tgfxPath::DashPatternResult::NoDash;
+    return resolved;
   }
-  if (pattern.size() % 2 != 0) {
-    pattern.insert(pattern.end(), stroke->dashes.begin(), stroke->dashes.end());
+  resolved.result =
+      tgfxPath::ResolveDashPattern(stroke->dashes, stroke->width, stroke->cap == LineCap::Square,
+                                   stroke->dashAdaptive, &resolved.pattern);
+  if (resolved.result == tgfxPath::DashPatternResult::Invalid ||
+      std::isfinite(stroke->dashOffset)) {
+    return resolved;
   }
-  if (stroke->cap != LineCap::Square) {
-    return pattern;
-  }
-  float addedPaintLength = 0.0f;
-  std::vector<float> simplified = {};
-  for (size_t i = 0; i + 1 < pattern.size(); i += 2) {
-    float painted = pattern[i];
-    float unpainted = pattern[i + 1];
-    if (unpainted <= stroke->width) {
-      addedPaintLength += painted + unpainted;
-    } else {
-      simplified.push_back(painted + addedPaintLength);
-      simplified.push_back(unpainted);
-      addedPaintLength = 0.0f;
-    }
-  }
-  return simplified;
+  resolved.result = tgfxPath::DashPatternResult::Invalid;
+  resolved.pattern = {};
+  return resolved;
 }
 
-void ApplyStrokeShapeAttributes(XMLBuilder& out, const Stroke* stroke) {
-  if (stroke->width != 1.0f) {
-    out.addAttribute("stroke-width", FloatToString(stroke->width));
+bool StrokeHasDashOffsetAnimation(const SVGAnimationWriter* animator, const Stroke* stroke) {
+  return animator != nullptr && stroke != nullptr &&
+         animator->FindBinding(stroke, "dashOffset") != nullptr;
+}
+
+void ApplyStrokeShapeAttributes(XMLBuilder& out, const Stroke* stroke,
+                                const tgfxPath::DashPattern& dashPattern, float strokeWidth) {
+  if (strokeWidth != 1.0f) {
+    out.addAttribute("stroke-width", FloatToString(strokeWidth));
   }
   if (stroke->cap == LineCap::Round) {
     out.addAttribute("stroke-linecap", "round");
@@ -609,28 +622,49 @@ void ApplyStrokeShapeAttributes(XMLBuilder& out, const Stroke* stroke) {
   if (stroke->join == LineJoin::Miter && stroke->miterLimit != 4.0f) {
     out.addAttribute("stroke-miterlimit", FloatToString(stroke->miterLimit));
   }
-  if (!stroke->dashes.empty()) {
-    auto dashes = BuildStrokeDashPattern(stroke);
-    if (!dashes.empty()) {
-      out.addAttribute("stroke-dasharray", JoinFloats(dashes.data(), dashes.size(), ','));
-    }
+  if (dashPattern.mode == tgfxPath::DashMode::Fixed && !dashPattern.intervals.empty()) {
+    out.addAttribute("stroke-dasharray",
+                     JoinFloats(dashPattern.intervals.data(), dashPattern.intervals.size(), ','));
   }
-  if (stroke->dashOffset != 0.0f) {
+  if (std::isfinite(stroke->dashOffset) && stroke->dashOffset != 0.0f) {
     out.addAttribute("stroke-dashoffset", FloatToString(stroke->dashOffset));
   }
 }
 
-bool BuildAdaptiveDashPath(tgfx::Path* path, const Stroke* stroke) {
-  if (path == nullptr || stroke == nullptr) {
+std::shared_ptr<tgfx::PathEffect> MakeDashEffect(const Stroke* stroke,
+                                                 const tgfxPath::DashPattern& pattern) {
+  if (stroke == nullptr || pattern.mode == tgfxPath::DashMode::None || pattern.intervals.empty()) {
+    return nullptr;
+  }
+  return tgfx::PathEffect::MakeDash(pattern.intervals.data(),
+                                    static_cast<int>(pattern.intervals.size()), stroke->dashOffset,
+                                    pattern.mode == tgfxPath::DashMode::Adaptive);
+}
+
+bool ApplyDashPatternToPath(tgfx::Path* path, const Stroke* stroke,
+                            const tgfxPath::DashPattern& pattern) {
+  if (path == nullptr) {
     return false;
   }
-  auto pattern = BuildStrokeDashPattern(stroke);
-  if (pattern.empty()) {
-    return false;
-  }
-  auto effect = tgfx::PathEffect::MakeDash(pattern.data(), static_cast<int>(pattern.size()),
-                                           stroke->dashOffset, true);
+  auto effect = MakeDashEffect(stroke, pattern);
   return effect != nullptr && effect->filterPath(path);
+}
+
+bool HasAdaptiveGlyphStroke(const FillStrokeInfo& fs) {
+  if (fs.stroke == nullptr || !(fs.stroke->width > 0.0f)) {
+    return false;
+  }
+  const auto dash = BuildStrokeDashPattern(fs.stroke);
+  return dash.result == tgfxPath::DashPatternResult::Pattern &&
+         dash.pattern.mode == tgfxPath::DashMode::Adaptive;
+}
+
+bool AdaptiveDashWidthChangesPattern(const Stroke* stroke, const SVGAnimationWriter* animator) {
+  if (stroke == nullptr || animator == nullptr) {
+    return false;
+  }
+  return animator->ClassifyStrokeDashWidth(stroke) ==
+         SVGStrokeDashWidthChange::AdaptiveConflict;
 }
 
 bool TryInvertAffineMatrix(const Matrix& matrix, Matrix* result) {
@@ -648,6 +682,34 @@ bool TryInvertAffineMatrix(const Matrix& matrix, Matrix* result) {
   result->ty = -(result->b * matrix.tx + result->d * matrix.ty);
   return std::isfinite(result->a) && std::isfinite(result->b) && std::isfinite(result->c) &&
          std::isfinite(result->d) && std::isfinite(result->tx) && std::isfinite(result->ty);
+}
+
+bool IsFiniteRectBounds(const Rect& rect) {
+  return std::isfinite(rect.x) && std::isfinite(rect.y) && std::isfinite(rect.width) &&
+         std::isfinite(rect.height) && rect.width >= 0.0f && rect.height >= 0.0f;
+}
+
+Rect UnionFiniteRects(const Rect& first, const Rect& second) {
+  if (!IsFiniteRectBounds(first)) {
+    return second;
+  }
+  if (!IsFiniteRectBounds(second)) {
+    return first;
+  }
+  Rect result = {};
+  if (!MakeOutwardRect(std::min(static_cast<double>(first.x), static_cast<double>(second.x)),
+                       std::min(static_cast<double>(first.y), static_cast<double>(second.y)),
+                       std::max(static_cast<double>(first.x) + first.width,
+                                static_cast<double>(second.x) + second.width),
+                       std::max(static_cast<double>(first.y) + first.height,
+                                static_cast<double>(second.y) + second.height),
+                       &result)) {
+    result.x = std::numeric_limits<float>::quiet_NaN();
+    result.y = std::numeric_limits<float>::quiet_NaN();
+    result.width = std::numeric_limits<float>::quiet_NaN();
+    result.height = std::numeric_limits<float>::quiet_NaN();
+  }
+  return result;
 }
 
 bool ComputePlacedImageRectSVG(const ImagePattern* pattern, int imgW, int imgH,
@@ -741,41 +803,59 @@ tgfx::Stroke MakeTGFXStroke(const Stroke* stroke) {
   return result;
 }
 
-bool BuildAlignedStrokeBand(const tgfx::Path& geometry, const Stroke* stroke, tgfx::Path* band) {
+tgfx::StrokeAlign ToTGFXStrokeAlign(StrokeAlign align) {
+  switch (align) {
+    case StrokeAlign::Inside:
+      return tgfx::StrokeAlign::Inside;
+    case StrokeAlign::Outside:
+      return tgfx::StrokeAlign::Outside;
+    case StrokeAlign::Center:
+    default:
+      return tgfx::StrokeAlign::Center;
+  }
+}
+
+bool ResolveStrokeAlignmentPlan(const Stroke* stroke, tgfx::StrokeAlignmentPlan* outPlan) {
+  if (stroke == nullptr || outPlan == nullptr) {
+    return false;
+  }
+  return tgfx::PlanStrokeAlignment(stroke->width, ToTGFXStrokeAlign(stroke->align), outPlan);
+}
+
+enum class AlignedBandStatus : uint8_t {
+  Built,
+  Empty,
+  InvalidDash,
+  DashMaterializeFailed,
+  AlignmentFailed,
+};
+
+AlignedBandStatus BuildAlignedStrokeBand(const tgfx::Path& geometry, const Stroke* stroke,
+                                         tgfx::Path* band) {
   if (band == nullptr || stroke == nullptr || geometry.isEmpty()) {
-    return false;
+    return AlignedBandStatus::Empty;
   }
-  tgfx::Path source = geometry;
-  if (!stroke->dashes.empty()) {
-    auto pattern = BuildStrokeDashPattern(stroke);
-    // Dashes affect the stroke operator only when the authored stroke is centered; aligned bands
-    // keep the same dash outline as the stroked centerline.
-    if (pattern.empty()) {
-      return false;
-    }
-    auto effect = tgfx::PathEffect::MakeDash(pattern.data(), static_cast<int>(pattern.size()),
-                                             stroke->dashOffset, true);
-    if (effect == nullptr || !effect->filterPath(&source)) {
-      return false;
+  const auto dash = BuildStrokeDashPattern(stroke);
+  if (dash.result == tgfxPath::DashPatternResult::Invalid) {
+    return AlignedBandStatus::InvalidDash;
+  }
+  std::shared_ptr<tgfx::PathEffect> dashEffect = nullptr;
+  if (dash.result == tgfxPath::DashPatternResult::Pattern) {
+    dashEffect = MakeDashEffect(stroke, dash.pattern);
+    if (dashEffect == nullptr) {
+      return AlignedBandStatus::DashMaterializeFailed;
     }
   }
-  auto coverage = source;
-  auto tgfxStroke = MakeTGFXStroke(stroke);
-  tgfxStroke.width = stroke->width * 2.0f;
-  if (!(tgfxStroke.width > 0.0f) || !tgfxStroke.applyToPath(&coverage, 1.0f)) {
-    return false;
+  const auto status = tgfx::BuildStrokeCoveragePath(
+      MakeTGFXStroke(stroke), geometry, dashEffect.get(), ToTGFXStrokeAlign(stroke->align), band);
+  if (status == tgfx::StrokeCoverageResult::Built) {
+    return AlignedBandStatus::Built;
   }
-  if (stroke->align == StrokeAlign::Inside) {
-    coverage.addPath(geometry, tgfx::PathOp::Intersect);
-  } else {
-    coverage.addPath(geometry, tgfx::PathOp::Difference);
+  if (status == tgfx::StrokeCoverageResult::Empty) {
+    return AlignedBandStatus::Empty;
   }
-  if (coverage.isEmpty()) {
-    return false;
-  }
-  coverage.setFillType(tgfx::PathFillType::EvenOdd);
-  *band = coverage;
-  return true;
+  return dashEffect != nullptr ? AlignedBandStatus::DashMaterializeFailed
+                               : AlignedBandStatus::AlignmentFailed;
 }
 
 bool ScopeHasAnimatedRepeaterCopies(const std::vector<Element*>& elements,
@@ -862,10 +942,13 @@ bool SerializeOutlinePath(const tgfx::Path& path, std::string* data) {
   return true;
 }
 
-bool HasStaticDashPathHost(const Stroke* stroke, const SVGAnimationWriter* animator,
-                           bool shapeGeometryAnimated) {
-  if (stroke == nullptr || shapeGeometryAnimated || stroke->width <= 0.0f || stroke->dashAdaptive ||
-      stroke->dashes.empty() || BuildStrokeDashPattern(stroke).empty()) {
+bool HasStaticDashPathHost(const Stroke* stroke, const StrokeDashPattern& dash,
+                           const SVGAnimationWriter* animator, bool shapeGeometryAnimated) {
+  if (stroke == nullptr || shapeGeometryAnimated || stroke->width <= 0.0f) {
+    return false;
+  }
+  if (dash.result != tgfxPath::DashPatternResult::Pattern ||
+      dash.pattern.mode != tgfxPath::DashMode::Fixed) {
     return false;
   }
   return animator == nullptr || !animator->HasPainterAnimates(nullptr, stroke);
@@ -875,6 +958,41 @@ struct RuntimeGlyphItems {
   std::shared_ptr<PAGXDocument> document = {};
   std::vector<GlyphDrawItem> items = {};
 };
+
+// Runtime-shaped text indexes selectors by layout run glyphs; authored runs keep their own domain.
+bool ResolveTextGlyphCount(const Text* text, size_t* count) {
+  if (text == nullptr || count == nullptr) {
+    return false;
+  }
+  if (!text->glyphRuns.empty()) {
+    size_t total = 0;
+    for (const auto* run : text->glyphRuns) {
+      if (run == nullptr) {
+        continue;
+      }
+      if (run->glyphs.size() > std::numeric_limits<size_t>::max() - total) {
+        return false;
+      }
+      total += run->glyphs.size();
+    }
+    *count = total;
+    return true;
+  }
+  const auto* layoutRuns = LayerBuilder::GetLayoutGlyphRuns(text);
+  if (layoutRuns == nullptr) {
+    *count = 0;
+    return true;
+  }
+  size_t total = 0;
+  for (const auto& run : *layoutRuns) {
+    if (run.glyphs.size() > std::numeric_limits<size_t>::max() - total) {
+      return false;
+    }
+    total += run.glyphs.size();
+  }
+  *count = total;
+  return true;
+}
 
 bool BuildLayoutGlyphDrawItems(const std::vector<TextLayoutGlyphRun>& runs, float originX,
                                float originY, const std::vector<GlyphTransformOverride>& transforms,
@@ -886,6 +1004,9 @@ bool BuildLayoutGlyphDrawItems(const std::vector<TextLayoutGlyphRun>& runs, floa
   out->items.clear();
   size_t totalGlyphs = 0;
   for (const auto& run : runs) {
+    if (run.glyphs.size() > std::numeric_limits<size_t>::max() - totalGlyphs) {
+      return false;
+    }
     totalGlyphs += run.glyphs.size();
   }
   out->items.reserve(totalGlyphs);
@@ -1005,6 +1126,44 @@ void CollectTextAnimationBindings(const SVGAnimationWriter* animator, const Node
       bindings->push_back(binding);
     }
   }
+}
+
+bool TextModifierAnimationChangesLength(const SVGAnimationWriter* animator,
+                                        const std::vector<const TextModifier*>& modifiers) {
+  if (animator == nullptr) {
+    return false;
+  }
+  static const char* lengthChannels[] = {"scale.x", "scale.y", "skew", "skewAxis"};
+  static const char* selectorChannels[] = {"start", "end", "offset", "easeIn", "easeOut", "weight"};
+  for (const auto* modifier : modifiers) {
+    if (modifier == nullptr) {
+      continue;
+    }
+    std::vector<const SVGAnimationBinding*> bindings = {};
+    CollectTextAnimationBindings(animator, modifier, lengthChannels,
+                                 sizeof(lengthChannels) / sizeof(lengthChannels[0]), &bindings);
+    if (!bindings.empty()) {
+      return true;
+    }
+    const bool staticLengthChange =
+        modifier->scale.x != 1.0f || modifier->scale.y != 1.0f || modifier->skew != 0.0f;
+    if (!staticLengthChange) {
+      continue;
+    }
+    for (const auto* selector : modifier->selectors) {
+      if (selector == nullptr) {
+        continue;
+      }
+      bindings.clear();
+      CollectTextAnimationBindings(animator, selector, selectorChannels,
+                                   sizeof(selectorChannels) / sizeof(selectorChannels[0]),
+                                   &bindings);
+      if (!bindings.empty()) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 float EvaluateTextSelectorFactor(const SVGAnimationWriter* animator,
@@ -1450,6 +1609,38 @@ void SVGDocumentEmitter::report(const std::string& message, const char* reasonCo
   }
 }
 
+bool SVGDocumentEmitter::animationIsStrict() const {
+  return _animator == nullptr || _animator->TrackBudget().strict;
+}
+
+bool SVGDocumentEmitter::reportAdaptiveDashAnimationConflict(const std::string& message,
+                                                             const Node* source, bool drop) {
+  if (animationIsStrict()) {
+    report(message, "stroke-dash-materialize", SVGDiagnosticAction::Rejected, source);
+    return true;
+  }
+  if (drop) {
+    report(
+        message + " BestEffort drops the dashed stroke and keeps the remaining content.",
+        "stroke-dash-materialize", SVGDiagnosticAction::Dropped, source);
+  } else {
+    report(message + " BestEffort freezes the dashed stroke at the template pose.",
+           "stroke-dash-materialize", SVGDiagnosticAction::Frozen, source);
+  }
+  return false;
+}
+
+bool SVGDocumentEmitter::reportAdaptiveDashMaterializeFailure(const std::string& message,
+                                                              const Node* source) {
+  if (_rejectUnsupported || _bakeUnsupported) {
+    report(message, "stroke-dash-materialize", SVGDiagnosticAction::Rejected, source);
+    return true;
+  }
+  report(message + " BestEffort drops the adaptive dashed stroke.", "stroke-dash-materialize",
+         SVGDiagnosticAction::Dropped, source);
+  return false;
+}
+
 bool SVGDocumentEmitter::CanEmitSingleElement(const std::vector<Element*>& contents) {
   const Element* geometry = nullptr;
   size_t painterCount = 0;
@@ -1691,19 +1882,44 @@ void SVGDocumentEmitter::writeElements(XMLBuilder& out, const std::vector<Elemen
   _pendingOutputs.clear();
   auto savedGroupSteps = std::move(_groupSteps);
   _groupSteps.clear();
-  processVectorScope(out, walked, transform, alpha, outerAlpha, parentTextBox, accumulator, 0,
-                     targetPlacement, acceptAnyPlacement);
+  ScopeEntryHost scopeHost = {};
+  const auto frame = tgfxPath::OpenVectorScopeFrame(&scopeHost, accumulator, transform, alpha);
+  processVectorScope(out, walked, frame, outerAlpha, parentTextBox, accumulator, targetPlacement,
+                     acceptAnyPlacement);
   flushPendingOutputs(out, accumulator);
   _pendingOutputs = std::move(savedOutputs);
   _groupSteps = std::move(savedGroupSteps);
 }
 
+tgfxPath::VectorScopeRole SVGDocumentEmitter::ScopeEntryHost::scopeRole(
+    const AccumulatedGeometry& entry) const {
+  if (entry.element == nullptr) {
+    return tgfxPath::VectorScopeRole::Other;
+  }
+  switch (entry.element->nodeType()) {
+    case NodeType::Text:
+      return tgfxPath::VectorScopeRole::Text;
+    case NodeType::Rectangle:
+    case NodeType::Ellipse:
+    case NodeType::Path:
+      return tgfxPath::VectorScopeRole::Shape;
+    default:
+      return tgfxPath::VectorScopeRole::Other;
+  }
+}
+
+bool SVGDocumentEmitter::ScopeTextCollector::visit(size_t index, const AccumulatedGeometry&) {
+  indices.push_back(index);
+  return true;
+}
+
 void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<Element*>& elements,
-                                            const Matrix& transform, float alpha, float outerAlpha,
+                                            const ScopeFrame& frame, float outerAlpha,
                                             const TextBox* parentTextBox,
                                             std::vector<AccumulatedGeometry>& accumulator,
-                                            size_t scopeStart, LayerPlacement targetPlacement,
+                                            LayerPlacement targetPlacement,
                                             bool acceptAnyPlacement) {
+  ScopeEntryHost scopeHost = {};
   const TextBox* localTextBox = FindModifierTextBox(elements);
   if (localTextBox == nullptr) {
     localTextBox = parentTextBox;
@@ -1730,11 +1946,17 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
         if (!acceptAnyPlacement && painterPlacement != targetPlacement) {
           break;
         }
+        const auto capture =
+            tgfxPath::CaptureVectorScope(accumulator, frame.begin, frame.alpha, &scopeHost);
+        if (capture.empty()) {
+          break;
+        }
         PendingOutput pending = {};
         pending.fs = painterFs;
-        pending.begin = scopeStart;
-        pending.end = accumulator.size();
-        pending.alpha = alpha;
+        pending.begin = capture.begin;
+        pending.end = capture.end;
+        pending.alpha = capture.alpha;
+        pending.paintGroupStepCount = _groupSteps.size();
         _pendingOutputs.push_back(std::move(pending));
         break;
       }
@@ -1754,8 +1976,8 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
         } else if (entry.source == nullptr && entry.sources.size() == 1) {
           entry.source = entry.sources.front();
         }
-        entry.transform = transform;
-        entry.alpha = alpha;
+        entry.transform = frame.matrix;
+        entry.alpha = frame.alpha;
         entry.outerAlpha = outerAlpha;
         entry.textBox = localTextBox;
         entry.copies = _activeCopies;
@@ -1775,36 +1997,49 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
                                      : box;
         SVGGroupTransformStep step = {};
         step.group = stepGroup;
-        step.prefix = transform;
+        step.prefix = frame.matrix;
         _groupSteps.push_back(step);
-        Matrix boxMatrix = transform * BuildGroupMatrix(box);
-        float boxAlpha = alpha * box->alpha;
-        processVectorScope(out, box->elements, boxMatrix, boxAlpha, outerAlpha, box, accumulator,
-                           accumulator.size(), targetPlacement, acceptAnyPlacement);
+        const auto boxFrame = tgfxPath::EnterVectorChildScope(&scopeHost, accumulator, frame,
+                                                              BuildGroupMatrix(box), box->alpha);
+        processVectorScope(out, box->elements, boxFrame, outerAlpha, box, accumulator,
+                           targetPlacement, acceptAnyPlacement);
         _groupSteps.pop_back();
         break;
       }
       case NodeType::TextModifier: {
         auto* modifier = static_cast<const TextModifier*>(element);
+        ScopeTextCollector collector = {};
+        tgfxPath::VisitVectorScopeSlots(accumulator, frame.begin,
+                                        tgfxPath::VectorScopeSelection::TextOnly, &scopeHost,
+                                        &collector);
         size_t totalGlyphs = 0;
-        for (size_t i = scopeStart; i < accumulator.size(); ++i) {
-          auto* accumulated = accumulator[i].element;
-          if (accumulated != nullptr && accumulated->nodeType() == NodeType::Text) {
-            totalGlyphs += TextGlyphCount(*static_cast<const Text*>(accumulated));
+        bool validGlyphCounts = true;
+        for (const auto index : collector.indices) {
+          auto* accumulated = accumulator[index].element;
+          size_t count = 0;
+          if (!ResolveTextGlyphCount(static_cast<const Text*>(accumulated), &count) ||
+              count > std::numeric_limits<size_t>::max() - totalGlyphs) {
+            validGlyphCounts = false;
+            break;
           }
+          totalGlyphs += count;
+        }
+        if (!validGlyphCounts) {
+          break;
         }
         size_t baseIndex = 0;
-        for (size_t i = scopeStart; i < accumulator.size(); ++i) {
-          auto& entry = accumulator[i];
-          if (entry.element == nullptr || entry.element->nodeType() != NodeType::Text) {
-            continue;
-          }
+        for (const auto index : collector.indices) {
+          auto& entry = accumulator[index];
           auto* text = static_cast<const Text*>(entry.element);
-          auto count = TextGlyphCount(*text);
+          size_t count = 0;
+          if (!ResolveTextGlyphCount(text, &count)) {
+            break;
+          }
           if (entry.glyphStyles.size() != count) {
             entry.glyphStyles.resize(count);
           }
           ApplyTextModifierPaint(*modifier, baseIndex, totalGlyphs, &entry.glyphStyles);
+          entry.textModifierApplied = true;
           baseIndex += count;
         }
         break;
@@ -1813,19 +2048,26 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
         auto* textPath = static_cast<const TextPath*>(element);
         struct ScopeGlyphs {
           size_t entryIndex = 0;
-          Matrix inverseTransform = {};
+          Point origin = {};
           std::vector<GlyphPlacement> placements = {};
         };
+        ScopeTextCollector collector = {};
+        tgfxPath::VisitVectorScopeSlots(accumulator, frame.begin,
+                                        tgfxPath::VectorScopeSelection::TextOnly, &scopeHost,
+                                        &collector);
         std::vector<ScopeGlyphs> scopeGlyphs = {};
         std::vector<TextPathGlyphInput> inputs = {};
+        Matrix frameInverse = {};
+        const bool frameInvertible = TryInvertAffineMatrix(frame.matrix, &frameInverse);
         bool usable = true;
-        for (size_t i = scopeStart; i < accumulator.size() && usable; ++i) {
-          const auto& entry = accumulator[i];
-          if (entry.element == nullptr || entry.element->nodeType() != NodeType::Text) {
-            continue;
+        for (const auto index : collector.indices) {
+          if (!usable) {
+            break;
           }
-          Matrix inverse = {};
-          if (!TryInvertAffineMatrix(entry.transform, &inverse)) {
+          auto& entry = accumulator[index];
+          entry.textPathApplied = true;
+          Matrix entryInverse = {};
+          if (!frameInvertible || !TryInvertAffineMatrix(entry.transform, &entryInverse)) {
             report("TextPath '" + ReportName(textPath) +
                        "' spans a singular Text transform; the glyphs are left unplaced.",
                    "text-path-singular",
@@ -1835,20 +2077,29 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
             usable = false;
             break;
           }
+          const bool sameScope = entry.transform == frame.matrix;
+          const Matrix relative = sameScope ? Matrix{} : frameInverse * entry.transform;
+          const Matrix inverseRelative = sameScope ? Matrix{} : entryInverse * frame.matrix;
           auto* text = static_cast<const Text*>(entry.element);
           auto origin = text->renderPosition();
           if (entry.textBox != nullptr) {
             origin.x += entry.textBox->padding.left;
             origin.y += entry.textBox->padding.top;
           }
+          // Path sampling stays in the TextPath scope: strip frame.matrix from the text parent and
+          // keep the text origin in the parent matrix, as TGFX does for Text::position.
+          const Matrix parentTransform = relative * Matrix::Translate(origin.x, origin.y);
+          const Matrix inverseParentTransform =
+              Matrix::Translate(-origin.x, -origin.y) * inverseRelative;
+          const Matrix toGlyphLocal = Matrix::Translate(-origin.x, -origin.y);
           ScopeGlyphs glyphs = {};
-          glyphs.entryIndex = i;
-          glyphs.inverseTransform = inverse;
+          glyphs.entryIndex = index;
+          glyphs.origin = origin;
           glyphs.placements =
               ComputeGlyphPlacements(*text, origin.x, origin.y, entry.glyphTransforms);
           for (const auto& placement : glyphs.placements) {
-            Matrix scopeTransform = entry.transform * placement.transform;
-            inputs.push_back({scopeTransform, placement.anchor, placement.advance});
+            inputs.push_back({toGlyphLocal * placement.transform, placement.anchor,
+                              placement.advance, parentTransform, inverseParentTransform});
           }
           scopeGlyphs.push_back(std::move(glyphs));
         }
@@ -1860,9 +2111,11 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
             auto& entry = accumulator[glyphs.entryIndex];
             auto* text = static_cast<const Text*>(entry.element);
             entry.glyphTransforms.resize(TextGlyphCount(*text));
+            // Shared placement cancels the parent transform, including the origin translation.
+            const Matrix toEntryLocal = Matrix::Translate(glyphs.origin.x, glyphs.origin.y);
             for (const auto& placement : glyphs.placements) {
               auto& transform = entry.glyphTransforms[placement.glyphIndex];
-              transform.transform = glyphs.inverseTransform * outputs[cursor++];
+              transform.transform = toEntryLocal * outputs[cursor++];
               transform.valid = true;
             }
           }
@@ -1871,14 +2124,13 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
       }
       case NodeType::Group: {
         auto* group = static_cast<const Group*>(element);
-        Matrix groupMatrix = transform * BuildGroupMatrix(group);
         const Repeater* copyRepeater = nullptr;
         size_t copyIndex = 0;
         const bool isCopy =
             _resolver != nullptr && _resolver->repeaterCopyOf(group, &copyRepeater, &copyIndex);
         bool animatedCopyAlpha = isCopy && _animator != nullptr && copyRepeater != nullptr &&
                                  _animator->HasRepeaterCopiesAnimates(copyRepeater);
-        float groupAlpha = alpha * (animatedCopyAlpha ? 1.0f : group->alpha);
+        const float groupAlpha = animatedCopyAlpha ? 1.0f : group->alpha;
         const Element* authored =
             isCopy || _resolver == nullptr ? nullptr : _resolver->sourceOf(element);
         const Group* stepGroup = authored != nullptr && (authored->nodeType() == NodeType::Group ||
@@ -1887,15 +2139,17 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
                                      : group;
         SVGGroupTransformStep step = {};
         step.group = stepGroup;
-        step.prefix = transform;
+        step.prefix = frame.matrix;
         if (isCopy) {
           step.repeater = copyRepeater;
           step.copyIndex = copyIndex;
           _activeCopies.push_back({copyRepeater, copyIndex});
         }
         _groupSteps.push_back(step);
-        processVectorScope(out, group->elements, groupMatrix, groupAlpha, outerAlpha, localTextBox,
-                           accumulator, accumulator.size(), targetPlacement, acceptAnyPlacement);
+        const auto groupFrame = tgfxPath::EnterVectorChildScope(
+            &scopeHost, accumulator, frame, BuildGroupMatrix(group), groupAlpha);
+        processVectorScope(out, group->elements, groupFrame, outerAlpha, localTextBox, accumulator,
+                           targetPlacement, acceptAnyPlacement);
         _groupSteps.pop_back();
         if (isCopy) {
           _activeCopies.pop_back();
@@ -1920,12 +2174,12 @@ bool SVGDocumentEmitter::canMergeOutlineText(const AccumulatedGeometry& entry,
   if (solid->color.alpha < 1.0f || fs.fill->alpha < 1.0f) {
     return false;
   }
-  if (!entry.glyphStyles.empty()) {
-    for (const auto& style : entry.glyphStyles) {
-      if (HasDirectGlyphStyle(style)) {
-        return false;
-      }
-    }
+  if (HasGlyphPaintOverrides(entry.glyphStyles)) {
+    return false;
+  }
+  const auto* text = static_cast<const Text*>(entry.element);
+  if (_animator != nullptr && _animator->HasTextContentAnimates(text)) {
+    return false;
   }
   return true;
 }
@@ -1943,6 +2197,9 @@ void SVGDocumentEmitter::writeMergedOutlineText(
       continue;
     }
     const auto* text = static_cast<const Text*>(entry->element);
+    if (_animator != nullptr && _animator->HasTextContentAnimates(text)) {
+      continue;
+    }
     auto renderPos = text->renderPosition();
     if (!text->glyphRuns.empty() && entry->textBox != nullptr) {
       renderPos.x += entry->textBox->padding.left;
@@ -1992,6 +2249,45 @@ void SVGDocumentEmitter::writeMergedOutlineText(
   _currentEntry = savedEntry;
 }
 
+bool SVGDocumentEmitter::canMergeNativeTextFillStroke(
+    const std::vector<PendingOutput>& outputs, size_t index,
+    const std::vector<AccumulatedGeometry>& accumulator) const {
+  if (index + 1 >= outputs.size()) {
+    return false;
+  }
+  const auto& fillPending = outputs[index];
+  const auto& strokePending = outputs[index + 1];
+  if (fillPending.fs.fill == nullptr || fillPending.fs.stroke != nullptr ||
+      strokePending.fs.fill != nullptr || strokePending.fs.stroke == nullptr) {
+    return false;
+  }
+  if (fillPending.begin != strokePending.begin || fillPending.end != strokePending.end ||
+      fillPending.begin + 1 != fillPending.end || fillPending.begin >= accumulator.size()) {
+    return false;
+  }
+  if (fillPending.alpha != strokePending.alpha) {
+    return false;
+  }
+  if (fillPending.fs.fill->blendMode != BlendMode::Normal ||
+      strokePending.fs.stroke->blendMode != BlendMode::Normal) {
+    return false;
+  }
+  if (_animator == nullptr) {
+    return true;
+  }
+  if (_animator->HasPainterAnimates(fillPending.fs.fill, strokePending.fs.stroke)) {
+    return false;
+  }
+  const auto& steps = accumulator[fillPending.begin].groupSteps;
+  const size_t fillStepCount = std::min(fillPending.paintGroupStepCount, steps.size());
+  const size_t strokeStepCount = std::min(strokePending.paintGroupStepCount, steps.size());
+  if (_animator->HasElementOpacityAnimates(steps.data(), fillStepCount) ||
+      _animator->HasElementOpacityAnimates(steps.data(), strokeStepCount)) {
+    return false;
+  }
+  return true;
+}
+
 void SVGDocumentEmitter::flushPendingOutputs(XMLBuilder& out,
                                              const std::vector<AccumulatedGeometry>& accumulator) {
   if (_pendingOutputs.empty()) {
@@ -1999,50 +2295,45 @@ void SVGDocumentEmitter::flushPendingOutputs(XMLBuilder& out,
   }
   auto outputs = std::move(_pendingOutputs);
   _pendingOutputs.clear();
-  std::vector<bool> emitted(accumulator.size(), false);
   for (size_t outputIndex = 0; outputIndex < outputs.size(); ++outputIndex) {
     const auto& pending = outputs[outputIndex];
-    if (pending.begin + 1 == pending.end && pending.begin < accumulator.size() &&
-        _textMode == SVGTextExportMode::Native &&
-        accumulator[pending.begin].element != nullptr &&
-        accumulator[pending.begin].element->nodeType() == NodeType::Text) {
-      if (emitted[pending.begin]) {
+    if (pending.begin >= accumulator.size() || pending.begin >= pending.end) {
+      continue;
+    }
+    const bool nativeTextCapture =
+        pending.begin + 1 == pending.end && pending.end <= accumulator.size() &&
+        _textMode == SVGTextExportMode::Native && accumulator[pending.begin].element != nullptr &&
+        accumulator[pending.begin].element->nodeType() == NodeType::Text &&
+        !HasGlyphPaintOverrides(accumulator[pending.begin].glyphStyles);
+    if (nativeTextCapture) {
+      if (canMergeNativeTextFillStroke(outputs, outputIndex, accumulator)) {
+        FillStrokeInfo merged = pending.fs;
+        merged.stroke = outputs[outputIndex + 1].fs.stroke;
+        emitGeometryWithFs(out, accumulator[pending.begin], merged, pending.alpha,
+                           pending.paintGroupStepCount);
+        ++outputIndex;
         continue;
       }
-      FillStrokeInfo merged = pending.fs;
-      for (size_t other = outputIndex + 1; other < outputs.size(); ++other) {
-        if (outputs[other].begin != pending.begin || outputs[other].end != pending.end) {
-          continue;
-        }
-        if (outputs[other].fs.fill != nullptr) {
-          merged.fill = outputs[other].fs.fill;
-        }
-        if (outputs[other].fs.stroke != nullptr) {
-          merged.stroke = outputs[other].fs.stroke;
-        }
-      }
-      emitted[pending.begin] = true;
-      emitGeometryWithFs(out, accumulator[pending.begin], merged, pending.alpha);
+      emitGeometryWithFs(out, accumulator[pending.begin], pending.fs, pending.alpha,
+                         pending.paintGroupStepCount);
       continue;
     }
     size_t i = pending.begin;
     while (i < pending.end && i < accumulator.size()) {
-      if (!emitted[i] && canMergeOutlineText(accumulator[i], pending.fs)) {
+      if (canMergeOutlineText(accumulator[i], pending.fs)) {
         std::vector<const AccumulatedGeometry*> batch = {};
         size_t next = i;
-        while (next < pending.end && next < accumulator.size() && !emitted[next] &&
+        while (next < pending.end && next < accumulator.size() &&
                canMergeOutlineText(accumulator[next], pending.fs)) {
           batch.push_back(&accumulator[next]);
-          emitted[next] = true;
           ++next;
         }
         writeMergedOutlineText(out, batch, pending.fs, pending.alpha);
         i = next;
         continue;
       }
-      if (!emitted[i]) {
-        emitGeometryWithFs(out, accumulator[i], pending.fs, pending.alpha);
-      }
+      emitGeometryWithFs(out, accumulator[i], pending.fs, pending.alpha,
+                         pending.paintGroupStepCount);
       ++i;
     }
   }
@@ -2215,8 +2506,9 @@ bool SVGDocumentEmitter::hasPendingElementAnimates(const FillStrokeInfo& fs,
   if (_animator->HasPainterAnimates(fs.fill, fs.stroke)) {
     return true;
   }
-  if (_animator->HasElementOpacityAnimates(_currentEntry->groupSteps.data(),
-                                           _currentEntry->groupSteps.size())) {
+  const auto& steps = _currentEntry->groupSteps;
+  const size_t stepCount = std::min(_currentPaintGroupStepCount, steps.size());
+  if (_animator->HasElementOpacityAnimates(steps.data(), stepCount)) {
     return true;
   }
   for (const auto& copy : _currentEntry->copies) {
@@ -2237,7 +2529,9 @@ bool SVGDocumentEmitter::writePendingElementAnimates(XMLBuilder& out, const Fill
     return false;
   }
   const auto& entry = *_currentEntry;
-  if (_animator->HasElementOpacityAnimates(entry.groupSteps.data(), entry.groupSteps.size())) {
+  const auto& steps = entry.groupSteps;
+  const size_t opacityStepCount = std::min(_currentPaintGroupStepCount, steps.size());
+  if (_animator->HasElementOpacityAnimates(steps.data(), opacityStepCount)) {
     bool wroteOpacity = false;
     if (fs.fill != nullptr) {
       float fillColorAlpha = 1.0f;
@@ -2245,7 +2539,7 @@ bool SVGDocumentEmitter::writePendingElementAnimates(XMLBuilder& out, const Fill
         fillColorAlpha = static_cast<const SolidColor*>(fs.fill->color)->color.alpha;
       }
       if (!_animator->WriteElementOpacityAnimates(
-              out, entry.groupSteps.data(), entry.groupSteps.size(),
+              out, steps.data(), opacityStepCount,
               entry.outerAlpha * fs.fill->alpha * fillColorAlpha, "fill-opacity")) {
         report("group opacity animation failed.", "animation-rejected",
                _rejectUnsupported ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Dropped,
@@ -2260,7 +2554,7 @@ bool SVGDocumentEmitter::writePendingElementAnimates(XMLBuilder& out, const Fill
         strokeColorAlpha = static_cast<const SolidColor*>(fs.stroke->color)->color.alpha;
       }
       if (!_animator->WriteElementOpacityAnimates(
-              out, entry.groupSteps.data(), entry.groupSteps.size(),
+              out, steps.data(), opacityStepCount,
               entry.outerAlpha * fs.stroke->alpha * strokeColorAlpha, "stroke-opacity")) {
         report("group opacity animation failed.", "animation-rejected",
                _rejectUnsupported ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Dropped,
@@ -2270,8 +2564,8 @@ bool SVGDocumentEmitter::writePendingElementAnimates(XMLBuilder& out, const Fill
       wroteOpacity = true;
     }
     if (!wroteOpacity) {
-      if (!_animator->WriteElementOpacityAnimates(
-              out, entry.groupSteps.data(), entry.groupSteps.size(), entry.outerAlpha, "opacity")) {
+      if (!_animator->WriteElementOpacityAnimates(out, steps.data(), opacityStepCount,
+                                                  entry.outerAlpha, "opacity")) {
         report("group opacity animation failed.", "animation-rejected",
                _rejectUnsupported ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Dropped,
                entry.source);
@@ -2318,7 +2612,8 @@ bool SVGDocumentEmitter::writePendingElementAnimates(XMLBuilder& out, const Fill
 }
 
 void SVGDocumentEmitter::emitGeometryWithFs(XMLBuilder& out, const AccumulatedGeometry& entry,
-                                            const FillStrokeInfo& fs, float alpha) {
+                                            const FillStrokeInfo& fs, float alpha,
+                                            size_t paintGroupStepCount) {
   if (entry.element == nullptr) {
     return;
   }
@@ -2327,6 +2622,8 @@ void SVGDocumentEmitter::emitGeometryWithFs(XMLBuilder& out, const AccumulatedGe
     localFs.textBox = entry.textBox;
   }
   _currentEntry = &entry;
+  const size_t savedPaintGroupStepCount = _currentPaintGroupStepCount;
+  _currentPaintGroupStepCount = paintGroupStepCount;
   _currentShapeGeometryAnimated = false;
   bool hostOpened = false;
   bool textBoxWrapOpened = false;
@@ -2347,6 +2644,7 @@ void SVGDocumentEmitter::emitGeometryWithFs(XMLBuilder& out, const AccumulatedGe
                entry.source);
         out.closeElement();
         _currentEntry = nullptr;
+        _currentPaintGroupStepCount = savedPaintGroupStepCount;
         return;
       }
       textBoxWrapOpened = true;
@@ -2355,6 +2653,7 @@ void SVGDocumentEmitter::emitGeometryWithFs(XMLBuilder& out, const AccumulatedGe
   if (!textBoxWrapOpened) {
     if (!prepareGroupTransformAnimation(out, entry)) {
       _currentEntry = nullptr;
+      _currentPaintGroupStepCount = savedPaintGroupStepCount;
       return;
     }
     hostOpened = _currentGroupHosted;
@@ -2398,6 +2697,7 @@ void SVGDocumentEmitter::emitGeometryWithFs(XMLBuilder& out, const AccumulatedGe
   _currentGroupHosted = false;
   _currentGroupTransformWritten = false;
   _currentEntry = nullptr;
+  _currentPaintGroupStepCount = savedPaintGroupStepCount;
 }
 
 void SVGDocumentEmitter::applyPaintColor(XMLBuilder& out, const char* paintAttr,
@@ -2447,9 +2747,34 @@ void SVGDocumentEmitter::applyStrokeAttributes(XMLBuilder& out, const Stroke* st
     out.addAttribute("stroke", "none");
     return;
   }
+  const float displayWidth = stroke->width * _strokeWidthScale;
+  if (!std::isfinite(displayWidth) || !(displayWidth > 0.0f)) {
+    report("stroke alignment plan is invalid.", "stroke-align-invalid",
+           SVGDiagnosticAction::Rejected,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return;
+  }
   applyPaintColor(out, "stroke", stroke->color, stroke->alpha, stroke->blendMode, shapeBounds,
                   alphaMultiplier, p3Style);
-  ApplyStrokeShapeAttributes(out, stroke);
+  const auto dash = BuildStrokeDashPattern(stroke);
+  if (dash.result == tgfxPath::DashPatternResult::Invalid) {
+    report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+  } else if (dash.result == tgfxPath::DashPatternResult::Pattern &&
+             dash.pattern.mode == tgfxPath::DashMode::Adaptive) {
+    if (_rejectUnsupported || _bakeUnsupported) {
+      report("adaptive stroke dash was not materialized.", "stroke-dash-materialize",
+             SVGDiagnosticAction::Rejected,
+             _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    } else {
+      report("adaptive stroke dash was not materialized; stroke dropped.",
+             "stroke-dash-materialize", SVGDiagnosticAction::Dropped,
+             _currentEntry == nullptr ? nullptr : _currentEntry->source);
+      out.addAttribute("stroke", "none");
+      return;
+    }
+  }
+  ApplyStrokeShapeAttributes(out, stroke, dash.pattern, displayWidth);
 }
 
 void SVGDocumentEmitter::applyPainters(XMLBuilder& out, const FillStrokeInfo& fs,
@@ -2551,14 +2876,79 @@ void SVGDocumentEmitter::writeRectangleElement(XMLBuilder& out, float x, float y
   finishShapeElement(out, fs, alpha);
 }
 
+void SVGDocumentEmitter::openStrokeTransformHost(XMLBuilder& out, const Matrix& m,
+                                                 StrokeTransformHost* host) {
+  if (host == nullptr) {
+    return;
+  }
+  host->savedSuppress = _suppressElementTransform;
+  host->savedGroupActive = _currentGroupTransformActive;
+  host->savedGroupHosted = _currentGroupHosted;
+  host->savedGroupTransformWritten = _currentGroupTransformWritten;
+  std::string transform =
+      _suppressElementTransform ? std::string() : MatrixToSVGTransform(_baseTransform * m);
+  out.openElement("g");
+  if (!transform.empty()) {
+    out.addAttribute("transform", transform);
+  }
+  out.closeElementStart();
+  if (_currentGroupTransformActive) {
+    writeGroupTransformAnimates(out);
+  }
+  _currentGroupTransformActive = false;
+  _currentGroupHosted = false;
+  _currentGroupTransformWritten = false;
+  _suppressElementTransform = true;
+  host->wrapped = true;
+}
+
+void SVGDocumentEmitter::closeStrokeTransformHost(XMLBuilder& out, StrokeTransformHost* host) {
+  if (host == nullptr || !host->wrapped) {
+    return;
+  }
+  _suppressElementTransform = host->savedSuppress;
+  _currentGroupTransformActive = host->savedGroupActive;
+  _currentGroupHosted = host->savedGroupHosted;
+  _currentGroupTransformWritten = host->savedGroupTransformWritten;
+  out.closeElement();
+  host->wrapped = false;
+}
+
 void SVGDocumentEmitter::writeAlignedStrokeBand(XMLBuilder& out, const tgfx::Path& geometry,
                                                 const Stroke* stroke, const Matrix& m,
-                                                const FillStrokeInfo& fs, float alpha) {
+                                                const FillStrokeInfo& fs, float alpha,
+                                                const Node* shapeSource) {
   if (stroke == nullptr) {
     return;
   }
+  const auto dash = BuildStrokeDashPattern(stroke);
+  if (dash.result == tgfxPath::DashPatternResult::Invalid) {
+    report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return;
+  }
   tgfx::Path band = {};
-  if (!BuildAlignedStrokeBand(geometry, stroke, &band)) {
+  const auto status = BuildAlignedStrokeBand(geometry, stroke, &band);
+  if (status == AlignedBandStatus::InvalidDash) {
+    report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return;
+  }
+  if (status == AlignedBandStatus::DashMaterializeFailed) {
+    if (reportAdaptiveDashMaterializeFailure(
+            "stroke dash pattern could not be materialized for an aligned band.",
+            _currentEntry == nullptr ? nullptr : _currentEntry->source)) {
+      return;
+    }
+    return;
+  }
+  if (status == AlignedBandStatus::AlignmentFailed) {
+    report("stroke alignment plan is invalid.", "stroke-align-invalid",
+           SVGDiagnosticAction::Rejected,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return;
+  }
+  if (status != AlignedBandStatus::Built) {
     return;
   }
   float scaleX = std::sqrt(m.a * m.a + m.b * m.b);
@@ -2566,22 +2956,120 @@ void SVGDocumentEmitter::writeAlignedStrokeBand(XMLBuilder& out, const tgfx::Pat
   float scale = std::max({scaleX, scaleY, 1e-6f});
   std::string data = {};
   if (!TGFXPathToSVGString(band, &data, 200000, 0.01f / scale) || data.empty()) {
+    report("aligned stroke band could not be serialized.", "stroke-align-invalid",
+           (_rejectUnsupported || animationIsStrict()) ? SVGDiagnosticAction::Rejected
+                                                       : SVGDiagnosticAction::Dropped,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
     return;
   }
-  out.openElement("path");
-  applyElementIdentity(out, _currentEntry == nullptr ? nullptr : _currentEntry->source, fs);
-  std::string transform =
-      _suppressElementTransform ? std::string() : MatrixToSVGTransform(_baseTransform * m);
-  if (!transform.empty()) {
-    out.addAttribute("transform", transform);
+  const bool translateShape = shapeSource != nullptr && _animator != nullptr &&
+                              _animator->HasShapeTranslationAnimates(shapeSource);
+  StrokeTransformHost host = {};
+  bool translateWritten = true;
+  if (translateShape) {
+    openStrokeTransformHost(out, m, &host);
+    out.openElement("g");
+    out.closeElementStart();
+    if (!_animator->WriteShapeTranslationAnimates(out, shapeSource)) {
+      report("shape geometry animation failed.", "animation-rejected",
+             _rejectUnsupported ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Dropped,
+             shapeSource);
+      translateWritten = false;
+    }
   }
-  out.addAttribute("d", data);
-  out.addAttribute("fill-rule", "evenodd");
-  std::string p3Style = {};
-  applyPaintColor(out, "fill", stroke->color, stroke->alpha, stroke->blendMode,
-                  FromTGFX(band.getBounds()), alpha, &p3Style);
-  applyP3Style(out, p3Style);
-  out.closeElementSelfClosing();
+  if (!translateShape || translateWritten) {
+    out.openElement("path");
+    applyElementIdentity(out, _currentEntry == nullptr ? nullptr : _currentEntry->source, fs);
+    std::string transform =
+        _suppressElementTransform ? std::string() : MatrixToSVGTransform(_baseTransform * m);
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    out.addAttribute("d", data);
+    out.addAttribute("fill-rule", "evenodd");
+    std::string p3Style = {};
+    applyPaintColor(out, "fill", stroke->color, stroke->alpha, stroke->blendMode,
+                    FromTGFX(band.getBounds()), alpha, &p3Style);
+    applyP3Style(out, p3Style);
+    out.closeElementSelfClosing();
+  }
+  if (translateShape) {
+    out.closeElement();
+    closeStrokeTransformHost(out, &host);
+  }
+}
+
+bool SVGDocumentEmitter::resolveAlignedStrokeMaskWindow(const Rect* geometryBounds,
+                                                        const Stroke* stroke, float widthScale,
+                                                        Rect* outWindow) {
+  if (stroke == nullptr || outWindow == nullptr || !std::isfinite(widthScale) ||
+      !(widthScale > 0.0f)) {
+    return false;
+  }
+  bool reachProved = std::isfinite(stroke->width) && stroke->width >= 0.0f;
+  double maxWidth = reachProved ? static_cast<double>(stroke->width) : 0.0;
+  const SVGAnimationBinding* widthBinding =
+      _animator == nullptr ? nullptr : _animator->FindBinding(stroke, "width");
+  if (widthBinding != nullptr) {
+    if (widthBinding->channel == nullptr || widthBinding->animation == nullptr) {
+      reachProved = false;
+    } else {
+      SVGInterval range = {};
+      if (!SVGAnimationWriter::ChannelValueRange(
+              widthBinding->channel, static_cast<double>(widthBinding->animation->duration),
+              &range)) {
+        reachProved = false;
+      } else {
+        maxWidth = std::max(maxWidth, std::max(0.0, range.high));
+      }
+    }
+  }
+  double joinFactor = 1.0;
+  if (stroke->join == LineJoin::Miter) {
+    double miterLimit = 1.0;
+    if (!std::isfinite(stroke->miterLimit)) {
+      reachProved = false;
+    } else {
+      miterLimit = static_cast<double>(stroke->miterLimit);
+    }
+    const SVGAnimationBinding* miterBinding =
+        _animator == nullptr ? nullptr : _animator->FindBinding(stroke, "miterLimit");
+    if (miterBinding != nullptr) {
+      if (miterBinding->channel == nullptr || miterBinding->animation == nullptr) {
+        reachProved = false;
+      } else {
+        SVGInterval range = {};
+        if (!SVGAnimationWriter::ChannelValueRange(
+                miterBinding->channel, static_cast<double>(miterBinding->animation->duration),
+                &range)) {
+          reachProved = false;
+        } else {
+          miterLimit = std::max(miterLimit, range.high);
+        }
+      }
+    }
+    joinFactor = std::max(1.0, miterLimit);
+  }
+  const double capFactor = stroke->cap == LineCap::Square ? 1.41421356237309504880 : 1.0;
+  double reach = 0.0;
+  if (reachProved) {
+    reach = maxWidth * static_cast<double>(widthScale) * 0.5 * std::max(joinFactor, capFactor);
+    if (!std::isfinite(reach) || reach < 0.0) {
+      reachProved = false;
+    }
+  }
+  constexpr double MaskWindowSlack = 1e-3;
+  // Mask regions stay explicit userSpaceOnUse windows: objectBoundingBox omits stroke reach,
+  // and the union window covers every animated geometry frame plus the widest stroke reach.
+  if (geometryBounds == nullptr || !IsFiniteRectBounds(*geometryBounds) || !reachProved) {
+    return false;
+  }
+  const double left = geometryBounds->x;
+  const double top = geometryBounds->y;
+  const double right = left + geometryBounds->width;
+  const double bottom = top + geometryBounds->height;
+  const double pad = reach + MaskWindowSlack;
+  return MakeOutwardRect(left - pad, top - pad, right + pad, bottom + pad, outWindow);
 }
 
 void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const Rect& localRect,
@@ -2592,11 +3080,35 @@ void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const R
   if (source == nullptr || fs.stroke == nullptr || _animator == nullptr) {
     return;
   }
-  bool inside = fs.stroke->align == StrokeAlign::Inside;
-  auto cx = localRect.x + localRect.width * 0.5f;
-  auto cy = localRect.y + localRect.height * 0.5f;
+  tgfx::StrokeAlignmentPlan plan = {};
+  if (!ResolveStrokeAlignmentPlan(fs.stroke, &plan) ||
+      plan.clipMode == tgfx::StrokeClipMode::None || !(plan.widthScale > 0.0f)) {
+    report("stroke alignment plan is invalid.", "stroke-align-invalid",
+           SVGDiagnosticAction::Rejected, source);
+    return;
+  }
+  const float displayStrokeWidth = fs.stroke->width * plan.widthScale;
+  if (!std::isfinite(displayStrokeWidth) || !(displayStrokeWidth > 0.0f)) {
+    report("stroke alignment plan is invalid.", "stroke-align-invalid",
+           SVGDiagnosticAction::Rejected, source);
+    return;
+  }
   auto rx = localRect.width * 0.5f;
   auto ry = localRect.height * 0.5f;
+  if (isEllipse) {
+    tgfx::Size extent = {};
+    if (!tgfx::ResolveEllipseExtent(tgfx::Size::Make(localRect.width, localRect.height), &extent)) {
+      report("animated aligned stroke ellipse extent is invalid.", "stroke-align-invalid",
+             (_rejectUnsupported || animationIsStrict()) ? SVGDiagnosticAction::Rejected
+                                                         : SVGDiagnosticAction::Dropped,
+             source);
+      return;
+    }
+    rx = extent.width * 0.5f;
+    ry = extent.height * 0.5f;
+  }
+  auto cx = localRect.x + rx;
+  auto cy = localRect.y + ry;
   if (fs.fill != nullptr) {
     FillStrokeInfo fillOnly = {};
     fillOnly.fill = fs.fill;
@@ -2608,26 +3120,44 @@ void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const R
                             roundness, m, fillOnly, alpha);
     }
   }
-  float pad = std::max(fs.stroke->width, 1.0f) * 2.0f;
-  Rect window = Rect::MakeXYWH(localRect.x - pad, localRect.y - pad,
-                               localRect.width + pad * 2.0f, localRect.height + pad * 2.0f);
+  const bool useMask = plan.clipMode == tgfx::StrokeClipMode::ClipInverseOriginal;
+  Rect maskWindow = {};
+  if (useMask) {
+    Rect geometryBounds = localRect;
+    bool geometryProved = IsFiniteRectBounds(localRect);
+    if (geometryProved && _animator->HasShapeGeometryAnimates(source)) {
+      Rect shapeBounds = {};
+      if (_animator->ShapeAnimationBounds(source, &shapeBounds)) {
+        geometryBounds = UnionFiniteRects(geometryBounds, shapeBounds);
+      } else {
+        geometryProved = false;
+      }
+    }
+    if (!resolveAlignedStrokeMaskWindow(geometryProved ? &geometryBounds : nullptr, fs.stroke,
+                                        plan.widthScale, &maskWindow)) {
+      report("animated aligned stroke mask bounds cannot be proved.", "animation-rejected",
+             (_rejectUnsupported || animationIsStrict()) ? SVGDiagnosticAction::Rejected
+                                                         : SVGDiagnosticAction::Dropped,
+             source);
+      return;
+    }
+  }
   std::string defId = {};
-  bool useMask = !inside;
   if (useMask) {
     defId = _host->generateId("mask");
     _defs->openElement("mask");
     _defs->addAttribute("id", defId);
     _defs->addAttribute("maskUnits", "userSpaceOnUse");
-    _defs->addRequiredAttribute("x", window.x);
-    _defs->addRequiredAttribute("y", window.y);
-    _defs->addRequiredAttribute("width", window.width);
-    _defs->addRequiredAttribute("height", window.height);
+    _defs->addRequiredAttribute("x", maskWindow.x);
+    _defs->addRequiredAttribute("y", maskWindow.y);
+    _defs->addRequiredAttribute("width", maskWindow.width);
+    _defs->addRequiredAttribute("height", maskWindow.height);
     _defs->closeElementStart();
     _defs->openElement("rect");
-    _defs->addRequiredAttribute("x", window.x);
-    _defs->addRequiredAttribute("y", window.y);
-    _defs->addRequiredAttribute("width", window.width);
-    _defs->addRequiredAttribute("height", window.height);
+    _defs->addRequiredAttribute("x", maskWindow.x);
+    _defs->addRequiredAttribute("y", maskWindow.y);
+    _defs->addRequiredAttribute("width", maskWindow.width);
+    _defs->addRequiredAttribute("height", maskWindow.height);
     _defs->addAttribute("fill", "#FFFFFF");
     _defs->closeElementSelfClosing();
   } else {
@@ -2642,7 +3172,7 @@ void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const R
     _defs->addRequiredAttribute("cy", cy);
     _defs->addRequiredAttribute("rx", rx);
     _defs->addRequiredAttribute("ry", ry);
-    if (!inside) {
+    if (useMask) {
       _defs->addAttribute("fill", "#000000");
     }
   } else {
@@ -2657,7 +3187,7 @@ void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const R
       _defs->addAttribute("ry", RoundnessForSVG(roundness, localRect.x, localRect.y,
                                                 localRect.width, localRect.height));
     }
-    if (!inside) {
+    if (useMask) {
       _defs->addAttribute("fill", "#000000");
     }
   }
@@ -2665,10 +3195,8 @@ void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const R
   _animator->WriteShapeGeometryAnimates(*_defs, source, nullptr);
   _defs->closeElement();
   _defs->closeElement();
-  Stroke doubled = *fs.stroke;
-  doubled.width *= 2.0f;
   FillStrokeInfo strokeOnly = {};
-  strokeOnly.stroke = &doubled;
+  strokeOnly.stroke = fs.stroke;
   auto savedClip = _currentClipPathId;
   auto savedMask = _currentMaskId;
   if (useMask) {
@@ -2677,7 +3205,9 @@ void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const R
     _currentClipPathId = defId;
   }
   bool savedAlignedHost = _animatedAlignedStrokeHost;
+  float savedStrokeWidthScale = _strokeWidthScale;
   _animatedAlignedStrokeHost = true;
+  _strokeWidthScale = plan.widthScale;
   if (isEllipse) {
     writeEllipseElement(out, cx, cy, rx, ry, localRect.x, localRect.y, localRect.width,
                         localRect.height, m, strokeOnly, alpha);
@@ -2685,6 +3215,7 @@ void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const R
     writeRectangleElement(out, localRect.x, localRect.y, localRect.width, localRect.height,
                           roundness, m, strokeOnly, alpha);
   }
+  _strokeWidthScale = savedStrokeWidthScale;
   _animatedAlignedStrokeHost = savedAlignedHost;
   _currentClipPathId = savedClip;
   _currentMaskId = savedMask;
@@ -2722,28 +3253,132 @@ void SVGDocumentEmitter::writeRectangle(XMLBuilder& out, const Rectangle* rect,
     roundness = std::min(roundness, std::min(w, h) / 2.0f);
   }
 
-  bool dashPathHost = HasStaticDashPathHost(fs.stroke, _animator, _currentShapeGeometryAnimated);
-  bool adaptiveDash = !degenerate && fs.stroke != nullptr && fs.stroke->dashAdaptive &&
-                      !fs.stroke->dashes.empty() && fs.stroke->align == StrokeAlign::Center;
-  if (adaptiveDash) {
-    tgfx::Path dashedPath = BuildRectangleOutlinePath(x, y, w, h, roundness, rect->reversed);
-    if (!dashedPath.isEmpty() && BuildAdaptiveDashPath(&dashedPath, fs.stroke)) {
-      const bool savedShapeAnimation = _currentShapeGeometryAnimated;
-      _currentShapeGeometryAnimated = false;
+  const bool strokePositive = fs.stroke != nullptr && fs.stroke->width > 0.0f;
+  const auto strokeDash = BuildStrokeDashPattern(fs.stroke);
+  if (strokePositive && strokeDash.result == tgfxPath::DashPatternResult::Invalid) {
+    report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return;
+  }
+  const bool adaptiveDash = strokePositive &&
+                            strokeDash.result == tgfxPath::DashPatternResult::Pattern &&
+                            strokeDash.pattern.mode == tgfxPath::DashMode::Adaptive;
+  const bool alignedStroke = strokePositive && fs.stroke->align != StrokeAlign::Center;
+  const bool strokeAnimated =
+      _animator != nullptr && _animator->HasPainterAnimates(nullptr, fs.stroke);
+  const auto dashWidthChange =
+      !adaptiveDash && strokePositive && _animator != nullptr
+          ? _animator->ClassifyStrokeDashWidth(fs.stroke)
+          : SVGStrokeDashWidthChange::None;
+  if ((dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported ||
+       dashWidthChange == SVGStrokeDashWidthChange::AdaptiveConflict) &&
+      reportAdaptiveDashAnimationConflict(
+          dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported
+              ? "fixed dashed stroke width crosses square-cap dash thresholds without a provable "
+                "discrete stroke-dasharray."
+              : "adaptive dashed stroke cannot be materialized without freezing animation.",
+          _currentEntry == nullptr ? nullptr : _currentEntry->source, false)) {
+    return;
+  }
+  const bool dashPathHost =
+      HasStaticDashPathHost(fs.stroke, strokeDash, _animator, _currentShapeGeometryAnimated);
+  if (adaptiveDash && !alignedStroke) {
+    const Node* source = _currentEntry == nullptr ? nullptr : _currentEntry->source;
+    const bool translationAnimated = _currentShapeGeometryAnimated && _animator != nullptr &&
+                                     source != nullptr &&
+                                     _animator->HasShapeTranslationAnimates(source);
+    const bool geometryConflict = _currentShapeGeometryAnimated && !translationAnimated;
+    const bool strokeConflict = StrokeHasDashOffsetAnimation(_animator, fs.stroke) ||
+                                AdaptiveDashWidthChangesPattern(fs.stroke, _animator);
+    if (geometryConflict) {
+      if (reportAdaptiveDashAnimationConflict(
+              "adaptive dashed stroke cannot be materialized while shape geometry is animated.",
+              source, true)) {
+        return;
+      }
       if (fs.fill != nullptr) {
         FillStrokeInfo fillOnly = {};
         fillOnly.fill = fs.fill;
         writeRectangleElement(out, x, y, w, h, roundness, m, fillOnly, alpha, false,
                               rect->reversed);
       }
-      writeDashedStrokePath(out, dashedPath, m, fs.stroke, alpha);
-      _currentShapeGeometryAnimated = savedShapeAnimation;
       return;
     }
+    if (strokeConflict &&
+        reportAdaptiveDashAnimationConflict(
+            "adaptive dashed stroke cannot be materialized without freezing animation.", source,
+            false)) {
+      return;
+    }
+    tgfx::Path dashedPath = BuildRectangleOutlinePath(x, y, w, h, roundness, rect->reversed);
+    bool materialized = !dashedPath.isEmpty();
+    if (materialized && !ApplyDashPatternToPath(&dashedPath, fs.stroke, strokeDash.pattern)) {
+      if (reportAdaptiveDashMaterializeFailure("adaptive stroke dash could not be materialized.",
+                                               source)) {
+        return;
+      }
+      materialized = false;
+    } else if (materialized && dashedPath.isEmpty()) {
+      materialized = false;
+    }
+    if (fs.fill != nullptr) {
+      FillStrokeInfo fillOnly = {};
+      fillOnly.fill = fs.fill;
+      writeRectangleElement(out, x, y, w, h, roundness, m, fillOnly, alpha, false, rect->reversed);
+    }
+    if (materialized) {
+      writeDashedStrokePath(out, dashedPath, m, fs.stroke, alpha, !strokeConflict,
+                            translationAnimated ? source : nullptr);
+    }
+    return;
   }
-  if (!degenerate && fs.stroke != nullptr && fs.stroke->width > 0.0f &&
-      fs.stroke->align != StrokeAlign::Center) {
-    if (_currentShapeGeometryAnimated) {
+  if (alignedStroke) {
+    tgfx::StrokeAlignmentPlan plan = {};
+    if (!ResolveStrokeAlignmentPlan(fs.stroke, &plan) || !(plan.widthScale > 0.0f)) {
+      report("stroke alignment plan is invalid.", "stroke-align-invalid",
+             SVGDiagnosticAction::Rejected,
+             _currentEntry == nullptr ? nullptr : _currentEntry->source);
+      return;
+    }
+    if (adaptiveDash) {
+      const Node* source = _currentEntry == nullptr ? nullptr : _currentEntry->source;
+      const bool translationAnimated = _currentShapeGeometryAnimated && _animator != nullptr &&
+                                       source != nullptr &&
+                                       _animator->HasShapeTranslationAnimates(source);
+      if (_currentShapeGeometryAnimated && !translationAnimated) {
+        if (reportAdaptiveDashAnimationConflict(
+                "adaptive dashed stroke cannot be materialized while shape geometry is animated.",
+                source, true)) {
+          return;
+        }
+        if (fs.fill != nullptr) {
+          FillStrokeInfo fillOnly = {};
+          fillOnly.fill = fs.fill;
+          writeRectangleElement(out, x, y, w, h, roundness, m, fillOnly, alpha, false,
+                                rect->reversed);
+        }
+        return;
+      }
+      if ((strokeAnimated || StrokeHasDashOffsetAnimation(_animator, fs.stroke)) &&
+          reportAdaptiveDashAnimationConflict(
+              "adaptive dashed stroke cannot be materialized without freezing animation.", source,
+              false)) {
+        return;
+      }
+      if (fs.fill != nullptr) {
+        FillStrokeInfo fillOnly = {};
+        fillOnly.fill = fs.fill;
+        writeRectangleElement(out, x, y, w, h, roundness, m, fillOnly, alpha, false,
+                              rect->reversed);
+      }
+      tgfx::Path geometry = BuildRectangleOutlinePath(x, y, w, h, roundness, rect->reversed);
+      if (!geometry.isEmpty()) {
+        writeAlignedStrokeBand(out, geometry, fs.stroke, m, fs, alpha,
+                               translationAnimated ? source : nullptr);
+      }
+      return;
+    }
+    if (_currentShapeGeometryAnimated || strokeAnimated) {
       writeAnimatedAlignedStrokeHost(out, Rect::MakeXYWH(x, y, w, h), roundness, m, fs, alpha,
                                      false);
       return;
@@ -2760,14 +3395,12 @@ void SVGDocumentEmitter::writeRectangle(XMLBuilder& out, const Rectangle* rect,
     return;
   }
 
-  if (!degenerate) {
-    ApplyStrokeBoxInset(fs.stroke, x, y, w, h, &roundness);
-  }
   writeRectangleElement(out, x, y, w, h, roundness, m, fs, alpha, dashPathHost, rect->reversed);
 }
 
 void SVGDocumentEmitter::writeDashedStrokePath(XMLBuilder& out, const tgfx::Path& path,
-                                               const Matrix& m, const Stroke* stroke, float alpha) {
+                                               const Matrix& m, const Stroke* stroke, float alpha,
+                                               bool animateStroke, const Node* shapeSource) {
   float scaleX = std::sqrt(m.a * m.a + m.b * m.b);
   float scaleY = std::sqrt(m.c * m.c + m.d * m.d);
   float scale = std::max({scaleX, scaleY, 1e-6f});
@@ -2775,74 +3408,127 @@ void SVGDocumentEmitter::writeDashedStrokePath(XMLBuilder& out, const tgfx::Path
   if (!TGFXPathToSVGString(path, &pathData, 200000, 0.25f / scale) || pathData.empty()) {
     return;
   }
+  const bool translateShape = shapeSource != nullptr && _animator != nullptr &&
+                              _animator->HasShapeTranslationAnimates(shapeSource);
   Stroke dashed = *stroke;
   dashed.dashes.clear();
   dashed.dashOffset = 0.0f;
   FillStrokeInfo fs = {};
   fs.stroke = &dashed;
+  FillStrokeInfo identityFs = {};
+  identityFs.stroke = stroke;
   FillStrokeInfo animFs = {};
   const Element* source = _currentEntry == nullptr ? nullptr : _currentEntry->source;
-  animFs.stroke = stroke;
+  if (animateStroke) {
+    animFs.stroke = stroke;
+  }
   const bool savedShapeAnimation = _currentShapeGeometryAnimated;
   _currentShapeGeometryAnimated = false;
-  out.openElement("path");
-  applyElementIdentity(out, source, animFs);
-  out.addAttribute("d", pathData);
-  auto transform =
-      _suppressElementTransform ? std::string() : MatrixToSVGTransform(_baseTransform * m);
-  if (!transform.empty()) {
-    out.addAttribute("transform", transform);
-  }
-  _currentPaintMatrix = _baseTransform * m;
-  applyPainters(out, fs, FromTGFX(path.getBounds()), alpha);
-  if (!hasPendingElementAnimates(animFs, source, false)) {
-    out.closeElementSelfClosing();
-  } else {
+  StrokeTransformHost host = {};
+  bool translateWritten = true;
+  if (translateShape) {
+    openStrokeTransformHost(out, m, &host);
+    out.openElement("g");
     out.closeElementStart();
-    writePendingElementAnimates(out, animFs, alpha, source, false);
+    if (!_animator->WriteShapeTranslationAnimates(out, shapeSource)) {
+      report("shape geometry animation failed.", "animation-rejected",
+             _rejectUnsupported ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Dropped,
+             shapeSource);
+      translateWritten = false;
+    }
+  }
+  if (!translateShape || translateWritten) {
+    out.openElement("path");
+    applyElementIdentity(out, source, identityFs);
+    out.addAttribute("d", pathData);
+    auto transform =
+        _suppressElementTransform ? std::string() : MatrixToSVGTransform(_baseTransform * m);
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    _currentPaintMatrix = _baseTransform * m;
+    applyPainters(out, fs, FromTGFX(path.getBounds()), alpha);
+    if (!hasPendingElementAnimates(animFs, source, false)) {
+      out.closeElementSelfClosing();
+    } else {
+      out.closeElementStart();
+      writePendingElementAnimates(out, animFs, alpha, source, false);
+      out.closeElement();
+    }
+  }
+  if (translateShape) {
     out.closeElement();
+    closeStrokeTransformHost(out, &host);
   }
   _currentShapeGeometryAnimated = savedShapeAnimation;
 }
 
+void SVGDocumentEmitter::writeAlignmentDefsPath(XMLBuilder& out, const std::string& data,
+                                                const char* fill,
+                                                const SVGSampledDataTrack* dataTrack,
+                                                bool directPath, bool directPolystar) {
+  const bool hasAnimation =
+      _animator != nullptr && _currentEntry != nullptr &&
+      (directPath || directPolystar || (dataTrack != nullptr && dataTrack->values.size() >= 2));
+  out.openElement("path");
+  out.addAttribute("d", data);
+  if (fill != nullptr) {
+    out.addAttribute("fill", fill);
+  }
+  if (!hasAnimation) {
+    out.closeElementSelfClosing();
+    return;
+  }
+  const SVGSampledDataTrack emptyTrack = {};
+  const SVGSampledDataTrack& resolvedTrack = dataTrack != nullptr ? *dataTrack : emptyTrack;
+  out.closeElementStart();
+  writePathDataAnimates(out, *_currentEntry, resolvedTrack, directPath, directPolystar);
+  out.closeElement();
+}
+
 std::string SVGDocumentEmitter::writeStrokeAlignmentDefs(const std::string& geometryData,
-                                                         const Rect& bounds, const Stroke* stroke,
-                                                         bool inside) {
-  if (stroke == nullptr) {
+                                                         const Rect* geometryBounds,
+                                                         const Stroke* stroke, float widthScale,
+                                                         tgfx::StrokeClipMode clipMode,
+                                                         const SVGSampledDataTrack* dataTrack,
+                                                         bool directPath, bool directPolystar) {
+  if (clipMode == tgfx::StrokeClipMode::None) {
     return {};
   }
-  if (inside) {
+  if (clipMode == tgfx::StrokeClipMode::ClipOriginal) {
     auto id = _host->generateId("clip");
     _defs->openElement("clipPath");
     _defs->addAttribute("id", id);
     _defs->closeElementStart();
-    _defs->openElement("path");
-    _defs->addAttribute("d", geometryData);
-    _defs->closeElementSelfClosing();
+    writeAlignmentDefsPath(*_defs, geometryData, nullptr, dataTrack, directPath, directPolystar);
     _defs->closeElement();
     return id;
   }
-  float pad = std::max(stroke->width, 1.0f) * 2.0f;
+  Rect window = {};
+  if (!resolveAlignedStrokeMaskWindow(geometryBounds, stroke, widthScale, &window)) {
+    report("animated aligned stroke mask bounds cannot be proved.", "animation-rejected",
+           (_rejectUnsupported || animationIsStrict()) ? SVGDiagnosticAction::Rejected
+                                                       : SVGDiagnosticAction::Dropped,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return {};
+  }
   auto id = _host->generateId("mask");
   _defs->openElement("mask");
   _defs->addAttribute("id", id);
   _defs->addAttribute("maskUnits", "userSpaceOnUse");
-  _defs->addRequiredAttribute("x", bounds.x - pad);
-  _defs->addRequiredAttribute("y", bounds.y - pad);
-  _defs->addRequiredAttribute("width", bounds.width + pad * 2.0f);
-  _defs->addRequiredAttribute("height", bounds.height + pad * 2.0f);
+  _defs->addRequiredAttribute("x", window.x);
+  _defs->addRequiredAttribute("y", window.y);
+  _defs->addRequiredAttribute("width", window.width);
+  _defs->addRequiredAttribute("height", window.height);
   _defs->closeElementStart();
   _defs->openElement("rect");
-  _defs->addRequiredAttribute("x", bounds.x - pad);
-  _defs->addRequiredAttribute("y", bounds.y - pad);
-  _defs->addRequiredAttribute("width", bounds.width + pad * 2.0f);
-  _defs->addRequiredAttribute("height", bounds.height + pad * 2.0f);
+  _defs->addRequiredAttribute("x", window.x);
+  _defs->addRequiredAttribute("y", window.y);
+  _defs->addRequiredAttribute("width", window.width);
+  _defs->addRequiredAttribute("height", window.height);
   _defs->addAttribute("fill", "#FFFFFF");
   _defs->closeElementSelfClosing();
-  _defs->openElement("path");
-  _defs->addAttribute("d", geometryData);
-  _defs->addAttribute("fill", "#000000");
-  _defs->closeElementSelfClosing();
+  writeAlignmentDefsPath(*_defs, geometryData, "#000000", dataTrack, directPath, directPolystar);
   _defs->closeElement();
   return id;
 }
@@ -2878,11 +3564,13 @@ void SVGDocumentEmitter::writeEllipseElement(XMLBuilder& out, float cx, float cy
   if (forcePath) {
     Rect bounds = Rect::MakeXYWH(x, y, w, h);
     tgfx::Path oval = {};
-    oval.addOval(ToTGFX(bounds), reversed);
-    std::string data = {};
-    if (SerializeOutlinePath(oval, &data)) {
-      writePathShapeElement(out, data, bounds, m, fs, alpha);
-      return;
+    if (tgfx::MakeEllipseOutline(tgfx::Point::Make(cx, cy), tgfx::Size::Make(w, h), reversed,
+                                 &oval)) {
+      std::string data = {};
+      if (SerializeOutlinePath(oval, &data)) {
+        writePathShapeElement(out, data, bounds, m, fs, alpha);
+        return;
+      }
     }
   }
   writeEllipseStart(out, cx, cy, rx, ry, m);
@@ -2907,64 +3595,170 @@ void SVGDocumentEmitter::writeEllipse(XMLBuilder& out, const Ellipse* ellipse,
                                   _animator->HasShapeGeometryAnimates(_currentEntry->source);
   auto renderSize = ellipse->renderSize();
   auto renderPos = ellipse->renderPosition();
-  float w = renderSize.width;
-  float h = renderSize.height;
-  constexpr float MICRO_EXTENT = 5e-3f;
-  bool degenerate = w < MICRO_EXTENT || h < MICRO_EXTENT;
-  if (degenerate) {
-    if (fs.stroke == nullptr || fs.stroke->width <= 0.0f) {
-      return;
-    }
-    float targetW = std::max(w, MICRO_EXTENT);
-    float targetH = std::max(h, MICRO_EXTENT);
-    float left = renderPos.x - targetW * 0.5f;
-    float right = left + targetW;
-    float top = renderPos.y - targetH * 0.5f;
-    float bottom = top + targetH;
-    w = right - left;
-    h = bottom - top;
+  tgfx::Size extent = {};
+  if (!tgfx::ResolveEllipseExtent(tgfx::Size::Make(renderSize.width, renderSize.height), &extent)) {
+    report("ellipse extent is invalid.", "unsupported-feature",
+           (_rejectUnsupported || animationIsStrict()) ? SVGDiagnosticAction::Rejected
+                                                       : SVGDiagnosticAction::Dropped,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return;
   }
-  float rx = w / 2.0f;
-  float ry = h / 2.0f;
-  float x = renderPos.x - rx;
-  float y = renderPos.y - ry;
+  bool degenerate = extent.width != renderSize.width || extent.height != renderSize.height;
+  if (degenerate && !_currentShapeGeometryAnimated &&
+      (fs.stroke == nullptr || fs.stroke->width <= 0.0f)) {
+    return;
+  }
+  float w = extent.width;
+  float h = extent.height;
+  float rx = w * 0.5f;
+  float ry = h * 0.5f;
+  float cx = renderPos.x;
+  float cy = renderPos.y;
+  float x = cx - rx;
+  float y = cy - ry;
 
-  bool dashPathHost = HasStaticDashPathHost(fs.stroke, _animator, _currentShapeGeometryAnimated);
-  bool adaptiveDash = !degenerate && fs.stroke != nullptr && fs.stroke->dashAdaptive &&
-                      !fs.stroke->dashes.empty() && fs.stroke->align == StrokeAlign::Center;
-  if (adaptiveDash) {
-    tgfx::Path dashedPath = {};
-    dashedPath.addOval(ToTGFX(Rect::MakeXYWH(x, y, w, h)), ellipse->reversed);
-    if (BuildAdaptiveDashPath(&dashedPath, fs.stroke)) {
-      const bool savedShapeAnimation = _currentShapeGeometryAnimated;
-      _currentShapeGeometryAnimated = false;
+  const bool strokePositive = fs.stroke != nullptr && fs.stroke->width > 0.0f;
+  const auto strokeDash = BuildStrokeDashPattern(fs.stroke);
+  if (strokePositive && strokeDash.result == tgfxPath::DashPatternResult::Invalid) {
+    report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return;
+  }
+  const bool adaptiveDash = strokePositive &&
+                            strokeDash.result == tgfxPath::DashPatternResult::Pattern &&
+                            strokeDash.pattern.mode == tgfxPath::DashMode::Adaptive;
+  const bool alignedStroke = strokePositive && fs.stroke->align != StrokeAlign::Center;
+  const bool strokeAnimated =
+      _animator != nullptr && _animator->HasPainterAnimates(nullptr, fs.stroke);
+  const auto dashWidthChange =
+      !adaptiveDash && strokePositive && _animator != nullptr
+          ? _animator->ClassifyStrokeDashWidth(fs.stroke)
+          : SVGStrokeDashWidthChange::None;
+  if ((dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported ||
+       dashWidthChange == SVGStrokeDashWidthChange::AdaptiveConflict) &&
+      reportAdaptiveDashAnimationConflict(
+          dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported
+              ? "fixed dashed stroke width crosses square-cap dash thresholds without a provable "
+                "discrete stroke-dasharray."
+              : "adaptive dashed stroke cannot be materialized without freezing animation.",
+          _currentEntry == nullptr ? nullptr : _currentEntry->source, false)) {
+    return;
+  }
+  const bool dashPathHost =
+      HasStaticDashPathHost(fs.stroke, strokeDash, _animator, _currentShapeGeometryAnimated);
+  if (adaptiveDash && !alignedStroke) {
+    const Node* source = _currentEntry == nullptr ? nullptr : _currentEntry->source;
+    const bool translationAnimated = _currentShapeGeometryAnimated && _animator != nullptr &&
+                                     source != nullptr &&
+                                     _animator->HasShapeTranslationAnimates(source);
+    const bool geometryConflict = _currentShapeGeometryAnimated && !translationAnimated;
+    const bool strokeConflict = StrokeHasDashOffsetAnimation(_animator, fs.stroke) ||
+                                AdaptiveDashWidthChangesPattern(fs.stroke, _animator);
+    if (geometryConflict) {
+      if (reportAdaptiveDashAnimationConflict(
+              "adaptive dashed stroke cannot be materialized while shape geometry is animated.",
+              source, true)) {
+        return;
+      }
       if (fs.fill != nullptr) {
         FillStrokeInfo fillOnly = {};
         fillOnly.fill = fs.fill;
-        writeEllipseElement(out, x + rx, y + ry, rx, ry, x, y, w, h, m, fillOnly, alpha);
+        writeEllipseElement(out, cx, cy, rx, ry, x, y, w, h, m, fillOnly, alpha);
       }
-      writeDashedStrokePath(out, dashedPath, m, fs.stroke, alpha);
-      _currentShapeGeometryAnimated = savedShapeAnimation;
       return;
     }
+    if (strokeConflict &&
+        reportAdaptiveDashAnimationConflict(
+            "adaptive dashed stroke cannot be materialized without freezing animation.", source,
+            false)) {
+      return;
+    }
+    tgfx::Path dashedPath = {};
+    bool materialized = tgfx::MakeEllipseOutline(tgfx::Point::Make(cx, cy), tgfx::Size::Make(w, h),
+                                                 ellipse->reversed, &dashedPath) &&
+                        !dashedPath.isEmpty();
+    if (materialized && !ApplyDashPatternToPath(&dashedPath, fs.stroke, strokeDash.pattern)) {
+      if (reportAdaptiveDashMaterializeFailure("adaptive stroke dash could not be materialized.",
+                                               source)) {
+        return;
+      }
+      materialized = false;
+    } else if (materialized && dashedPath.isEmpty()) {
+      materialized = false;
+    }
+    if (fs.fill != nullptr) {
+      FillStrokeInfo fillOnly = {};
+      fillOnly.fill = fs.fill;
+      writeEllipseElement(out, cx, cy, rx, ry, x, y, w, h, m, fillOnly, alpha);
+    }
+    if (materialized) {
+      writeDashedStrokePath(out, dashedPath, m, fs.stroke, alpha, !strokeConflict,
+                            translationAnimated ? source : nullptr);
+    }
+    return;
   }
-  if (!degenerate && fs.stroke != nullptr && fs.stroke->width > 0.0f &&
-      fs.stroke->align != StrokeAlign::Center) {
-    if (_currentShapeGeometryAnimated) {
+  if (alignedStroke) {
+    tgfx::StrokeAlignmentPlan plan = {};
+    if (!ResolveStrokeAlignmentPlan(fs.stroke, &plan) || !(plan.widthScale > 0.0f)) {
+      report("stroke alignment plan is invalid.", "stroke-align-invalid",
+             SVGDiagnosticAction::Rejected,
+             _currentEntry == nullptr ? nullptr : _currentEntry->source);
+      return;
+    }
+    if (adaptiveDash) {
+      const Node* source = _currentEntry == nullptr ? nullptr : _currentEntry->source;
+      const bool translationAnimated = _currentShapeGeometryAnimated && _animator != nullptr &&
+                                       source != nullptr &&
+                                       _animator->HasShapeTranslationAnimates(source);
+      if (_currentShapeGeometryAnimated && !translationAnimated) {
+        if (reportAdaptiveDashAnimationConflict(
+                "adaptive dashed stroke cannot be materialized while shape geometry is animated.",
+                source, true)) {
+          return;
+        }
+        if (fs.fill != nullptr) {
+          FillStrokeInfo fillOnly = {};
+          fillOnly.fill = fs.fill;
+          writeEllipseElement(out, cx, cy, rx, ry, x, y, w, h, m, fillOnly, alpha);
+        }
+        return;
+      }
+      if ((strokeAnimated || StrokeHasDashOffsetAnimation(_animator, fs.stroke)) &&
+          reportAdaptiveDashAnimationConflict(
+              "adaptive dashed stroke cannot be materialized without freezing animation.", source,
+              false)) {
+        return;
+      }
+      if (fs.fill != nullptr) {
+        FillStrokeInfo fillOnly = {};
+        fillOnly.fill = fs.fill;
+        writeEllipseElement(out, cx, cy, rx, ry, x, y, w, h, m, fillOnly, alpha);
+      }
+      tgfx::Path oval = {};
+      if (tgfx::MakeEllipseOutline(tgfx::Point::Make(cx, cy), tgfx::Size::Make(w, h),
+                                   ellipse->reversed, &oval)) {
+        writeAlignedStrokeBand(out, oval, fs.stroke, m, fs, alpha,
+                               translationAnimated ? source : nullptr);
+      }
+      return;
+    }
+    if (_currentShapeGeometryAnimated || strokeAnimated) {
       writeAnimatedAlignedStrokeHost(out, Rect::MakeXYWH(x, y, w, h), 0.0f, m, fs, alpha, true);
       return;
     }
     if (fs.fill != nullptr) {
       FillStrokeInfo fillOnly = {};
       fillOnly.fill = fs.fill;
-      writeEllipseElement(out, x + rx, y + ry, rx, ry, x, y, w, h, m, fillOnly, alpha);
+      writeEllipseElement(out, cx, cy, rx, ry, x, y, w, h, m, fillOnly, alpha);
     }
     tgfx::Path oval = {};
-    oval.addOval(ToTGFX(Rect::MakeXYWH(x, y, w, h)), ellipse->reversed);
-    writeAlignedStrokeBand(out, oval, fs.stroke, m, fs, alpha);
+    if (tgfx::MakeEllipseOutline(tgfx::Point::Make(cx, cy), tgfx::Size::Make(w, h),
+                                 ellipse->reversed, &oval)) {
+      writeAlignedStrokeBand(out, oval, fs.stroke, m, fs, alpha);
+    }
     return;
   }
-  writeEllipseElement(out, x + rx, y + ry, rx, ry, x, y, w, h, m, fs, alpha, dashPathHost,
+  writeEllipseElement(out, cx, cy, rx, ry, x, y, w, h, m, fs, alpha, dashPathHost,
                       ellipse->reversed);
 }
 
@@ -3161,6 +3955,378 @@ void SVGDocumentEmitter::writePolystarPointCountBranches(XMLBuilder& out, const 
   }
 }
 
+namespace {
+
+void UnionRectBounds(const Rect& rect, bool* hasBounds, double* minX, double* minY, double* maxX,
+                     double* maxY) {
+  if (hasBounds == nullptr || minX == nullptr || minY == nullptr || maxX == nullptr ||
+      maxY == nullptr || !IsFiniteRectBounds(rect)) {
+    return;
+  }
+  const double left = static_cast<double>(rect.x);
+  const double top = static_cast<double>(rect.y);
+  const double right = left + static_cast<double>(rect.width);
+  const double bottom = top + static_cast<double>(rect.height);
+  if (!*hasBounds) {
+    *minX = left;
+    *minY = top;
+    *maxX = right;
+    *maxY = bottom;
+    *hasBounds = true;
+    return;
+  }
+  *minX = std::min(*minX, left);
+  *minY = std::min(*minY, top);
+  *maxX = std::max(*maxX, right);
+  *maxY = std::max(*maxY, bottom);
+}
+
+bool ComputeDirectPathBounds(const Path* path, const SVGAnimationWriter* animator,
+                             Rect* outBounds) {
+  if (path == nullptr || path->data == nullptr || animator == nullptr || outBounds == nullptr) {
+    return false;
+  }
+  const auto& points = path->data->points();
+  if (points.empty()) {
+    return false;
+  }
+  std::vector<const SVGAnimationBinding*> xBindings(points.size(), nullptr);
+  std::vector<const SVGAnimationBinding*> yBindings(points.size(), nullptr);
+  auto* list = animator->BindingsFor(path);
+  if (list != nullptr) {
+    for (const auto& binding : *list) {
+      if (binding.channel == nullptr || binding.channel->valueType() != ChannelValueType::Float) {
+        continue;
+      }
+      size_t index = 0;
+      bool isX = false;
+      if (!ParsePathPointChannel(binding.channel->name, &index, &isX) || index >= points.size()) {
+        continue;
+      }
+      if (isX) {
+        xBindings[index] = &binding;
+      } else {
+        yBindings[index] = &binding;
+      }
+    }
+  }
+  const Point position = path->renderPosition();
+  const float scale = path->renderScale();
+  if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(scale)) {
+    return false;
+  }
+  double minX = 0;
+  double minY = 0;
+  double maxX = 0;
+  double maxY = 0;
+  bool hasBounds = false;
+  for (size_t index = 0; index < points.size(); ++index) {
+    const double baseX = static_cast<double>(points[index].x) * scale + position.x;
+    const double baseY = static_cast<double>(points[index].y) * scale + position.y;
+    double pointMinX = baseX;
+    double pointMaxX = baseX;
+    double pointMinY = baseY;
+    double pointMaxY = baseY;
+    const SVGAnimationBinding* bindings[2] = {xBindings[index], yBindings[index]};
+    for (int axis = 0; axis < 2; ++axis) {
+      const auto* binding = bindings[axis];
+      if (binding == nullptr) {
+        continue;
+      }
+      if (binding->animation == nullptr || binding->channel == nullptr) {
+        return false;
+      }
+      SVGInterval range = {};
+      if (!SVGAnimationWriter::ChannelValueRange(
+              binding->channel, static_cast<double>(binding->animation->duration), &range)) {
+        return false;
+      }
+      const double offset = axis == 0 ? position.x : position.y;
+      const double first = range.low * scale + offset;
+      const double second = range.high * scale + offset;
+      if (!std::isfinite(first) || !std::isfinite(second)) {
+        return false;
+      }
+      if (axis == 0) {
+        pointMinX = std::min(pointMinX, std::min(first, second));
+        pointMaxX = std::max(pointMaxX, std::max(first, second));
+      } else {
+        pointMinY = std::min(pointMinY, std::min(first, second));
+        pointMaxY = std::max(pointMaxY, std::max(first, second));
+      }
+    }
+    Rect pointRect = {};
+    if (!MakeOutwardRect(pointMinX, pointMinY, pointMaxX, pointMaxY, &pointRect)) {
+      return false;
+    }
+    UnionRectBounds(pointRect, &hasBounds, &minX, &minY, &maxX, &maxY);
+  }
+  if (!hasBounds) {
+    return false;
+  }
+  return MakeOutwardRect(minX, minY, maxX, maxY, outBounds);
+}
+
+bool ComputeDirectPolystarBounds(const Polystar* star, const SVGAnimationWriter* animator,
+                                 Rect* outBounds) {
+  if (star == nullptr || animator == nullptr || outBounds == nullptr) {
+    return false;
+  }
+  const auto* list = animator->BindingsFor(star);
+  if (list == nullptr || list->empty()) {
+    return false;
+  }
+  if (star->hasConstraints() || std::isfinite(star->width) || std::isfinite(star->height)) {
+    return false;
+  }
+  if (!std::isfinite(star->pointCount) || !(star->pointCount > 0.0f) ||
+      !std::isfinite(star->outerRadius) || !std::isfinite(star->innerRadius) ||
+      !std::isfinite(star->outerRoundness) || !std::isfinite(star->innerRoundness) ||
+      !std::isfinite(star->rotation)) {
+    return false;
+  }
+  const bool isStar = star->type != PolystarType::Polygon;
+  double pointLowerBound = std::floor(static_cast<double>(star->pointCount));
+  if (isStar) {
+    if (star->pointCount < 1.0f) {
+      return false;
+    }
+    pointLowerBound = std::max(1.0, pointLowerBound);
+  } else if (pointLowerBound < 3.0) {
+    return false;
+  }
+  const Rect layout = star->layoutBounds();
+  if (!IsFiniteRectBounds(layout) || !(layout.width > 0.0f) || !(layout.height > 0.0f)) {
+    return false;
+  }
+  const float staticScale = star->renderScale();
+  if (!std::isfinite(staticScale) || !(staticScale > 0.0f)) {
+    return false;
+  }
+  const char* const names[] = {"position.x",     "position.y",     "outerRadius", "innerRadius",
+                               "outerRoundness", "innerRoundness", "rotation"};
+  constexpr size_t ChannelCount = sizeof(names) / sizeof(names[0]);
+  bool bound[ChannelCount] = {};
+  SVGInterval ranges[ChannelCount] = {};
+  for (const auto& binding : *list) {
+    if (binding.channel == nullptr || binding.animation == nullptr ||
+        binding.channel->valueType() != ChannelValueType::Float) {
+      return false;
+    }
+    size_t channelIndex = ChannelCount;
+    for (size_t i = 0; i < ChannelCount; ++i) {
+      if (binding.channel->name == names[i]) {
+        channelIndex = i;
+        break;
+      }
+    }
+    if (channelIndex == ChannelCount) {
+      return false;
+    }
+    SVGInterval range = {};
+    if (!SVGAnimationWriter::ChannelValueRange(
+            binding.channel, static_cast<double>(binding.animation->duration), &range) ||
+        !std::isfinite(range.low) || !std::isfinite(range.high) || range.high < range.low) {
+      return false;
+    }
+    bound[channelIndex] = true;
+    ranges[channelIndex] = range;
+  }
+  bool hasPositionX = false;
+  bool hasPositionY = false;
+  double positionMinX = 0.0;
+  double positionMaxX = 0.0;
+  double positionMinY = 0.0;
+  double positionMaxY = 0.0;
+  if (std::isfinite(star->position.x)) {
+    hasPositionX = true;
+    positionMinX = positionMaxX = static_cast<double>(star->position.x);
+  }
+  if (std::isfinite(star->position.y)) {
+    hasPositionY = true;
+    positionMinY = positionMaxY = static_cast<double>(star->position.y);
+  }
+  if (bound[0]) {
+    if (hasPositionX) {
+      positionMinX = std::min(positionMinX, ranges[0].low);
+      positionMaxX = std::max(positionMaxX, ranges[0].high);
+    } else {
+      positionMinX = ranges[0].low;
+      positionMaxX = ranges[0].high;
+      hasPositionX = true;
+    }
+  }
+  if (bound[1]) {
+    if (hasPositionY) {
+      positionMinY = std::min(positionMinY, ranges[1].low);
+      positionMaxY = std::max(positionMaxY, ranges[1].high);
+    } else {
+      positionMinY = ranges[1].low;
+      positionMaxY = ranges[1].high;
+      hasPositionY = true;
+    }
+  }
+  double rawRadiusMax = 0.0;
+  for (size_t i = 2; i < 4; ++i) {
+    if (!isStar && i == 3) {
+      continue;
+    }
+    const double base = static_cast<double>(i == 2 ? star->outerRadius : star->innerRadius);
+    double low = base;
+    double high = base;
+    if (bound[i]) {
+      low = std::min(low, ranges[i].low);
+      high = std::max(high, ranges[i].high);
+    }
+    const double negativeTolerance = 1e-4 * std::max(1.0, std::fabs(high));
+    if (low < -negativeTolerance) {
+      return false;
+    }
+    rawRadiusMax = std::max({rawRadiusMax, std::fabs(low), std::fabs(high)});
+  }
+  double roundnessMax = 0.0;
+  for (size_t i = 4; i < 6; ++i) {
+    if (!isStar && i == 5) {
+      continue;
+    }
+    const double base = static_cast<double>(i == 4 ? star->outerRoundness : star->innerRoundness);
+    double low = base;
+    double high = base;
+    if (bound[i]) {
+      low = std::min(low, ranges[i].low);
+      high = std::max(high, ranges[i].high);
+    }
+    roundnessMax = std::max({roundnessMax, std::fabs(low), std::fabs(high)});
+  }
+  // Roundness offsets use angleStep * 0.5 for stars and angleStep * 0.25 for polygons; the
+  // floored point count is a conservative lower bound for the angular step.
+  const float pi = 3.14159265358979323846f;
+  const float angleStep = isStar ? pi / static_cast<float>(pointLowerBound)
+                                 : (2.0f * pi) / static_cast<float>(pointLowerBound);
+  const double maxHalfAngleStep =
+      static_cast<double>(angleStep) * (isStar ? 0.5 : 0.25) * (1.0 + 1e-5);
+  const double controlFactor = roundnessMax * maxHalfAngleStep;
+  if (!std::isfinite(controlFactor)) {
+    return false;
+  }
+  // Every snapshot's scaled content box is centered in the fixed layout box, so the layout box
+  // plus the cubic control offset bounds all rotations/radii at the base centre; the animated
+  // position channel range covers the static render scale placement as well.
+  constexpr double MinExtent = 5e-3;
+  const double layoutWidth = static_cast<double>(layout.width);
+  const double layoutHeight = static_cast<double>(layout.height);
+  const double layoutCenterX = static_cast<double>(layout.x) + layoutWidth * 0.5;
+  const double layoutCenterY = static_cast<double>(layout.y) + layoutHeight * 0.5;
+  double layoutHalfX = 0.0;
+  double layoutHalfY = 0.0;
+  const bool fractionalStar = isStar && std::floor(star->pointCount) != star->pointCount;
+  if (fractionalStar) {
+    const double baseRadius = std::max(std::fabs(static_cast<double>(star->outerRadius)),
+                                       std::fabs(static_cast<double>(star->innerRadius)));
+    const double fallbackHalf = (baseRadius + MinExtent) * (4.0 + 3.0 * controlFactor);
+    if (!std::isfinite(fallbackHalf)) {
+      return false;
+    }
+    layoutHalfX = fallbackHalf;
+    layoutHalfY = fallbackHalf;
+  } else {
+    layoutHalfX = layoutWidth * 0.5 + MinExtent + controlFactor * std::max(layoutHeight, MinExtent);
+    layoutHalfY = layoutHeight * 0.5 + MinExtent + controlFactor * std::max(layoutWidth, MinExtent);
+  }
+  double minX = layoutCenterX - layoutHalfX;
+  double maxX = layoutCenterX + layoutHalfX;
+  double minY = layoutCenterY - layoutHalfY;
+  double maxY = layoutCenterY + layoutHalfY;
+  if (hasPositionX && hasPositionY) {
+    const double scaledRadiusMax =
+        std::max(rawRadiusMax * static_cast<double>(staticScale), MinExtent);
+    const double positionHalf = scaledRadiusMax * (1.0 + controlFactor);
+    if (!std::isfinite(scaledRadiusMax) || !std::isfinite(positionHalf)) {
+      return false;
+    }
+    minX = std::min(minX, positionMinX - positionHalf);
+    maxX = std::max(maxX, positionMaxX + positionHalf);
+    minY = std::min(minY, positionMinY - positionHalf);
+    maxY = std::max(maxY, positionMaxY + positionHalf);
+  }
+  return MakeOutwardRect(minX, minY, maxX, maxY, outBounds);
+}
+
+bool ComputeAnimatedPathBounds(const Element* entrySource,
+                               const std::vector<const Element*>& entrySources,
+                               const SVGSampledDataTrack& track, bool directPath,
+                               bool directPolystar, const SVGAnimationWriter* animator,
+                               Rect* outBounds) {
+  if (outBounds == nullptr) {
+    return false;
+  }
+  double minX = 0;
+  double minY = 0;
+  double maxX = 0;
+  double maxY = 0;
+  bool hasBounds = false;
+  if (!track.values.empty()) {
+    // PathData::getBounds is the control-point box; SMIL interpolates the sampled d control
+    // points linearly between keyed values, so the union bounds every intermediate frame.
+    for (const auto& value : track.values) {
+      PathData data = PathDataFromSVGString(value);
+      if (data.isEmpty()) {
+        return false;
+      }
+      Rect bounds = data.getBounds();
+      UnionRectBounds(bounds, &hasBounds, &minX, &minY, &maxX, &maxY);
+    }
+    if (!hasBounds) {
+      return false;
+    }
+    return MakeOutwardRect(minX, minY, maxX, maxY, outBounds);
+  }
+  const Element* source = entrySource;
+  if (source == nullptr && entrySources.size() == 1) {
+    source = entrySources.front();
+  }
+  if (directPath && source != nullptr && source->nodeType() == NodeType::Path) {
+    return ComputeDirectPathBounds(static_cast<const Path*>(source), animator, outBounds);
+  }
+  if (directPolystar && source != nullptr && source->nodeType() == NodeType::Polystar) {
+    return ComputeDirectPolystarBounds(static_cast<const Polystar*>(source), animator, outBounds);
+  }
+  return false;
+}
+
+}  // namespace
+
+void SVGDocumentEmitter::writePathFillElement(XMLBuilder& out, const std::string& data,
+                                              const Rect& bounds, const Matrix& m,
+                                              const FillStrokeInfo& fs, float alpha,
+                                              const Element* source, bool dataAnimated,
+                                              const SVGSampledDataTrack& dataTrack, bool directPath,
+                                              bool directPolystar) {
+  FillStrokeInfo fillOnly = {};
+  fillOnly.fill = fs.fill;
+  out.openElement("path");
+  applyElementIdentity(out, source, fillOnly);
+  std::string transform =
+      _suppressElementTransform ? std::string() : MatrixToSVGTransform(_baseTransform * m);
+  if (!transform.empty()) {
+    out.addAttribute("transform", transform);
+  }
+  out.addAttribute("d", data);
+  _currentPaintMatrix = _baseTransform * m;
+  applyPainters(out, fillOnly, bounds, alpha);
+  const bool childrenNeeded = hasPendingElementAnimates(fillOnly, source, false) || dataAnimated;
+  if (!childrenNeeded) {
+    out.closeElementSelfClosing();
+    return;
+  }
+  out.closeElementStart();
+  writePendingElementAnimates(out, fillOnly, alpha, source, false);
+  if (dataAnimated && _currentEntry != nullptr) {
+    writePathDataAnimates(out, *_currentEntry, dataTrack, directPath, directPolystar);
+  }
+  out.closeElement();
+}
+
 void SVGDocumentEmitter::writePath(XMLBuilder& out, const Path* path, const FillStrokeInfo& fs,
                                    const Matrix& m, float alpha) {
   if (path == nullptr || path->data == nullptr || path->data->isEmpty()) {
@@ -3190,11 +4356,19 @@ void SVGDocumentEmitter::writePath(XMLBuilder& out, const Path* path, const Fill
   std::string originalPathData = PathDataToSVGString(emitted);
   std::string pathData = originalPathData;
 
-  FillStrokeInfo localFs = fs;
-  std::optional<Stroke> adjustedStroke = std::nullopt;
-  bool adaptiveDash = fs.stroke != nullptr && fs.stroke->dashAdaptive && !fs.stroke->dashes.empty();
-  bool alignedStroke = fs.stroke != nullptr && fs.stroke->width > 0.0f &&
-                       fs.stroke->align != StrokeAlign::Center;
+  const bool strokePositive = fs.stroke != nullptr && fs.stroke->width > 0.0f;
+  const auto strokeDash = BuildStrokeDashPattern(fs.stroke);
+  if (strokePositive && strokeDash.result == tgfxPath::DashPatternResult::Invalid) {
+    report("stroke dash pattern is invalid.", "stroke-dash-invalid", SVGDiagnosticAction::Rejected,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return;
+  }
+  const bool adaptiveDash = strokePositive &&
+                            strokeDash.result == tgfxPath::DashPatternResult::Pattern &&
+                            strokeDash.pattern.mode == tgfxPath::DashMode::Adaptive;
+  const bool alignedStroke = strokePositive && fs.stroke->align != StrokeAlign::Center;
+  const bool strokeAnimated =
+      _animator != nullptr && _animator->HasPainterAnimates(nullptr, fs.stroke);
   _currentShapeGeometryAnimated = false;
   SVGSampledDataTrack dataTrack = {};
   bool directPath = false;
@@ -3202,70 +4376,204 @@ void SVGDocumentEmitter::writePath(XMLBuilder& out, const Path* path, const Fill
   bool dataAnimated =
       _currentEntry != nullptr &&
       hasPathDataAnimation(*_currentEntry, &dataTrack, &directPath, &directPolystar);
-  if (dataAnimated && adaptiveDash && pathData != originalPathData) {
-    dataAnimated = false;
+  const Element* source = _currentEntry == nullptr ? nullptr : _currentEntry->source;
+  const auto dashWidthChange =
+      !adaptiveDash && strokePositive && _animator != nullptr
+          ? _animator->ClassifyStrokeDashWidth(fs.stroke)
+          : SVGStrokeDashWidthChange::None;
+  if ((dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported ||
+       dashWidthChange == SVGStrokeDashWidthChange::AdaptiveConflict) &&
+      reportAdaptiveDashAnimationConflict(
+          dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported
+              ? "fixed dashed stroke width crosses square-cap dash thresholds without a provable "
+                "discrete stroke-dasharray."
+              : "adaptive dashed stroke cannot be materialized without freezing animation.",
+          source, false)) {
+    return;
   }
-  bool bakedBand = alignedStroke && !dataAnimated;
-  if (bakedBand) {
+  const Rect pathBounds = needsBaking ? baked.getBounds() : path->data->getBounds();
+  if (dataAnimated && adaptiveDash) {
+    if (reportAdaptiveDashAnimationConflict(
+            "adaptive dashed stroke cannot be materialized while path data is animated.", source,
+            true)) {
+      return;
+    }
     if (fs.fill != nullptr) {
-      FillStrokeInfo fillOnly = {};
-      fillOnly.fill = fs.fill;
-      std::string transform =
-          _suppressElementTransform ? std::string() : MatrixToSVGTransform(_baseTransform * m);
-      out.openElement("path");
-      applyElementIdentity(out, _currentEntry == nullptr ? nullptr : _currentEntry->source, fs);
-      if (!transform.empty()) {
-        out.addAttribute("transform", transform);
-      }
-      out.addAttribute("d", originalPathData);
-      Rect bounds = needsBaking ? baked.getBounds() : path->data->getBounds();
-      _currentPaintMatrix = _baseTransform * m;
-      applyPainters(out, fillOnly, bounds, alpha);
-      if (!hasPendingElementAnimates(fillOnly, _currentEntry == nullptr ? nullptr : _currentEntry->source, false)) {
-        out.closeElementSelfClosing();
-      } else {
-        out.closeElementStart();
-        writePendingElementAnimates(out, fillOnly, alpha,
-                                    _currentEntry == nullptr ? nullptr : _currentEntry->source, false);
-        out.closeElement();
-      }
+      writePathFillElement(out, originalPathData, pathBounds, m, fs, alpha, source, dataAnimated,
+                           dataTrack, directPath, directPolystar);
+    }
+    return;
+  }
+  if (alignedStroke && adaptiveDash &&
+      (dataAnimated || strokeAnimated || StrokeHasDashOffsetAnimation(_animator, fs.stroke))) {
+    if (reportAdaptiveDashAnimationConflict(
+            "adaptive dashed stroke cannot be materialized without freezing animation.", source,
+            false)) {
+      return;
+    }
+    if (fs.fill != nullptr) {
+      writePathFillElement(out, originalPathData, pathBounds, m, fs, alpha, source, false,
+                           dataTrack, directPath, directPolystar);
     }
     tgfx::Path geometry = ToTGFX(emitted);
     writeAlignedStrokeBand(out, geometry, fs.stroke, m, fs, alpha);
     return;
   }
-  bool clipInside = fs.stroke != nullptr && fs.stroke->align == StrokeAlign::Inside;
-  bool maskOutside = fs.stroke != nullptr && fs.stroke->align == StrokeAlign::Outside;
-  std::string clipId = {};
-  std::string maskId = {};
-  if (clipInside || maskOutside || adaptiveDash) {
-    adjustedStroke.emplace(*fs.stroke);
-    localFs.stroke = &*adjustedStroke;
+  const bool nativeAligned = alignedStroke && !adaptiveDash && (dataAnimated || strokeAnimated);
+  if (alignedStroke && !nativeAligned) {
+    if (fs.fill != nullptr) {
+      writePathFillElement(out, originalPathData, pathBounds, m, fs, alpha, source, false,
+                           dataTrack, directPath, directPolystar);
+    }
+    tgfx::Path geometry = ToTGFX(emitted);
+    writeAlignedStrokeBand(out, geometry, fs.stroke, m, fs, alpha);
+    return;
   }
-  if (clipInside) {
-    adjustedStroke->width *= 2.0f;
-    clipId = writeStrokeAlignmentDefs(originalPathData, {}, fs.stroke, true);
-  }
-  if (maskOutside) {
-    adjustedStroke->width *= 2.0f;
-    maskId = writeStrokeAlignmentDefs(originalPathData, emitted.getBounds(), fs.stroke, false);
-  }
-  if (adaptiveDash) {
-    auto pattern = BuildStrokeDashPattern(fs.stroke);
-    auto tgfxPath = ToTGFX(emitted);
-    std::string dashedData = {};
-    if (!pattern.empty()) {
-      auto effect = tgfx::PathEffect::MakeDash(pattern.data(), static_cast<int>(pattern.size()),
-                                               fs.stroke->dashOffset, true);
-      if (effect != nullptr && effect->filterPath(&tgfxPath) &&
-          TGFXPathToSVGString(tgfxPath, &dashedData, 200000, 0.25f / std::max(scale, 1e-6f))) {
-        pathData = std::move(dashedData);
-        adjustedStroke->dashes.clear();
-        adjustedStroke->dashOffset = 0.0f;
+  if (nativeAligned) {
+    tgfx::StrokeAlignmentPlan plan = {};
+    if (!ResolveStrokeAlignmentPlan(fs.stroke, &plan) ||
+        plan.clipMode == tgfx::StrokeClipMode::None || !(plan.widthScale > 0.0f)) {
+      report("stroke alignment plan is invalid.", "stroke-align-invalid",
+             SVGDiagnosticAction::Rejected, source);
+      return;
+    }
+    const float displayStrokeWidth = fs.stroke->width * plan.widthScale;
+    if (!std::isfinite(displayStrokeWidth) || !(displayStrokeWidth > 0.0f)) {
+      report("stroke alignment plan is invalid.", "stroke-align-invalid",
+             SVGDiagnosticAction::Rejected, source);
+      return;
+    }
+    if (fs.fill != nullptr) {
+      writePathFillElement(out, originalPathData, pathBounds, m, fs, alpha, source, dataAnimated,
+                           dataTrack, directPath, directPolystar);
+    }
+    Rect alignmentBounds = emitted.getBounds();
+    bool alignmentBoundsProved = IsFiniteRectBounds(alignmentBounds);
+    if (dataAnimated && _currentEntry != nullptr) {
+      Rect animatedBounds = {};
+      alignmentBoundsProved =
+          ComputeAnimatedPathBounds(_currentEntry->source, _currentEntry->sources, dataTrack,
+                                    directPath, directPolystar, _animator, &animatedBounds);
+      if (alignmentBoundsProved) {
+        alignmentBounds = animatedBounds;
       }
     }
+    const Matrix elementTransform = _baseTransform * m;
+    const std::string defId = writeStrokeAlignmentDefs(
+        originalPathData, alignmentBoundsProved ? &alignmentBounds : nullptr, fs.stroke,
+        plan.widthScale, plan.clipMode, dataAnimated ? &dataTrack : nullptr, directPath,
+        directPolystar);
+    if (defId.empty()) {
+      return;
+    }
+    FillStrokeInfo strokeFs = fs;
+    strokeFs.fill = nullptr;
+    out.openElement("path");
+    applyElementIdentity(out, source, strokeFs);
+    std::string transform =
+        _suppressElementTransform ? std::string() : MatrixToSVGTransform(elementTransform);
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    if (plan.clipMode == tgfx::StrokeClipMode::ClipOriginal) {
+      out.addAttribute("clip-path", "url(#" + defId + ")");
+    } else {
+      out.addAttribute("mask", "url(#" + defId + ")");
+    }
+    out.addAttribute("d", pathData);
+    _currentPaintMatrix = _baseTransform * m;
+    const float savedStrokeWidthScale = _strokeWidthScale;
+    const bool savedAlignedHost = _animatedAlignedStrokeHost;
+    _strokeWidthScale = plan.widthScale;
+    _animatedAlignedStrokeHost = true;
+    applyPainters(out, strokeFs, pathBounds, alpha);
+    _animatedAlignedStrokeHost = savedAlignedHost;
+    _strokeWidthScale = savedStrokeWidthScale;
+    const bool childrenNeeded = hasPendingElementAnimates(strokeFs, source, false) || dataAnimated;
+    if (!childrenNeeded) {
+      out.closeElementSelfClosing();
+      return;
+    }
+    out.closeElementStart();
+    writePendingElementAnimates(out, strokeFs, alpha, source, false);
+    if (dataAnimated && _currentEntry != nullptr) {
+      writePathDataAnimates(out, *_currentEntry, dataTrack, directPath, directPolystar);
+    }
+    out.closeElement();
+    return;
   }
-  const Element* source = _currentEntry == nullptr ? nullptr : _currentEntry->source;
+  if (adaptiveDash) {
+    const bool strokeConflict = StrokeHasDashOffsetAnimation(_animator, fs.stroke) ||
+                                AdaptiveDashWidthChangesPattern(fs.stroke, _animator);
+    if (strokeConflict &&
+        reportAdaptiveDashAnimationConflict(
+            "adaptive dashed stroke cannot be materialized without freezing animation.", source,
+            false)) {
+      return;
+    }
+    tgfx::Path tgfxPath = ToTGFX(emitted);
+    bool materialized = true;
+    bool strokeEmpty = false;
+    std::string dashedData = {};
+    if (!tgfxPath.isEmpty()) {
+      if (!ApplyDashPatternToPath(&tgfxPath, fs.stroke, strokeDash.pattern)) {
+        if (reportAdaptiveDashMaterializeFailure("adaptive stroke dash could not be materialized.",
+                                                 source)) {
+          return;
+        }
+        materialized = false;
+      } else if (tgfxPath.isEmpty()) {
+        strokeEmpty = true;
+      } else if (!TGFXPathToSVGString(tgfxPath, &dashedData, 200000,
+                                      0.25f / std::max(scale, 1e-6f))) {
+        if (reportAdaptiveDashMaterializeFailure("adaptive stroke dash could not be materialized.",
+                                                 source)) {
+          return;
+        }
+        materialized = false;
+      }
+    } else {
+      strokeEmpty = true;
+    }
+    if (fs.fill != nullptr) {
+      writePathFillElement(out, originalPathData, pathBounds, m, fs, alpha, source, false,
+                           dataTrack, directPath, directPolystar);
+    }
+    if (!materialized || strokeEmpty) {
+      return;
+    }
+    Stroke frozenStroke = *fs.stroke;
+    FillStrokeInfo strokeAnimFs = {};
+    strokeAnimFs.stroke = fs.stroke;
+    if (strokeConflict) {
+      strokeAnimFs.stroke = &frozenStroke;
+    }
+    FillStrokeInfo identityFs = {};
+    identityFs.stroke = fs.stroke;
+    std::string transform =
+        _suppressElementTransform ? std::string() : MatrixToSVGTransform(_baseTransform * m);
+    out.openElement("path");
+    applyElementIdentity(out, source, identityFs);
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    out.addAttribute("d", dashedData);
+    _currentPaintMatrix = _baseTransform * m;
+    Stroke clearedStroke = *fs.stroke;
+    clearedStroke.dashes.clear();
+    clearedStroke.dashOffset = 0.0f;
+    FillStrokeInfo clearedFs = {};
+    clearedFs.stroke = &clearedStroke;
+    applyPainters(out, clearedFs, pathBounds, alpha);
+    if (!hasPendingElementAnimates(strokeAnimFs, source, false)) {
+      out.closeElementSelfClosing();
+      return;
+    }
+    out.closeElementStart();
+    writePendingElementAnimates(out, strokeAnimFs, alpha, source, false);
+    out.closeElement();
+    return;
+  }
   bool childrenNeeded = hasPendingElementAnimates(fs, source, false) || dataAnimated;
   out.openElement("path");
   applyElementIdentity(out, source, fs);
@@ -3274,16 +4582,9 @@ void SVGDocumentEmitter::writePath(XMLBuilder& out, const Path* path, const Fill
   if (!transform.empty()) {
     out.addAttribute("transform", transform);
   }
-  if (!clipId.empty()) {
-    out.addAttribute("clip-path", "url(#" + clipId + ")");
-  }
-  if (!maskId.empty()) {
-    out.addAttribute("mask", "url(#" + maskId + ")");
-  }
   out.addAttribute("d", pathData);
-  Rect bounds = needsBaking ? baked.getBounds() : path->data->getBounds();
   _currentPaintMatrix = _baseTransform * m;
-  applyPainters(out, localFs, bounds, alpha);
+  applyPainters(out, fs, pathBounds, alpha);
   if (!childrenNeeded) {
     out.closeElementSelfClosing();
     return;
@@ -3354,16 +4655,6 @@ bool SVGDocumentEmitter::canEmitNativeText(const Text* text) const {
 
 namespace {
 
-struct NativeTextRunSpec {
-  std::string text = {};
-  std::string xList = {};
-  std::string yList = {};
-  std::string family = {};
-  float fontSize = 0.0f;
-  SVGTextFontStyle fontStyle = {};
-  bool overrideFamily = false;
-};
-
 bool SliceUtf8ByCodepointCounts(const std::string& text, const std::vector<size_t>& counts,
                                 std::vector<std::string>* slices) {
   if (slices == nullptr) {
@@ -3385,6 +4676,51 @@ bool SliceUtf8ByCodepointCounts(const std::string& text, const std::vector<size_
   return index == text.size();
 }
 
+void ApplyGlyphStrokeGeometryAttributes(XMLBuilder& out, const Stroke* stroke, float width) {
+  if (width != 1.0f) {
+    out.addAttribute("stroke-width", FloatToString(width));
+  }
+  if (stroke->cap == LineCap::Round) {
+    out.addAttribute("stroke-linecap", "round");
+  } else if (stroke->cap == LineCap::Square) {
+    out.addAttribute("stroke-linecap", "square");
+  }
+  if (stroke->join == LineJoin::Round) {
+    out.addAttribute("stroke-linejoin", "round");
+  } else if (stroke->join == LineJoin::Bevel) {
+    out.addAttribute("stroke-linejoin", "bevel");
+  }
+  if (stroke->join == LineJoin::Miter && stroke->miterLimit != 4.0f) {
+    out.addAttribute("stroke-miterlimit", FloatToString(stroke->miterLimit));
+  }
+}
+
+bool BuildAdaptiveGlyphStrokeData(const GlyphDrawItem& item, const Stroke* stroke,
+                                  const tgfxPath::DashPattern& pattern, std::string* data,
+                                  bool* empty) {
+  if (data == nullptr || empty == nullptr || stroke == nullptr || item.pathData == nullptr) {
+    return false;
+  }
+  *empty = true;
+  data->clear();
+  tgfx::Path path = ToTGFX(*item.pathData);
+  path.transform(ToTGFX(item.transform));
+  if (path.isEmpty()) {
+    return true;
+  }
+  if (!ApplyDashPatternToPath(&path, stroke, pattern)) {
+    return false;
+  }
+  if (path.isEmpty()) {
+    return true;
+  }
+  if (!TGFXPathToSVGString(path, data, 200000, 0.01f) || data->empty()) {
+    return false;
+  }
+  *empty = false;
+  return true;
+}
+
 void AddNativeStrokeAttributes(XMLBuilder& out, const FillStrokeInfo& fs, float alpha) {
   if (fs.stroke == nullptr || fs.stroke->width <= 0.0f) {
     return;
@@ -3402,6 +4738,75 @@ void AddNativeStrokeAttributes(XMLBuilder& out, const FillStrokeInfo& fs, float 
   }
 }
 
+bool CanEmitVariantNativeText(const Text* text, const std::string& content,
+                              const std::vector<TextLayoutGlyphRun>& layoutRuns) {
+  if (text == nullptr || content.empty() || text->fontFamily.empty() ||
+      ContainsPrivateUse(content)) {
+    return false;
+  }
+  if (content.find('\n') != std::string::npos || content.find('\t') != std::string::npos ||
+      HasRTLParagraphBase(content)) {
+    return false;
+  }
+  if (layoutRuns.size() != 1) {
+    return false;
+  }
+  const auto& run = layoutRuns.front();
+  if (!run.xforms.empty() || run.font.getTypeface() == nullptr ||
+      !std::isfinite(run.font.getSize()) || run.font.getSize() <= 0.0f || run.glyphs.empty() ||
+      run.positions.size() < run.glyphs.size()) {
+    return false;
+  }
+  size_t codePointCount = 0;
+  size_t index = 0;
+  while (index < content.size()) {
+    uint32_t codePoint = 0;
+    if (!DecodeSVGUtf8CodePoint(content, &index, &codePoint)) {
+      return false;
+    }
+    ++codePointCount;
+  }
+  return codePointCount == run.glyphs.size();
+}
+
+bool BuildRuntimeNativeRunSpec(const Text* text, const std::string& content,
+                               const std::vector<TextLayoutGlyphRun>& layoutRuns,
+                               const Point& renderPos, SVGNativeTextRunSpec* spec) {
+  if (text == nullptr || spec == nullptr || layoutRuns.size() != 1) {
+    return false;
+  }
+  const auto& layoutRun = layoutRuns.front();
+  SVGNativeTextRunSpec result = {};
+  result.text = content;
+  const size_t count = std::min(layoutRun.glyphs.size(), layoutRun.positions.size());
+  for (size_t i = 0; i < count; ++i) {
+    auto p = layoutRun.positions[i];
+    if (i > 0) {
+      result.xList += ' ';
+      result.yList += ' ';
+    }
+    result.xList += FloatToString(renderPos.x + p.x);
+    result.yList += FloatToString(renderPos.y + p.y);
+  }
+  if (result.xList.empty()) {
+    return false;
+  }
+  auto fontSize = layoutRun.font.getSize();
+  if (!std::isfinite(fontSize) || fontSize <= 0.0f) {
+    fontSize = text->renderFontSize();
+  }
+  if (!std::isfinite(fontSize) || fontSize <= 0.0f) {
+    return false;
+  }
+  auto fontStyle = ResolveSVGTextFontStyle(text->fontStyle, text->fauxBold, text->fauxItalic);
+  result.fontSize = fontSize;
+  result.family = text->fontFamily;
+  result.weight = std::move(fontStyle.weight);
+  result.style = std::move(fontStyle.style);
+  *spec = std::move(result);
+  return true;
+}
+
 }  // namespace
 
 void SVGDocumentEmitter::writeNativeText(XMLBuilder& out, const Text* text,
@@ -3417,38 +4822,16 @@ void SVGDocumentEmitter::writeNativeText(XMLBuilder& out, const Text* text,
     return;
   }
   auto renderPos = text->renderPosition();
-  std::vector<NativeTextRunSpec> runs = {};
+  std::vector<SVGNativeTextRunSpec> runs = {};
   if (text->glyphRuns.empty()) {
     const auto* layoutRuns = LayerBuilder::GetLayoutGlyphRuns(text);
     if (layoutRuns == nullptr || layoutRuns->empty()) {
       return;
     }
-    const auto& layoutRun = layoutRuns->front();
-    NativeTextRunSpec spec = {};
-    spec.text = text->text;
-    size_t count = std::min(layoutRun.glyphs.size(), layoutRun.positions.size());
-    for (size_t i = 0; i < count; ++i) {
-      auto p = layoutRun.positions[i];
-      if (i > 0) {
-        spec.xList += ' ';
-        spec.yList += ' ';
-      }
-      spec.xList += FloatToString(renderPos.x + p.x);
-      spec.yList += FloatToString(renderPos.y + p.y);
-    }
-    if (spec.xList.empty()) {
+    SVGNativeTextRunSpec spec = {};
+    if (!BuildRuntimeNativeRunSpec(text, text->text, *layoutRuns, renderPos, &spec)) {
       return;
     }
-    auto fontSize = layoutRun.font.getSize();
-    if (!std::isfinite(fontSize) || fontSize <= 0.0f) {
-      fontSize = text->renderFontSize();
-    }
-    if (!std::isfinite(fontSize) || fontSize <= 0.0f) {
-      return;
-    }
-    spec.fontSize = fontSize;
-    spec.family = text->fontFamily;
-    spec.fontStyle = ResolveSVGTextFontStyle(text->fontStyle, text->fauxBold, text->fauxItalic);
     runs.push_back(std::move(spec));
   } else {
     if (fs.textBox != nullptr) {
@@ -3470,14 +4853,15 @@ void SVGDocumentEmitter::writeNativeText(XMLBuilder& out, const Text* text,
       if (run == nullptr || run->font == nullptr || run->glyphs.empty()) {
         return;
       }
-      NativeTextRunSpec spec = {};
+      SVGNativeTextRunSpec spec = {};
       spec.text = singleRun ? text->text : slices[runIndex];
       spec.fontSize = run->fontSize > 0.0f ? run->fontSize : text->renderFontSize();
       if (!std::isfinite(spec.fontSize) || spec.fontSize <= 0.0f) {
         return;
       }
-      spec.fontStyle =
-          ResolveSVGTextFontStyle(text->fontStyle, text->fauxBold, text->fauxItalic);
+      auto fontStyle = ResolveSVGTextFontStyle(text->fontStyle, text->fauxBold, text->fauxItalic);
+      spec.weight = std::move(fontStyle.weight);
+      spec.style = std::move(fontStyle.style);
       float scale = run->fontSize / static_cast<float>(run->font->unitsPerEm);
       float cursorX = run->x;
       for (size_t index = 0; index < run->glyphs.size(); ++index) {
@@ -3500,11 +4884,23 @@ void SVGDocumentEmitter::writeNativeText(XMLBuilder& out, const Text* text,
       runs.push_back(std::move(spec));
     }
   }
-  if (runs.empty()) {
+  if (!emitNativeTextRuns(out, text, runs, fs, m, alpha)) {
     return;
   }
+  *handled = true;
+}
+
+bool SVGDocumentEmitter::emitNativeTextRuns(XMLBuilder& out, const Text* text,
+                                            const std::vector<SVGNativeTextRunSpec>& runs,
+                                            const FillStrokeInfo& fs, const Matrix& m,
+                                            float alpha) {
+  if (runs.empty()) {
+    return false;
+  }
   const float hostFontSize = runs.front().fontSize;
-  const auto hostFontStyle = runs.front().fontStyle;
+  SVGTextFontStyle hostFontStyle = {};
+  hostFontStyle.weight = runs.front().weight;
+  hostFontStyle.style = runs.front().style;
   const bool multiRun = runs.size() > 1;
   out.openElement("text");
   applyElementIdentity(out, _currentEntry == nullptr ? nullptr : _currentEntry->source, fs);
@@ -3541,21 +4937,18 @@ void SVGDocumentEmitter::writeNativeText(XMLBuilder& out, const Text* text,
         if (std::fabs(run.fontSize - hostFontSize) > 1e-4f * std::max(1.0f, hostFontSize)) {
           out.addRequiredAttribute("font-size", run.fontSize);
         }
-        if (run.fontStyle.weight != hostFontStyle.weight) {
-          out.addRequiredAttribute(
-              "font-weight", run.fontStyle.weight.empty() ? "normal" : run.fontStyle.weight);
+        if (run.weight != hostFontStyle.weight) {
+          out.addRequiredAttribute("font-weight", run.weight.empty() ? "normal" : run.weight);
         }
-        if (run.fontStyle.style != hostFontStyle.style) {
-          out.addRequiredAttribute(
-              "font-style", run.fontStyle.style.empty() ? "normal" : run.fontStyle.style);
+        if (run.style != hostFontStyle.style) {
+          out.addRequiredAttribute("font-style", run.style.empty() ? "normal" : run.style);
         }
         out.closeElementWithText(run.text);
       }
       out.closeElement();
       out.endInline(true);
     }
-    *handled = true;
-    return;
+    return true;
   }
   out.beginInline();
   out.closeElementStart();
@@ -3579,7 +4972,7 @@ void SVGDocumentEmitter::writeNativeText(XMLBuilder& out, const Text* text,
   }
   out.closeElement();
   out.endInline(true);
-  *handled = true;
+  return true;
 }
 
 bool SVGDocumentEmitter::writeAuthoredNativeText(XMLBuilder& out, const Text* text,
@@ -3655,7 +5048,7 @@ void SVGDocumentEmitter::writeWoff2Text(XMLBuilder& out, const Text* text, const
     renderPos.x += fs.textBox->padding.left;
     renderPos.y += fs.textBox->padding.top;
   }
-  std::vector<NativeTextRunSpec> runs = {};
+  std::vector<SVGNativeTextRunSpec> runs = {};
   size_t glyphOrdinal = 0;
   // Provenance pins unmapped glyph runs to the generated face's PUA cmap so the DOM text keeps
   // one character per source glyph.
@@ -3675,12 +5068,13 @@ void SVGDocumentEmitter::writeWoff2Text(XMLBuilder& out, const Text* text, const
     if (!std::isfinite(fontSize) || fontSize <= 0.0f) {
       return;
     }
-    NativeTextRunSpec spec = {};
+    SVGNativeTextRunSpec spec = {};
     spec.fontSize = fontSize;
     spec.family = result->familyName;
     spec.overrideFamily = true;
-    spec.fontStyle =
-        ResolveSVGTextFontStyle(text->fontStyle, text->fauxBold, text->fauxItalic);
+    auto fontStyle = ResolveSVGTextFontStyle(text->fontStyle, text->fauxBold, text->fauxItalic);
+    spec.weight = std::move(fontStyle.weight);
+    spec.style = std::move(fontStyle.style);
     float cursorX = run->x;
     for (size_t index = 0; index < run->glyphs.size(); ++index) {
       uint16_t glyphID = run->glyphs[index];
@@ -3741,7 +5135,9 @@ void SVGDocumentEmitter::writeWoff2Text(XMLBuilder& out, const Text* text, const
   }
   const bool multiRun = runs.size() > 1;
   const float hostFontSize = runs.front().fontSize;
-  const auto hostFontStyle = runs.front().fontStyle;
+  SVGTextFontStyle hostFontStyle = {};
+  hostFontStyle.weight = runs.front().weight;
+  hostFontStyle.style = runs.front().style;
   out.openElement("text");
   applyElementIdentity(out, _currentEntry == nullptr ? nullptr : _currentEntry->source, fs);
   std::string transform =
@@ -3779,13 +5175,11 @@ void SVGDocumentEmitter::writeWoff2Text(XMLBuilder& out, const Text* text, const
         if (std::fabs(run.fontSize - hostFontSize) > 1e-4f * std::max(1.0f, hostFontSize)) {
           out.addRequiredAttribute("font-size", run.fontSize);
         }
-        if (run.fontStyle.weight != hostFontStyle.weight) {
-          out.addRequiredAttribute(
-              "font-weight", run.fontStyle.weight.empty() ? "normal" : run.fontStyle.weight);
+        if (run.weight != hostFontStyle.weight) {
+          out.addRequiredAttribute("font-weight", run.weight.empty() ? "normal" : run.weight);
         }
-        if (run.fontStyle.style != hostFontStyle.style) {
-          out.addRequiredAttribute(
-              "font-style", run.fontStyle.style.empty() ? "normal" : run.fontStyle.style);
+        if (run.style != hostFontStyle.style) {
+          out.addRequiredAttribute("font-style", run.style.empty() ? "normal" : run.style);
         }
         if (run.text.find_first_of(" \t\n\r") != std::string::npos) {
           out.addAttribute("xml:space", "preserve");
@@ -3858,6 +5252,240 @@ bool SVGDocumentEmitter::finishTextElement(XMLBuilder& out, const Text* text,
   return true;
 }
 
+bool SVGDocumentEmitter::textVariantScopeFailure(
+    const Text* text, const FillStrokeInfo& fs, const std::vector<GlyphPaintStyle>& styles,
+    const std::vector<GlyphTransformOverride>& transforms, std::string* reason) const {
+  if (reason == nullptr) {
+    return true;
+  }
+  reason->clear();
+  const std::string name = ReportName(text);
+  if (_animator == nullptr) {
+    *reason = "Text.text animation on '" + name + "' has no animation writer.";
+    return true;
+  }
+  if (_definitionBody || _clipPathContent) {
+    *reason = "Text.text animation on '" + name +
+              "' inside masks, clip paths or definitions cannot switch variants.";
+    return true;
+  }
+  if (!text->glyphRuns.empty()) {
+    *reason = "Text.text animation on '" + name + "' cannot reshape authored GlyphRun content.";
+    return true;
+  }
+  if (fs.textBox != nullptr) {
+    *reason =
+        "Text.text animation on '" + name + "' inside a TextBox layout cannot switch variants.";
+    return true;
+  }
+  if (!styles.empty() || !transforms.empty() ||
+      (_currentEntry != nullptr &&
+       (_currentEntry->textModifierApplied || _currentEntry->textPathApplied))) {
+    *reason = "Text.text animation on '" + name +
+              "' cannot be combined with TextModifier or TextPath glyph geometry.";
+    return true;
+  }
+  if (_currentEntry == nullptr || _currentEntry->element != text) {
+    *reason = "Text.text animation on '" + name + "' is not hosted by its authored element.";
+    return true;
+  }
+  if (!_currentEntry->copies.empty()) {
+    *reason = "Text.text animation on '" + name + "' inside Repeater copies is not supported.";
+    return true;
+  }
+  const auto& steps = _currentEntry->groupSteps;
+  const size_t opacityStepCount = std::min(_currentPaintGroupStepCount, steps.size());
+  if (_animator->HasElementTransformAnimates(steps.data(), steps.size()) ||
+      _animator->HasElementOpacityAnimates(steps.data(), opacityStepCount)) {
+    *reason = "Text.text animation on '" + name +
+              "' inside an animated group transform or alpha scope is not supported.";
+    return true;
+  }
+  if (_animator->HasPainterAnimates(fs.fill, fs.stroke)) {
+    *reason =
+        "Text.text animation on '" + name + "' cannot be combined with animated painter channels.";
+    return true;
+  }
+  return false;
+}
+
+bool SVGDocumentEmitter::rejectTextVariantAnimation(const Text* text, const std::string& reason) {
+  if (_animator == nullptr || text == nullptr) {
+    return true;
+  }
+  const std::string key = std::to_string(reinterpret_cast<uintptr_t>(text)) + "|" + _instancePath +
+                          "|" + (_definitionBody ? "1" : "0") + "|" +
+                          (_clipPathContent ? "1" : "0") + "|" + reason;
+  if (_textVariantScopeReported.insert(key).second) {
+    _animator->RejectTextVariantScope(text, reason);
+  }
+  return _animator->failed() || _animator->TrackBudget().strict;
+}
+
+bool SVGDocumentEmitter::writeTextVariantAnimates(XMLBuilder& out, const Text* text,
+                                                  const SVGTextVariantAnimation& animation,
+                                                  const FillStrokeInfo& fs, const Matrix& m,
+                                                  float alpha,
+                                                  const std::vector<GlyphPaintStyle>& styles) {
+  const std::string name = ReportName(text);
+  const Point renderPos = text->renderPosition();
+  if (!std::isfinite(renderPos.x) || !std::isfinite(renderPos.y)) {
+    rejectTextVariantAnimation(text, "Text.text animation on '" + name + "' has no finite origin.");
+    return false;
+  }
+  struct VariantRender {
+    size_t variantIndex = 0;
+    bool useNative = false;
+    bool hasInk = false;
+    SVGNativeTextRunSpec nativeSpec = {};
+    RuntimeGlyphItems glyphItems = {};
+  };
+  const bool nativeRequested = _textMode == SVGTextExportMode::Native &&
+                               !HasGlyphPaintOverrides(styles) && !HasAdaptiveGlyphStroke(fs);
+  std::vector<VariantRender> renders = {};
+  renders.reserve(animation.variants.size());
+  for (size_t index = 0; index < animation.variants.size(); ++index) {
+    const auto& variant = animation.variants[index];
+    VariantRender render = {};
+    render.variantIndex = index;
+    if (variant.empty || variant.text.empty() || IsWhitespaceOnlyText(variant.text)) {
+      renders.push_back(std::move(render));
+      continue;
+    }
+    if (variant.layoutRuns.empty()) {
+      rejectTextVariantAnimation(
+          text, "Text.text animation on '" + name + "' has a variant without shaped layout.");
+      return false;
+    }
+    if (nativeRequested && CanEmitVariantNativeText(text, variant.text, variant.layoutRuns)) {
+      if (!BuildRuntimeNativeRunSpec(text, variant.text, variant.layoutRuns, renderPos,
+                                     &render.nativeSpec)) {
+        rejectTextVariantAnimation(
+            text, "Text.text animation on '" + name + "' cannot build native variant positions.");
+        return false;
+      }
+      render.useNative = true;
+      render.hasInk = true;
+      renders.push_back(std::move(render));
+      continue;
+    }
+    if (!BuildLayoutGlyphDrawItems(variant.layoutRuns, renderPos.x, renderPos.y, {},
+                                   &render.glyphItems) ||
+        render.glyphItems.items.empty()) {
+      rejectTextVariantAnimation(
+          text, "Text.text animation on '" + name +
+                    "' has a variant with no drawable glyph outline; shaping or font resources "
+                    "failed.");
+      return false;
+    }
+    if (nativeRequested && _nativeFallbackReported.insert(text).second) {
+      report(
+          "Native text cannot reproduce the authored layout without the exact face and "
+          "layout state; the final shaped glyphs are emitted instead.",
+          "text-native-fallback", SVGDiagnosticAction::Approximated, text);
+      report(
+          "Native text was requested but the prepared glyph layout cannot be reproduced by "
+          "re-typesetting; Fidelity output preserves the actual layout.",
+          "prepared-native-layout-unproven", SVGDiagnosticAction::Approximated, text);
+    }
+    render.hasInk = true;
+    renders.push_back(std::move(render));
+  }
+  bool anyInk = false;
+  for (const auto& render : renders) {
+    anyInk = anyInk || render.hasInk;
+  }
+  if (!anyInk) {
+    return true;
+  }
+  const bool positionAnimated = _animator->HasTextPositionAnimates(text);
+  const bool groupActive = _currentGroupTransformActive;
+  const bool groupHosted = _currentGroupHosted;
+  const bool groupTransformWritten = _currentGroupTransformWritten;
+  const bool savedSuppress = _suppressElementTransform;
+  const bool savedFoldedIdPending = _foldedIdPending;
+  const Rect savedGradientBounds = _gradientUserSpaceBounds;
+  const Matrix savedPaintMatrix = _currentPaintMatrix;
+  auto xmlBudget = out.budget();
+  const size_t savedGeneratedElements = xmlBudget == nullptr ? 0 : xmlBudget->generatedElements;
+  // Stage the complete variant set so a late emit failure cannot leave partial groups behind.
+  XMLBuilder staged(true, _indentSpaces, 0, 4096, xmlBudget);
+  if (positionAnimated) {
+    std::string transform =
+        _suppressElementTransform ? std::string() : MatrixToSVGTransform(_baseTransform * m);
+    staged.openElement("g");
+    if (!transform.empty()) {
+      staged.addAttribute("transform", transform);
+    }
+    staged.closeElementStart();
+    if (groupActive) {
+      writeGroupTransformAnimates(staged);
+      _currentGroupTransformActive = false;
+      _currentGroupHosted = false;
+      _currentGroupTransformWritten = false;
+    }
+    _suppressElementTransform = true;
+  }
+  const Matrix innerMatrix = positionAnimated ? Matrix{} : m;
+  const size_t keyCount = animation.keyTimes.size();
+  const bool visibilityValid = keyCount > 0 && animation.activeVariant.size() == keyCount;
+  bool emittedAll = true;
+  for (const auto& render : renders) {
+    if (!render.hasInk) {
+      continue;
+    }
+    const bool mixed = visibilityValid && render.variantIndex < animation.variants.size() &&
+                       animation.variants[render.variantIndex].mixed;
+    const bool firstVisible =
+        visibilityValid && animation.activeVariant.front() == render.variantIndex;
+    staged.openElement("g");
+    if (mixed) {
+      staged.addAttribute("opacity", firstVisible ? "1" : "0");
+    }
+    staged.closeElementStart();
+    bool emitted = true;
+    if (mixed &&
+        !_animator->WriteTextVariantOpacityAnimate(staged, animation, render.variantIndex)) {
+      emitted = false;
+    }
+    if (emitted && render.useNative) {
+      std::vector<SVGNativeTextRunSpec> specs = {};
+      specs.push_back(render.nativeSpec);
+      emitted = emitNativeTextRuns(staged, text, specs, fs, innerMatrix, alpha);
+    } else if (emitted) {
+      emitted = writeGlyphDrawItems(staged, text, render.glyphItems.items, fs, alpha, innerMatrix,
+                                    styles);
+    }
+    staged.closeElement();
+    if (!emitted) {
+      emittedAll = false;
+      break;
+    }
+  }
+  if (positionAnimated) {
+    staged.closeElement();
+  }
+  _suppressElementTransform = savedSuppress;
+  _currentGroupTransformActive = groupActive;
+  _currentGroupHosted = groupHosted;
+  if (!emittedAll || staged.failed()) {
+    _currentGroupTransformWritten = groupTransformWritten;
+    _foldedIdPending = savedFoldedIdPending;
+    _gradientUserSpaceBounds = savedGradientBounds;
+    _currentPaintMatrix = savedPaintMatrix;
+    if (xmlBudget != nullptr && !staged.failed()) {
+      xmlBudget->generatedElements = savedGeneratedElements;
+    }
+    if (!emittedAll) {
+      rejectTextVariantAnimation(
+          text, "Text.text animation on '" + name + "' failed to emit a variant track.");
+    }
+    return false;
+  }
+  out.writeRawLine(staged.release());
+  return !out.failed();
+}
+
 void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs,
                                    const Matrix& m, float alpha,
                                    const std::vector<GlyphPaintStyle>& styles,
@@ -3865,63 +5493,38 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
   if (text == nullptr) {
     return;
   }
-  if (text->text.empty() && text->glyphRuns.empty()) {
-    if (_animator == nullptr || _textMode != SVGTextExportMode::Fidelity) {
+  if (fs.stroke != nullptr && fs.stroke->width > 0.0f && _animator != nullptr) {
+    const auto dashWidthChange = _animator->ClassifyStrokeDashWidth(fs.stroke);
+    const bool adaptiveHandled = HasAdaptiveGlyphStroke(fs);
+    if ((dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported ||
+         (dashWidthChange == SVGStrokeDashWidthChange::AdaptiveConflict && !adaptiveHandled)) &&
+        reportAdaptiveDashAnimationConflict(
+            dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported
+                ? "fixed dashed stroke width crosses square-cap dash thresholds without a "
+                  "provable discrete stroke-dasharray."
+                : "adaptive dashed stroke cannot be materialized without freezing animation.",
+            _currentEntry == nullptr ? nullptr : _currentEntry->source, false)) {
       return;
     }
-    const auto* binding = _animator->FindBinding(text, "text");
-    if (binding == nullptr || binding->channel == nullptr || binding->animation == nullptr ||
-        !binding->playing) {
-      return;
-    }
-    auto value = binding->channel->evaluateAt(binding->animation->duration);
-    const auto* sampledText = std::get_if<std::string>(&value);
-    if (sampledText == nullptr || sampledText->empty()) {
-      return;
-    }
-    auto tempDocument = PAGXDocument::Make(300, 100);
-    if (_document != nullptr) {
-      tempDocument->fontConfig() = _document->fontConfig();
-    }
-    auto* tempText = tempDocument->makeNode<Text>();
-    tempText->text = *sampledText;
-    tempText->position = text->position;
-    tempText->fontFamily = text->fontFamily;
-    tempText->fontStyle = text->fontStyle;
-    tempText->fontSize = text->fontSize;
-    tempText->letterSpacing = text->letterSpacing;
-    tempText->fauxBold = text->fauxBold;
-    tempText->fauxItalic = text->fauxItalic;
-    tempText->textAnchor = text->textAnchor;
-    tempText->baseline = text->baseline;
-    auto* tempLayer = tempDocument->makeNode<Layer>();
-    tempLayer->contents = {tempText};
-    tempDocument->layers = {tempLayer};
-    tempDocument->applyLayout();
-    const auto* runs = LayerBuilder::GetLayoutGlyphRuns(tempText);
-    if (runs == nullptr || runs->empty()) {
-      return;
-    }
-    RuntimeGlyphItems runtimeItems = {};
-    auto renderPos = text->renderPosition();
-    if (!BuildLayoutGlyphDrawItems(*runs, renderPos.x, renderPos.y, {}, &runtimeItems)) {
-      return;
-    }
-    for (const auto& item : runtimeItems.items) {
-      if (item.pathData == nullptr) {
-        continue;
+  }
+  if (_animator != nullptr && _animator->HasTextContentAnimates(text)) {
+    std::string scopeReason;
+    if (textVariantScopeFailure(text, fs, styles, transforms, &scopeReason)) {
+      if (rejectTextVariantAnimation(text, scopeReason)) {
+        return;
       }
-      out.openElement("path");
-      applyElementIdentity(out, _currentEntry == nullptr ? nullptr : _currentEntry->source, fs,
-                           item.glyphIndex, false);
-      Matrix total = _baseTransform * m * item.transform;
-      out.addAttribute("transform", MatrixToSVGTransform(total));
-      out.addAttribute("d", PathDataToSVGString(*item.pathData));
-      _currentPaintMatrix = _baseTransform * m;
-      applyPainters(out, fs, {}, alpha);
-      out.closeElementSelfClosing();
+    } else {
+      const auto* animation = _animator->PrepareTextVariantAnimation(text);
+      if (animation == nullptr) {
+        if (_animator->failed() || _animator->TrackBudget().strict) {
+          return;
+        }
+      } else if (writeTextVariantAnimates(out, text, *animation, fs, m, alpha, styles)) {
+        return;
+      } else if (_animator->failed() || _animator->TrackBudget().strict) {
+        return;
+      }
     }
-    return;
   }
   if (text->glyphRuns.empty()) {
     const auto* layoutRuns = LayerBuilder::GetLayoutGlyphRuns(text);
@@ -3940,13 +5543,8 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
            "prepared-draw-dropped", SVGDiagnosticAction::Dropped, text);
     return;
   }
-  bool hasGlyphStyleOverride = false;
-  for (const auto& style : styles) {
-    if (HasDirectGlyphStyle(style)) {
-      hasGlyphStyleOverride = true;
-      break;
-    }
-  }
+  const bool hasGlyphStyleOverride = HasGlyphPaintOverrides(styles);
+  const bool adaptiveGlyphStroke = HasAdaptiveGlyphStroke(fs);
   const bool positionAnimated = _animator != nullptr && _animator->HasTextPositionAnimates(text);
   bool groupActive = _currentGroupTransformActive;
   bool groupHosted = _currentGroupHosted;
@@ -3975,7 +5573,8 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
     renderPos.y += fs.textBox->padding.top;
   }
   bool handled = false;
-  const bool nativeRequested = _textMode == SVGTextExportMode::Native && !hasGlyphStyleOverride;
+  const bool nativeRequested =
+      _textMode == SVGTextExportMode::Native && !hasGlyphStyleOverride && !adaptiveGlyphStroke;
   if (runtimeShaped) {
     if (nativeRequested) {
       if (text->text.find('\n') != std::string::npos) {
@@ -4048,7 +5647,7 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
     }
   }
   if (!handled && _textMode == SVGTextExportMode::Fidelity && _embedFontsAsWoff2 &&
-      !_outlineTextAsLayer && !hasGlyphStyleOverride) {
+      !_outlineTextAsLayer && !hasGlyphStyleOverride && !adaptiveGlyphStroke) {
     writeWoff2Text(out, text, fs, innerMatrix, alpha, &handled);
   }
   if (!handled) {
@@ -4098,9 +5697,10 @@ bool SVGDocumentEmitter::hasTextGlyphAnimates(const FillStrokeInfo& fs) const {
   return !bindings.empty();
 }
 
-bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* text, size_t glyphIndex,
-                                                const Matrix& baseTransform, const FillStrokeInfo& fs,
-                                                float alpha) {
+bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* text,
+                                                size_t glyphIndex, const Matrix& baseTransform,
+                                                const FillStrokeInfo& fs, float alpha,
+                                                bool relativeTransform) {
   (void)alpha;
   if (_animator == nullptr || _layerContents == nullptr || text == nullptr) {
     return false;
@@ -4177,7 +5777,11 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
   sampler.fill = fs.fill;
   sampler.stroke = fs.stroke;
   sampler.glyphIndex = glyphIndex;
-  sampler.glyphCount = std::max<size_t>(TextGlyphCount(*text), glyphIndex + 1);
+  size_t glyphCount = 0;
+  if (!ResolveTextGlyphCount(text, &glyphCount)) {
+    glyphCount = glyphIndex + 1;
+  }
+  sampler.glyphCount = std::max<size_t>(glyphCount, glyphIndex + 1);
   sampler.glyphAnchor = {baseTransform.tx, baseTransform.ty};
   sampler.baseTransform = baseTransform;
   sampler.periodSeconds = basePeriod;
@@ -4246,26 +5850,35 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
   }
   bool wrote = false;
   if (transformChanged) {
-    std::string matrixValues = {};
-    for (size_t i = 0; i < trackValues.size(); ++i) {
-      if (i > 0) {
-        matrixValues += ';';
+    Matrix inverseBase = {};
+    const bool canRelative =
+        !relativeTransform || TryInvertAffineMatrix(baseTransform, &inverseBase);
+    if (!relativeTransform || canRelative) {
+      std::string matrixValues = {};
+      for (size_t i = 0; i < trackValues.size(); ++i) {
+        if (i > 0) {
+          matrixValues += ';';
+        }
+        Matrix outputMatrix = trackValues[i].matrix;
+        if (relativeTransform && canRelative) {
+          outputMatrix = outputMatrix * inverseBase;
+        }
+        matrixValues += FormatTextTrackMatrix(outputMatrix);
       }
-      matrixValues += FormatTextTrackMatrix(trackValues[i].matrix);
+      out.openElement("animateTransform");
+      out.addAttribute("attributeName", "transform");
+      out.addAttribute("type", "matrix");
+      out.addAttribute("values", matrixValues);
+      out.addAttribute("keyTimes", keyTimes);
+      out.addAttribute("calcMode", "linear");
+      out.addRequiredAttribute("dur", FormatTextTrackDuration(durationSeconds));
+      if (repeatIndefinite) {
+        out.addAttribute("repeatCount", "indefinite");
+      }
+      out.addAttribute("fill", "freeze");
+      out.closeElementSelfClosing();
+      wrote = true;
     }
-    out.openElement("animateTransform");
-    out.addAttribute("attributeName", "transform");
-    out.addAttribute("type", "matrix");
-    out.addAttribute("values", matrixValues);
-    out.addAttribute("keyTimes", keyTimes);
-    out.addAttribute("calcMode", "linear");
-    out.addRequiredAttribute("dur", FormatTextTrackDuration(durationSeconds));
-    if (repeatIndefinite) {
-      out.addAttribute("repeatCount", "indefinite");
-    }
-    out.addAttribute("fill", "freeze");
-    out.closeElementSelfClosing();
-    wrote = true;
   }
   if (opacityChanged) {
     std::string opacityValues = {};
@@ -4308,12 +5921,91 @@ bool SVGDocumentEmitter::writeGlyphGeometry(XMLBuilder& out, const Text* text, f
   } else {
     items = ComputeGlyphDrawItems(*text, originX, originY, transforms);
   }
+  return writeGlyphDrawItems(out, text, items, fs, alpha, m, styles);
+}
+
+bool SVGDocumentEmitter::writeGlyphDrawItems(XMLBuilder& out, const Text* text,
+                                             const std::vector<GlyphDrawItem>& items,
+                                             const FillStrokeInfo& fs, float alpha, const Matrix& m,
+                                             const std::vector<GlyphPaintStyle>& styles) {
   if (items.empty()) {
     return false;
   }
 
-  bool strokeAligned = fs.stroke != nullptr && fs.stroke->align != StrokeAlign::Center &&
-                       fs.stroke->width > 0.0f;
+  const bool strokePositive = fs.stroke != nullptr && fs.stroke->width > 0.0f;
+  const bool strokeAligned = strokePositive && fs.stroke->align != StrokeAlign::Center;
+  const bool strokeAnimated =
+      _animator != nullptr && _animator->HasPainterAnimates(nullptr, fs.stroke);
+  const auto glyphDash = BuildStrokeDashPattern(fs.stroke);
+  const Element* glyphSource = _currentEntry == nullptr ? nullptr : _currentEntry->source;
+  bool adaptiveGlyphDash = false;
+  bool freezeAdaptiveStrokeAnimations = false;
+  if (strokePositive) {
+    if (glyphDash.result == tgfxPath::DashPatternResult::Invalid) {
+      report("stroke dash pattern is invalid.", "stroke-dash-invalid",
+             SVGDiagnosticAction::Rejected, glyphSource);
+      return false;
+    }
+    if (glyphDash.result == tgfxPath::DashPatternResult::Pattern &&
+        glyphDash.pattern.mode == tgfxPath::DashMode::Adaptive) {
+      adaptiveGlyphDash = true;
+      if (strokeAligned) {
+        if (strokeAnimated) {
+          if (reportAdaptiveDashAnimationConflict(
+                  "adaptive dashed stroke cannot be materialized without freezing animation.",
+                  glyphSource, false)) {
+            return false;
+          }
+          freezeAdaptiveStrokeAnimations = true;
+        }
+      } else {
+        std::vector<const TextModifier*> modifiers = {};
+        if (_layerContents != nullptr) {
+          CollectTextModifierNodes(*_layerContents, &modifiers);
+        }
+        const bool glyphTransformConflict =
+            TextModifierAnimationChangesLength(_animator, modifiers);
+        const bool strokeConflict = StrokeHasDashOffsetAnimation(_animator, fs.stroke) ||
+                                    AdaptiveDashWidthChangesPattern(fs.stroke, _animator);
+        if (glyphTransformConflict) {
+          if (reportAdaptiveDashAnimationConflict(
+                  "adaptive dashed glyph stroke cannot be materialized while glyph transforms "
+                  "change dash segmentation.",
+                  glyphSource, true)) {
+            return false;
+          }
+          FillStrokeInfo fillOnly = fs;
+          fillOnly.stroke = nullptr;
+          return writeGlyphDrawItems(out, text, items, fillOnly, alpha, m, styles);
+        }
+        if (strokeConflict) {
+          if (reportAdaptiveDashAnimationConflict(
+                  "adaptive dashed stroke cannot be materialized without freezing animation.",
+                  glyphSource, false)) {
+            return false;
+          }
+          freezeAdaptiveStrokeAnimations = true;
+        }
+      }
+    }
+  }
+  const bool nativeGlyph = strokeAligned && strokeAnimated && !adaptiveGlyphDash;
+  tgfx::StrokeAlignmentPlan glyphPlan = {};
+  if (nativeGlyph &&
+      (!ResolveStrokeAlignmentPlan(fs.stroke, &glyphPlan) ||
+       glyphPlan.clipMode == tgfx::StrokeClipMode::None || !(glyphPlan.widthScale > 0.0f))) {
+    report("stroke alignment plan is invalid.", "stroke-align-invalid",
+           SVGDiagnosticAction::Rejected,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return false;
+  }
+  const float glyphDisplayWidth = nativeGlyph ? fs.stroke->width * glyphPlan.widthScale : 0.0f;
+  if (nativeGlyph && (!std::isfinite(glyphDisplayWidth) || !(glyphDisplayWidth > 0.0f))) {
+    report("stroke alignment plan is invalid.", "stroke-align-invalid",
+           SVGDiagnosticAction::Rejected,
+           _currentEntry == nullptr ? nullptr : _currentEntry->source);
+    return false;
+  }
   if (strokeAligned) {
     out.openElement("g");
     std::string groupTransform =
@@ -4321,14 +6013,21 @@ bool SVGDocumentEmitter::writeGlyphGeometry(XMLBuilder& out, const Text* text, f
     if (!groupTransform.empty()) {
       out.addAttribute("transform", groupTransform);
     }
+    std::string p3 = {};
     if (fs.fill != nullptr) {
-      std::string p3 = {};
       applyFillAttributes(out, fs.fill, {}, &p3, alpha);
-      applyP3Style(out, p3);
     } else {
       out.addAttribute("fill", "none");
     }
+    if (nativeGlyph) {
+      const float savedStrokeWidthScale = _strokeWidthScale;
+      _strokeWidthScale = glyphPlan.widthScale;
+      applyStrokeAttributes(out, fs.stroke, {}, &p3, alpha);
+      _strokeWidthScale = savedStrokeWidthScale;
+    }
+    applyP3Style(out, p3);
     out.closeElementStart();
+    bool bandFailed = false;
     for (const auto& item : items) {
       if (item.pathData == nullptr) {
         continue;
@@ -4341,18 +6040,75 @@ bool SVGDocumentEmitter::writeGlyphGeometry(XMLBuilder& out, const Text* text, f
                              fillFs, item.glyphIndex, false);
         out.addAttribute("transform", MatrixToSVGTransform(item.transform));
         out.addAttribute("d", PathDataToSVGString(*item.pathData));
-        out.addAttribute("fill-rule", fs.fill->fillRule == FillRule::EvenOdd ? "evenodd"
-                                                                             : "nonzero");
+        if (nativeGlyph) {
+          out.addAttribute("stroke", "none");
+        }
+        out.addAttribute("fill-rule",
+                         fs.fill->fillRule == FillRule::EvenOdd ? "evenodd" : "nonzero");
         out.closeElementSelfClosing();
       }
       tgfx::Path glyphPath = ToTGFX(*item.pathData);
       glyphPath.transform(ToTGFX(item.transform));
+      if (nativeGlyph) {
+        std::string glyphData = {};
+        if (!TGFXPathToSVGString(glyphPath, &glyphData, 200000, 0.01f) || glyphData.empty()) {
+          report("glyph outline could not be serialized for an aligned stroke.",
+                 "animation-rejected",
+                 (_rejectUnsupported || animationIsStrict()) ? SVGDiagnosticAction::Rejected
+                                                             : SVGDiagnosticAction::Dropped,
+                 glyphSource);
+          continue;
+        }
+        const Rect glyphBounds = FromTGFX(glyphPath.getBounds());
+        const bool glyphBoundsProved = IsFiniteRectBounds(glyphBounds);
+        const std::string defId = writeStrokeAlignmentDefs(
+            glyphData, glyphBoundsProved ? &glyphBounds : nullptr, fs.stroke, glyphPlan.widthScale,
+            glyphPlan.clipMode, nullptr, false, false);
+        if (defId.empty()) {
+          bandFailed = true;
+          break;
+        }
+        out.openElement("path");
+        applyElementIdentity(out, _currentEntry == nullptr ? nullptr : _currentEntry->source, fs,
+                             item.glyphIndex, true);
+        out.addAttribute("d", glyphData);
+        out.addAttribute("fill", "none");
+        if (glyphPlan.clipMode == tgfx::StrokeClipMode::ClipOriginal) {
+          out.addAttribute("clip-path", "url(#" + defId + ")");
+        } else {
+          out.addAttribute("mask", "url(#" + defId + ")");
+        }
+        out.closeElementSelfClosing();
+        continue;
+      }
       tgfx::Path band = {};
-      if (!BuildAlignedStrokeBand(glyphPath, fs.stroke, &band)) {
+      const auto bandStatus = BuildAlignedStrokeBand(glyphPath, fs.stroke, &band);
+      if (bandStatus == AlignedBandStatus::DashMaterializeFailed) {
+        if (reportAdaptiveDashMaterializeFailure(
+                "stroke coverage could not be built for a glyph band.", glyphSource)) {
+          bandFailed = true;
+          break;
+        }
+        continue;
+      }
+      if (bandStatus == AlignedBandStatus::InvalidDash ||
+          bandStatus == AlignedBandStatus::AlignmentFailed) {
+        const char* reason = bandStatus == AlignedBandStatus::InvalidDash ? "stroke-dash-invalid"
+                                                                          : "stroke-align-invalid";
+        report("stroke coverage could not be built for a glyph band.", reason,
+               SVGDiagnosticAction::Rejected, glyphSource);
+        bandFailed = true;
+        break;
+      }
+      if (bandStatus != AlignedBandStatus::Built) {
         continue;
       }
       std::string bandData = {};
       if (!TGFXPathToSVGString(band, &bandData, 200000, 0.01f) || bandData.empty()) {
+        report("glyph stroke band could not be serialized.", "stroke-align-invalid",
+               (_rejectUnsupported || animationIsStrict()) ? SVGDiagnosticAction::Rejected
+                                                           : SVGDiagnosticAction::Dropped,
+               glyphSource);
         continue;
       }
       out.openElement("path");
@@ -4367,16 +6123,28 @@ bool SVGDocumentEmitter::writeGlyphGeometry(XMLBuilder& out, const Text* text, f
       out.closeElementSelfClosing();
     }
     const Element* textSource = _currentEntry == nullptr ? nullptr : _currentEntry->source;
-    if (textNeedsChildAnimates(text, fs)) {
-      writePendingElementAnimates(out, fs, alpha, textSource, false);
+    FillStrokeInfo alignedAnimFs = fs;
+    Stroke frozenAlignedStroke = *fs.stroke;
+    if (freezeAdaptiveStrokeAnimations) {
+      alignedAnimFs.stroke = &frozenAlignedStroke;
+    }
+    if (!bandFailed && textNeedsChildAnimates(text, alignedAnimFs)) {
+      writePendingElementAnimates(out, alignedAnimFs, alpha, textSource, false);
       if (_animator != nullptr && _animator->HasTextPositionAnimates(text)) {
         _animator->WriteTextPositionAnimates(out, text);
       }
     }
     out.closeElement();
-    return true;
+    return !bandFailed;
   }
   FillStrokeInfo glyphFs = fs;
+  std::optional<Stroke> adaptiveBaseStroke = std::nullopt;
+  if (adaptiveGlyphDash) {
+    adaptiveBaseStroke.emplace(*fs.stroke);
+    adaptiveBaseStroke->dashes.clear();
+    adaptiveBaseStroke->dashOffset = 0.0f;
+    glyphFs.stroke = &*adaptiveBaseStroke;
+  }
   out.openElement("g");
   std::string transform =
       _suppressElementTransform ? std::string() : MatrixToSVGTransform(_baseTransform * m);
@@ -4447,27 +6215,186 @@ bool SVGDocumentEmitter::writeGlyphGeometry(XMLBuilder& out, const Text* text, f
       if (item.glyphIndex < styles.size() && HasDirectGlyphStyle(styles[item.glyphIndex])) {
         style = &styles[item.glyphIndex];
       }
+      if (!adaptiveGlyphDash) {
+        if (style == nullptr) {
+          writeGlyphOutlinePath(out, item, fs, alpha, false, nullptr, fitGradientToRun);
+        } else if (fs.fill != nullptr) {
+          const float weight = style->fillColor.alpha;
+          if (weight < 1.0f) {
+            writeGlyphOutlinePath(out, item, fs, alpha, false, style, fitGradientToRun);
+          }
+          if (weight > 0.0f) {
+            writeGlyphOutlinePath(out, item, fs, alpha, true, style, fitGradientToRun);
+          }
+        } else if (fs.stroke != nullptr) {
+          const float colorWeight = style->strokeColor.alpha;
+          const bool widthOverride = style->strokeWidthFactor > 0.0f || style->strokeWidth != 0.0f;
+          if (colorWeight < 1.0f) {
+            writeGlyphOutlinePath(out, item, fs, alpha, false, style, fitGradientToRun);
+          }
+          if (colorWeight > 0.0f || widthOverride) {
+            writeGlyphOutlinePath(out, item, fs, alpha, true, style, fitGradientToRun);
+          }
+        } else {
+          writeGlyphOutlinePath(out, item, fs, alpha, false, style, fitGradientToRun);
+        }
+        continue;
+      }
+      FillStrokeInfo fillPathFs = fs;
+      fillPathFs.stroke = nullptr;
+      if (fs.fill != nullptr) {
+        if (style == nullptr) {
+          writeGlyphOutlinePath(out, item, fillPathFs, alpha, false, nullptr, fitGradientToRun,
+                                true);
+        } else {
+          const float weight = style->fillColor.alpha;
+          if (weight < 1.0f) {
+            writeGlyphOutlinePath(out, item, fillPathFs, alpha, false, style, fitGradientToRun);
+          }
+          if (weight > 0.0f) {
+            writeGlyphOutlinePath(out, item, fillPathFs, alpha, true, style, fitGradientToRun);
+          }
+        }
+      }
+      if (fs.stroke == nullptr || !(fs.stroke->width > 0.0f)) {
+        continue;
+      }
+      const Element* ownerElement = _currentEntry == nullptr ? nullptr : _currentEntry->element;
+      const Text* ownerText = ownerElement != nullptr && ownerElement->nodeType() == NodeType::Text
+                                  ? static_cast<const Text*>(ownerElement)
+                                  : nullptr;
       if (style == nullptr) {
-        writeGlyphOutlinePath(out, item, fs, alpha, false, nullptr, fitGradientToRun);
-      } else if (fs.fill != nullptr) {
-        const float weight = style->fillColor.alpha;
-        if (weight < 1.0f) {
-          writeGlyphOutlinePath(out, item, fs, alpha, false, style, fitGradientToRun);
+        std::string dashedData = {};
+        bool strokeEmpty = false;
+        if (!BuildAdaptiveGlyphStrokeData(item, fs.stroke, glyphDash.pattern, &dashedData,
+                                          &strokeEmpty)) {
+          if (reportAdaptiveDashMaterializeFailure(
+                  "adaptive stroke dash could not be materialized for glyph outlines.",
+                  glyphSource)) {
+            return false;
+          }
+          continue;
         }
-        if (weight > 0.0f) {
-          writeGlyphOutlinePath(out, item, fs, alpha, true, style, fitGradientToRun);
+        if (strokeEmpty) {
+          continue;
         }
-      } else if (fs.stroke != nullptr) {
-        const float colorWeight = style->strokeColor.alpha;
-        const bool widthOverride = style->strokeWidthFactor > 0.0f || style->strokeWidth != 0.0f;
-        if (colorWeight < 1.0f) {
-          writeGlyphOutlinePath(out, item, fs, alpha, false, style, fitGradientToRun);
+        FillStrokeInfo strokePathFs = fs;
+        strokePathFs.fill = nullptr;
+        Stroke frozenPathStroke = *fs.stroke;
+        if (freezeAdaptiveStrokeAnimations) {
+          strokePathFs.stroke = &frozenPathStroke;
         }
-        if (colorWeight > 0.0f || widthOverride) {
-          writeGlyphOutlinePath(out, item, fs, alpha, true, style, fitGradientToRun);
+        FillStrokeInfo identityPathFs = {};
+        identityPathFs.stroke = fs.stroke;
+        const bool animatedOwner = ownerText != nullptr && hasTextGlyphAnimates(strokePathFs);
+        out.openElement("path");
+        applyElementIdentity(out, glyphSource, identityPathFs, item.glyphIndex, false);
+        out.addAttribute("d", dashedData);
+        out.addAttribute("fill", "none");
+        if (animatedOwner) {
+          out.closeElementStart();
+          writeTextGlyphAnimates(out, ownerText, item.glyphIndex, item.transform, strokePathFs,
+                                 alpha, true);
+          out.closeElement();
+        } else {
+          out.closeElementSelfClosing();
         }
-      } else {
-        writeGlyphOutlinePath(out, item, fs, alpha, false, style, fitGradientToRun);
+        continue;
+      }
+      const Stroke* stroke = fs.stroke;
+      FillStrokeInfo strokePathFs = fs;
+      strokePathFs.fill = nullptr;
+      Stroke frozenPathStroke = *stroke;
+      if (freezeAdaptiveStrokeAnimations) {
+        strokePathFs.stroke = &frozenPathStroke;
+      }
+      FillStrokeInfo identityPathFs = {};
+      identityPathFs.stroke = stroke;
+      const bool baseAnimatedOwner = ownerText != nullptr && hasTextGlyphAnimates(strokePathFs);
+      const float colorWeight = style->strokeColor.alpha;
+      const bool widthOverride = style->strokeWidthFactor > 0.0f || style->strokeWidth != 0.0f;
+      if (colorWeight < 1.0f) {
+        std::string dashedData = {};
+        bool strokeEmpty = false;
+        if (!BuildAdaptiveGlyphStrokeData(item, stroke, glyphDash.pattern, &dashedData,
+                                          &strokeEmpty)) {
+          if (reportAdaptiveDashMaterializeFailure(
+                  "adaptive stroke dash could not be materialized for glyph outlines.",
+                  glyphSource)) {
+            return false;
+          }
+        } else if (!strokeEmpty) {
+          const float opacity = baseAnimatedOwner ? alpha : alpha * style->alpha;
+          out.openElement("path");
+          applyElementIdentity(out, glyphSource, identityPathFs, item.glyphIndex, false);
+          out.addAttribute("d", dashedData);
+          out.addAttribute("fill", "none");
+          Stroke clearedStroke = *stroke;
+          clearedStroke.dashes.clear();
+          clearedStroke.dashOffset = 0.0f;
+          std::string p3 = {};
+          applyStrokeAttributes(out, &clearedStroke, {}, &p3, opacity);
+          applyP3Style(out, p3);
+          if (baseAnimatedOwner) {
+            out.closeElementStart();
+            writeTextGlyphAnimates(out, ownerText, item.glyphIndex, item.transform, strokePathFs,
+                                   alpha, true);
+            out.closeElement();
+          } else {
+            out.closeElementSelfClosing();
+          }
+        }
+      }
+      if (colorWeight > 0.0f || widthOverride) {
+        const float width = BlendGlyphStrokeWidth(stroke->width, *style);
+        if (width > 0.0f) {
+          Stroke styledStroke = *stroke;
+          styledStroke.width = width;
+          const auto styledDash = BuildStrokeDashPattern(&styledStroke);
+          std::string dashedData = {};
+          bool strokeEmpty = true;
+          bool materialized = styledDash.result == tgfxPath::DashPatternResult::Pattern &&
+                              styledDash.pattern.mode == tgfxPath::DashMode::Adaptive &&
+                              BuildAdaptiveGlyphStrokeData(item, &styledStroke, styledDash.pattern,
+                                                           &dashedData, &strokeEmpty);
+          if (!materialized) {
+            if (reportAdaptiveDashMaterializeFailure(
+                    "adaptive stroke dash could not be materialized for glyph outlines.",
+                    glyphSource)) {
+              return false;
+            }
+          } else if (!strokeEmpty) {
+            std::string strokeColor = {};
+            float opacity = 0.0f;
+            if (style->strokeColor.alpha > 0.0f) {
+              strokeColor = ColorToSVGString(style->strokeColor);
+              opacity = std::clamp(style->strokeColor.alpha * stroke->alpha * alpha * style->alpha,
+                                   0.0f, 1.0f);
+            } else {
+              float colorAlpha = 1.0f;
+              strokeColor = getColorSourceRef(stroke->color, &colorAlpha, {});
+              opacity = std::clamp(colorAlpha * stroke->alpha * alpha * style->alpha, 0.0f, 1.0f);
+            }
+            out.openElement("path");
+            applyElementIdentity(out, glyphSource, identityPathFs, item.glyphIndex, true);
+            out.addAttribute("d", dashedData);
+            out.addAttribute("fill", "none");
+            out.addAttribute("stroke", strokeColor);
+            if (opacity < 1.0f) {
+              out.addAttribute("stroke-opacity", CssFloatToString(opacity));
+            }
+            ApplyGlyphStrokeGeometryAttributes(out, stroke, width);
+            out.closeElementSelfClosing();
+          }
+        } else {
+          out.openElement("path");
+          applyElementIdentity(out, glyphSource, identityPathFs, item.glyphIndex, true);
+          out.addAttribute("transform", MatrixToSVGTransform(item.transform));
+          out.addAttribute("d", PathDataToSVGString(*item.pathData));
+          out.addAttribute("fill", "none");
+          out.addAttribute("stroke", "none");
+          out.closeElementSelfClosing();
+        }
       }
       continue;
     }
@@ -4517,8 +6444,14 @@ bool SVGDocumentEmitter::writeGlyphGeometry(XMLBuilder& out, const Text* text, f
   }
 
   const Element* source = _currentEntry == nullptr ? nullptr : _currentEntry->source;
-  if (textNeedsChildAnimates(text, fs)) {
-    writePendingElementAnimates(out, fs, alpha, source, false);
+  FillStrokeInfo animFs = fs;
+  std::optional<Stroke> frozenStroke = std::nullopt;
+  if (adaptiveGlyphDash && freezeAdaptiveStrokeAnimations && fs.stroke != nullptr) {
+    frozenStroke.emplace(*fs.stroke);
+    animFs.stroke = &*frozenStroke;
+  }
+  if (textNeedsChildAnimates(text, animFs)) {
+    writePendingElementAnimates(out, animFs, alpha, source, false);
     if (_animator != nullptr && _animator->HasTextPositionAnimates(text)) {
       _animator->WriteTextPositionAnimates(out, text);
     }
@@ -4530,7 +6463,7 @@ bool SVGDocumentEmitter::writeGlyphGeometry(XMLBuilder& out, const Text* text, f
 void SVGDocumentEmitter::writeGlyphOutlinePath(XMLBuilder& out, const GlyphDrawItem& item,
                                                const FillStrokeInfo& fs, float alpha, bool overlay,
                                                const GlyphPaintStyle* style,
-                                               bool fitGradientToRun) {
+                                               bool fitGradientToRun, bool forceStrokeNone) {
   if (item.pathData == nullptr) {
     return;
   }
@@ -4550,6 +6483,9 @@ void SVGDocumentEmitter::writeGlyphOutlinePath(XMLBuilder& out, const GlyphDrawI
   } else {
     out.addAttribute("transform", MatrixToSVGTransform(item.transform));
     out.addAttribute("d", PathDataToSVGString(*item.pathData));
+  }
+  if (forceStrokeNone) {
+    out.addAttribute("stroke", "none");
   }
   if (style != nullptr) {
     if (overlay && fs.fill != nullptr) {
@@ -4599,13 +6535,13 @@ void SVGDocumentEmitter::writeGlyphOutlinePath(XMLBuilder& out, const GlyphDrawI
         if (stroke->join == LineJoin::Miter && stroke->miterLimit != 4.0f) {
           out.addAttribute("stroke-miterlimit", FloatToString(stroke->miterLimit));
         }
-        if (!stroke->dashes.empty()) {
-          auto dashes = BuildStrokeDashPattern(stroke);
-          if (!dashes.empty()) {
-            out.addAttribute("stroke-dasharray", JoinFloats(dashes.data(), dashes.size(), ','));
-          }
+        const auto dash = BuildStrokeDashPattern(stroke);
+        if (dash.result == tgfxPath::DashPatternResult::Pattern &&
+            dash.pattern.mode == tgfxPath::DashMode::Fixed && !dash.pattern.intervals.empty()) {
+          out.addAttribute("stroke-dasharray", JoinFloats(dash.pattern.intervals.data(),
+                                                          dash.pattern.intervals.size(), ','));
         }
-        if (stroke->dashOffset != 0.0f) {
+        if (std::isfinite(stroke->dashOffset) && stroke->dashOffset != 0.0f) {
           out.addAttribute("stroke-dashoffset", FloatToString(stroke->dashOffset));
         }
       } else {

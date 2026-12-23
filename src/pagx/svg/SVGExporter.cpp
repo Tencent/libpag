@@ -388,8 +388,6 @@ static std::string BuildLayerTransform(const Layer* layer) {
 // True when the layer must be composited as a whole before its alpha is applied: a filter, a layer
 // style, a blend mode and a pixel mask all consume the composited result, so folding alpha into
 // each child would apply the effect before the group alpha instead of after it.
-// tgfx ignores the mask entirely when the mask layer is hidden; match that instead of applying
-// an empty or authored mask.
 // True when any authored node in the subtree owns an animation binding. Layer-level channels are
 // handled separately; gradient stops, painters and nested groups can animate without making the
 // layer itself an animation host, and baking such a layer would freeze them.
@@ -482,6 +480,42 @@ static bool HasNodeAnimation(const SVGAnimationWriter& writer, const Node* node)
 static bool HasNodeAnimationInScope(const SVGAnimationWriter& writer, const SVGAnimationPlan* plan,
                                     const std::string& scope, const Node* node) {
   return HasNodeBindings(writer, plan, &scope, node);
+}
+
+// Layers inside a Composition bind under the owning layer's `/composition` instance scope.
+static bool HasNestedCompositionAnimation(const SVGAnimationWriter& writer,
+                                          const SVGAnimationPlan* plan,
+                                          const std::string& layerPath, const Layer* layer) {
+  if (layer == nullptr || plan == nullptr || layerPath.empty()) {
+    return false;
+  }
+  if (layer->composition != nullptr) {
+    const auto compositionScope = layerPath + "/composition";
+    for (size_t index = 0; index < layer->composition->layers.size(); ++index) {
+      const auto* compLayer = layer->composition->layers[index];
+      if (compLayer == nullptr) {
+        continue;
+      }
+      if (HasNodeAnimationInScope(writer, plan, compositionScope, compLayer)) {
+        return true;
+      }
+      const auto compPath = compositionScope + "/layer[" + std::to_string(index) + "]";
+      if (HasNestedCompositionAnimation(writer, plan, compPath, compLayer)) {
+        return true;
+      }
+    }
+  }
+  for (size_t index = 0; index < layer->children.size(); ++index) {
+    const auto* child = layer->children[index];
+    if (child == nullptr) {
+      continue;
+    }
+    const auto childPath = layerPath + "/layer[" + std::to_string(index) + "]";
+    if (HasNestedCompositionAnimation(writer, plan, childPath, child)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // A folded transform is written onto the emitted elements, where an animated transform channel
@@ -1153,8 +1187,8 @@ class SVGWriter : private SVGDocumentEmitterHost {
 
   /** Returns true when the layer is another layer's mask and must not be painted as content. */
   bool isMaskOwner(const Layer* layer) const;
-  // Mirrors tgfx Layer::hasValidMask(): the mask must exist, be visible, differ from the owner and
-  // resolve to the same top-level layer root.
+  // Mirrors tgfx Layer::hasValidMask() on the runtime binding: the bound mask must exist, be
+  // visible, differ from the owner and resolve to the same top-level layer root.
   bool hasValidMask(const Layer* layer) const;
   // True when the layer's alpha must be applied to the composited result rather than each painter.
   bool needsLayerIsolation(const Layer* layer) const;
@@ -2351,11 +2385,29 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
   // to a zero preferred size and the mask body is emitted empty.
   auto* layoutMask = static_cast<LayoutNode*>(const_cast<Layer*>(maskLayer));
   layoutMask->updateSize(_layoutContext);
-  auto features = ProbeLayerFeaturesForSVG(maskLayer);
+  // Bound mask roots are active even when authored hidden and forced visible at runtime.
+  auto features = ProbeLayerFeaturesForSVG(maskLayer, true);
   tgfx::Rect bakedBounds = {};
   std::string bakedHref;
   bool baked = false;
   if (!isClipPath && _bakeUnsupported && features.hasTextureFilterUnsupportedChain) {
+    const auto* maskInstance = actualMask(owner);
+    const auto* plan = _animWriter.plan();
+    const std::string maskScope =
+        maskInstance != nullptr ? maskInstance->instancePath : currentScopePath();
+    const bool animated =
+        plan != nullptr &&
+        (HasNodeAnimationInScope(_animWriter, plan, maskScope, maskLayer) ||
+         (maskInstance != nullptr &&
+          HasNestedCompositionAnimation(_animWriter, plan, maskInstance->layerPath, maskLayer)));
+    if (animated) {
+      addWarning("mask '" + (maskLayer->id.empty() ? std::string("(unnamed)") : maskLayer->id) +
+                     "' is animated and uses an SVG-unsupported TextureFilter chain; "
+                     "PreserveAppearance cannot bake without freezing the animation.",
+                 "unsupported-feature", SVGDiagnosticAction::Rejected, maskLayer);
+      _rejected = true;
+      return {};
+    }
     baked = renderLayerAsImage(maskLayer, ExternalMaskMode::Release, &bakedBounds, &bakedHref);
   }
   // When `maskLayer->id` is non-empty, the same layer used under multiple MaskType values
@@ -2391,6 +2443,10 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
   std::string nestedMaskId = {};
   if (!baked && !isClipPath && hasValidMask(maskLayer)) {
     nestedMaskId = writeMaskDef(maskLayer->mask, maskLayer, maskLayer->maskType);
+    if (_rejected) {
+      _context->emittingMaskDefs.erase(key);
+      return {};
+    }
   }
   _defs->openElement(tag);
   _defs->addAttribute("id", defId);
@@ -2683,16 +2739,7 @@ bool SVGWriter::hasValidMask(const Layer* layer) const {
       _context->sceneFrame->root == nullptr) {
     return false;
   }
-  if (layer->mask != nullptr && !layer->mask->visible) {
-    return false;
-  }
   auto mask = instance->runtimeLayer->mask();
-  if (mask == nullptr && layer->mask != nullptr) {
-    const auto* maskInstance = scopedLayer(layer->mask);
-    if (maskInstance != nullptr) {
-      mask = maskInstance->runtimeLayer;
-    }
-  }
   bool valid = mask != nullptr && mask != instance->runtimeLayer && mask->visible() &&
                _context->sceneFrame->root->contains(instance->runtimeLayer) &&
                _context->sceneFrame->root->contains(mask);
@@ -4209,7 +4256,9 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // regardless of whether it owns a mask: the mask only describes what the owner clips, it does not
   // make hidden content visible.
   bool animated = _animWriter.HasLayerAnimates(layer);
-  bool subtreeAnimated = animated || HasNodeAnimation(_animWriter, layer);
+  bool subtreeAnimated =
+      animated || HasNodeAnimation(_animWriter, layer) ||
+      HasNestedCompositionAnimation(_animWriter, _animWriter.plan(), resolvedPath, layer);
   if (!layer->visible && !animated) {
     return;
   }
@@ -4265,6 +4314,14 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
       return;
     }
     if (_bakeUnsupported) {
+      if (subtreeAnimated) {
+        addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                       "' is animated and uses excludeChildEffects; PreserveAppearance cannot "
+                       "bake without freezing the animation.",
+                   "style-exclude-child-effects", SVGDiagnosticAction::Rejected, layer);
+        _rejected = true;
+        return;
+      }
       auto result = rasterizeLayerAsImage(out, layer);
       if (result == RasterizeResult::Failed) {
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
@@ -4624,13 +4681,17 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
     if (layer->maskType == MaskType::Contour && !ContourMaskNeedsAlpha(layer->mask)) {
       // Contour masking uses <clipPath> which only supports geometry clipping.
       auto clipId = writeClipPathDef(layer->mask, layer);
-      out.addAttribute("clip-path", "url(#" + clipId + ")");
+      if (!clipId.empty()) {
+        out.addAttribute("clip-path", "url(#" + clipId + ")");
+      }
     } else {
       // Alpha and Luminance masking use <mask> which supports the alpha channel. A contour mask
       // with any stroke also needs it, because its ring lies outside the fill area.
       auto maskType = layer->maskType == MaskType::Contour ? MaskType::Alpha : layer->maskType;
       auto maskId = writeMaskDef(layer->mask, layer, maskType);
-      out.addAttribute("mask", "url(#" + maskId + ")");
+      if (!maskId.empty()) {
+        out.addAttribute("mask", "url(#" + maskId + ")");
+      }
     }
   }
 }

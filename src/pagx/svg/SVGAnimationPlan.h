@@ -32,6 +32,7 @@ namespace pagx {
 class Animation;
 class AnimationTimeline;
 class Repeater;
+class Text;
 class PAGXDocument;
 struct RuntimeBinding;
 struct LayerBuildResult;
@@ -62,6 +63,10 @@ struct SVGAnimationBinding {
   int64_t offsetUs = 0;
   bool playing = true;
 };
+
+/** Validates the single Text.text hold driver rules shared by the plan and the SVG writer. */
+bool ValidateSVGTextTextHold(const Text* target, const SVGAnimationBinding& binding,
+                             std::string* reason);
 
 /** Resolves actual runtime actor scopes into ordered per-node animation dependencies. */
 class SVGAnimationPlan {
