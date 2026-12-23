@@ -17,8 +17,11 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <optional>
+#include <string>
+#include <vector>
 #include "pagx/LayoutContext.h"
 #include "pagx/PAGAnimation.h"
 #include "pagx/PAGComposition.h"
@@ -56,6 +59,7 @@
 #include "pagx/nodes/ViewModelProperty.h"
 #include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/runtime/Drawable.h"
+#include "pagx/runtime/EasingMath.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
 #include "pagx/runtime/MixUtils.h"
@@ -76,6 +80,7 @@
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Pixmap.h"
 #include "tgfx/gpu/Context.h"
+#include "tgfx/layers/Layer.h"
 #include "tgfx/layers/vectors/FillStyle.h"
 #include "tgfx/layers/vectors/Gradient.h"
 #include "tgfx/layers/vectors/ImagePattern.h"
@@ -844,8 +849,8 @@ PAGX_TEST(PAGXRuntimeTest, PerspectiveComponentWriteMixesTheProjectionCoefficien
 
 /**
  * Test case: EvaluateKeyframeSegment evaluates a single keyframe pair at the boundary and mid
- * point for each interpolation mode. Hold/None returns the left value, Linear returns exact lerp,
- * and Bezier returns the eased lerp (verified against a known control curve).
+ * point for each interpolation mode. Hold/None always return the left value, Linear returns exact
+ * lerp, and Bezier returns the eased lerp (clamped with handles, linear fallback without handles).
  */
 PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentBasic) {
   pagx::Keyframe<float> left{0, 10.0f};
@@ -864,8 +869,17 @@ PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentBasic) {
   // Hold / None: left value throughout the segment.
   left.interpolation = pagx::KeyframeInterpolationType::Hold;
   EXPECT_FLOAT_EQ(eval(), 10.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, 1.0,
+                                                                left.interpolation)),
+                  10.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, 1.5,
+                                                                left.interpolation)),
+                  10.0f);
   left.interpolation = pagx::KeyframeInterpolationType::None;
   EXPECT_FLOAT_EQ(eval(), 10.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, 1.0,
+                                                                left.interpolation)),
+                  10.0f);
 
   // Linear: exact lerp — midpoint yields 25.0.
   left.interpolation = pagx::KeyframeInterpolationType::Linear;
@@ -876,11 +890,26 @@ PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentBasic) {
   left.bezierOut = {0.5f, 0.5f};
   right.bezierIn = {0.5f, 0.5f};
   EXPECT_FLOAT_EQ(eval(), 25.0f);
+  EXPECT_FLOAT_EQ(
+      std::get<float>(pagx::EvaluateKeyframeSegment(
+          left.value, right.value, 1.5, left.interpolation, &left.bezierOut, &right.bezierIn)),
+      40.0f);
+
+  // Missing handles fall back to linear interpolation and extrapolate outside [0, 1].
+  left.bezierOut = {};
+  right.bezierIn = {};
+  EXPECT_FLOAT_EQ(eval(), 25.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, 1.5,
+                                                                left.interpolation)),
+                  55.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(pagx::EvaluateKeyframeSegment(left.value, right.value, -0.5,
+                                                                left.interpolation)),
+                  -5.0f);
 }
 
 /**
- * Test case: EvaluateKeyframeSegment handles Hold semantics for discrete value types — bool, int,
- * string, and ImageRef — always returning the left value regardless of interp or rawT.
+ * Test case: EvaluateKeyframeSegment holds discrete value types — bool, int, string, and ImageRef
+ * — at the left value regardless of interpolation type.
  */
 PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentDiscreteTypes) {
   pagx::KeyValue leftBool = true;
@@ -888,11 +917,23 @@ PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentDiscreteTypes) {
   pagx::KeyValue result = pagx::EvaluateKeyframeSegment(leftBool, rightBool, 0.5,
                                                         pagx::KeyframeInterpolationType::Linear);
   EXPECT_EQ(std::get<bool>(result), true);
+  result = pagx::EvaluateKeyframeSegment(leftBool, rightBool, 0.5,
+                                         pagx::KeyframeInterpolationType::Hold);
+  EXPECT_EQ(std::get<bool>(result), true);
+  result = pagx::EvaluateKeyframeSegment(leftBool, rightBool, 1.0,
+                                         pagx::KeyframeInterpolationType::Hold);
+  EXPECT_EQ(std::get<bool>(result), true);
+  result = pagx::EvaluateKeyframeSegment(leftBool, rightBool, 1.0,
+                                         pagx::KeyframeInterpolationType::None);
+  EXPECT_EQ(std::get<bool>(result), true);
 
   pagx::KeyValue leftInt = 42;
   pagx::KeyValue rightInt = 99;
   result = pagx::EvaluateKeyframeSegment(leftInt, rightInt, 0.5,
                                          pagx::KeyframeInterpolationType::Linear);
+  EXPECT_EQ(std::get<int>(result), 42);
+  result =
+      pagx::EvaluateKeyframeSegment(leftInt, rightInt, 1.0, pagx::KeyframeInterpolationType::Hold);
   EXPECT_EQ(std::get<int>(result), 42);
 
   pagx::KeyValue leftStr = std::string("hello");
@@ -900,11 +941,17 @@ PAGX_TEST(PAGXRuntimeTest, EvaluateKeyframeSegmentDiscreteTypes) {
   result = pagx::EvaluateKeyframeSegment(leftStr, rightStr, 0.5,
                                          pagx::KeyframeInterpolationType::Linear);
   EXPECT_EQ(std::get<std::string>(result), "hello");
+  result =
+      pagx::EvaluateKeyframeSegment(leftStr, rightStr, 1.0, pagx::KeyframeInterpolationType::Hold);
+  EXPECT_EQ(std::get<std::string>(result), "hello");
 
   pagx::KeyValue leftImg = pagx::ImageRef{"img_a"};
   pagx::KeyValue rightImg = pagx::ImageRef{"img_b"};
   result = pagx::EvaluateKeyframeSegment(leftImg, rightImg, 0.5,
                                          pagx::KeyframeInterpolationType::Linear);
+  EXPECT_EQ(std::get<pagx::ImageRef>(result).id, "img_a");
+  result =
+      pagx::EvaluateKeyframeSegment(leftImg, rightImg, 1.0, pagx::KeyframeInterpolationType::Hold);
   EXPECT_EQ(std::get<pagx::ImageRef>(result).id, "img_a");
 }
 
@@ -2931,10 +2978,14 @@ PAGX_TEST(PAGXRuntimeTest, SharedContentClockSignedBoundaries) {
   animation->frameRate = 60;
   ASSERT_TRUE(pagx::AnimationDurationUs(animation, &unchanged));
   EXPECT_EQ(unchanged, 1000000);
+  unchanged = 0;
   animation->frameRate = std::numeric_limits<float>::infinity();
-  EXPECT_FALSE(pagx::AnimationDurationUs(animation, &unchanged));
+  EXPECT_TRUE(pagx::AnimationDurationUs(animation, &unchanged));
+  EXPECT_EQ(unchanged, 1000000);
+  unchanged = 0;
   animation->frameRate = std::numeric_limits<float>::quiet_NaN();
-  EXPECT_FALSE(pagx::AnimationDurationUs(animation, &unchanged));
+  EXPECT_TRUE(pagx::AnimationDurationUs(animation, &unchanged));
+  EXPECT_EQ(unchanged, 1000000);
   animation->frameRate = std::numeric_limits<float>::min();
   EXPECT_FALSE(pagx::AnimationDurationUs(animation, &unchanged));
   EXPECT_EQ(unchanged, 1000000);
@@ -3143,8 +3194,9 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, RuntimePathPointWriterChecksPayloadAndStructu
 }
 
 /**
- * Invalid nested clocks are reported and never spawned with a fabricated zero evaluation offset.
- * Valid negative offsets retain the same signed conversion used by the shared animation oracle.
+ * Nested timeline offsets that overflow the microsecond clock are reported and never spawned with
+ * a fabricated zero evaluation offset. Valid signed offsets use the normalized frame rate, and an
+ * invalid authored frame rate falls back to the default rate for duration and offset conversion.
  */
 PAGX_TEST_PRIVATE(PAGXRuntimeTest, NestedAnimationSpawnRejectsInvalidClock) {
   // clang-format off
@@ -3176,7 +3228,10 @@ PAGX_TEST_PRIVATE(PAGXRuntimeTest, NestedAnimationSpawnRejectsInvalidClock) {
   EXPECT_EQ(runtime->evaluationOffsetUs, -500000);
   animation->frameRate = std::numeric_limits<float>::infinity();
   composition->spawnTimelines(scene);
-  EXPECT_TRUE(composition->timelines.empty());
+  ASSERT_EQ(composition->timelines.size(), 1u);
+  auto normalized = std::static_pointer_cast<pagx::PAGAnimation>(composition->timelines[0]);
+  EXPECT_EQ(normalized->duration(), 1000000);
+  EXPECT_EQ(normalized->evaluationOffsetUs, -500000);
       // clang-format on
   )
 }

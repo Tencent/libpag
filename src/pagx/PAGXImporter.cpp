@@ -32,6 +32,8 @@
 #include "base/utils/Log.h"
 #include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDefaults.h"
+#include "pagx/SpringEasingParser.h"
+#include "pagx/SpringEasingRawMetadata.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -91,6 +93,7 @@
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Color.h"
 #include "pagx/utils/Base64.h"
+#include "pagx/utils/FrameRate.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/ImportResources.h"
 #include "pagx/utils/LayerTransformUtils.h"
@@ -1734,6 +1737,9 @@ static KeyframeInterpolationType ParseKeyframeInterpolation(const std::string& v
   if (value == "hold") {
     return KeyframeInterpolationType::Hold;
   }
+  if (value == "spring") {
+    return KeyframeInterpolationType::Spring;
+  }
   ReportError(doc, node, "Invalid interpolation value '" + value + "'.");
   return KeyframeInterpolationType::Linear;
 }
@@ -1919,6 +1925,11 @@ static void ParseKeyframes(const DOMNode* channelNode, TypedChannel<T>* channel,
         key.value = ParseTypedValue<T>(GetAttribute(child.get(), "value"), doc, child.get());
         key.interpolation = ParseKeyframeInterpolation(GetAttribute(child.get(), "interpolation"),
                                                        doc, child.get());
+        auto springResult = ParseSpringAttributes(child.get(), key.interpolation);
+        key.spring = springResult.spring;
+        for (const auto& message : springResult.errors) {
+          ReportError(doc, child.get(), message);
+        }
         auto bezierOut = GetAttribute(child.get(), "bezierOut");
         if (bezierOut.empty()) {
           bezierOut = GetAttribute(child.get(), "bezier-out");
@@ -1942,6 +1953,10 @@ static void ParseKeyframes(const DOMNode* channelNode, TypedChannel<T>* channel,
           }
         }
         channel->keyframes.push_back(key);
+        if (springResult.raw != nullptr) {
+          detail::SpringRawMetadataAccess::SetKeyframeRaw(doc, channel, key.time, key.spring,
+                                                          springResult.raw);
+        }
       } else {
         ReportError(doc, child.get(),
                     "Element '" + child->name + "' is not allowed in 'Channel'. Expected: Key.");
@@ -2158,7 +2173,10 @@ static Animation* ParseAnimation(const DOMNode* node, PAGXDocument* doc) {
     return nullptr;
   }
   animation->duration = GetInt64Attribute(node, "duration", 0, doc);
-  animation->frameRate = GetFloatAttribute(node, "frameRate", 60.0f, doc);
+  animation->frameRate = GetFloatAttribute(node, "frameRate", DEFAULT_PAGX_FRAME_RATE, doc);
+  if (!IsValidFrameRate(animation->frameRate)) {
+    ReportError(doc, node, "Animation frameRate must be greater than 0.");
+  }
   auto loop = GetAttribute(node, "loop", "once");
   if (loop == "once") {
     animation->loop = LoopMode::Once;
@@ -2248,7 +2266,10 @@ static StateTransition* ParseTransition(const DOMNode* node, PAGXDocument* doc) 
     return transition;
   }
   transition->duration = GetInt64Attribute(node, "duration", 0, doc);
-  transition->frameRate = GetFloatAttribute(node, "frameRate", 60.0f, doc);
+  transition->frameRate = GetFloatAttribute(node, "frameRate", DEFAULT_PAGX_FRAME_RATE, doc);
+  if (!IsValidFrameRate(transition->frameRate)) {
+    ReportError(doc, node, "Transition frameRate must be greater than 0.");
+  }
   auto interp = GetAttribute(node, "interpolation", "linear");
   transition->interpolation = ParseKeyframeInterpolation(interp, doc, node);
   if (transition->interpolation == KeyframeInterpolationType::Bezier) {
@@ -2256,6 +2277,15 @@ static StateTransition* ParseTransition(const DOMNode* node, PAGXDocument* doc) 
     const char* bezierInName = node->findAttribute("bezierIn") ? "bezierIn" : "bezier-in";
     transition->bezierOut = GetPointAttribute(node, bezierOutName, {0.0f, 0.0f}, doc);
     transition->bezierIn = GetPointAttribute(node, bezierInName, {0.0f, 0.0f}, doc);
+  }
+  auto springResult = ParseSpringAttributes(node, transition->interpolation);
+  transition->spring = springResult.spring;
+  if (springResult.raw != nullptr) {
+    detail::SpringRawMetadataAccess::SetTransitionRaw(doc, transition, transition->spring,
+                                                      springResult.raw);
+  }
+  for (const auto& message : springResult.errors) {
+    ReportError(doc, node, message);
   }
   transition->enableEarlyExit = GetBoolAttribute(node, "earlyExit", false, doc);
   transition->pauseOnExit = GetBoolAttribute(node, "pauseOnExit", false, doc);
@@ -2911,9 +2941,8 @@ static float GetFloatAttribute(const DOMNode* node, const std::string& name, flo
   if (!str || str->empty()) {
     return defaultValue;
   }
-  char* endPtr = nullptr;
-  float value = strtof(str->c_str(), &endPtr);
-  if (endPtr == str->c_str()) {
+  float value = defaultValue;
+  if (!ParseFiniteFloat(*str, &value)) {
     if (doc) {
       ReportError(doc, node, "Invalid value '" + *str + "' for '" + name + "' attribute.");
     }

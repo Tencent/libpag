@@ -25,6 +25,7 @@
 #include "pagx/PAGScene.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/PAGXNodeChannel.h"
+#include "pagx/SpringEasingRawMetadata.h"
 #if defined(PAG_BUILD_SVG)
 #include "pagx/SVGImporter.h"
 #endif
@@ -478,6 +479,7 @@ void PAGXDocument::adoptNodes(PAGXDocument& other) {
                                    other.inlineImportMountFailures.end());
   other.mountedCompositions.clear();
   other.inlineImportMountFailures.clear();
+  detail::SpringRawMetadataAccess::AdoptMetadata(*this, other);
   // The nodes now belong to this document. Clearing the source's ownership set and id index
   // alongside its list keeps it from answering ownsNode()/findNode() for memory it no longer owns.
   other.nodes.clear();
@@ -556,6 +558,7 @@ void PAGXDocument::removeNodes(const std::unordered_set<Node*>& toRemove) {
       auto* node = nodes[readIdx].get();
       nodeSet.erase(node);
       mountedCompositions.erase(node);
+      detail::SpringRawMetadataAccess::ForgetNode(*this, node);
       if (node->nodeType() == NodeType::Layer) {
         inlineImportMountFailures.erase(static_cast<const Layer*>(node));
       }

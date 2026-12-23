@@ -36,6 +36,7 @@ using ResolvedAnimationTargets = std::vector<std::pair<Node*, std::vector<Channe
 bool FramesToUsChecked(Frame frames, float frameRate, int64_t* out);
 
 // Validates the animation clock and returns its representable positive duration in microseconds.
+// A non-positive or non-finite frame rate falls back to the default frame rate.
 bool AnimationDurationUs(const Animation* animation, int64_t* out);
 
 // Resolves targets within one binding scope and applies the runtime's per-animation layer priority.
@@ -44,12 +45,14 @@ ResolvedAnimationTargets ResolveAnimationTargets(Animation* animation,
                                                  PAGXDocument* contextDoc);
 
 // Maps an elapsed clock to content time without overflowing at signed clock or offset boundaries.
+// When provided, includeTrailingSpringTail is false only for a Once animation whose elapsed time
+// from offset has reached its duration; Loop and PingPong always keep the trailing spring tail.
 bool ResolveContentTime(int64_t elapsedUs, int64_t offsetUs, int64_t durationUs, LoopMode loop,
-                        int64_t* out);
+                        int64_t* out, bool* includeTrailingSpringTail = nullptr);
 
 // Validates an animation and maps its elapsed clock to the content evaluation time.
 bool ResolveAnimationContentTime(Animation* animation, int64_t elapsedUs, int64_t offsetUs,
-                                 int64_t* out);
+                                 int64_t* out, bool* includeTrailingSpringTail = nullptr);
 
 // Applies cached resolved targets through the shared content clock and typed runtime payload path.
 bool ApplyResolvedAnimationToBinding(const ResolvedAnimationTargets& resolvedTargets,

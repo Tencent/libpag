@@ -43,6 +43,7 @@
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/MergePathMode.h"
 #include "pagx/utils/ExporterUtils.h"
+#include "pagx/utils/NodeLimits.h"
 #include "pagx/utils/PolystarPath.h"
 #include "pagx/utils/TextSelectorUtils.h"
 #include "pagx/utils/TextUtils.h"
@@ -1656,11 +1657,16 @@ std::vector<Element*> ModifierResolver::resolveElements(const std::vector<Elemen
         }
         size_t bodySize = CountElements(output, _maxGeneratedElements);
         size_t remaining = _maxGeneratedElements - _generatedElements;
-        const int maxCount = copies.count;
-        if (remaining <= bodySize || static_cast<size_t>(maxCount) > remaining / (bodySize + 1)) {
+        // Clamp positive copies to the shared upper bound before reserve and expansion.
+        const int maxCount = std::min(copies.count, static_cast<int>(detail::MAX_REPEATER_COPIES));
+        // Budget validation uses the authored copy count so oversized repeats fail the export
+        // budget instead of being silently truncated.
+        if (remaining <= bodySize ||
+            static_cast<size_t>(copies.count) > remaining / (bodySize + 1)) {
           _status = ResolveStatus::Failed;
           return {};
         }
+        values.copies = std::min(values.copies, detail::MAX_REPEATER_COPIES);
         if (!consumeElements((bodySize + 1) * static_cast<size_t>(maxCount))) {
           return {};
         }

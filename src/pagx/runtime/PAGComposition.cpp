@@ -35,6 +35,7 @@
 #include "pagx/nodes/StateMachine.h"
 #include "pagx/nodes/StateMachineTimeline.h"
 #include "pagx/runtime/AnimationEvaluator.h"
+#include "pagx/utils/FrameRate.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/layers/Layer.h"
 
@@ -148,8 +149,9 @@ void PAGComposition::spawnTimelines(const std::shared_ptr<PAGScene>& scene) {
       }
       int64_t durationUs = 0;
       int64_t offsetUs = 0;
+      const float frameRate = NormalizeFrameRate(animation->frameRate);
       if (!AnimationDurationUs(animation, &durationUs) ||
-          !FramesToUsChecked(animationDriver->evaluationOffset, animation->frameRate, &offsetUs)) {
+          !FramesToUsChecked(animationDriver->evaluationOffset, frameRate, &offsetUs)) {
         document->errors.push_back("Invalid animation clock or evaluation offset: '@" +
                                    animation->id + "'.");
         continue;

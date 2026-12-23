@@ -162,6 +162,53 @@ void ApplyTimelinesForDirtyNodes(PAGComposition* comp, const TimelineReplayAcces
   }
 }
 
+bool HasForeignDirtyNode(const PAGXDocument* document, const std::vector<Node*>& dirtyNodes) {
+  for (auto* node : dirtyNodes) {
+    if (node != nullptr && (document == nullptr || !document->ownsNode(node))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasDocumentDirtyNode(const std::vector<Node*>& dirtyNodes) {
+  for (auto* node : dirtyNodes) {
+    if (node != nullptr && node->nodeType() == NodeType::Document) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsTimelineDataOnlyBatch(const std::vector<Node*>& dirtyNodes) {
+  for (auto* node : dirtyNodes) {
+    if (node == nullptr) {
+      continue;
+    }
+    auto type = node->nodeType();
+    if (type != NodeType::Channel && type != NodeType::AnimationObject) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HasTimelineStructureDirtyNode(const std::vector<Node*>& dirtyNodes) {
+  for (auto* node : dirtyNodes) {
+    if (node == nullptr) {
+      continue;
+    }
+    auto type = node->nodeType();
+    if (type == NodeType::Animation || type == NodeType::StateMachine ||
+        type == NodeType::StateRegion || type == NodeType::State ||
+        type == NodeType::StateTransition || type == NodeType::TransitionCondition ||
+        type == NodeType::StateMachineInput) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 // Decodes an <Image> resource node into a PAGImage using the same precedence as the renderer's
@@ -1182,14 +1229,7 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
   // this scene embeds. A child document dispatches to this scene through its own notifyChange; in
   // that case the nodes are not owned here, and an external composition is built into the runtime
   // tree once, so it cannot be patched in place — rebuild the whole runtime tree from the document.
-  bool foreign = false;
-  for (auto* node : dirtyNodes) {
-    if (node != nullptr && (document == nullptr || !document->ownsNode(node))) {
-      foreign = true;
-      break;
-    }
-  }
-  if (foreign) {
+  if (HasForeignDirtyNode(document.get(), dirtyNodes)) {
     buildRuntimeTree(false);
     return;
   }
@@ -1197,41 +1237,16 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
   // PAGXDocument::width/height are reflected in the root runtime layer. Must be checked AFTER
   // the foreign-node path above so a Document node from an external document does not bypass
   // the foreign rebuild branch.
-  for (auto* node : dirtyNodes) {
-    if (node != nullptr && node->nodeType() == NodeType::Document) {
-      buildRuntimeTree(false);
-      return;
-    }
+  if (HasDocumentDirtyNode(dirtyNodes)) {
+    buildRuntimeTree(false);
+    return;
   }
-  if (!dirtyNodes.empty() && _rootComposition != nullptr) {
-    // The root composition has no source Composition node (it represents the document body), so the
-    // ancestor path begins empty. refreshNodes pushes each child composition's source as it
-    // descends.
-    std::unordered_set<const Node*> dirtySet(dirtyNodes.begin(), dirtyNodes.end());
-    std::unordered_set<const Composition*> visited = {};
-    _rootComposition->refreshNodes(dirtyNodes, dirtySet, visited);
-    // refreshNodes may have replaced a binding's textHolders (RefreshLayerInPlace moves a fresh
-    // binding in and back out, rebuilding its holder vector), and syncChildren /
-    // refreshPlainContainerChildren can add or remove child compositions. Re-collect the flat list
-    // from the current tree so flushTextHolders / hasContentChanged stay consistent with the
-    // binding state.
-    collectTextHolders();
-    // An incremental refresh adds or removes layers, changing binding membership in place without
-    // recreating the reused timelines or their binding. Mark every timeline's resolved target cache
-    // stale so the next apply() re-resolves; no other signal covers this case. Top-level
-    // PAGAnimation instances (held in instantiatedTimelines with a lazily-resolved root binding) are
-    // marked separately.
-    _rootComposition->markTimelineTargetsDirty();
-    for (auto& entry : instantiatedTimelines) {
-      if (entry.second == nullptr) {
-        continue;
-      }
-      if (entry.second->type() == TimelineType::Animation) {
-        static_cast<PAGAnimation*>(entry.second.get())->targetsDirty = true;
-      } else if (entry.second->type() == TimelineType::StateMachine) {
-        static_cast<PAGStateMachine*>(entry.second.get())->markInternalTargetsDirty();
-      }
-    }
+  // Channel and AnimationObject edits only change animation data or references, so they skip the
+  // runtime-tree refresh and timeline reset; an empty batch also takes this path and returns after
+  // declaration validation. Playback clocks and pause state stay as they are.
+  bool timelineDataOnly = IsTimelineDataOnlyBatch(dirtyNodes);
+  if (!timelineDataOnly) {
+    refreshRuntimeTree(dirtyNodes);
   }
   // Declaration validation applies to every semantic notification, even when the collapsed Layer
   // set is empty (for example an Image used only by a ViewModel default has no owning Layer). A
@@ -1242,64 +1257,90 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
   } else {
     resolveOutputTarget();
   }
-  // Reset every timeline only when a timeline node changed. Timelines (Animation drivers and the
-  // state machines that play them) can share targets and cross-reference, so the whole timeline
-  // tree is rebuilt rather than patched in place; a removed animation or state machine then simply
-  // produces no timeline, and structural edits to a state machine (added/removed states,
-  // transitions, inputs) drop the stale instance instead of running off dangling pointers. Edits
-  // that do not touch a timeline node leave playback untouched.
-  bool timelineDirty = false;
-  for (auto* node : dirtyNodes) {
-    if (node == nullptr) {
-      continue;
-    }
-    auto type = node->nodeType();
-    if (type == NodeType::Animation || type == NodeType::AnimationObject ||
-        type == NodeType::Channel || type == NodeType::StateMachine ||
-        type == NodeType::StateRegion || type == NodeType::State ||
-        type == NodeType::StateTransition || type == NodeType::TransitionCondition ||
-        type == NodeType::StateMachineInput) {
-      timelineDirty = true;
-      break;
+  if (dirtyNodes.empty()) {
+    return;
+  }
+  // Rebuild the timeline tree only when a node that defines drivers or timeline structure changed.
+  // Animation and state-machine nodes add or remove drivers, timelines and cached per-state data,
+  // so the whole tree is rebuilt and stale instances are dropped instead of running off dangling
+  // pointers.
+  if (HasTimelineStructureDirtyNode(dirtyNodes)) {
+    resetTimelinesForStructureChange();
+    return;
+  }
+  // A layer or content edit can add or remove layers, changing binding membership without
+  // recreating the reused timelines. Mark every resolved target cache stale, then re-apply the
+  // timelines that can write to a refreshed layer so a paused scene does not snap back to the
+  // static layout value.
+  markTimelineTargetsDirty();
+  if (timelineDataOnly) {
+    return;
+  }
+  reapplyTimelinesForDirtyNodes(dirtyNodes);
+}
+
+void PAGScene::refreshRuntimeTree(const std::vector<Node*>& dirtyNodes) {
+  if (_rootComposition == nullptr) {
+    return;
+  }
+  // The root composition has no source Composition node (it represents the document body), so the
+  // ancestor path begins empty. refreshNodes pushes each child composition's source as it descends.
+  std::unordered_set<const Node*> dirtySet(dirtyNodes.begin(), dirtyNodes.end());
+  std::unordered_set<const Composition*> visited = {};
+  _rootComposition->refreshNodes(dirtyNodes, dirtySet, visited);
+  // refreshNodes may replace a binding's textHolders and add or remove child compositions, so
+  // re-collect the flat list from the current tree to keep flushTextHolders and hasContentChanged
+  // consistent with the binding state.
+  collectTextHolders();
+}
+
+void PAGScene::resetTimelinesForStructureChange() {
+  // Cached top-level timeline handles outlive this rebuild, so invalidate their resolved targets
+  // before dropping the scene-owned instances.
+  markTimelineTargetsDirty();
+  if (_rootComposition != nullptr) {
+    _rootComposition->resetTimelines();
+  }
+  instantiatedTimelines.clear();
+}
+
+void PAGScene::reapplyTimelinesForDirtyNodes(const std::vector<Node*>& dirtyNodes) {
+  if (_rootComposition == nullptr) {
+    return;
+  }
+  std::unordered_set<const Node*> dirtySet(dirtyNodes.begin(), dirtyNodes.end());
+  TimelineReplayAccess access = {&PAGComposition::binding, &PAGComposition::timelines,
+                                 &PAGAnimation::resolvedTargets,
+                                 &PAGComposition::CollectChildCompositions};
+  ApplyTimelinesForDirtyNodes(_rootComposition.get(), access, dirtySet);
+  // Top-level PAGAnimation and PAGStateMachine instances live in instantiatedTimelines, not
+  // inside the root composition subtree, so the walk above does not reach them. Re-apply them at
+  // their current position so an animated property on a top-level timeline (e.g. slidingBar's x,
+  // or a state machine's active-state channels) is written back immediately while paused;
+  // otherwise it would snap back to its static layout value until the next tick, which only fires
+  // while playing. They resolve against the root binding, so the same coverage test applies.
+  if (BindingCoversDirtyNodes(_rootComposition->binding.get(), dirtySet)) {
+    for (auto& entry : instantiatedTimelines) {
+      if (entry.second != nullptr &&
+          TimelineCanTargetDirtyNodes(entry.second.get(), access.targets, dirtySet)) {
+        entry.second->apply();
+      }
     }
   }
-  if (timelineDirty) {
-    if (_rootComposition != nullptr) {
-      _rootComposition->resetTimelines();
+}
+
+void PAGScene::markTimelineTargetsDirty() {
+  if (_rootComposition != nullptr) {
+    _rootComposition->markTimelineTargetsDirty();
+  }
+  for (auto& entry : instantiatedTimelines) {
+    if (entry.second == nullptr) {
+      continue;
     }
-    instantiatedTimelines.clear();
-  } else if (_rootComposition != nullptr) {
-    // RefreshLayerInPlace reset the rebuilt layers' runtime channels to their node defaults. The
-    // per-frame updateDataBinds restores ViewModel-bound channels, but timeline-driven channels
-    // recover only on the next apply(). When playback is paused no advance/apply happens, so an
-    // animated property (e.g. a Channel-driven x) would snap back to its static layout value until
-    // playback resumes. Re-apply the timelines at their current position here (apply without
-    // advancing) so the rebuilt targets are re-resolved (targetsDirty was set above) and written
-    // back immediately. resetTimelines() above already covers the timelineDirty case.
-    // Only the timelines that can write to a refreshed layer need re-applying, so the replay is
-    // filtered instead of walking the whole tree: an edit to a non-animated property (text, color,
-    // name) otherwise re-resolves and rewrites every animation channel in the document, which is a
-    // full frame of work per keystroke on a large document. Compositions whose binding covers none of
-    // the dirty nodes drop out first, then each surviving animation is narrowed by its resolved
-    // targets, so a sibling layer that animation does not drive is skipped as well.
-    std::unordered_set<const Node*> dirtySet(dirtyNodes.begin(), dirtyNodes.end());
-    TimelineReplayAccess access = {&PAGComposition::binding, &PAGComposition::timelines,
-                                   &PAGAnimation::resolvedTargets,
-                                   &PAGComposition::CollectChildCompositions};
-    ApplyTimelinesForDirtyNodes(_rootComposition.get(), access, dirtySet);
-    // Top-level PAGAnimation and PAGStateMachine instances live in instantiatedTimelines, not
-    // inside the root composition subtree, so the walk above does not reach them. Re-apply them at
-    // their current position so an animated property on a top-level timeline (e.g. slidingBar's x,
-    // or a state machine's active-state channels) is written back immediately while paused;
-    // otherwise it would snap back to its static layout value until the next tick, which only fires
-    // while playing. They resolve against the root binding, so the same coverage test applies.
-    if (BindingCoversDirtyNodes(_rootComposition->binding.get(), dirtySet)) {
-      for (auto& entry : instantiatedTimelines) {
-        if (entry.second != nullptr &&
-            TimelineCanTargetDirtyNodes(entry.second.get(), access.targets, dirtySet)) {
-          entry.second->apply();
-        }
-      }
+    if (entry.second->type() == TimelineType::Animation) {
+      static_cast<PAGAnimation*>(entry.second.get())->targetsDirty = true;
+    } else if (entry.second->type() == TimelineType::StateMachine) {
+      static_cast<PAGStateMachine*>(entry.second.get())->markInternalTargetsDirty();
     }
   }
 }

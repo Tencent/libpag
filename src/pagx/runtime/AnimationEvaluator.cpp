@@ -21,10 +21,12 @@
 #include <cmath>
 #include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/animation/ChannelInternal.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
+#include "pagx/utils/FrameRate.h"
 #include "pagx/utils/LayerTransformUtils.h"
 #include "renderer/LayerBuilder.h"
 
@@ -45,7 +47,9 @@ bool FramesToUsChecked(Frame frames, float frameRate, int64_t* out) {
 bool AnimationDurationUs(const Animation* animation, int64_t* out) {
   int64_t duration = 0;
   if (animation == nullptr || out == nullptr || animation->duration <= 0 ||
-      !FramesToUsChecked(animation->duration, animation->frameRate, &duration) || duration <= 0) {
+      !FramesToUsChecked(animation->duration, NormalizeFrameRate(animation->frameRate),
+                         &duration) ||
+      duration <= 0) {
     return false;
   }
   switch (animation->loop) {
@@ -70,17 +74,28 @@ static int64_t PositiveModulo(int64_t time, int64_t period) {
 }
 
 bool ResolveContentTime(int64_t elapsedUs, int64_t offsetUs, int64_t durationUs, LoopMode loop,
-                        int64_t* out) {
+                        int64_t* out, bool* includeTrailingSpringTail) {
   if (durationUs <= 0 || out == nullptr) {
     return false;
   }
   if (loop == LoopMode::Once) {
+    bool includeTail = true;
     if (elapsedUs <= offsetUs) {
       *out = 0;
     } else if (offsetUs < 0 && elapsedUs > INT64_MAX + offsetUs) {
       *out = durationUs;
+      includeTail = false;
     } else {
-      *out = std::min(elapsedUs - offsetUs, durationUs);
+      auto elapsedFromOffset = elapsedUs - offsetUs;
+      if (elapsedFromOffset >= durationUs) {
+        *out = durationUs;
+        includeTail = false;
+      } else {
+        *out = elapsedFromOffset;
+      }
+    }
+    if (includeTrailingSpringTail != nullptr) {
+      *includeTrailingSpringTail = includeTail;
     }
     return true;
   }
@@ -94,14 +109,18 @@ bool ResolveContentTime(int64_t elapsedUs, int64_t offsetUs, int64_t durationUs,
   auto phase = PositiveModulo(elapsedUs, period) - PositiveModulo(offsetUs, period);
   phase = PositiveModulo(phase, period);
   *out = loop == LoopMode::PingPong && phase > durationUs ? period - phase : phase;
+  if (includeTrailingSpringTail != nullptr) {
+    *includeTrailingSpringTail = true;
+  }
   return true;
 }
 
 bool ResolveAnimationContentTime(Animation* animation, int64_t elapsedUs, int64_t offsetUs,
-                                 int64_t* out) {
+                                 int64_t* out, bool* includeTrailingSpringTail) {
   int64_t duration = 0;
   return AnimationDurationUs(animation, &duration) &&
-         ResolveContentTime(elapsedUs, offsetUs, duration, animation->loop, out);
+         ResolveContentTime(elapsedUs, offsetUs, duration, animation->loop, out,
+                            includeTrailingSpringTail);
 }
 
 static bool IsFiniteRuntimeValue(const KeyValue& value) {
@@ -122,8 +141,10 @@ static bool IsFiniteRuntimeValue(const KeyValue& value) {
 }
 
 static bool ResolveRuntimeValue(Node* targetNode, Channel* channel, PAGXDocument* contextDoc,
-                                int64_t microseconds, float frameRate, KeyValue* out) {
-  auto value = channel->evaluateAt(microseconds, frameRate);
+                                int64_t microseconds, float frameRate,
+                                bool includeTrailingSpringTail, KeyValue* out) {
+  auto value = detail::EvaluateChannelAtTime(channel, microseconds, frameRate,
+                                             includeTrailingSpringTail);
   if (targetNode->nodeType() == NodeType::Path &&
       IsValidPathPointChannel(targetNode, channel->name)) {
     if (!std::holds_alternative<float>(value) || !IsFiniteRuntimeValue(value)) {
@@ -186,9 +207,12 @@ bool ApplyResolvedAnimationToBinding(const ResolvedAnimationTargets& resolvedTar
     return true;
   }
   int64_t contentTime = 0;
-  if (!ResolveAnimationContentTime(animation, elapsedUs, offsetUs, &contentTime)) {
+  bool includeTrailingSpringTail = true;
+  if (!ResolveAnimationContentTime(animation, elapsedUs, offsetUs, &contentTime,
+                                   &includeTrailingSpringTail)) {
     return false;
   }
+  const float frameRate = NormalizeFrameRate(animation->frameRate);
   bool applied = true;
   for (const auto& entry : resolvedTargets) {
     auto* targetNode = entry.first;
@@ -207,8 +231,8 @@ bool ApplyResolvedAnimationToBinding(const ResolvedAnimationTargets& resolvedTar
         applied = false;
         continue;
       }
-      if (!ResolveRuntimeValue(targetNode, channel, contextDoc, contentTime, animation->frameRate,
-                               &value) ||
+      if (!ResolveRuntimeValue(targetNode, channel, contextDoc, contentTime, frameRate,
+                               includeTrailingSpringTail, &value) ||
           !binding->apply(targetNode, channel->name, value, clamped)) {
         applied = false;
       }
