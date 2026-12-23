@@ -4823,6 +4823,8 @@ SVGExportOptions NormalizeSVGExportOptions(const SVGExportOptions& options) {
       ReadExportOption(options, offsetof(SVGExportOptions, rasterScale), result.rasterScale);
   result.embedFontsAsWoff2 = ReadExportOption(
       options, offsetof(SVGExportOptions, embedFontsAsWoff2), result.embedFontsAsWoff2);
+  result.outlineTextAsLayer = ReadExportOption(
+      options, offsetof(SVGExportOptions, outlineTextAsLayer), result.outlineTextAsLayer);
   result.exportAnimation = ReadExportOption(options, offsetof(SVGExportOptions, exportAnimation),
                                             result.exportAnimation);
   result.includeProvenance = ReadExportOption(options,
