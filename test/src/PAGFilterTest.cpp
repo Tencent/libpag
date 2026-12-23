@@ -19,6 +19,11 @@
 #include <fstream>
 #include "base/utils/TimeUtil.h"
 #include "pag/file.h"
+#include "rendering/caches/RenderCache.h"
+#include "rendering/filters/FilterModifier.h"
+#include "rendering/graphics/Shape.h"
+#include "rendering/layers/PAGStage.h"
+#include "tgfx/core/Surface.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-warning-option"
 #pragma clang diagnostic ignored "-Wdeprecated-literal-operator"
@@ -102,7 +107,7 @@ PAG_PIXEL_TEST(PAGFilterTest, MotionBlur) {
 }
 
 static std::shared_ptr<PAGFile> MakeOversizedMotionTileFile(int outputHeight, bool motionBlur,
-                                                            bool withMosaic) {
+                                                            bool withMosaic, int layerHeight) {
   auto composition = new VectorComposition();
   composition->id = 1;
   composition->width = 720;
@@ -115,11 +120,11 @@ static std::shared_ptr<PAGFile> MakeOversizedMotionTileFile(int outputHeight, bo
   layer->duration = composition->duration;
   layer->containingComposition = composition;
   layer->width = 640;
-  layer->height = 512;
+  layer->height = layerHeight;
   layer->solidColor = {15, 150, 220};
   layer->motionBlur = motionBlur;
   layer->transform = Transform2D::MakeDefault().release();
-  layer->transform->anchorPoint->value = Point::Make(320, 256);
+  layer->transform->anchorPoint->value = Point::Make(320, layerHeight / 2);
   delete layer->transform->position;
   auto keyframe = new Keyframe<Point>();
   keyframe->startTime = 0;
@@ -131,7 +136,7 @@ static std::shared_ptr<PAGFile> MakeOversizedMotionTileFile(int outputHeight, bo
 
   auto tile = new MotionTileEffect();
   tile->effectOpacity = new Property<Opacity>(255);
-  tile->tileCenter = new Property<Point>(Point::Make(320, 256));
+  tile->tileCenter = new Property<Point>(Point::Make(320, layerHeight / 2));
   tile->tileWidth = new Property<float>(100);
   tile->tileHeight = new Property<float>(100);
   tile->outputWidth = new Property<float>(100);
@@ -165,30 +170,101 @@ static std::shared_ptr<PAGFile> MakeOversizedMotionTileFile(int outputHeight, bo
 /**
  * 用例描述: 超大 Motion Tile 叠加其他滤镜时限制中间纹理尺寸
  */
-PAG_TEST(PAGFilterTest, OversizedMotionTile) {
-  auto checkLayerVisible = [](int outputHeight, bool motionBlur, bool withMosaic) {
-    auto pagFile = MakeOversizedMotionTileFile(outputHeight, motionBlur, withMosaic);
-    ASSERT_NE(pagFile, nullptr);
-    auto pagSurface = PAGSurface::MakeOffscreen(720, 1280);
-    ASSERT_NE(pagSurface, nullptr);
-    auto pagPlayer = std::make_shared<PAGPlayer>();
-    pagPlayer->setSurface(pagSurface);
-    pagPlayer->setComposition(pagFile);
-    pagPlayer->setProgress((24 + 0.1) / 48.0);
-    pagPlayer->flush();
-    std::vector<uint8_t> pixels(720 * 1280 * 4, 0);
-    ASSERT_TRUE(pagSurface->readPixels(ColorType::RGBA_8888, AlphaType::Unpremultiplied,
-                                       pixels.data(), 720 * 4));
-    auto center = &pixels[(640 * 720 + 360) * 4];
-    EXPECT_EQ(center[3], 255);
-    EXPECT_EQ(center[0], 15);
-    EXPECT_EQ(center[1], 150);
-    EXPECT_EQ(center[2], 220);
-  };
+static void CheckOversizedMotionTile(int outputHeight, bool motionBlur, bool withMosaic,
+                                     int layerHeight, float scale) {
+  SCOPED_TRACE(testing::Message() << "outputHeight=" << outputHeight << " motionBlur=" << motionBlur
+                                  << " mosaic=" << withMosaic << " scale=" << scale);
+  auto pagFile = MakeOversizedMotionTileFile(outputHeight, motionBlur, withMosaic, layerHeight);
+  ASSERT_NE(pagFile, nullptr);
+  auto pagSurface = OffscreenSurface::Make(720, 1280);
+  ASSERT_NE(pagSurface, nullptr);
+  auto pagPlayer = std::make_shared<PAGPlayer>();
+  pagPlayer->setSurface(pagSurface);
+  pagPlayer->setComposition(pagFile);
+  pagPlayer->setMatrix(Matrix::MakeScale(scale, scale));
+  pagPlayer->setProgress((24 + 0.1) / 48.0);
+  pagPlayer->flush();
+  std::vector<uint8_t> pixels(720 * 1280 * 4, 0);
+  ASSERT_TRUE(pagSurface->readPixels(ColorType::RGBA_8888, AlphaType::Unpremultiplied,
+                                     pixels.data(), 720 * 4));
+  for (int y : {200, 640}) {
+    auto pixel = &pixels[(y * 720 + 360) * 4];
+    EXPECT_EQ(pixel[3], 255) << "y=" << y;
+    EXPECT_EQ(pixel[0], 15) << "y=" << y;
+    EXPECT_EQ(pixel[1], 150) << "y=" << y;
+    EXPECT_EQ(pixel[2], 220) << "y=" << y;
+  }
+}
 
-  checkLayerVisible(3201, true, false);
-  checkLayerVisible(3201, false, true);
-  checkLayerVisible(3201, false, false);
+PAG_TEST(PAGFilterTest, OversizedMotionTile) {
+  ASSERT_NO_FATAL_FAILURE(CheckOversizedMotionTile(3201, true, false, 512, 1));
+  ASSERT_NO_FATAL_FAILURE(CheckOversizedMotionTile(3201, false, true, 512, 1));
+  ASSERT_NO_FATAL_FAILURE(CheckOversizedMotionTile(3201, false, false, 512, 1));
+}
+
+/** Verifies that source pixel rounding cannot make a tiled intermediate texture exceed the limit. */
+PAG_TEST(PAGFilterTest, MotionTileRoundedSourceLimit) {
+  int maxTextureSize = 0;
+  {
+    DeviceLockScope lock;
+    ASSERT_TRUE(static_cast<bool>(lock));
+    maxTextureSize = lock.context()->gpu()->limits()->maxTextureDimension2D;
+  }
+  ASSERT_GT(maxTextureSize, 0);
+  auto outputHeight = static_cast<int>(maxTextureSize * 100.0f / (32 * 0.95f)) - 10;
+  ASSERT_NO_FATAL_FAILURE(CheckOversizedMotionTile(outputHeight, false, true, 32, 0.95f));
+  auto motionBlurHeight = static_cast<int>(maxTextureSize * 100.0f / (512 * 0.95f)) - 1;
+  ASSERT_NO_FATAL_FAILURE(CheckOversizedMotionTile(motionBlurHeight, true, false, 512, 0.95f));
+  ASSERT_NO_FATAL_FAILURE(CheckOversizedMotionTile(outputHeight, false, false, 32, 0.95f));
+  ASSERT_NO_FATAL_FAILURE(CheckOversizedMotionTile(maxTextureSize * 100 / 32, false, true, 32, 1));
+  ASSERT_NO_FATAL_FAILURE(
+      CheckOversizedMotionTile((maxTextureSize - 2) * 100 / 32, false, true, 32, 1));
+}
+
+/** Verifies visible one-pixel lines retain their coverage when the full shape exceeds GPU limits. */
+PAG_TEST(PAGFilterTest, VisibleAreaFilterPreservesDetail) {
+  DeviceLockScope lock;
+  ASSERT_TRUE(static_cast<bool>(lock));
+  auto stage = PAGStage::Make(64, 64);
+  RenderCache cache(stage.get());
+  cache.attachToContext(lock.context(), false);
+  cache.setSnapshotEnabled(false);
+  VectorComposition composition;
+  composition.width = 64;
+  composition.height = 64;
+  composition.frameRate = 24;
+  composition.duration = 1;
+  ShapeLayer layer;
+  layer.containingComposition = &composition;
+  layer.duration = 1;
+  layer.transform = Transform2D::MakeDefault().release();
+  auto effect = new BrightnessContrastEffect();
+  effect->effectOpacity = new Property<Opacity>(255);
+  effect->brightness = new Property<float>(0);
+  effect->contrast = new Property<float>(0);
+  effect->useOldVersion = new Property<bool>(false);
+  layer.effects.push_back(effect);
+  auto modifier = FilterModifier::Make(&layer, 0);
+  ASSERT_NE(modifier, nullptr);
+  auto width = lock.context()->gpu()->limits()->maxTextureDimension2D * 4;
+  tgfx::Path path;
+  path.addRect(tgfx::Rect::MakeXYWH(32, 0, 1, 64));
+  path.addRect(tgfx::Rect::MakeXYWH(width, 0, 1, 64));
+  auto graphic = Shape::MakeFrom(UniqueID::Next(), path, tgfx::Color::Red());
+  auto surface = tgfx::Surface::Make(lock.context(), 64, 64);
+  ASSERT_NE(surface, nullptr);
+  Canvas canvas(surface.get(), &cache);
+  canvas.clipRect(tgfx::Rect::MakeWH(64, 64));
+  modifier->applyToGraphic(&canvas, graphic);
+  tgfx::Bitmap bitmap(64, 64, false, false);
+  tgfx::Pixmap pixels(bitmap);
+  ASSERT_TRUE(surface->readPixels(pixels.info(), pixels.writablePixels()));
+  auto bytes = static_cast<const uint8_t*>(pixels.pixels());
+  for (int x : {31, 32, 33}) {
+    auto pixel = bytes + 32 * pixels.rowBytes() + x * 4;
+    EXPECT_EQ(pixel[3], x == 32 ? 255 : 0) << "x=" << x;
+  }
+  cache.detachFromContext();
 }
 
 /**
