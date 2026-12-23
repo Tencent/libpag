@@ -233,8 +233,10 @@ fun PAGXView(
     }
 
     val state = scrollState ?: rememberScrollState()
+    // Pointer coordinates are relative to the scrolled layout, which includes the content
+    // padding, while the render component expects the coordinates of the viewport.
+    val scrollHitTest = { x: Float, y: Float -> renderView.hitTest(x, y - state.value) }
     var viewportHeight by remember { mutableIntStateOf(0) }
-    var lastOffset by remember { mutableIntStateOf(0) }
     val paddingTop = with(LocalDensity.current) { contentPadding.calculateTopPadding().roundToPx() }
     val paddingBottom = with(LocalDensity.current) { contentPadding.calculateBottomPadding().roundToPx() }
     Box(
@@ -244,7 +246,7 @@ fun PAGXView(
     ) {
         Layout(
             modifier = Modifier
-                .pagxHotspots(hitTest, onHotspot, onHotspotPressed),
+                .pagxHotspots(scrollHitTest, onHotspot, onHotspotPressed),
             content = content,
             measurePolicy = { measurables, constraints ->
                 val width = max(1, constraints.maxWidth)
@@ -261,8 +263,24 @@ fun PAGXView(
             }
         )
     }
+    ScrollIslandSync(renderView, state, paddingTop, viewportHeight)
+}
+
+/**
+ * Keeps the render component in step with the scroll state and the viewport of a scroll island.
+ * The scroll state is read here, so that scrolling recomposes this component alone and does not
+ * run the values and slots of the island again.
+ */
+@Composable
+private fun ScrollIslandSync(
+    renderView: PAGXComposeRenderView,
+    state: ScrollState,
+    paddingTop: Int,
+    viewportHeight: Int
+) {
+    var lastOffset by remember { mutableIntStateOf(0) }
+    val offset = state.value
     SideEffect {
-        val offset = state.value
         renderView.hostContentTop = offset - paddingTop
         renderView.hostViewportHeight = viewportHeight
         if (offset != lastOffset) {

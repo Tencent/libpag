@@ -664,7 +664,7 @@ static NSNumber* _testFreezeProgress = nil;
     [self refreshAccessibility];
     return;
   }
-  if (_lastLayoutWidth > 0 && _lastLayoutWidth != self.bounds.size.width) {
+  if (_lastLayoutWidth != self.bounds.size.width) {
     // The height of a static island follows its width, so the layout system has to ask again.
     [self invalidateIntrinsicContentSize];
   }
@@ -1436,6 +1436,7 @@ static NSNumber* _testFreezeProgress = nil;
   }
   _lastContentOffsetY = offset;
   [self updateStrips];
+  [self refreshAccessibility];
 }
 
 - (void)buildFallback:(PAGXSpec*)spec {
@@ -1739,9 +1740,12 @@ static NSNumber* _testFreezeProgress = nil;
   self.hotspotElements = hotspotElements;
   NSMutableArray<id>* elements = [NSMutableArray arrayWithArray:hotspotElements];
   for (UIView* view in self.slotViews.allValues) {
-    if (!view.hidden) {
+    if (!view.hidden && (_scrollView == nil || ![view isDescendantOfView:_scrollView])) {
       [elements addObject:view];
     }
+  }
+  if (_scrollView != nil) {
+    [elements addObject:_scrollView];
   }
   self.accessibilityElements = elements;
 }
@@ -1756,9 +1760,12 @@ static NSNumber* _testFreezeProgress = nil;
   element.accessibilityIdentifier = hotspotId;
   element.accessibilityLabel = [self labelForHotspot:hotspotId declared:declaredLabel];
   element.accessibilityTraits = UIAccessibilityTraitButton;
+  // The hotspot rectangles are in the content coordinates of the scroll container, while the
+  // element lives in the coordinate space of the view.
+  CGFloat contentOffsetY = _scrollView != nil ? _scrollView.contentOffset.y : 0;
   element.accessibilityFrameInContainerSpace =
-      CGRectMake(rect.origin.x * scale, rect.origin.y * scale, rect.size.width * scale,
-                 rect.size.height * scale);
+      CGRectMake(rect.origin.x * scale, rect.origin.y * scale - contentOffsetY,
+                 rect.size.width * scale, rect.size.height * scale);
   __weak PAGXView* weakSelf = self;
   element.activateHandler = ^(NSString* identifier) {
     PAGXView* strongSelf = weakSelf;

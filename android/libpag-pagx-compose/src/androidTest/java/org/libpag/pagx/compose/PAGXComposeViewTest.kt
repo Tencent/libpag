@@ -28,15 +28,20 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.ImageView
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -50,9 +55,12 @@ import org.junit.runner.RunWith
 import org.libpag.pagx.PAGXFallbackSlice
 import org.libpag.pagx.PAGXHotspotRect
 import org.libpag.pagx.PAGXKey
+import org.libpag.pagx.PAGXScroll
 import org.libpag.pagx.PAGXSize
 import org.libpag.pagx.PAGXSpec
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
 
 @RunWith(AndroidJUnit4::class)
 class PAGXComposeViewTest {
@@ -72,6 +80,15 @@ class PAGXComposeViewTest {
         private const val LIST_HEIGHT = 400
         private const val ITEM_COUNT = 30
         private const val LIST_TAG = "list"
+        private const val SCROLL_WIDTH = 375
+        private const val SCROLL_HEIGHT = 1800
+        private const val SCROLL_VIEWPORT_WIDTH = 300
+        private const val SCROLL_VIEWPORT_HEIGHT = 400
+        private const val SCROLL_PADDING_TOP = 48
+        private const val SCROLL_PADDING_BOTTOM = 24
+        private const val SCROLL_TAG = "scroll_island"
+        private const val SCROLL_SHIFT = 500f
+        private const val HOTSPOT_INSET = 0.15f
         private const val BUTTON_CLASS_NAME = "android.widget.Button"
         // The center of the first star of the star sample, in design pixels.
         private const val STAR_PROBE_X = 10
@@ -107,6 +124,79 @@ class PAGXComposeViewTest {
         rule.waitForIdle()
         awaitTint(RED)
         assertEquals("Changing a value reloaded the asset.", 1, firstFrames)
+    }
+
+    /**
+     * Covers the hit coordinates of a scroll island with content padding: a tap on a hotspot hits
+     * it at the visual position of the hotspot before and after scrolling.
+     */
+    @Test
+    fun compose_scroll_island_hotspot_hit() {
+        val tapped = Collections.synchronizedList(ArrayList<String>())
+        val scrollState = ScrollState(0)
+        val firstFrames = AtomicInteger(0)
+        rule.setContent {
+            PAGXView(
+                spec = scrollSpec(),
+                modifier = Modifier.size(SCROLL_VIEWPORT_WIDTH.dp, SCROLL_VIEWPORT_HEIGHT.dp)
+                    .testTag(SCROLL_TAG),
+                scrollState = scrollState,
+                contentPadding = PaddingValues(
+                    top = SCROLL_PADDING_TOP.dp,
+                    bottom = SCROLL_PADDING_BOTTOM.dp
+                ),
+                onHotspot = { tapped.add(it) },
+                onFirstFrame = { firstFrames.incrementAndGet() }
+            )
+        }
+        val island = awaitIsland()
+        awaitFirstFrame(firstFrames)
+        val scale = island.width.toFloat() / SCROLL_WIDTH
+        val paddingTopPx = with(rule.density) { SCROLL_PADDING_TOP.dp.roundToPx() }.toFloat()
+
+        // The top hotspot sits below the top content padding.
+        val topLeft = Offset(
+            (20f + 335f * HOTSPOT_INSET) * scale,
+            paddingTopPx + (40f + 60f * HOTSPOT_INSET) * scale
+        )
+        val topCenter = Offset(187.5f * scale, paddingTopPx + 70f * scale)
+        val topRight = Offset(
+            (20f + 335f * (1f - HOTSPOT_INSET)) * scale,
+            paddingTopPx + (40f + 60f * (1f - HOTSPOT_INSET)) * scale
+        )
+        awaitTapAt(topLeft, tapped, "hs_top")
+        awaitTapAt(topCenter, tapped, "hs_top")
+        awaitTapAt(topRight, tapped, "hs_top")
+
+        // The middle hotspot is reached after scrolling, and its hit area keeps following it.
+        val shiftPx = (SCROLL_SHIFT * scale).roundToInt()
+        rule.runOnIdle { scrollState.dispatchRawDelta(shiftPx.toFloat()) }
+        rule.waitForIdle()
+        val scrolled = rule.runOnIdle { scrollState.value }
+        assertTrue("The scroll island did not scroll.", scrolled > 0)
+        val midLeft = Offset(
+            (20f + 335f * HOTSPOT_INSET) * scale,
+            paddingTopPx + (700f + 60f * HOTSPOT_INSET) * scale - scrolled
+        )
+        val midCenter = Offset(187.5f * scale, paddingTopPx + 730f * scale - scrolled)
+        val midRight = Offset(
+            (20f + 335f * (1f - HOTSPOT_INSET)) * scale,
+            paddingTopPx + (700f + 60f * (1f - HOTSPOT_INSET)) * scale - scrolled
+        )
+        awaitTapAt(midLeft, tapped, "hs_mid")
+        awaitTapAt(midCenter, tapped, "hs_mid")
+        awaitTapAt(midRight, tapped, "hs_mid")
+
+        // The bottom content padding is part of the scroll range, and the bottom hotspot is hit
+        // where it ends up on screen.
+        rule.runOnIdle { scrollState.dispatchRawDelta(100000f) }
+        rule.waitForIdle()
+        val bottomScroll = rule.runOnIdle { scrollState.value }
+        val bottomCenter = Offset(
+            187.5f * scale,
+            paddingTopPx + 1750f * scale - bottomScroll
+        )
+        awaitTapAt(bottomCenter, tapped, "hs_bottom")
     }
 
     /**
@@ -280,6 +370,24 @@ class PAGXComposeViewTest {
                 PAGXHotspotRect("hs_openDetail", 200f, 40f, 120f, 48f, "Open the detail"),
                 PAGXHotspotRect("hs_left", 20f, 140f, 60f, 40f),
                 PAGXHotspotRect("hs_right", 80f, 140f, 60f, 40f)
+            )
+        )
+    }
+
+    private fun scrollSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "scroll.pag",
+            fallback = listOf(
+                PAGXFallbackSlice(
+                    "scroll.png", 0f, 0f, SCROLL_WIDTH.toFloat(), SCROLL_HEIGHT.toFloat()
+                )
+            ),
+            size = PAGXSize(SCROLL_WIDTH.toFloat(), SCROLL_HEIGHT.toFloat()),
+            scroll = PAGXScroll.VERTICAL,
+            hotspots = listOf(
+                PAGXHotspotRect("hs_top", 20f, 40f, 335f, 60f),
+                PAGXHotspotRect("hs_mid", 20f, 700f, 335f, 60f),
+                PAGXHotspotRect("hs_bottom", 20f, 1720f, 335f, 60f)
             )
         )
     }
@@ -486,6 +594,39 @@ class PAGXComposeViewTest {
             Thread.sleep(50)
         }
         return nodes
+    }
+
+    private fun awaitFirstFrame(firstFrames: AtomicInteger) {
+        val deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            if (firstFrames.get() > 0) {
+                return
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("The island never drew its first frame.")
+    }
+
+    private fun awaitTapAt(
+        point: Offset,
+        tapped: MutableList<String>,
+        expected: String
+    ) {
+        val deadline = System.currentTimeMillis() + 5000
+        var last = emptyList<String>()
+        while (System.currentTimeMillis() < deadline) {
+            synchronized(tapped) { tapped.clear() }
+            rule.onNodeWithTag(SCROLL_TAG).performTouchInput { click(point) }
+            rule.waitForIdle()
+            Thread.sleep(50)
+            last = synchronized(tapped) { tapped.toList() }
+            if (last == listOf(expected)) {
+                return
+            }
+        }
+        throw AssertionError(
+            "The tap at " + point + " reported " + last + " instead of " + expected + "."
+        )
     }
 
     private fun awaitTapped(tapped: List<String>, expected: List<String>): List<String> {

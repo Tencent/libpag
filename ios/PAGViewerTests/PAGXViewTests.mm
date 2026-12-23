@@ -1705,6 +1705,64 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
                              scale:static_cast<int>(view.contentScaleFactor + 0.5)];
 }
 
+/**
+ * Covers the accessibility of a scroll island: the hotspot elements live in the container space of
+ * the view, so their frames follow the scroll offset and content insets, the scroll container is
+ * exposed in the accessibility tree, and both stay in step with scrolling.
+ */
+- (void)testScrollHotspotAccessibilityFrame {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  view.contentInsets = UIEdgeInsetsMake(ScrollTopInset, 0, ScrollBottomInset, 0);
+  view.spec = [self scrollSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  XCTAssertEqualWithAccuracy(view.scrollView.contentOffset.y, -ScrollTopInset, 0.5);
+  XCTAssertTrue([view.accessibilityElements containsObject:view.scrollView],
+                @"The scroll container is missing from the accessibility tree.");
+  CGRect topAtRest =
+      CGRectMake(20, ScrollTopInset + ScrollTopHotspotTop, 335, ScrollHotspotHeight);
+  CGRect middleAtRest = CGRectMake(20, ScrollTopInset + 700, 335, ScrollHotspotHeight);
+  id top = [self awaitHotspotElement:@"hs_top" frame:topAtRest inView:view];
+  XCTAssertNotNil(top);
+  if (top != nil) {
+    [self assertElement:top frame:topAtRest];
+  }
+  id middle = [self awaitHotspotElement:@"hs_mid" frame:middleAtRest inView:view];
+  XCTAssertNotNil(middle);
+  if (middle != nil) {
+    [self assertElement:middle frame:middleAtRest];
+  }
+
+  view.scrollView.contentOffset = CGPointMake(0, 600);
+  XCTAssertEqualWithAccuracy(view.scrollView.contentOffset.y, 600, 0.5);
+  CGRect topScrolled = CGRectMake(20, ScrollTopHotspotTop - 600, 335, ScrollHotspotHeight);
+  CGRect middleScrolled = CGRectMake(20, 700 - 600, 335, ScrollHotspotHeight);
+  CGRect bottomScrolled = CGRectMake(20, ScrollBottomHotspotTop - 600, 335, ScrollHotspotHeight);
+  top = [self awaitHotspotElement:@"hs_top" frame:topScrolled inView:view];
+  XCTAssertNotNil(top);
+  if (top != nil) {
+    [self assertElement:top frame:topScrolled];
+  }
+  middle = [self awaitHotspotElement:@"hs_mid" frame:middleScrolled inView:view];
+  XCTAssertNotNil(middle);
+  if (middle != nil) {
+    [self assertElement:middle frame:middleScrolled];
+  }
+  id bottom = [self awaitHotspotElement:@"hs_bottom" frame:bottomScrolled inView:view];
+  XCTAssertNotNil(bottom);
+  if (bottom != nil) {
+    [self assertElement:bottom frame:bottomScrolled];
+  }
+  XCTAssertTrue([view.accessibilityElements containsObject:view.scrollView],
+                @"The scroll container left the accessibility tree after scrolling.");
+}
+
 // Covers a slot view that is placed before the spec is set. The scroll container does not exist yet
 // at that point, so the view has to move into the content view once the structure is built,
 // otherwise it never follows the content.
@@ -2678,6 +2736,33 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   XCTAssertEqualWithAccuracy(frame.origin.y, expected.origin.y, 1.0);
   XCTAssertEqualWithAccuracy(frame.size.width, expected.size.width, 1.0);
   XCTAssertEqualWithAccuracy(frame.size.height, expected.size.height, 1.0);
+}
+
+- (id)awaitHotspotElement:(NSString*)hotspotId
+                    frame:(CGRect)expected
+                   inView:(PAGXView*)view {
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  id last = nil;
+  while ([deadline timeIntervalSinceNow] > 0) {
+    last = nil;
+    for (id element in [view testHotspotElements]) {
+      if ([[element accessibilityIdentifier] isEqualToString:hotspotId]) {
+        last = element;
+        break;
+      }
+    }
+    if (last != nil) {
+      CGRect frame = [last accessibilityFrameInContainerSpace];
+      if (fabs(frame.origin.x - expected.origin.x) <= 1 &&
+          fabs(frame.origin.y - expected.origin.y) <= 1 &&
+          fabs(frame.size.width - expected.size.width) <= 1 &&
+          fabs(frame.size.height - expected.size.height) <= 1) {
+        break;
+      }
+    }
+    [NSThread sleepForTimeInterval:0.05];
+  }
+  return last;
 }
 
 - (PAGXSpec*)hotspotsSpec {

@@ -151,6 +151,34 @@ struct PAGXViewRepresentable: UIViewRepresentable {
         return view
     }
 
+    /// The size of a static island for a proposed width, or nil for a scroll island whose size comes
+    /// from its parent.
+    @available(iOS 16.0, *)
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PAGXUIView,
+                      context: Context) -> CGSize? {
+        return Self.fittedSize(proposal: proposal, spec: spec, currentSize: uiView.bounds.size)
+    }
+
+    /// Fits a static island to the proposed width by the aspect ratio of its design size. A scroll
+    /// island has no size of its own. An unspecified width falls back to the width of the UIKit
+    /// view and then to the design width.
+    @available(iOS 16.0, *)
+    static func fittedSize(proposal: ProposedViewSize, spec: PAGXSpec,
+                           currentSize: CGSize) -> CGSize? {
+        if spec.scroll == .vertical || spec.size.width <= 0 || spec.size.height <= 0 {
+            return nil
+        }
+        let width: CGFloat
+        if let proposed = proposal.width, proposed.isFinite {
+            width = max(0, proposed)
+        } else if currentSize.width > 0 {
+            width = currentSize.width
+        } else {
+            width = spec.size.width
+        }
+        return CGSize(width: width, height: spec.size.height * width / spec.size.width)
+    }
+
     func updateUIView(_ uiView: PAGXUIView, context: Context) {
         let coordinator = context.coordinator
         let renderScale = Self.renderScale(context.environment.displayScale)

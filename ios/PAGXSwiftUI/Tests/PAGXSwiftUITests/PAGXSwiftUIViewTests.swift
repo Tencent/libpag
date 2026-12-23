@@ -49,9 +49,37 @@ private struct BrandHost: View {
     }
 }
 
+/// Holds the width the hosting view proposes, so a test can change the width of an island.
+private final class WidthModel: ObservableObject {
+    @Published var width: CGFloat
+
+    init(width: CGFloat) {
+        self.width = width
+    }
+}
+
+/// Hosts a static island with the maximum width of the container, the way a page places a
+/// non-scrolling island.
+private struct SizedHost: View {
+    @ObservedObject var model: WidthModel
+    let spec: PAGXSpec
+    let onFirstFrame: () -> Void
+    let onError: (Int, String) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PAGXView(spec, onFirstFrame: onFirstFrame, onError: onError)
+                .frame(maxWidth: .infinity)
+            Color.clear.frame(height: 10)
+        }
+        .frame(width: model.width, height: 500, alignment: .top)
+    }
+}
+
 final class PAGXSwiftUIViewTests: XCTestCase {
     private var window: UIWindow!
     private var hostController: UIHostingController<BrandHost>!
+    private var hostedControllers: [UIViewController] = []
 
     override func setUp() {
         super.setUp()
@@ -65,6 +93,12 @@ final class PAGXSwiftUIViewTests: XCTestCase {
     }
 
     override func tearDown() {
+        for controller in hostedControllers {
+            controller.willMove(toParent: nil)
+            controller.view.removeFromSuperview()
+            controller.removeFromParent()
+        }
+        hostedControllers.removeAll()
         hostController?.willMove(toParent: nil)
         hostController?.view.removeFromSuperview()
         hostController?.removeFromParent()
@@ -136,6 +170,75 @@ final class PAGXSwiftUIViewTests: XCTestCase {
         XCTAssertEqual(snapshot.cgImage?.height, Int(ThemeHeight * screenScale))
     }
 
+    /// A static island reports the aspect ratio of its design size for the proposed width, and a
+    /// scroll island reports no intrinsic height.
+    @available(iOS 16.0, *)
+    func testSizeThatFitsProposalWidths() {
+        let spec = Self.themeSpec()
+        let cases: [(CGFloat, CGFloat)] = [(0, 0), (90, 30), (180, 60), (360, 120), (540, 180)]
+        for (width, height) in cases {
+            let fitted = PAGXViewRepresentable.fittedSize(
+                proposal: ProposedViewSize(width: width, height: nil),
+                spec: spec, currentSize: .zero)
+            XCTAssertEqual(fitted?.width ?? -1, width, accuracy: 0.001,
+                           "Unexpected width for a proposal of \(width).")
+            XCTAssertEqual(fitted?.height ?? -1, height, accuracy: 0.001,
+                           "Unexpected height for a proposal of \(width).")
+        }
+        // An unspecified width falls back to the width of the UIKit view, then to the design size.
+        let unspecifiedWithView = PAGXViewRepresentable.fittedSize(
+            proposal: .unspecified, spec: spec, currentSize: CGSize(width: 270, height: 0))
+        XCTAssertEqual(unspecifiedWithView?.width ?? -1, 270, accuracy: 0.001)
+        XCTAssertEqual(unspecifiedWithView?.height ?? -1, 90, accuracy: 0.001)
+        let unspecifiedWithoutView = PAGXViewRepresentable.fittedSize(
+            proposal: .unspecified, spec: spec, currentSize: .zero)
+        XCTAssertEqual(unspecifiedWithoutView?.width ?? -1, ThemeWidth, accuracy: 0.001)
+        XCTAssertEqual(unspecifiedWithoutView?.height ?? -1, ThemeHeight, accuracy: 0.001)
+        let scroll = PAGXViewRepresentable.fittedSize(
+            proposal: ProposedViewSize(width: 300, height: 200), spec: Self.scrollSpec(),
+            currentSize: .zero)
+        XCTAssertNil(scroll, "A scroll island reported an intrinsic height.")
+    }
+
+    /// A static island placed with only a maximum width takes its height from the design aspect
+    /// ratio, and the height follows when the width changes without loading the asset again.
+    @available(iOS 16.0, *)
+    func testStaticIslandHeightFollowsWidth() {
+        let model = WidthModel(width: 300)
+        var firstFrames = 0
+        var errors: [String] = []
+        let root = SizedHost(model: model, spec: Self.themeSpec(),
+                             onFirstFrame: { firstFrames += 1 },
+                             onError: { code, message in
+                                 errors.append(String(code) + ":" + message)
+                             })
+        let controller = hostInWindow(root, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
+        awaitFirstFrame(firstFrames: { firstFrames }, errorText: { errors.joined(separator: ",") })
+        XCTAssertNotNil(awaitIslandSize(CGSize(width: 300, height: 100), in: controller.view),
+                        "The static island did not take the height of its width ratio.")
+        model.width = 450
+        XCTAssertNotNil(awaitIslandSize(CGSize(width: 450, height: 150), in: controller.view),
+                        "The static island did not follow the new width.")
+        XCTAssertEqual(1, firstFrames, "Changing the width reloaded the asset.")
+    }
+
+    /// A scroll island is sized by its parent and does not ask for its own height.
+    @available(iOS 16.0, *)
+    func testScrollIslandSizeComesFromParent() {
+        var firstFrames = 0
+        var errors: [String] = []
+        let root = PAGXView(Self.scrollSpec(),
+                            onFirstFrame: { firstFrames += 1 },
+                            onError: { code, message in
+                                errors.append(String(code) + ":" + message)
+                            })
+            .frame(width: 300, height: 200)
+        let controller = hostInWindow(root, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
+        awaitFirstFrame(firstFrames: { firstFrames }, errorText: { errors.joined(separator: ",") })
+        XCTAssertNotNil(awaitIslandSize(CGSize(width: 300, height: 200), in: controller.view),
+                        "The scroll island did not take the size of its parent.")
+    }
+
     // MARK: - Samples
 
     /// The repository root, derived from the path of this file.
@@ -166,11 +269,62 @@ final class PAGXSwiftUIViewTests: XCTestCase {
                         themeFields: [:])
     }
 
+    private static func scrollSpec() -> PAGXSpec {
+        let bundle = Bundle(path: repositoryPath("resources/pagx/pagxview"))
+        XCTAssertNotNil(bundle)
+        let slice = PAGXFallbackSlice(resource: "scroll.png",
+                                      rect: CGRect(x: 0, y: 0, width: 375, height: 1800))
+        return PAGXSpec(asset: "scroll.pag",
+                        subdirectory: nil,
+                        bundle: bundle,
+                        fallback: [slice],
+                        size: CGSize(width: 375, height: 1800),
+                        scroll: .vertical,
+                        requires: [],
+                        hotspots: [],
+                        slots: [],
+                        themeFields: [:])
+    }
+
     // MARK: - Probes
 
     /// Waits until the island shows the expected color in the area the brand field paints. Reading
     /// the surface right after a draw can still return the previous frame, so the probe keeps
     /// polling until the pixels match.
+    @discardableResult
+    private func hostInWindow<Content: View>(_ rootView: Content,
+                                             frame: CGRect) -> UIHostingController<Content> {
+        let controller = UIHostingController(rootView: rootView)
+        controller.view.frame = frame
+        guard let parent = window.rootViewController else {
+            XCTFail("The window has no root view controller.")
+            return controller
+        }
+        parent.addChild(controller)
+        parent.view.addSubview(controller.view)
+        controller.didMove(toParent: parent)
+        controller.view.layoutIfNeeded()
+        hostedControllers.append(controller)
+        return controller
+    }
+
+    private func awaitIslandSize(_ expected: CGSize, in view: UIView) -> PAGXUIView? {
+        let deadline = Date(timeIntervalSinceNow: AwaitTimeout)
+        var last = CGSize.zero
+        while Date() < deadline {
+            if let island = Self.findIsland(in: view) {
+                last = island.bounds.size
+                if abs(last.width - expected.width) <= 1 && abs(last.height - expected.height) <= 1 {
+                    return island
+                }
+            }
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        }
+        XCTFail("The island is \(last.width)x\(last.height) instead of " +
+                "\(expected.width)x\(expected.height).")
+        return nil
+    }
+
     /// Waits until the island has drawn its first frame into the window. The offscreen snapshot
     /// used by the pixel probe renders on demand, so it can succeed before the window surface has
     /// been drawn.
