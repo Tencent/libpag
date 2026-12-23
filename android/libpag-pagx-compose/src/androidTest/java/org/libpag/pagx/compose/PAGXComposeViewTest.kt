@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performScrollToIndex
@@ -365,6 +366,121 @@ class PAGXComposeViewTest {
             "The offset of the remembered state does not follow the new scale and top padding.",
             (oldDesign * newScale + SCROLL_PADDING_TOP_NEW).roundToInt(), newValue
         )
+    }
+
+    /**
+     * Covers keeping the reading position in design coordinates when the activity is recreated
+     * with a new width and content padding while the scroll state is remembered internally.
+     */
+    @Test
+    fun compose_scroll_island_keeps_reading_position_across_recreation() {
+        val restoration = StateRestorationTester(rule)
+        var widthPx = SCROLL_WIDTH_OLD
+        val heightPx = SCROLL_VIEWPORT_HEIGHT_OLD
+        var topPaddingPx = SCROLL_PADDING_TOP_OLD
+        restoration.setContent {
+            val density = LocalDensity.current
+            PAGXView(
+                spec = scrollSpec(),
+                modifier = Modifier.size(
+                    with(density) { widthPx.toDp() },
+                    with(density) { heightPx.toDp() }
+                ).testTag(SCROLL_TAG),
+                contentPadding = PaddingValues(
+                    top = with(density) { topPaddingPx.toDp() },
+                    bottom = with(density) { SCROLL_PADDING_BOTTOM_PX.toDp() }
+                )
+            )
+        }
+        val island = awaitIsland()
+        assertEquals("The island has an unexpected width.", SCROLL_WIDTH_OLD, island.width)
+        val oldScale = SCROLL_WIDTH_OLD.toFloat() / SCROLL_WIDTH
+        val oldValue = (SCROLL_DESIGN_TOP * oldScale + SCROLL_PADDING_TOP_OLD).roundToInt()
+        rule.onNodeWithTag(SCROLL_TAG).performSemanticsAction(SemanticsActions.ScrollBy) {
+            it(0f, oldValue.toFloat())
+        }
+        rule.waitForIdle()
+        val scrolled = scrollOffset()
+        assertEquals("The remembered state did not reach the target offset.", oldValue, scrolled)
+        val oldDesign = (scrolled - SCROLL_PADDING_TOP_OLD) / oldScale
+
+        widthPx = SCROLL_WIDTH_NEW
+        topPaddingPx = SCROLL_PADDING_TOP_NEW
+        restoration.emulateSavedInstanceStateRestore()
+        rule.waitForIdle()
+        val restoredIsland = awaitIsland()
+        assertEquals(
+            "The recreated island has an unexpected width.",
+            SCROLL_WIDTH_NEW, restoredIsland.width
+        )
+        val newScale = SCROLL_WIDTH_NEW.toFloat() / SCROLL_WIDTH
+        val newValue = scrollOffset()
+        val newDesign = (newValue - SCROLL_PADDING_TOP_NEW) / newScale
+        assertEquals(
+            "The reading position changed in design coordinates after recreation.",
+            oldDesign, newDesign, 0.5f
+        )
+        assertEquals(
+            "The restored offset does not follow the new scale and top padding.",
+            (oldDesign * newScale + SCROLL_PADDING_TOP_NEW).roundToInt(), newValue
+        )
+
+        restoration.emulateSavedInstanceStateRestore()
+        rule.waitForIdle()
+        assertEquals(
+            "The reading position changed when the window size stayed the same.",
+            newValue, scrollOffset()
+        )
+    }
+
+    /**
+     * Covers clamping the reading position across recreation to the new scroll range when the
+     * recreated island is wider and taller and the old offset was at the end of the old range.
+     */
+    @Test
+    fun compose_scroll_island_clamps_reading_position_across_recreation() {
+        val restoration = StateRestorationTester(rule)
+        var widthPx = SCROLL_WIDTH_OLD
+        var heightPx = SCROLL_VIEWPORT_HEIGHT_OLD
+        var topPaddingPx = SCROLL_PADDING_TOP_OLD
+        restoration.setContent {
+            val density = LocalDensity.current
+            PAGXView(
+                spec = scrollSpec(),
+                modifier = Modifier.size(
+                    with(density) { widthPx.toDp() },
+                    with(density) { heightPx.toDp() }
+                ).testTag(SCROLL_TAG),
+                contentPadding = PaddingValues(
+                    top = with(density) { topPaddingPx.toDp() },
+                    bottom = with(density) { SCROLL_PADDING_BOTTOM_PX.toDp() }
+                )
+            )
+        }
+        val island = awaitIsland()
+        assertEquals("The island has an unexpected width.", SCROLL_WIDTH_OLD, island.width)
+        val oldScale = SCROLL_WIDTH_OLD.toFloat() / SCROLL_WIDTH
+        rule.onNodeWithTag(SCROLL_TAG).performSemanticsAction(SemanticsActions.ScrollBy) {
+            it(0f, 100000f)
+        }
+        rule.waitForIdle()
+        val oldValue = scrollOffset()
+        val oldDesign = (oldValue - SCROLL_PADDING_TOP_OLD) / oldScale
+
+        widthPx = SCROLL_WIDTH_NEW
+        heightPx = SCROLL_VIEWPORT_HEIGHT_NEW
+        topPaddingPx = SCROLL_PADDING_TOP_NEW
+        restoration.emulateSavedInstanceStateRestore()
+        rule.waitForIdle()
+        awaitIsland()
+        val newScale = SCROLL_WIDTH_NEW.toFloat() / SCROLL_WIDTH
+        val newContentHeight = (SCROLL_HEIGHT * newScale).roundToInt()
+        val newMax = (newContentHeight + SCROLL_PADDING_TOP_NEW + SCROLL_PADDING_BOTTOM_PX -
+            SCROLL_VIEWPORT_HEIGHT_NEW).coerceAtLeast(0)
+        val unclamped = (oldDesign * newScale + SCROLL_PADDING_TOP_NEW).roundToInt()
+        assertTrue("The case does not reach the end of the new range.", unclamped > newMax)
+        val newValue = scrollOffset()
+        assertEquals("The offset is not clamped to the new range after recreation.", newMax, newValue)
     }
 
     /**

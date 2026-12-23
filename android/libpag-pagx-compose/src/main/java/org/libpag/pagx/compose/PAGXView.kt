@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
@@ -267,7 +268,7 @@ fun PAGXView(
     }
     ScrollIslandSync(
         renderView, state, paddingTop, paddingBottom, viewportHeight, contentWidth,
-        spec.size.width, spec.size.height
+        spec.size.width, spec.size.height, scrollState == null
     )
 }
 
@@ -285,10 +286,13 @@ private fun ScrollIslandSync(
     viewportHeight: Int,
     contentWidth: Int,
     designWidth: Float,
-    designHeight: Float
+    designHeight: Float,
+    usesInternalState: Boolean
 ) {
     var lastOffset by remember { mutableIntStateOf(0) }
     val anchor = remember { ScrollIslandAnchor() }
+    var savedScale by rememberSaveable { mutableStateOf(0f) }
+    var savedPaddingTop by rememberSaveable { mutableStateOf(0) }
     val offset = state.value
     val maxOffset = state.maxValue
     SideEffect {
@@ -300,9 +304,15 @@ private fun ScrollIslandSync(
         if (scale > 0f && viewportHeight > 0) {
             if (!anchor.initialized) {
                 anchor.initialized = true
-                anchor.scale = scale
-                anchor.paddingTop = paddingTop
-            } else if (scale != anchor.scale || paddingTop != anchor.paddingTop) {
+                if (usesInternalState && savedScale > 0f) {
+                    anchor.scale = savedScale
+                    anchor.paddingTop = savedPaddingTop
+                } else {
+                    anchor.scale = scale
+                    anchor.paddingTop = paddingTop
+                }
+            }
+            if (scale != anchor.scale || paddingTop != anchor.paddingTop) {
                 val designOffset = (offset - anchor.paddingTop) / anchor.scale
                 val contentHeight = max(1, (designHeight * scale).roundToInt())
                 val newMaxOffset = max(
@@ -314,6 +324,8 @@ private fun ScrollIslandSync(
                 anchor.pendingOffset =
                     (designOffset * scale + paddingTop).roundToInt().coerceIn(0, newMaxOffset)
             }
+            savedScale = scale
+            savedPaddingTop = paddingTop
             val target = anchor.pendingOffset
             if (target != null) {
                 val delta = target - state.value
