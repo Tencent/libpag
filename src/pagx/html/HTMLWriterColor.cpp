@@ -48,6 +48,16 @@ static Point MapGradientPoint(const Point& p, bool fitsToGeometry, float boxLeft
   return {p.x * boxWidth + boxLeft, p.y * boxHeight + boxTop};
 }
 
+bool IsLinearGradientMatrixCSSable(const Matrix& matrix) {
+  float lenX = std::sqrt(matrix.a * matrix.a + matrix.b * matrix.b);
+  float lenY = std::sqrt(matrix.c * matrix.c + matrix.d * matrix.d);
+  if (lenX <= 1e-6f || lenY <= 1e-6f) {
+    return false;
+  }
+  float dot = matrix.a * matrix.c + matrix.b * matrix.d;
+  return std::abs(dot) <= 1e-3f * lenX * lenY;
+}
+
 static bool ResolveUniformGradientColor(const Gradient* gradient, Color* color) {
   if (!gradient || gradient->colorStops.empty() || !gradient->colorStops.front()) {
     return false;
@@ -57,8 +67,8 @@ static bool ResolveUniformGradientColor(const Gradient* gradient, Color* color) 
     // Tolerance-based channel comparison: stops that are nominally the same color but differ
     // by float-level noise (e.g. from sRGB<->linear conversion in the import/interpolation
     // pipeline) must still be treated as uniform, otherwise the gradient fill disappears when
-    // buildLinearGradientCSS also gives up on matrix-with-translation gradients. colorSpace is
-    // kept exact since distinct spaces with equal components are genuinely different colors.
+    // buildLinearGradientCSS also gives up on a matrix CSS cannot express. colorSpace is kept
+    // exact since distinct spaces with equal components are genuinely different colors.
     if (!stop || stop->color.colorSpace != firstColor.colorSpace ||
         !FloatNearlyEqual(stop->color.red, firstColor.red) ||
         !FloatNearlyEqual(stop->color.green, firstColor.green) ||
@@ -75,14 +85,8 @@ static bool ResolveUniformGradientColor(const Gradient* gradient, Color* color) 
 
 std::string HTMLWriter::buildLinearGradientCSS(const LinearGradient* g, float boxLeft, float boxTop,
                                                float boxWidth, float boxHeight) {
-  if (!g->matrix.isIdentity()) {
-    bool hasTranslation = !FloatNearlyZero(g->matrix.tx) || !FloatNearlyZero(g->matrix.ty);
-    float sx = std::sqrt(g->matrix.a * g->matrix.a + g->matrix.b * g->matrix.b);
-    float sy = std::sqrt(g->matrix.c * g->matrix.c + g->matrix.d * g->matrix.d);
-    bool hasScale = !FloatNearlyZero(sx - 1.0f) || !FloatNearlyZero(sy - 1.0f);
-    if (hasTranslation || hasScale) {
-      return {};
-    }
+  if (!IsLinearGradientMatrixCSSable(g->matrix)) {
+    return {};
   }
   Point s = MapGradientPoint(g->matrix.mapPoint(g->startPoint), g->fitsToGeometry, boxLeft, boxTop,
                              boxWidth, boxHeight);

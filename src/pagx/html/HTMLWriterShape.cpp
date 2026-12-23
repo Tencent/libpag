@@ -1522,12 +1522,7 @@ bool HTMLWriter::canCSS(const std::vector<GeoInfo>& geos, const Fill* fill, cons
     bool bboxNonSquare = boxW > 0 && boxH > 0 && !FloatNearlyZero(boxW - boxH);
     if (fill->color && fill->color->nodeType() == NodeType::LinearGradient) {
       auto g = static_cast<const LinearGradient*>(fill->color);
-      if (!FloatNearlyZero(g->matrix.tx) || !FloatNearlyZero(g->matrix.ty)) {
-        return false;
-      }
-      float sx = std::sqrt(g->matrix.a * g->matrix.a + g->matrix.b * g->matrix.b);
-      float sy = std::sqrt(g->matrix.c * g->matrix.c + g->matrix.d * g->matrix.d);
-      if (!FloatNearlyZero(sx - 1.0f) || !FloatNearlyZero(sy - 1.0f)) {
+      if (!IsLinearGradientMatrixCSSable(g->matrix)) {
         return false;
       }
       if (g->fitsToGeometry && bboxNonSquare) {

@@ -118,6 +118,15 @@ std::string GetImageSrc(const Image* image, HTMLWriterContext* ctx);
  */
 std::pair<int, int> GetImageNativeSize(const Image* image);
 
+/**
+ * Returns true when a LinearGradient's matrix can be expressed equivalently by CSS
+ * `linear-gradient`. Rotation, uniform or non-uniform scale, and translation are all valid
+ * because the start/end points are mapped into pixel space before deriving the CSS angle and
+ * stop positions. The matrix columns must stay non-degenerate and orthogonal (no shear), since
+ * shear skews the gradient's iso-lines away from the direction CSS derives from those points.
+ */
+bool IsLinearGradientMatrixCSSable(const Matrix& matrix);
+
 std::string EscapeCSSUrl(const std::string& url);
 
 std::string BuildPolystarPath(const Polystar* ps);
