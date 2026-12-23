@@ -171,14 +171,35 @@ NSString* ActionNameOf(NSString* hotspotId) {
  */
 @interface PAGXScrollView : UIScrollView
 @property(nonatomic, weak) PAGXView* owner;
+- (BOOL)forwardTouchBeganAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp;
+- (void)forwardTouchMovedAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp;
+- (BOOL)forwardTouchEndedAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp;
 @end
 
 @implementation PAGXScrollView
 
+- (CGPoint)ownerPointForContentPoint:(CGPoint)point {
+  return [self convertPoint:point toView:self.owner];
+}
+
+- (BOOL)forwardTouchBeganAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp {
+  return [self.owner testTouchBeganAtPoint:[self ownerPointForContentPoint:point]
+                                 timestamp:timestamp];
+}
+
+- (void)forwardTouchMovedAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp {
+  [self.owner testTouchMovedToPoint:[self ownerPointForContentPoint:point] timestamp:timestamp];
+}
+
+- (BOOL)forwardTouchEndedAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp {
+  return [self.owner testTouchEndedAtPoint:[self ownerPointForContentPoint:point]
+                                 timestamp:timestamp];
+}
+
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
   UITouch* touch = [touches anyObject];
   if (touch != nil) {
-    [self.owner testTouchBeganAtPoint:[touch locationInView:self] timestamp:touch.timestamp];
+    [self forwardTouchBeganAtContentPoint:[touch locationInView:self] timestamp:touch.timestamp];
   }
   [super touchesBegan:touches withEvent:event];
 }
@@ -186,7 +207,7 @@ NSString* ActionNameOf(NSString* hotspotId) {
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
   UITouch* touch = [touches anyObject];
   if (touch != nil) {
-    [self.owner testTouchMovedToPoint:[touch locationInView:self] timestamp:touch.timestamp];
+    [self forwardTouchMovedAtContentPoint:[touch locationInView:self] timestamp:touch.timestamp];
   }
   [super touchesMoved:touches withEvent:event];
 }
@@ -194,7 +215,7 @@ NSString* ActionNameOf(NSString* hotspotId) {
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
   UITouch* touch = [touches anyObject];
   if (touch != nil) {
-    [self.owner testTouchEndedAtPoint:[touch locationInView:self] timestamp:touch.timestamp];
+    [self forwardTouchEndedAtContentPoint:[touch locationInView:self] timestamp:touch.timestamp];
   }
   [super touchesEnded:touches withEvent:event];
 }
@@ -2143,6 +2164,27 @@ static NSNumber* _testFreezeProgress = nil;
       self.onHotspotPressed(hotspotId, NO);
     }
   }
+}
+
+- (BOOL)testScrollTouchBeganAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp {
+  if (_scrollView == nil) {
+    return NO;
+  }
+  return [_scrollView forwardTouchBeganAtContentPoint:point timestamp:timestamp];
+}
+
+- (void)testScrollTouchMovedAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp {
+  if (_scrollView == nil) {
+    return;
+  }
+  [_scrollView forwardTouchMovedAtContentPoint:point timestamp:timestamp];
+}
+
+- (BOOL)testScrollTouchEndedAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp {
+  if (_scrollView == nil) {
+    return NO;
+  }
+  return [_scrollView forwardTouchEndedAtContentPoint:point timestamp:timestamp];
 }
 
 - (void)cancelGestureIfNeeded:(NSString*)hotspotId

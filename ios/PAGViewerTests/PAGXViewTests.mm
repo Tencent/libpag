@@ -1706,6 +1706,46 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
 }
 
 /**
+ * Covers hotspot hit testing through the scroll container after the content has been scrolled: a
+ * touch in the scroll view reports content coordinates that include the content offset, so the
+ * point handed to the view has to be translated back to the view's coordinates before the hotspot
+ * lookup adds the offset again.
+ */
+- (void)testScrollHotspotTouchAfterScroll {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, ScrollWidth, ScrollViewHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self scrollSpec];
+  NSMutableArray<NSString*>* tapped = [NSMutableArray array];
+  view.onHotspot = ^(NSString* hotspotId) {
+    [tapped addObject:hotspotId];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  // Scroll so that the middle hotspot sits near the top of the viewport. Its center is reported in
+  // content coordinates by the scroll container.
+  view.scrollView.contentOffset = CGPointMake(0, 700);
+  XCTAssertEqualWithAccuracy(view.scrollView.contentOffset.y, 700, 0.5);
+  CGPoint inMiddle = CGPointMake(187, 700 + ScrollHotspotHeight / 2);
+  XCTAssertTrue([view testScrollTouchBeganAtContentPoint:inMiddle timestamp:0]);
+  [view testScrollTouchMovedAtContentPoint:CGPointMake(189, inMiddle.y) timestamp:0.02];
+  XCTAssertTrue([view testScrollTouchEndedAtContentPoint:CGPointMake(189, inMiddle.y) timestamp:0.03]);
+  XCTAssertEqualObjects(tapped, (@[ @"hs_mid" ]));
+
+  // The same point of the viewport observes nothing once the content has moved further and the
+  // hotspot is no longer under it.
+  [tapped removeAllObjects];
+  view.scrollView.contentOffset = CGPointMake(0, 600);
+  XCTAssertFalse([view testScrollTouchBeganAtContentPoint:CGPointMake(10, 700) timestamp:0]);
+  XCTAssertFalse([view testScrollTouchEndedAtContentPoint:CGPointMake(10, 700) timestamp:0.03]);
+  XCTAssertEqual(0, tapped.count, @"A tap that missed the scrolled hotspot reported one.");
+}
+
+/**
  * Covers the accessibility of a scroll island: the hotspot elements live in the container space of
  * the view, so their frames follow the scroll offset and content insets, the scroll container is
  * exposed in the accessibility tree, and both stay in step with scrolling.

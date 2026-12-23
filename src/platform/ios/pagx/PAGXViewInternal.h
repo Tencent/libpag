@@ -81,6 +81,16 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)testTouchCancelled;
 
 /**
+ * Feeds touch events at points in the content coordinates of the scroll container, the space a
+ * touch in the scroll view reports before it is turned into the coordinates of the view.
+ */
+- (BOOL)testScrollTouchBeganAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp;
+
+- (void)testScrollTouchMovedAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp;
+
+- (BOOL)testScrollTouchEndedAtContentPoint:(CGPoint)point timestamp:(NSTimeInterval)timestamp;
+
+/**
  * Returns the accessibility elements that expose the hotspots of the view, in drawing order.
  */
 - (NSArray<id>*)testHotspotElements;
