@@ -237,6 +237,7 @@ fun PAGXView(
     // padding, while the render component expects the coordinates of the viewport.
     val scrollHitTest = { x: Float, y: Float -> renderView.hitTest(x, y - state.value) }
     var viewportHeight by remember { mutableIntStateOf(0) }
+    var contentWidth by remember { mutableIntStateOf(0) }
     val paddingTop = with(LocalDensity.current) { contentPadding.calculateTopPadding().roundToPx() }
     val paddingBottom = with(LocalDensity.current) { contentPadding.calculateBottomPadding().roundToPx() }
     Box(
@@ -246,6 +247,7 @@ fun PAGXView(
     ) {
         Layout(
             modifier = Modifier
+                .onSizeChanged { contentWidth = it.width }
                 .pagxHotspots(scrollHitTest, onHotspot, onHotspotPressed),
             content = content,
             measurePolicy = { measurables, constraints ->
@@ -263,7 +265,10 @@ fun PAGXView(
             }
         )
     }
-    ScrollIslandSync(renderView, state, paddingTop, viewportHeight)
+    ScrollIslandSync(
+        renderView, state, paddingTop, paddingBottom, viewportHeight, contentWidth,
+        spec.size.width, spec.size.height
+    )
 }
 
 /**
@@ -276,19 +281,66 @@ private fun ScrollIslandSync(
     renderView: PAGXComposeRenderView,
     state: ScrollState,
     paddingTop: Int,
-    viewportHeight: Int
+    paddingBottom: Int,
+    viewportHeight: Int,
+    contentWidth: Int,
+    designWidth: Float,
+    designHeight: Float
 ) {
     var lastOffset by remember { mutableIntStateOf(0) }
+    val anchor = remember { ScrollIslandAnchor() }
     val offset = state.value
+    val maxOffset = state.maxValue
     SideEffect {
-        renderView.hostContentTop = offset - paddingTop
-        renderView.hostViewportHeight = viewportHeight
-        if (offset != lastOffset) {
-            renderView.setScrollDirection(if (offset > lastOffset) 1 else -1)
-            lastOffset = offset
+        val scale = if (contentWidth > 0 && designWidth > 0f) {
+            contentWidth / designWidth
+        } else {
+            0f
         }
-        renderView.updateStrips(offset - paddingTop, viewportHeight)
+        if (scale > 0f && viewportHeight > 0) {
+            if (!anchor.initialized) {
+                anchor.initialized = true
+                anchor.scale = scale
+                anchor.paddingTop = paddingTop
+            } else if (scale != anchor.scale || paddingTop != anchor.paddingTop) {
+                val designOffset = (offset - anchor.paddingTop) / anchor.scale
+                val contentHeight = max(1, (designHeight * scale).roundToInt())
+                val newMaxOffset = max(
+                    0,
+                    contentHeight + paddingTop + paddingBottom - viewportHeight
+                )
+                anchor.scale = scale
+                anchor.paddingTop = paddingTop
+                anchor.pendingOffset =
+                    (designOffset * scale + paddingTop).roundToInt().coerceIn(0, newMaxOffset)
+            }
+            val target = anchor.pendingOffset
+            if (target != null) {
+                val delta = target - state.value
+                if (delta != 0) {
+                    state.dispatchRawDelta(delta.toFloat())
+                }
+                if (state.value == target || maxOffset >= target) {
+                    anchor.pendingOffset = null
+                }
+            }
+        }
+        val currentOffset = state.value
+        renderView.hostContentTop = currentOffset - paddingTop
+        renderView.hostViewportHeight = viewportHeight
+        if (currentOffset != lastOffset) {
+            renderView.setScrollDirection(if (currentOffset > lastOffset) 1 else -1)
+            lastOffset = currentOffset
+        }
+        renderView.updateStrips(currentOffset - paddingTop, viewportHeight)
     }
+}
+
+private class ScrollIslandAnchor {
+    var initialized = false
+    var scale = 0f
+    var paddingTop = 0
+    var pendingOffset: Int? = null
 }
 
 private class PlacedSlot(val placeable: Placeable, val left: Int, val top: Int)

@@ -33,14 +33,19 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -86,6 +91,14 @@ class PAGXComposeViewTest {
         private const val SCROLL_VIEWPORT_HEIGHT = 400
         private const val SCROLL_PADDING_TOP = 48
         private const val SCROLL_PADDING_BOTTOM = 24
+        private const val SCROLL_WIDTH_OLD = 720
+        private const val SCROLL_WIDTH_NEW = 1050
+        private const val SCROLL_VIEWPORT_HEIGHT_OLD = 700
+        private const val SCROLL_VIEWPORT_HEIGHT_NEW = 1200
+        private const val SCROLL_PADDING_TOP_OLD = 110
+        private const val SCROLL_PADDING_TOP_NEW = 74
+        private const val SCROLL_PADDING_BOTTOM_PX = 50
+        private const val SCROLL_DESIGN_TOP = 1133f
         private const val SCROLL_TAG = "scroll_island"
         private const val SCROLL_SHIFT = 500f
         private const val HOTSPOT_INSET = 0.15f
@@ -197,6 +210,161 @@ class PAGXComposeViewTest {
             paddingTopPx + 1750f * scale - bottomScroll
         )
         awaitTapAt(bottomCenter, tapped, "hs_bottom")
+    }
+
+    /**
+     * Covers keeping the reading position in design coordinates when a scroll island changes
+     * width with a non-zero content padding: the offset follows the new scale and the new top
+     * padding instead of keeping the pixel offset.
+     */
+    @Test
+    fun compose_scroll_island_keeps_reading_position_on_width_change() {
+        val scrollState = ScrollState(0)
+        val widthPx = mutableIntStateOf(SCROLL_WIDTH_OLD)
+        val heightPx = mutableIntStateOf(SCROLL_VIEWPORT_HEIGHT_OLD)
+        val topPaddingPx = mutableIntStateOf(SCROLL_PADDING_TOP_OLD)
+        rule.setContent {
+            val density = LocalDensity.current
+            PAGXView(
+                spec = scrollSpec(),
+                modifier = Modifier.size(
+                    with(density) { widthPx.intValue.toDp() },
+                    with(density) { heightPx.intValue.toDp() }
+                ).testTag(SCROLL_TAG),
+                scrollState = scrollState,
+                contentPadding = PaddingValues(
+                    top = with(density) { topPaddingPx.intValue.toDp() },
+                    bottom = with(density) { SCROLL_PADDING_BOTTOM_PX.toDp() }
+                )
+            )
+        }
+        val island = awaitIsland()
+        assertEquals("The island has an unexpected width.", SCROLL_WIDTH_OLD, island.width)
+        val oldScale = SCROLL_WIDTH_OLD.toFloat() / SCROLL_WIDTH
+        val oldValue = (SCROLL_DESIGN_TOP * oldScale + SCROLL_PADDING_TOP_OLD).roundToInt()
+        rule.runOnIdle { scrollState.dispatchRawDelta(oldValue.toFloat()) }
+        rule.waitForIdle()
+        val scrolled = rule.runOnIdle { scrollState.value }
+        assertEquals("The scroll state did not reach the target offset.", oldValue, scrolled)
+        val oldDesign = (scrolled - SCROLL_PADDING_TOP_OLD) / oldScale
+
+        rule.runOnIdle {
+            widthPx.intValue = SCROLL_WIDTH_NEW
+            topPaddingPx.intValue = SCROLL_PADDING_TOP_NEW
+        }
+        rule.waitForIdle()
+        val newScale = SCROLL_WIDTH_NEW.toFloat() / SCROLL_WIDTH
+        val newValue = rule.runOnIdle { scrollState.value }
+        val newDesign = (newValue - SCROLL_PADDING_TOP_NEW) / newScale
+        assertEquals(
+            "The reading position changed in design coordinates.",
+            oldDesign, newDesign, 0.5f
+        )
+        assertEquals(
+            "The offset does not follow the new scale and top padding.",
+            (oldDesign * newScale + SCROLL_PADDING_TOP_NEW).roundToInt(), newValue
+        )
+    }
+
+    /**
+     * Covers clamping the reading position to the new scroll range when the island grows in
+     * width and height while the scroll state is at the end of the old range.
+     */
+    @Test
+    fun compose_scroll_island_clamps_reading_position_on_width_change() {
+        val scrollState = ScrollState(0)
+        val widthPx = mutableIntStateOf(SCROLL_WIDTH_OLD)
+        val heightPx = mutableIntStateOf(SCROLL_VIEWPORT_HEIGHT_OLD)
+        val topPaddingPx = mutableIntStateOf(SCROLL_PADDING_TOP_OLD)
+        rule.setContent {
+            val density = LocalDensity.current
+            PAGXView(
+                spec = scrollSpec(),
+                modifier = Modifier.size(
+                    with(density) { widthPx.intValue.toDp() },
+                    with(density) { heightPx.intValue.toDp() }
+                ).testTag(SCROLL_TAG),
+                scrollState = scrollState,
+                contentPadding = PaddingValues(
+                    top = with(density) { topPaddingPx.intValue.toDp() },
+                    bottom = with(density) { SCROLL_PADDING_BOTTOM_PX.toDp() }
+                )
+            )
+        }
+        val island = awaitIsland()
+        assertEquals("The island has an unexpected width.", SCROLL_WIDTH_OLD, island.width)
+        val oldScale = SCROLL_WIDTH_OLD.toFloat() / SCROLL_WIDTH
+        rule.runOnIdle { scrollState.dispatchRawDelta(100000f) }
+        rule.waitForIdle()
+        val oldValue = rule.runOnIdle { scrollState.value }
+        val oldDesign = (oldValue - SCROLL_PADDING_TOP_OLD) / oldScale
+
+        rule.runOnIdle {
+            widthPx.intValue = SCROLL_WIDTH_NEW
+            heightPx.intValue = SCROLL_VIEWPORT_HEIGHT_NEW
+            topPaddingPx.intValue = SCROLL_PADDING_TOP_NEW
+        }
+        rule.waitForIdle()
+        val newScale = SCROLL_WIDTH_NEW.toFloat() / SCROLL_WIDTH
+        val newContentHeight = (SCROLL_HEIGHT * newScale).roundToInt()
+        val newMax = (newContentHeight + SCROLL_PADDING_TOP_NEW + SCROLL_PADDING_BOTTOM_PX -
+            SCROLL_VIEWPORT_HEIGHT_NEW).coerceAtLeast(0)
+        val unclamped = (oldDesign * newScale + SCROLL_PADDING_TOP_NEW).roundToInt()
+        assertTrue("The case does not reach the end of the new range.", unclamped > newMax)
+        val newValue = rule.runOnIdle { scrollState.value }
+        assertEquals("The offset is not clamped to the new range.", newMax, newValue)
+    }
+
+    /**
+     * Covers the same reading position for the scroll state the component remembers itself.
+     */
+    @Test
+    fun compose_scroll_island_keeps_reading_position_with_remembered_state() {
+        val widthPx = mutableIntStateOf(SCROLL_WIDTH_OLD)
+        val heightPx = mutableIntStateOf(SCROLL_VIEWPORT_HEIGHT_OLD)
+        val topPaddingPx = mutableIntStateOf(SCROLL_PADDING_TOP_OLD)
+        rule.setContent {
+            val density = LocalDensity.current
+            PAGXView(
+                spec = scrollSpec(),
+                modifier = Modifier.size(
+                    with(density) { widthPx.intValue.toDp() },
+                    with(density) { heightPx.intValue.toDp() }
+                ).testTag(SCROLL_TAG),
+                contentPadding = PaddingValues(
+                    top = with(density) { topPaddingPx.intValue.toDp() },
+                    bottom = with(density) { SCROLL_PADDING_BOTTOM_PX.toDp() }
+                )
+            )
+        }
+        val island = awaitIsland()
+        assertEquals("The island has an unexpected width.", SCROLL_WIDTH_OLD, island.width)
+        val oldScale = SCROLL_WIDTH_OLD.toFloat() / SCROLL_WIDTH
+        val oldValue = (SCROLL_DESIGN_TOP * oldScale + SCROLL_PADDING_TOP_OLD).roundToInt()
+        rule.onNodeWithTag(SCROLL_TAG).performSemanticsAction(SemanticsActions.ScrollBy) {
+            it(0f, oldValue.toFloat())
+        }
+        rule.waitForIdle()
+        val scrolled = scrollOffset()
+        assertEquals("The remembered state did not reach the target offset.", oldValue, scrolled)
+        val oldDesign = (scrolled - SCROLL_PADDING_TOP_OLD) / oldScale
+
+        rule.runOnIdle {
+            widthPx.intValue = SCROLL_WIDTH_NEW
+            topPaddingPx.intValue = SCROLL_PADDING_TOP_NEW
+        }
+        rule.waitForIdle()
+        val newScale = SCROLL_WIDTH_NEW.toFloat() / SCROLL_WIDTH
+        val newValue = scrollOffset()
+        val newDesign = (newValue - SCROLL_PADDING_TOP_NEW) / newScale
+        assertEquals(
+            "The reading position of the remembered state changed in design coordinates.",
+            oldDesign, newDesign, 0.5f
+        )
+        assertEquals(
+            "The offset of the remembered state does not follow the new scale and top padding.",
+            (oldDesign * newScale + SCROLL_PADDING_TOP_NEW).roundToInt(), newValue
+        )
     }
 
     /**
@@ -687,6 +855,12 @@ class PAGXComposeViewTest {
             }
         }
         return null
+    }
+
+    private fun scrollOffset(): Int {
+        val node = rule.onNodeWithTag(SCROLL_TAG).fetchSemanticsNode()
+        val range = node.config[SemanticsProperties.VerticalScrollAxisRange]
+        return range.value().roundToInt()
     }
 
     private fun islands(): List<PAGXComposeRenderView> {
