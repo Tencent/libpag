@@ -18,8 +18,8 @@
 
 #pragma once
 
-#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Element.h"
+#include "pagx/nodes/LayoutNode.h"
 #include "pagx/types/Point.h"
 #include "pagx/types/PolystarType.h"
 #include "pagx/types/Rect.h"

@@ -104,7 +104,7 @@ class ANRFrameMetadataDecoder : public ANRVideoDecoder {
     renderCount++;
     frame = std::make_shared<FrameRead>();
     if (exactTimestamp) {
-      frame->options->targetTimestamp = presentationTime() * 1000;
+      frame->options->targetTimestamp = presentationTime();
       frame->verifiedTargetTimestamp = frame->options->targetTimestamp;
     }
     frame->sourceGeneration = generation;

@@ -30,7 +30,7 @@ struct CodecOutput {
   bool endOfStream = false;
 };
 
-/** Native codec operations without an Android dependency. acquire() binds the requested nanosecond
+/** Native codec operations without an Android dependency. acquire() binds the requested microsecond
  * timestamp; its buffer may become Ready only after the underlying reader verifies that target. */
 class CodecOutputSource {
  public:
@@ -42,8 +42,8 @@ class CodecOutputSource {
   /** Releases a native output, optionally submitting its pixels to the image reader. */
   virtual bool release(int64_t index, bool render) = 0;
 
-  /** Acquires a deferred buffer bound to the exact native output timestamp in nanoseconds. */
-  virtual std::shared_ptr<tgfx::ImageBuffer> acquire(int64_t timestampNanoseconds) = 0;
+  /** Acquires a deferred buffer bound to the exact native output timestamp in microseconds. */
+  virtual std::shared_ptr<tgfx::ImageBuffer> acquire(int64_t timestampMicroseconds) = 0;
 };
 
 /** Owns output ordering, frame credentials and release failures for a single codec timeline. */
