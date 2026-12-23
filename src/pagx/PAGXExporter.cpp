@@ -57,6 +57,7 @@
 #include "pagx/nodes/NoiseFilter.h"
 #include "pagx/nodes/NoiseStyle.h"
 #include "pagx/nodes/Path.h"
+#include "pagx/nodes/PathData.h"
 #include "pagx/nodes/Polystar.h"
 #include "pagx/nodes/RadialGradient.h"
 #include "pagx/nodes/RangeSelector.h"
@@ -80,7 +81,6 @@
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/nodes/ViewModel.h"
 #include "pagx/nodes/ViewModelProperty.h"
-#include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Data.h"
 #include "pagx/utils/ImageMime.h"
 #include "pagx/utils/ImportFormat.h"
@@ -182,6 +182,45 @@ static std::string FloatListToString(const float* values, size_t count) {
 static std::string FloatListToString(const std::vector<float>& values) {
   return FloatListToString(values.data(), values.size());
 }
+
+// PAGX XML uses the compact %g path number format.
+static std::string FormatPAGXPathData(const PathData& pathData) {
+  std::string result;
+  size_t pointIndex = 0;
+  const auto& verbs = pathData.verbs();
+  const auto& points = pathData.points();
+  result.reserve(verbs.size() * 24);
+
+  char buf[128] = {};
+  for (auto verb : verbs) {
+    const Point* pts = points.data() + pointIndex;
+    switch (verb) {
+      case PathVerb::Move:
+        std::snprintf(buf, sizeof(buf), "M%g %g", pts[0].x, pts[0].y);
+        result += buf;
+        break;
+      case PathVerb::Line:
+        std::snprintf(buf, sizeof(buf), "L%g %g", pts[0].x, pts[0].y);
+        result += buf;
+        break;
+      case PathVerb::Quad:
+        std::snprintf(buf, sizeof(buf), "Q%g %g %g %g", pts[0].x, pts[0].y, pts[1].x, pts[1].y);
+        result += buf;
+        break;
+      case PathVerb::Cubic:
+        std::snprintf(buf, sizeof(buf), "C%g %g %g %g %g %g", pts[0].x, pts[0].y, pts[1].x,
+                      pts[1].y, pts[2].x, pts[2].y);
+        result += buf;
+        break;
+      case PathVerb::Close:
+        result += "Z";
+        break;
+    }
+    pointIndex += PathData::PointsPerVerb(verb);
+  }
+  return result;
+}
+
 static std::string ViewModelPropertyTypeToString(ViewModelPropertyType t) {
   switch (t) {
     case ViewModelPropertyType::Number:
@@ -908,7 +947,7 @@ void PAGXSerializer::writeVectorElement(const Element* node) {
         xml.addAttribute("data", "@" + path->data->id);
       } else if (path->data != nullptr && !path->data->isEmpty()) {
         // Inline the path data.
-        xml.addAttribute("data", PathDataToSVGString(*path->data));
+        xml.addAttribute("data", FormatPAGXPathData(*path->data));
       }
       xml.addAttribute("reversed", path->reversed, Default<Path>().reversed);
       if (!ShouldSkipPosition(path->position, {0, 0}, path->left, path->top, path->right,
@@ -1204,7 +1243,7 @@ void PAGXSerializer::writeVectorElement(const Element* node) {
         xml.addAttribute("path", "@" + textPath->path->id);
       } else if (textPath->path != nullptr && !textPath->path->isEmpty()) {
         // Inline the path data.
-        xml.addAttribute("path", PathDataToSVGString(*textPath->path));
+        xml.addAttribute("path", FormatPAGXPathData(*textPath->path));
       }
       if (textPath->baselineOrigin != Default<TextPath>().baselineOrigin) {
         xml.addAttribute("baselineOrigin", PointToString(textPath->baselineOrigin));
@@ -1664,7 +1703,7 @@ void PAGXSerializer::writeResource(const Node* node) {
       auto pathData = static_cast<const PathData*>(node);
       xml.openElement("PathData");
       xml.addAttribute("id", pathData->id);
-      xml.addAttribute("data", PathDataToSVGString(*pathData));
+      xml.addAttribute("data", FormatPAGXPathData(*pathData));
       WriteCustomData(xml, node);
       xml.closeElementSelfClosing();
       break;
@@ -1730,7 +1769,7 @@ void PAGXSerializer::writeResource(const Node* node) {
           if (glyph->path != nullptr && !glyph->path->id.empty()) {
             xml.addAttribute("path", "@" + glyph->path->id);
           } else if (glyph->path != nullptr && !glyph->path->isEmpty()) {
-            xml.addAttribute("path", PathDataToSVGString(*glyph->path));
+            xml.addAttribute("path", FormatPAGXPathData(*glyph->path));
           }
           if (glyph->image != nullptr) {
             writeImageReference(glyph->image);

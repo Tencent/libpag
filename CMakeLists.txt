@@ -1470,6 +1470,9 @@ if (PAG_BUILD_TESTS)
     list(APPEND PAG_TEST_INCLUDES vendor/ffavc/include)
 
     list(APPEND PAG_TEST_COMPILE_OPTIONS ${PAG_COMPILE_OPTIONS})
+    if (MSVC)
+        list(APPEND PAG_TEST_COMPILE_OPTIONS /bigobj)
+    endif ()
     if (MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         # clang-cl ignores the GNU flag unless it is forwarded to the clang driver.
         list(APPEND PAG_TEST_COMPILE_OPTIONS /clang:-fno-access-control)

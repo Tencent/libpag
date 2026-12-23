@@ -21036,7 +21036,8 @@ static bool RevealPathDataIsFullRectangle(const std::string& pathData) {
 static void ExpectNativeTrimRevealSvg(const std::string& svg, bool expectProvenance,
                                       std::string* outPathData = nullptr,
                                       const std::string& expectedDuration = "1s",
-                                      const std::string& expectedCloseKeyTime = "") {
+                                      const std::string& expectedCloseKeyTime = "",
+                                      const std::string& expectedCloseBegin = "1s") {
   auto dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
   ASSERT_NE(dom, nullptr) << svg;
   auto root = dom->getRootNode();
@@ -21060,28 +21061,20 @@ static void ExpectNativeTrimRevealSvg(const std::string& svg, bool expectProvena
 
   std::vector<const pagx::DOMNode*> descendants = {};
   CollectDomElements(*root, &descendants);
-  ASSERT_EQ(descendants.size(), 2u) << svg;
-  const pagx::DOMNode* animateNode = nullptr;
-  for (const auto* element : descendants) {
-    if (element == pathNode) {
-      continue;
-    }
-    EXPECT_EQ(element->name, "animate") << svg;
-    EXPECT_EQ(animateNode, nullptr) << svg;
-    animateNode = element;
-  }
-  ASSERT_NE(animateNode, nullptr) << svg;
-  EXPECT_EQ(svg.find("<set"), std::string::npos) << svg;
-  EXPECT_EQ(CountOccurrences(svg, "<animate"), 1u) << svg;
-
+  ASSERT_EQ(descendants.size(), 3u) << svg;
   std::vector<const pagx::DOMNode*> pathChildren = {};
   for (auto child = pathNode->firstChild; child != nullptr; child = child->nextSibling) {
     if (child->type == pagx::DOMNodeType::Element) {
       pathChildren.push_back(child.get());
     }
   }
-  ASSERT_EQ(pathChildren.size(), 1u) << svg;
-  EXPECT_EQ(pathChildren[0], animateNode) << svg;
+  ASSERT_EQ(pathChildren.size(), 2u) << svg;
+  const pagx::DOMNode* animateNode = pathChildren[0];
+  const pagx::DOMNode* setNode = pathChildren[1];
+  EXPECT_EQ(animateNode->name, "animate") << svg;
+  EXPECT_EQ(setNode->name, "set") << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<animate"), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<set"), 1u) << svg;
 
   std::vector<std::string> pathAttributes = {"d",
                                              "fill",
@@ -21129,6 +21122,12 @@ static void ExpectNativeTrimRevealSvg(const std::string& svg, bool expectProvena
   ExpectDomAttributeValue(*animateNode, "dur", expectedDuration, svg);
   ExpectDomAttributeValue(*animateNode, "calcMode", "linear", svg);
   ExpectDomAttributeValue(*animateNode, "fill", "freeze", svg);
+  ExpectDomAttributes(*setNode, {"attributeName", "to", "begin", "dur", "fill"}, svg);
+  ExpectDomAttributeValue(*setNode, "attributeName", "stroke-dasharray", svg);
+  ExpectDomAttributeValue(*setNode, "to", "0 0", svg);
+  ExpectDomAttributeValue(*setNode, "begin", expectedCloseBegin, svg);
+  ExpectDomAttributeValue(*setNode, "dur", "indefinite", svg);
+  ExpectDomAttributeValue(*setNode, "fill", "freeze", svg);
   EXPECT_EQ(svg.find("attributeName=\"d\""), std::string::npos) << svg;
   EXPECT_EQ(svg.find("stroke-dashoffset"), std::string::npos) << svg;
 }
@@ -22088,7 +22087,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_NativeTrimRevealLongClockClosesBeforeFinalFrame
   options.diagnostics = &diagnostics;
   auto svg = pagx::SVGExporter::ToSVG(*fixture.document, options, &warnings);
   ASSERT_FALSE(svg.empty());
-  ExpectNativeTrimRevealSvg(svg, false, nullptr, "2s", "0.9999995");
+  ExpectNativeTrimRevealSvg(svg, false, nullptr, "2s", "0.9999995", "1.999999s");
   EXPECT_NE(svg.find("values=\"0 1;1 1;1 1\""), std::string::npos) << svg;
   EXPECT_NE(svg.find("keyTimes=\"0;0.9999995;1\""), std::string::npos) << svg;
   EXPECT_NE(svg.find("dur=\"2s\""), std::string::npos) << svg;

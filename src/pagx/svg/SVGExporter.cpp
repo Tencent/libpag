@@ -1888,6 +1888,7 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
   int alphaIndex = 0;
   int textureIndex = 0;
   const bool hasTextureFilter = std::any_of(filters.begin(), filters.end(), IsTextureFilterNode);
+  bool shadowChain = false;
   for (const auto* filter : filters) {
     switch (filter->nodeType()) {
       case NodeType::BlurFilter: {
@@ -1905,6 +1906,7 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
           _defs->closeElementSelfClosing();
         }
         currentSource = resultName;
+        shadowChain = false;
         break;
       }
       case NodeType::DropShadowFilter: {
@@ -1914,10 +1916,10 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
           // source. Preserve the established aggregate output for non-texture chains.
           writeDropShadowFilter(shadow, shadowIndex, currentSource);
         } else {
-          // Filters chain: the shadow reads the alpha of the previous stage's complete output, so
-          // a second shadow accumulates the first one's offset instead of restarting from the
-          // source.
-          std::string alphaInput = alphaChainInput(currentSource, &alphaIndex);
+          // A shadow after another shadow consumes the previous shadow output so offsets
+          // accumulate; a shadow after a non-shadow stage reads SourceAlpha.
+          std::string alphaInput =
+              shadowChain ? alphaChainInput(currentSource, &alphaIndex) : "SourceAlpha";
           std::string shadowResult = writeDropShadowFragment(
               shadow->blurX, shadow->blurY, shadow->offsetX, shadow->offsetY, shadow->color,
               shadowIndex++, filter, 0.0f, alphaInput);
@@ -1930,11 +1932,13 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
           }
           currentSource = mergeShadowIntoChain(shadowResult, currentSource, shadowOnly);
         }
+        shadowChain = true;
         break;
       }
       case NodeType::InnerShadowFilter: {
         auto shadow = static_cast<const InnerShadowFilter*>(filter);
-        std::string alphaInput = alphaChainInput(currentSource, &alphaIndex);
+        std::string alphaInput =
+            shadowChain ? alphaChainInput(currentSource, &alphaIndex) : "SourceAlpha";
         std::string shadowResult =
             writeInnerShadowFragment(shadow->blurX, shadow->blurY, shadow->offsetX, shadow->offsetY,
                                      shadow->color, shadowIndex++, filter, 0.0f, alphaInput);
@@ -1946,22 +1950,28 @@ void SVGWriter::writeFilterList(const std::vector<LayerFilter*>& filters, int& s
           }
         }
         currentSource = mergeShadowIntoChain(shadowResult, currentSource, shadowOnly);
+        shadowChain = true;
         break;
       }
       case NodeType::ColorMatrixFilter:
         writeColorMatrixFilter(static_cast<const ColorMatrixFilter*>(filter), colorMatrixIndex,
                                currentSource);
+        shadowChain = false;
         break;
       case NodeType::BlendFilter:
         writeBlendFilter(static_cast<const BlendFilter*>(filter), shadowIndex, currentSource);
+        shadowChain = false;
         break;
       case NodeType::NoiseFilter:
         writeNoiseFilter(static_cast<const NoiseFilter*>(filter), noiseIndex, currentSource);
+        shadowChain = false;
         break;
       case NodeType::TextureFilter:
         writeTextureFilter(static_cast<const TextureFilter*>(filter), textureIndex, currentSource);
+        shadowChain = false;
         break;
       default:
+        shadowChain = false;
         break;
     }
   }
@@ -2701,16 +2711,18 @@ bool SVGWriter::isMaskOwner(const Layer* layer) const {
   // copy that another layer still paints stays visible. The lookup cannot depend on the current
   // layer path because callers test children before descending into them.
   bool found = false;
-  for (const auto& candidate : _context->sceneFrame->layers) {
+  const auto& layers = _context->sceneFrame->layers;
+  for (size_t candidateIndex = 0; candidateIndex < layers.size(); ++candidateIndex) {
+    const auto& candidate = layers[candidateIndex];
     if (candidate.source != layer || candidate.runtimeLayer == nullptr ||
         candidate.instancePath != currentScopePath()) {
       continue;
     }
     found = true;
     bool usedAsMask = false;
-    for (const auto& owner : _context->sceneFrame->layers) {
+    for (const auto& owner : layers) {
       if (owner.instancePath == candidate.instancePath && owner.runtimeLayer != nullptr &&
-          owner.runtimeLayer->mask() == candidate.runtimeLayer) {
+          owner.maskLayer == candidateIndex) {
         usedAsMask = true;
         break;
       }
@@ -2737,10 +2749,11 @@ const SVGDocumentSceneLayer* SVGWriter::actualMask(const Layer* owner) const {
 bool SVGWriter::hasValidMask(const Layer* layer) const {
   const auto* instance = scopedLayer(layer);
   if (instance == nullptr || instance->runtimeLayer == nullptr || _context->sceneFrame == nullptr ||
-      _context->sceneFrame->root == nullptr) {
+      _context->sceneFrame->root == nullptr ||
+      instance->maskLayer >= _context->sceneFrame->layers.size()) {
     return false;
   }
-  auto mask = instance->runtimeLayer->mask();
+  auto mask = _context->sceneFrame->layers[instance->maskLayer].runtimeLayer;
   bool valid = mask != nullptr && mask != instance->runtimeLayer && mask->visible() &&
                _context->sceneFrame->root->contains(instance->runtimeLayer) &&
                _context->sceneFrame->root->contains(mask);
@@ -3612,26 +3625,6 @@ size_t SVGWriter::writeLayerTransformTracks(SVGBuilder& out, const Layer* layer)
   return hostCount;
 }
 
-static bool ContainsTextDeep(const std::vector<Element*>& elements) {
-  for (const auto* element : elements) {
-    if (element == nullptr) {
-      continue;
-    }
-    if (element->nodeType() == NodeType::Text) {
-      return true;
-    }
-    if (element->nodeType() == NodeType::Group &&
-        ContainsTextDeep(static_cast<const Group*>(element)->elements)) {
-      return true;
-    }
-    if (element->nodeType() == NodeType::TextBox &&
-        !static_cast<const TextBox*>(element)->elements.empty()) {
-      return true;
-    }
-  }
-  return false;
-}
-
 static bool TextHasDrawableGlyphs(const Text* text) {
   for (const auto* run : text->glyphRuns) {
     if (run->font == nullptr || run->font->unitsPerEm <= 0 || run->glyphs.empty()) {
@@ -3655,7 +3648,7 @@ static bool CanBakeTextPaths(const SVGAnimationWriter& writer,
         }
         break;
       case NodeType::Group:
-        if (ContainsTextDeep(static_cast<const Group*>(element)->elements)) {
+        if (!CanBakeTextPaths(writer, static_cast<const Group*>(element)->elements)) {
           return false;
         }
         break;
@@ -4478,9 +4471,28 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   } else if (!layer->filters.empty() || !layer->styles.empty()) {
     const bool hasTextureFilter =
         std::any_of(layer->filters.begin(), layer->filters.end(), IsTextureFilterNode);
-    // TextureFilter uses the legacy primitive emitter, whose feTurbulence approximation is a
-    // vector output and must not be rejected by the native effect planner.
-    if (hasTextureFilter) {
+    bool hasBlurFilter = false;
+    bool hasShadowOnlyShadowFilter = false;
+    if (!hasTextureFilter) {
+      for (const auto* filter : layer->filters) {
+        if (filter == nullptr) {
+          continue;
+        }
+        if (filter->nodeType() == NodeType::BlurFilter) {
+          hasBlurFilter = true;
+        } else if (filter->nodeType() == NodeType::DropShadowFilter) {
+          hasShadowOnlyShadowFilter =
+              hasShadowOnlyShadowFilter || static_cast<const DropShadowFilter*>(filter)->shadowOnly;
+        } else if (filter->nodeType() == NodeType::InnerShadowFilter) {
+          hasShadowOnlyShadowFilter = hasShadowOnlyShadowFilter ||
+                                      static_cast<const InnerShadowFilter*>(filter)->shadowOnly;
+        }
+      }
+    }
+    const bool useLegacyBlurShadow = hasBlurFilter && hasShadowOnlyShadowFilter;
+    // TextureFilter and Blur plus shadowOnly shadow chains use the legacy aggregated emitter.
+    const bool useLegacyAggregated = hasTextureFilter || useLegacyBlurShadow;
+    if (useLegacyAggregated) {
       filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
     } else {
       auto& emitter = documentEmitterForScope();
@@ -4956,6 +4968,15 @@ static void WriteNativeTrimReveal(SVGBuilder& body, const PAGXDocument& doc,
   body.addAttribute("begin", "0s");
   body.addAttribute("dur", FormatMicroseconds(plan->durationUs));
   body.addAttribute("calcMode", "linear");
+  body.addAttribute("fill", "freeze");
+  body.closeElementSelfClosing();
+  // A frozen full-dash "1 1" leaves the closed-path start miter join unpainted in Chromium;
+  // "0 0" removes the dash pattern so the closing frame renders as a solid closed stroke.
+  body.openElement("set");
+  body.addAttribute("attributeName", "stroke-dasharray");
+  body.addAttribute("to", "0 0");
+  body.addAttribute("begin", FormatMicroseconds(plan->closeAtUs));
+  body.addAttribute("dur", "indefinite");
   body.addAttribute("fill", "freeze");
   body.closeElementSelfClosing();
   body.closeElement();

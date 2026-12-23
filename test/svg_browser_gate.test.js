@@ -569,6 +569,11 @@ function nativeRevealSmil(values = {}) {
   ];
 }
 
+function nativeRevealCloseSet(values = {}) {
+  return { localName: 'set', attributes: { attributeName: 'stroke-dasharray', to: '0 0',
+    begin: '1s', dur: 'indefinite', fill: 'freeze', ...values } };
+}
+
 function withDashSourceDOM(sourceDraws, leafValues, run, options = {}) {
   const saved = { document: global.document, getComputedStyle: global.getComputedStyle,
     flatten: global.svgGateFlattenContour, certify: global.svgGateCertifySegmentContours };
@@ -585,6 +590,9 @@ function withDashSourceDOM(sourceDraws, leafValues, run, options = {}) {
         getAttribute: function attribute(name) {
           return child.attributes && Object.prototype.hasOwnProperty.call(child.attributes, name) ?
             child.attributes[name] : null;
+        },
+        getAttributeNames: function attributeNames() {
+          return child.attributes ? Object.keys(child.attributes) : [];
         } };
     });
     return { localName: read('localName', 'path'), parentElement: svg,
@@ -915,6 +923,31 @@ test('near closure requires the computed dash state to match the source path clo
       assert.equal(result.sourceComplete, true);
       assert.equal(result.sourceDraws[0].passed, true);
     });
+  withDashSourceDOM([closedFull], [dashLeaf({ strokeDasharray: '0px, 0px', strokeDashoffset: '0px',
+    children: nativeRevealSmil() })], function closedSourceZeroDashAnimate(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+    });
+  withDashSourceDOM([closedFull], [dashLeaf({ strokeDasharray: '0px, 0px', strokeDashoffset: '0px',
+    children: nativeRevealSmil().concat([nativeRevealCloseSet()]) })],
+    function closedSourceZeroDashCloseSet(result) {
+      assert.equal(result.sourceComplete, true);
+      assert.equal(result.sourceDraws[0].passed, true);
+    });
+  withDashSourceDOM([openPrefix], [dashLeaf({ strokeDasharray: '0px, 0px', strokeDashoffset: '0px',
+    children: nativeRevealSmil().concat([nativeRevealCloseSet()]) })],
+    function openSourceZeroDashCloseSet(result) {
+      assert.equal(result.sourceComplete, false);
+      assert.equal(result.sourceDraws[0].passed, false);
+      assert.match(result.errors.join(' '), /correspondence failed/);
+    });
+  withDashSourceDOM([closedFull], [dashLeaf({ strokeDasharray: '0.5px, 1px', strokeDashoffset: '0px',
+    children: nativeRevealSmil().concat([nativeRevealCloseSet()]) })],
+    function closedSourceMidDashCloseSet(result) {
+      assert.equal(result.sourceComplete, false);
+      assert.equal(result.sourceDraws[0].passed, false);
+      assert.match(result.errors.join(' '), /correspondence failed/);
+    });
 });
 
 test('traditional closed four-edge paths keep the original certificate path', function traditionalFourEdgeCertificate() {
@@ -1060,7 +1093,7 @@ test('narrow dash reconstructs zero mid and full reveal with pathLength normaliz
     });
 });
 
-test('native reveal SMIL accepts only the normalized single animate dasharray format', function nativeRevealSmilFormat() {
+test('native reveal SMIL accepts only the normalized single animate dasharray format with optional close set', function nativeRevealSmilFormat() {
   function accepted(children, label, pathLength = '1', dasharray = '0px, 1px') {
     withDashSourceDOM([], [dashLeaf({ pathLength, strokeDasharray: dasharray,
       strokeDashoffset: '0px', children })], function checkAccepted(result) {
@@ -1082,6 +1115,11 @@ test('native reveal SMIL accepts only the normalized single animate dasharray fo
   accepted(nativeRevealSmil({ dur: '0.5s' }), 'fractional positive duration');
   accepted(nativeRevealSmil(), 'custom pathLength', '100', '0px, 100px');
   accepted(nativeRevealSmil(), 'fractional pathLength', '0.5', '0px, 0.5px');
+  accepted(nativeRevealSmil().concat([nativeRevealCloseSet()]), 'close set at duration');
+  accepted(nativeRevealSmil({ dur: '2s' }).concat([nativeRevealCloseSet({ begin: '2s' })]),
+    'close set begin equals duration');
+  accepted(nativeRevealSmil({ values: '0 1;1 1;1 1', keyTimes: '0;0.9999995;1', dur: '2s' })
+    .concat([nativeRevealCloseSet({ begin: '1.999999s' })]), 'close set at early close time');
   rejected(nativeRevealSmil(), 'missing pathLength', null);
   rejected(nativeRevealSmil(), 'empty pathLength', '');
   rejected(nativeRevealSmil(), 'zero pathLength', '0');
@@ -1132,6 +1170,44 @@ test('native reveal SMIL accepts only the normalized single animate dasharray fo
   rejected(nativeRevealSmil().concat([{ localName: 'desc', attributes: {} }]), 'extra element child');
   rejected([{ localName: 'set', attributes: { attributeName: 'stroke-dasharray', to: 'none',
     begin: '1s', dur: 'indefinite', fill: 'freeze' } }], 'only set child');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ to: 'none' })]), 'close set to none');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ to: '1 1' })]),
+    'close set to nonzero dash');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ to: '0px, 0px' })]),
+    'close set to pixel dash');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ begin: '2s' })]),
+    'close set begin beyond duration');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ begin: '1.000001s' })]),
+    'close set begin past duration');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ begin: '1' })]),
+    'close set begin without seconds unit');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ begin: '0s' })]), 'close set zero begin');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ begin: '-1s' })]),
+    'close set negative begin');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ begin: 'abc' })]),
+    'close set non-numeric begin');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ begin: '' })]), 'close set empty begin');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ attributeName: 'stroke-dashoffset' })]),
+    'close set wrong attributeName');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ dur: '1s' })]),
+    'close set finite duration');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ fill: 'remove' })]),
+    'close set non-freeze fill');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet({ calcMode: 'linear' })]),
+    'close set extra attribute');
+  rejected(nativeRevealSmil().concat([{ localName: 'set', attributes: {
+    attributeName: 'stroke-dasharray', to: '0 0', begin: '1s', fill: 'freeze' } }]),
+    'close set missing dur');
+  rejected(nativeRevealSmil().concat([{ localName: 'set', attributes: {
+    attributeName: 'stroke-dasharray', to: '0 0', begin: '1s', dur: 'indefinite' } }]),
+    'close set missing fill');
+  rejected(nativeRevealSmil().concat([{ localName: 'set', attributes: {
+    attributeName: 'stroke-dasharray', to: '0 0', dur: 'indefinite', fill: 'freeze' } }]),
+    'close set missing begin');
+  rejected([nativeRevealCloseSet()].concat(nativeRevealSmil()), 'close set before animate');
+  rejected(nativeRevealSmil().concat([nativeRevealCloseSet(), nativeRevealCloseSet()]),
+    'two set children');
+  rejected([nativeRevealCloseSet()], 'only valid set child');
   rejected([], 'no children');
 });
 

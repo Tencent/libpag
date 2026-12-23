@@ -769,9 +769,12 @@ bool AddShadowGraph(EffectPlanState* state, const SVGDocumentEffectSpec& spec,
     }
     alpha = morphology;
     if (!HasDiagnostic(*state, node, "effect-plan-approximated")) {
-      AddDiagnostic(state, node, "effect-plan-approximated", SVGDiagnosticAction::Approximated,
-                    "Spread style coverage is not certified; emitted as SVG feMorphology "
-                    "approximation.");
+      const bool innerStyle = spec.kind == SVGDocumentEffectKind::InnerShadowStyle;
+      const std::string styleType = innerStyle ? "InnerShadowStyle" : "DropShadowStyle";
+      const std::string styleId = node != nullptr ? node->id : std::string();
+      AddDiagnostic(
+          state, node, "effect-plan-approximated", SVGDiagnosticAction::Approximated,
+          styleType + " spread on '" + styleId + "' is approximated with SVG feMorphology.");
     }
     state->approximate = true;
   }

@@ -228,8 +228,11 @@ class SVGDocumentEmitter {
   void flushPendingOutputs(XMLBuilder& out, const std::vector<AccumulatedGeometry>& accumulator);
   bool canMergeNativeTextFillStroke(const std::vector<PendingOutput>& outputs, size_t index,
                                     const std::vector<AccumulatedGeometry>& accumulator) const;
+  bool fillPendingNeedsGlyphOutline(const std::vector<PendingOutput>& outputs, size_t index,
+                                    const std::vector<AccumulatedGeometry>& accumulator) const;
   void emitGeometryWithFs(XMLBuilder& out, const AccumulatedGeometry& entry,
-                          const FillStrokeInfo& fs, float alpha, size_t paintGroupStepCount);
+                          const FillStrokeInfo& fs, float alpha, size_t paintGroupStepCount,
+                          bool forceGlyphOutline = false);
 
   void applyPaintColor(XMLBuilder& out, const char* paintAttr, const ColorSource* color,
                        float painterAlpha, BlendMode blendMode, const Rect& shapeBounds,
@@ -271,7 +274,8 @@ class SVGDocumentEmitter {
   bool writeTextVariantAnimates(XMLBuilder& out, const Text* text,
                                 const SVGTextVariantAnimation& animation, const FillStrokeInfo& fs,
                                 const Matrix& m, float alpha,
-                                const std::vector<GlyphPaintStyle>& styles);
+                                const std::vector<GlyphPaintStyle>& styles,
+                                bool forceGlyphOutline = false);
   bool textVariantScopeFailure(const Text* text, const FillStrokeInfo& fs,
                                const std::vector<GlyphPaintStyle>& styles,
                                const std::vector<GlyphTransformOverride>& transforms,
@@ -323,7 +327,8 @@ class SVGDocumentEmitter {
                              const Node* shapeSource = nullptr);
   void writeText(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m,
                  float alpha, const std::vector<GlyphPaintStyle>& styles,
-                 const std::vector<GlyphTransformOverride>& transforms);
+                 const std::vector<GlyphTransformOverride>& transforms,
+                 bool forceGlyphOutline = false);
   bool writeGlyphGeometry(XMLBuilder& out, const Text* text, float originX, float originY,
                           const FillStrokeInfo& fs, float alpha, const Matrix& m,
                           const std::vector<GlyphPaintStyle>& styles,

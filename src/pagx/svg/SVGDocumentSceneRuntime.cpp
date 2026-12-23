@@ -563,18 +563,8 @@ bool SVGDocumentSceneRuntime::resolveMasks(SVGDocumentSceneFrame* frame) {
       layer.runtimeLayer->setMask(frame->layers[layer.maskLayer].runtimeLayer);
     }
   }
-  for (auto& layer : frame->layers) {
-    auto mask = layer.runtimeLayer->mask();
-    layer.maskLayer = NoIndex;
-    if (mask != nullptr) {
-      for (size_t i = 0; i < frame->layers.size(); i++) {
-        if (frame->layers[i].runtimeLayer == mask) {
-          layer.maskLayer = i;
-          break;
-        }
-      }
-    }
-  }
+  // A tgfx Layer holds one mask at a time, so shared masks stay addressable through each owner's
+  // resolved maskLayer index.
   return true;
 }
 

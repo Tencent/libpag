@@ -1416,6 +1416,43 @@ function inspectSourceDraws(options) {
     }
     return result;
   }
+  function elementAttributeNames(element) {
+    if (!element) return null;
+    if (typeof element.getAttributeNames === 'function') {
+      const names = element.getAttributeNames();
+      return Array.isArray(names) ? names : Array.from(names);
+    }
+    const attributes = element.attributes;
+    if (!attributes || typeof attributes !== 'object') return null;
+    if (typeof attributes.length === 'number') {
+      const names = [];
+      for (let index = 0; index < attributes.length; index++) {
+        const attribute = attributes[index];
+        if (!attribute || typeof attribute.name !== 'string') return null;
+        names.push(attribute.name);
+      }
+      return names;
+    }
+    return Object.keys(attributes);
+  }
+  function hasValidCloseSet(element, durSeconds) {
+    if (!element || element.localName !== 'set') return false;
+    const allowed = ['attributeName', 'to', 'begin', 'dur', 'fill'];
+    const names = elementAttributeNames(element);
+    if (!names || names.length !== allowed.length) return false;
+    for (let index = 0; index < names.length; index++) {
+      if (!allowed.includes(names[index])) return false;
+    }
+    if (element.getAttribute('attributeName') !== 'stroke-dasharray' ||
+        element.getAttribute('to') !== '0 0' || element.getAttribute('dur') !== 'indefinite' ||
+        element.getAttribute('fill') !== 'freeze') return false;
+    const begin = element.getAttribute('begin');
+    const secondsPattern = /^\d+(?:\.\d+)?s$/;
+    if (typeof begin !== 'string' || !secondsPattern.test(begin)) return false;
+    const beginSeconds = Number(begin.slice(0, -1));
+    if (!Number.isFinite(beginSeconds) || beginSeconds <= 0) return false;
+    return beginSeconds <= durSeconds;
+  }
   function hasNativeRevealSmil(element) {
     const numberPattern = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
     const secondsPattern = /^\d+(?:\.\d+)?s$/;
@@ -1427,13 +1464,15 @@ function inspectSourceDraws(options) {
     const pathLength = Number(pathLengthText);
     if (!Number.isFinite(pathLength) || pathLength <= 0) return false;
     const children = directElementChildren(element);
-    if (children.length !== 1 || children[0].localName !== 'animate') return false;
+    if (children.length < 1 || children.length > 2 || children[0].localName !== 'animate') return false;
     const animate = children[0];
     function attribute(name) { return animate.getAttribute(name); }
     if (attribute('attributeName') !== 'stroke-dasharray' || attribute('begin') !== '0s' ||
         attribute('calcMode') !== 'linear' || attribute('fill') !== 'freeze') return false;
     const dur = attribute('dur');
-    if (typeof dur !== 'string' || !secondsPattern.test(dur) || !(Number(dur.slice(0, -1)) > 0)) return false;
+    if (typeof dur !== 'string' || !secondsPattern.test(dur)) return false;
+    const durSeconds = Number(dur.slice(0, -1));
+    if (!Number.isFinite(durSeconds) || !(durSeconds > 0)) return false;
     const values = attribute('values');
     if (typeof values !== 'string') return false;
     const pairTexts = values.split(';');
@@ -1463,6 +1502,7 @@ function inspectSourceDraws(options) {
       if (index === keyParts.length - 1 && key !== 1) return false;
       previous = key;
     }
+    if (children.length === 2 && !hasValidCloseSet(children[1], durSeconds)) return false;
     return true;
   }
   function isAxisAlignedRectangle(outline) {
@@ -1714,7 +1754,10 @@ function inspectSourceDraws(options) {
         } else if (hasNativeRevealSmil(element)) {
           const runnerShape = narrowStrokeShape(element);
           if (runnerShape) {
-            if (style.strokeDasharray === 'none') {
+            const computedDashPair = parseDashPair(style.strokeDasharray);
+            const solidDash = style.strokeDasharray === 'none' ||
+              (computedDashPair !== null && computedDashPair[0] === 0 && computedDashPair[1] === 0);
+            if (solidDash) {
               if (!sourceTopology.closed) {
                 closureError = 'source path is open while the DOM paints a closed non-dashed narrow contour';
               }

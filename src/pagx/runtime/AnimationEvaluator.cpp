@@ -187,8 +187,8 @@ static bool ResolveRuntimeValue(Node* targetNode, Channel* channel, PAGXDocument
       return false;
     }
   }
-  if (!IsFiniteRuntimeValue(value) ||
-      (definition->isRuntimeValueValid != nullptr && !definition->isRuntimeValueValid(value))) {
+  // Runtime writers own numeric clamping, so non-finite values reach them to map or ignore.
+  if (definition->isRuntimeValueValid != nullptr && !definition->isRuntimeValueValid(value)) {
     return false;
   }
   *out = std::move(value);

@@ -1001,7 +1001,9 @@ static Polystar* ParsePolystar(const DOMNode* node, PAGXDocument* doc) {
     return nullptr;
   }
   polystar->type = GET_ENUM(node, "type", "star", doc, PolystarType);
-  polystar->pointCount = GetFloatAttribute(node, "pointCount", Default<Polystar>().pointCount, doc);
+  // Keep non-finite pointCount values so consumers can classify or clamp them at runtime.
+  auto pointCount = GetOptionalFloatAttribute(node, "pointCount", doc);
+  polystar->pointCount = pointCount.has_value() ? *pointCount : Default<Polystar>().pointCount;
   polystar->outerRadius =
       GetFloatAttribute(node, "outerRadius", Default<Polystar>().outerRadius, doc);
   polystar->innerRadius =

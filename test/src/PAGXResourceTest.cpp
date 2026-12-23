@@ -112,7 +112,7 @@ static tgfx::Bitmap ReferencePatternPixels(tgfx::Context* context,
   return bitmap;
 }
 
-PAGX_TEST(PAGXResourceTest, RuntimePatternOverridesAuthoredBytesButGlyphAndDefaultDoNot) {
+PAGX_TEST(PAGXResourceTest, AuthoredBytesStayAuthoritativeForPatternAndGlyphConsumers) {
   auto document = pagx::PAGXDocument::Make(16, 16);
   auto image = document->makeNode<pagx::Image>();
   image->filePath = "runtime-resource";
@@ -126,29 +126,78 @@ PAGX_TEST(PAGXResourceTest, RuntimePatternOverridesAuthoredBytesButGlyphAndDefau
   DeviceLockScope lock;
   ASSERT_TRUE(static_cast<bool>(lock));
   pagx::ImageResourceLimits limits = {};
+  // A locked context gives ImagePattern the decoded authored view even with a runtime image.
   auto pattern =
       pagx::ResolveImageResource(image, pagx::ImageConsumer::ImagePattern, limits, lock.context());
   ASSERT_EQ(pattern.state, pagx::ResourceState::Ready) << pattern.reason;
-  EXPECT_EQ(pattern.width, 3);
-  EXPECT_EQ(pattern.height, 4);
+  EXPECT_EQ(pattern.width, 2);
+  EXPECT_EQ(pattern.height, 2);
+  EXPECT_EQ(pattern.mimeType, "image/png");
+  ASSERT_NE(pattern.encodedData, nullptr);
+  ASSERT_NE(pattern.decodedImage, nullptr);
   auto patternPixels = ResourcePixels(pattern);
   ASSERT_FALSE(patternPixels.isEmpty());
-  EXPECT_FLOAT_EQ(patternPixels.getColor(1, 1).blue, 1);
-  EXPECT_FLOAT_EQ(patternPixels.getColor(1, 1).red, 0);
+  EXPECT_EQ(patternPixels.width(), 2);
+  EXPECT_EQ(patternPixels.height(), 2);
+  EXPECT_FLOAT_EQ(patternPixels.getColor(1, 1).red, 1);
+  EXPECT_FLOAT_EQ(patternPixels.getColor(1, 1).blue, 0);
+  EXPECT_NE(pattern.sourceIdentity, 0u);
   auto glyph = pagx::ResolveImageResource(image, pagx::ImageConsumer::BitmapGlyph, limits, nullptr);
   auto vmDefault =
       pagx::ResolveImageResource(image, pagx::ImageConsumer::ViewModelDefault, limits, nullptr);
   ASSERT_EQ(glyph.state, pagx::ResourceState::Ready) << glyph.reason;
   ASSERT_EQ(vmDefault.state, pagx::ResourceState::Ready) << vmDefault.reason;
   EXPECT_EQ(glyph.width, 2);
+  EXPECT_EQ(glyph.height, 2);
   EXPECT_EQ(vmDefault.width, 2);
+  EXPECT_EQ(vmDefault.height, 2);
   EXPECT_FLOAT_EQ(ResourcePixels(glyph).getColor(0, 0).red, 1);
   EXPECT_FLOAT_EQ(ResourcePixels(vmDefault).getColor(0, 0).red, 1);
-  EXPECT_NE(glyph.sourceIdentity, pattern.sourceIdentity);
+  // sourceIdentity hashes the authored encoded stream, so every authored consumer matches.
+  EXPECT_NE(glyph.sourceIdentity, 0u);
+  EXPECT_NE(vmDefault.sourceIdentity, 0u);
+  EXPECT_EQ(glyph.sourceIdentity, pattern.sourceIdentity);
+  EXPECT_EQ(vmDefault.sourceIdentity, pattern.sourceIdentity);
+  // Without a locked context an ImagePattern keeps the authored bytes as an encoded-only view.
+  auto encodedOnly =
+      pagx::ResolveImageResource(image, pagx::ImageConsumer::ImagePattern, limits, nullptr);
+  ASSERT_EQ(encodedOnly.state, pagx::ResourceState::Ready) << encodedOnly.reason;
+  EXPECT_EQ(encodedOnly.width, 2);
+  EXPECT_EQ(encodedOnly.height, 2);
+  EXPECT_EQ(encodedOnly.decodedImage, nullptr);
+  ASSERT_NE(encodedOnly.encodedData, nullptr);
+  EXPECT_EQ(encodedOnly.mimeType, "image/png");
+  EXPECT_EQ(encodedOnly.sourceIdentity, pattern.sourceIdentity);
+  auto encodedOnlyPixels = ResourcePixels(encodedOnly);
+  ASSERT_FALSE(encodedOnlyPixels.isEmpty());
+  EXPECT_EQ(encodedOnlyPixels.width(), 2);
+  EXPECT_EQ(encodedOnlyPixels.height(), 2);
+  EXPECT_FLOAT_EQ(encodedOnlyPixels.getColor(1, 1).red, 1);
+  EXPECT_FLOAT_EQ(encodedOnlyPixels.getColor(1, 1).blue, 0);
+  // With no authored bytes, ImagePattern falls back to snapshotting the runtime image.
+  image->data = nullptr;
+  auto runtimePattern =
+      pagx::ResolveImageResource(image, pagx::ImageConsumer::ImagePattern, limits, lock.context());
+  ASSERT_EQ(runtimePattern.state, pagx::ResourceState::Ready) << runtimePattern.reason;
+  EXPECT_EQ(runtimePattern.width, 3);
+  EXPECT_EQ(runtimePattern.height, 4);
+  EXPECT_EQ(runtimePattern.mimeType, "image/png");
+  ASSERT_NE(runtimePattern.encodedData, nullptr);
+  ASSERT_NE(runtimePattern.decodedImage, nullptr);
+  EXPECT_NE(runtimePattern.sourceIdentity, 0u);
+  EXPECT_NE(runtimePattern.sourceIdentity, pattern.sourceIdentity);
+  auto runtimePixels = ResourcePixels(runtimePattern);
+  ASSERT_FALSE(runtimePixels.isEmpty());
+  EXPECT_EQ(runtimePixels.width(), 3);
+  EXPECT_EQ(runtimePixels.height(), 4);
+  EXPECT_FLOAT_EQ(runtimePixels.getColor(1, 1).blue, 1);
+  EXPECT_FLOAT_EQ(runtimePixels.getColor(1, 1).red, 0);
+  // A runtime snapshot needs a locked context, so the authored-less no-context path fails.
   auto failed =
       pagx::ResolveImageResource(image, pagx::ImageConsumer::ImagePattern, limits, nullptr);
   EXPECT_EQ(failed.state, pagx::ResourceState::Failed);
   EXPECT_EQ(failed.encodedData, nullptr);
+  EXPECT_EQ(failed.decodedImage, nullptr);
   EXPECT_FALSE(failed.reason.empty());
 }
 

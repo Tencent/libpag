@@ -661,6 +661,17 @@ bool HasAdaptiveGlyphStroke(const FillStrokeInfo& fs) {
          dash.pattern.mode == tgfx::evaluation::DashMode::Adaptive;
 }
 
+// Adaptive glyph dashes and animated aligned glyph strokes both require glyph geometry output
+// (materialized dash paths or native clip/mask bands) instead of SVG text.
+bool GlyphStrokeNeedsOutline(const FillStrokeInfo& fs, const SVGAnimationWriter* animator) {
+  if (HasAdaptiveGlyphStroke(fs)) {
+    return true;
+  }
+  return fs.stroke != nullptr && fs.stroke->width > 0.0f &&
+         fs.stroke->align != StrokeAlign::Center && animator != nullptr &&
+         animator->HasPainterAnimates(nullptr, fs.stroke);
+}
+
 bool AdaptiveDashWidthChangesPattern(const Stroke* stroke, const SVGAnimationWriter* animator) {
   if (stroke == nullptr || animator == nullptr) {
     return false;
@@ -2288,6 +2299,29 @@ bool SVGDocumentEmitter::canMergeNativeTextFillStroke(
   return true;
 }
 
+bool SVGDocumentEmitter::fillPendingNeedsGlyphOutline(
+    const std::vector<PendingOutput>& outputs, size_t index,
+    const std::vector<AccumulatedGeometry>& accumulator) const {
+  if (index + 1 >= outputs.size()) {
+    return false;
+  }
+  const auto& fillPending = outputs[index];
+  const auto& strokePending = outputs[index + 1];
+  if (fillPending.fs.fill == nullptr || fillPending.fs.stroke != nullptr ||
+      strokePending.fs.fill != nullptr || strokePending.fs.stroke == nullptr) {
+    return false;
+  }
+  if (fillPending.begin + 1 != fillPending.end || fillPending.begin >= accumulator.size() ||
+      fillPending.begin != strokePending.begin || fillPending.end != strokePending.end) {
+    return false;
+  }
+  const auto& entry = accumulator[fillPending.begin];
+  if (entry.element == nullptr || entry.element->nodeType() != NodeType::Text) {
+    return false;
+  }
+  return GlyphStrokeNeedsOutline(strokePending.fs, _animator);
+}
+
 void SVGDocumentEmitter::flushPendingOutputs(XMLBuilder& out,
                                              const std::vector<AccumulatedGeometry>& accumulator) {
   if (_pendingOutputs.empty()) {
@@ -2300,6 +2334,7 @@ void SVGDocumentEmitter::flushPendingOutputs(XMLBuilder& out,
     if (pending.begin >= accumulator.size() || pending.begin >= pending.end) {
       continue;
     }
+    const bool forceGlyphOutline = fillPendingNeedsGlyphOutline(outputs, outputIndex, accumulator);
     const bool nativeTextCapture =
         pending.begin + 1 == pending.end && pending.end <= accumulator.size() &&
         _textMode == SVGTextExportMode::Native && accumulator[pending.begin].element != nullptr &&
@@ -2310,12 +2345,12 @@ void SVGDocumentEmitter::flushPendingOutputs(XMLBuilder& out,
         FillStrokeInfo merged = pending.fs;
         merged.stroke = outputs[outputIndex + 1].fs.stroke;
         emitGeometryWithFs(out, accumulator[pending.begin], merged, pending.alpha,
-                           pending.paintGroupStepCount);
+                           pending.paintGroupStepCount, forceGlyphOutline);
         ++outputIndex;
         continue;
       }
       emitGeometryWithFs(out, accumulator[pending.begin], pending.fs, pending.alpha,
-                         pending.paintGroupStepCount);
+                         pending.paintGroupStepCount, forceGlyphOutline);
       continue;
     }
     size_t i = pending.begin;
@@ -2333,7 +2368,7 @@ void SVGDocumentEmitter::flushPendingOutputs(XMLBuilder& out,
         continue;
       }
       emitGeometryWithFs(out, accumulator[i], pending.fs, pending.alpha,
-                         pending.paintGroupStepCount);
+                         pending.paintGroupStepCount, forceGlyphOutline);
       ++i;
     }
   }
@@ -2612,7 +2647,7 @@ bool SVGDocumentEmitter::writePendingElementAnimates(XMLBuilder& out, const Fill
 
 void SVGDocumentEmitter::emitGeometryWithFs(XMLBuilder& out, const AccumulatedGeometry& entry,
                                             const FillStrokeInfo& fs, float alpha,
-                                            size_t paintGroupStepCount) {
+                                            size_t paintGroupStepCount, bool forceGlyphOutline) {
   if (entry.element == nullptr) {
     return;
   }
@@ -2674,7 +2709,7 @@ void SVGDocumentEmitter::emitGeometryWithFs(XMLBuilder& out, const AccumulatedGe
       break;
     case NodeType::Text:
       writeText(out, static_cast<const Text*>(entry.element), localFs, entry.transform, alpha,
-                entry.glyphStyles, entry.glyphTransforms);
+                entry.glyphStyles, entry.glyphTransforms, forceGlyphOutline);
       break;
     default:
       break;
@@ -5321,7 +5356,8 @@ bool SVGDocumentEmitter::writeTextVariantAnimates(XMLBuilder& out, const Text* t
                                                   const SVGTextVariantAnimation& animation,
                                                   const FillStrokeInfo& fs, const Matrix& m,
                                                   float alpha,
-                                                  const std::vector<GlyphPaintStyle>& styles) {
+                                                  const std::vector<GlyphPaintStyle>& styles,
+                                                  bool forceGlyphOutline) {
   const std::string name = ReportName(text);
   const Point renderPos = text->renderPosition();
   if (!std::isfinite(renderPos.x) || !std::isfinite(renderPos.y)) {
@@ -5336,7 +5372,8 @@ bool SVGDocumentEmitter::writeTextVariantAnimates(XMLBuilder& out, const Text* t
     RuntimeGlyphItems glyphItems = {};
   };
   const bool nativeRequested = _textMode == SVGTextExportMode::Native &&
-                               !HasGlyphPaintOverrides(styles) && !HasAdaptiveGlyphStroke(fs);
+                               !HasGlyphPaintOverrides(styles) &&
+                               !GlyphStrokeNeedsOutline(fs, _animator) && !forceGlyphOutline;
   std::vector<VariantRender> renders = {};
   renders.reserve(animation.variants.size());
   for (size_t index = 0; index < animation.variants.size(); ++index) {
@@ -5484,7 +5521,8 @@ bool SVGDocumentEmitter::writeTextVariantAnimates(XMLBuilder& out, const Text* t
 void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs,
                                    const Matrix& m, float alpha,
                                    const std::vector<GlyphPaintStyle>& styles,
-                                   const std::vector<GlyphTransformOverride>& transforms) {
+                                   const std::vector<GlyphTransformOverride>& transforms,
+                                   bool forceGlyphOutline) {
   if (text == nullptr) {
     return;
   }
@@ -5514,7 +5552,8 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
         if (_animator->failed() || _animator->TrackBudget().strict) {
           return;
         }
-      } else if (writeTextVariantAnimates(out, text, *animation, fs, m, alpha, styles)) {
+      } else if (writeTextVariantAnimates(out, text, *animation, fs, m, alpha, styles,
+                                          forceGlyphOutline)) {
         return;
       } else if (_animator->failed() || _animator->TrackBudget().strict) {
         return;
@@ -5539,7 +5578,7 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
     return;
   }
   const bool hasGlyphStyleOverride = HasGlyphPaintOverrides(styles);
-  const bool adaptiveGlyphStroke = HasAdaptiveGlyphStroke(fs);
+  const bool glyphOutlineStroke = GlyphStrokeNeedsOutline(fs, _animator);
   const bool positionAnimated = _animator != nullptr && _animator->HasTextPositionAnimates(text);
   bool groupActive = _currentGroupTransformActive;
   bool groupHosted = _currentGroupHosted;
@@ -5568,8 +5607,8 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
     renderPos.y += fs.textBox->padding.top;
   }
   bool handled = false;
-  const bool nativeRequested =
-      _textMode == SVGTextExportMode::Native && !hasGlyphStyleOverride && !adaptiveGlyphStroke;
+  const bool nativeRequested = _textMode == SVGTextExportMode::Native && !hasGlyphStyleOverride &&
+                               !glyphOutlineStroke && !forceGlyphOutline;
   if (runtimeShaped) {
     if (nativeRequested) {
       if (text->text.find('\n') != std::string::npos) {
@@ -5642,7 +5681,7 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
     }
   }
   if (!handled && _textMode == SVGTextExportMode::Fidelity && _embedFontsAsWoff2 &&
-      !_outlineTextAsLayer && !hasGlyphStyleOverride && !adaptiveGlyphStroke) {
+      !_outlineTextAsLayer && !hasGlyphStyleOverride && !glyphOutlineStroke && !forceGlyphOutline) {
     writeWoff2Text(out, text, fs, innerMatrix, alpha, &handled);
   }
   if (!handled) {
