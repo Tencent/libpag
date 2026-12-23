@@ -18,6 +18,7 @@
 
 #include <fstream>
 #include "base/utils/TimeUtil.h"
+#include "pag/file.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-warning-option"
 #pragma clang diagnostic ignored "-Wdeprecated-literal-operator"
@@ -98,6 +99,96 @@ PAG_PIXEL_TEST(PAGFilterTest, MotionBlur) {
   pagFile->setCurrentTime(600000);
   pagPlayer->flush();
   EXPECT_TRUE(Baseline::Compare(pagSurface, "PAGFilterTest/MotionBlur_600000"));
+}
+
+static std::shared_ptr<PAGFile> MakeOversizedMotionTileFile(int outputHeight, bool motionBlur,
+                                                            bool withMosaic) {
+  auto composition = new VectorComposition();
+  composition->id = 1;
+  composition->width = 720;
+  composition->height = 1280;
+  composition->frameRate = 24;
+  composition->duration = 48;
+
+  auto layer = new SolidLayer();
+  layer->id = 2;
+  layer->duration = composition->duration;
+  layer->containingComposition = composition;
+  layer->width = 640;
+  layer->height = 512;
+  layer->solidColor = {15, 150, 220};
+  layer->motionBlur = motionBlur;
+  layer->transform = Transform2D::MakeDefault().release();
+  layer->transform->anchorPoint->value = Point::Make(320, 256);
+  delete layer->transform->position;
+  auto keyframe = new Keyframe<Point>();
+  keyframe->startTime = 0;
+  keyframe->endTime = 47;
+  keyframe->interpolationType = KeyframeInterpolationType::Linear;
+  keyframe->startValue = Point::Make(360, 400);
+  keyframe->endValue = Point::Make(360, 880);
+  layer->transform->position = new AnimatableProperty<Point>({keyframe});
+
+  auto tile = new MotionTileEffect();
+  tile->effectOpacity = new Property<Opacity>(255);
+  tile->tileCenter = new Property<Point>(Point::Make(320, 256));
+  tile->tileWidth = new Property<float>(100);
+  tile->tileHeight = new Property<float>(100);
+  tile->outputWidth = new Property<float>(100);
+  tile->outputHeight = new Property<float>(outputHeight);
+  tile->mirrorEdges = new Property<bool>(false);
+  tile->phase = new Property<float>(0);
+  tile->horizontalPhaseShift = new Property<bool>(false);
+  layer->effects.push_back(tile);
+
+  if (withMosaic) {
+    auto mosaic = new MosaicEffect();
+    mosaic->effectOpacity = new Property<Opacity>(255);
+    mosaic->horizontalBlocks = new Property<uint16_t>(8);
+    mosaic->verticalBlocks = new Property<uint16_t>(8);
+    mosaic->sharpColors = new Property<bool>(false);
+    layer->effects.push_back(mosaic);
+  }
+  composition->layers.push_back(layer);
+
+  auto file = Codec::VerifyAndMake({composition}, {});
+  if (file == nullptr) {
+    return nullptr;
+  }
+  auto bytes = Codec::Encode(file);
+  if (bytes == nullptr) {
+    return nullptr;
+  }
+  return PAGFile::Load(bytes->data(), bytes->length());
+}
+
+/**
+ * 用例描述: 超大 Motion Tile 叠加其他滤镜时限制中间纹理尺寸
+ */
+PAG_TEST(PAGFilterTest, OversizedMotionTile) {
+  auto checkLayerVisible = [](int outputHeight, bool motionBlur, bool withMosaic) {
+    auto pagFile = MakeOversizedMotionTileFile(outputHeight, motionBlur, withMosaic);
+    ASSERT_NE(pagFile, nullptr);
+    auto pagSurface = PAGSurface::MakeOffscreen(720, 1280);
+    ASSERT_NE(pagSurface, nullptr);
+    auto pagPlayer = std::make_shared<PAGPlayer>();
+    pagPlayer->setSurface(pagSurface);
+    pagPlayer->setComposition(pagFile);
+    pagPlayer->setProgress((24 + 0.1) / 48.0);
+    pagPlayer->flush();
+    std::vector<uint8_t> pixels(720 * 1280 * 4, 0);
+    ASSERT_TRUE(pagSurface->readPixels(ColorType::RGBA_8888, AlphaType::Unpremultiplied,
+                                       pixels.data(), 720 * 4));
+    auto center = &pixels[(640 * 720 + 360) * 4];
+    EXPECT_EQ(center[3], 255);
+    EXPECT_EQ(center[0], 15);
+    EXPECT_EQ(center[1], 150);
+    EXPECT_EQ(center[2], 220);
+  };
+
+  checkLayerVisible(3201, true, false);
+  checkLayerVisible(3201, false, true);
+  checkLayerVisible(3201, false, false);
 }
 
 /**
