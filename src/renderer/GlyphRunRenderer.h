@@ -62,11 +62,11 @@ class GlyphRunRenderer {
    * Builds a TextBlob from a Text element's embedded GlyphRuns (pagx::GlyphRun), applying the
    * inverse matrix to convert from layout coordinates to Text local coordinates. Writes the
    * resulting TextBlob and per-glyph anchors directly into text->glyphData. Valid run-local
-   * clusterText/clusterOffsets become TextBlob run cluster metadata; embedded Fonts receive
-   * GlyphID-to-UTF-8 sequence mappings from explicit glyphUnicodeSequences, or from validated
-   * source slots when the Text has no explicit run metadata. Mapped typefaces stay out of the Font
-   * render cache and mappingTable lets Texts with a consistent Font mapping share one typeface.
-   * The built TextBlob's PDF text policy follows text->emitPdfText.
+   * clusterText/clusterOffsets become TextBlob run cluster metadata; runs without verifiable
+   * source text keep empty metadata. Embedded Fonts receive GlyphID-to-UTF-8 sequence mappings only
+   * from explicit glyphUnicodeSequences; mapped typefaces stay out of the Font render cache and
+   * mappingTable lets Texts with a consistent Font mapping share one typeface. The built TextBlob's
+   * PDF text policy follows text->emitPdfText.
    *
    * Side effect: lazily caches a built tgfx::Typeface on each referenced pagx::Font node, so
    * concurrent calls touching overlapping Font nodes are not safe; callers must serialize per
@@ -76,24 +76,22 @@ class GlyphRunRenderer {
                             GlyphRunMappingTable* mappingTable = nullptr);
 
   /**
-   * Aggregates embedded GlyphRun mappings across the document's Text nodes so consistent Fonts can
-   * share one mapped typeface during a layer build.
+   * Collects explicit glyphUnicodeSequences mappings across the document's Text nodes so consistent
+   * Fonts can share one mapped typeface during a layer build.
    */
   static std::shared_ptr<GlyphRunMappingTable> BuildMappingTable(const PAGXDocument& document);
 
   /**
    * Builds a TextBlob from runtime layout glyph runs (TextLayoutGlyphRun), applying the inverse
    * matrix to convert from layout coordinates to Text local coordinates. Valid run-local
-   * clusterText/clusterOffsets are forwarded to TextBlob; otherwise each written run stores its
-   * own actualText in TextBlob text.
+   * clusterText/clusterOffsets are forwarded to TextBlob; runs without valid metadata keep empty
+   * source text.
    *
-   * @param actualText Fallback text assigned to the first written run when no written run carries
-   * actualText.
    * @param emitPdfText True to generate selectable PDF text for the built TextBlob.
    */
   static std::shared_ptr<tgfx::TextBlob> BuildTextBlobFromLayoutRuns(
       const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix,
-      const std::string& actualText, bool emitPdfText = true);
+      bool emitPdfText = true);
 
  private:
   static std::shared_ptr<tgfx::Typeface> BuildTypefaceFromFont(Font* fontNode);

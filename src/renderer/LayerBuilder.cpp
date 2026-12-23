@@ -1287,7 +1287,7 @@ class LayerBuilderContext {
   void PrepareTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
     if (!text->glyphData->layoutRuns.empty()) {
       text->glyphData->textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
-          text->glyphData->layoutRuns, inverseMatrix, text->text, text->emitPdfText);
+          text->glyphData->layoutRuns, inverseMatrix, text->emitPdfText);
     } else if (!text->glyphRuns.empty()) {
       GlyphRunRenderer::BuildTextBlob(text, inverseMatrix, GetMappingTable());
     }
@@ -1370,14 +1370,9 @@ class LayerBuilderContext {
       FnvMixVector(&h, run->clusterOffsets);
       FnvMixStringVector(&h, run->glyphUnicodeSequences);
     }
-    // 5. Source text consumed to derive the TextBlob actualText.
-    FnvMixVector(&h, text->text);
-    // 6. PDF text emission policy.
+    // 5. PDF text emission policy.
     bool emitPdfText = text->emitPdfText;
     FnvMix(&h, &emitPdfText, sizeof(emitPdfText));
-    // 7. Legacy glyph text inference policy.
-    bool allowLegacyGlyphTextInference = text->allowLegacyGlyphTextInference;
-    FnvMix(&h, &allowLegacyGlyphTextInference, sizeof(allowLegacyGlyphTextInference));
     return h;
   }
 

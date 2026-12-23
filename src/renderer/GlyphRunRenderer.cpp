@@ -32,8 +32,6 @@
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/utils/Base64.h"
-#include "renderer/BidiResolver.h"
-#include "renderer/LineBreaker.h"
 #include "renderer/ToTGFX.h"
 #include "renderer/UTF8Utils.h"
 #include "tgfx/core/CustomTypeface.h"
@@ -46,32 +44,6 @@
 namespace pagx {
 
 using GlyphUnicodeSequenceMap = std::unordered_map<tgfx::GlyphID, std::string>;
-
-struct UTF8Codepoint {
-  const char* data = nullptr;
-  size_t length = 0;
-  tgfx::Unichar unichar = 0;
-};
-
-// DecodeUTF8 reports invalid sequences as one-byte U+FFFD, which stays distinguishable from a
-// valid three-byte literal U+FFFD.
-static bool ParseUTF8Codepoints(const std::string& text, std::vector<UTF8Codepoint>* codepoints) {
-  size_t offset = 0;
-  while (offset < text.size()) {
-    int32_t decoded = 0;
-    size_t consumed = DecodeUTF8(text.data() + offset, text.size() - offset, &decoded);
-    if (consumed == 0 || (decoded == 0xFFFD && consumed == 1)) {
-      return false;
-    }
-    UTF8Codepoint codepoint = {};
-    codepoint.data = text.data() + offset;
-    codepoint.length = consumed;
-    codepoint.unichar = static_cast<tgfx::Unichar>(decoded);
-    codepoints->push_back(codepoint);
-    offset += consumed;
-  }
-  return true;
-}
 
 static bool IsValidUTF8Text(const std::string& text) {
   if (text.empty()) {
@@ -151,8 +123,7 @@ static GlyphPositionMode PromoteMode(GlyphPositionMode a, GlyphPositionMode b) {
 static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font& font,
                                 const tgfx::GlyphID* glyphs, size_t count,
                                 const std::vector<tgfx::Matrix>& glyphMatrices,
-                                GlyphPositionMode mode, const std::string& legacyText,
-                                const std::string* clusterText = nullptr,
+                                GlyphPositionMode mode, const std::string* clusterText = nullptr,
                                 const std::vector<uint32_t>* clusterOffsets = nullptr) {
   const bool hasClusterText = clusterText != nullptr && clusterOffsets != nullptr &&
                               HasValidGlyphRunClusters(*clusterText, *clusterOffsets, count);
@@ -160,10 +131,8 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       hasClusterText ? std::string_view(*clusterText) : std::string_view();
   const std::vector<uint32_t> emptyOffsets = {};
   const auto& offsets = hasClusterText ? *clusterOffsets : emptyOffsets;
-  const tgfx::TextBlobBuilder::RunBuffer* buffer = nullptr;
   if (mode == GlyphPositionMode::Matrix) {
     auto& runBuffer = builder.allocRunMatrix(font, count, text, offsets);
-    buffer = &runBuffer;
     memcpy(runBuffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
     for (size_t i = 0; i < count; i++) {
       auto& m = glyphMatrices[i];
@@ -177,7 +146,6 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
     }
   } else if (mode == GlyphPositionMode::RSXform) {
     auto& runBuffer = builder.allocRunRSXform(font, count, text, offsets);
-    buffer = &runBuffer;
     memcpy(runBuffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
     auto* xforms = reinterpret_cast<tgfx::RSXform*>(runBuffer.positions);
     for (size_t i = 0; i < count; i++) {
@@ -187,16 +155,12 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
     }
   } else {
     auto& runBuffer = builder.allocRunPos(font, count, text, offsets);
-    buffer = &runBuffer;
     memcpy(runBuffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
     auto* positions = reinterpret_cast<tgfx::Point*>(runBuffer.positions);
     for (size_t i = 0; i < count; i++) {
       positions[i] =
           tgfx::Point::Make(glyphMatrices[i].getTranslateX(), glyphMatrices[i].getTranslateY());
     }
-  }
-  if (!hasClusterText) {
-    buffer->text->assign(legacyText);
   }
 }
 
@@ -325,11 +289,6 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
   return typeface;
 }
 
-struct ResolvedGlyphRun {
-  std::shared_ptr<tgfx::Typeface> typeface = nullptr;
-  std::string actualText = {};
-};
-
 struct EmbeddedGlyphMapping {
   Font* font = nullptr;
   tgfx::GlyphID glyphID = 0;
@@ -359,10 +318,6 @@ static void AccumulateFontMappingState(std::unordered_map<Font*, FontMappingStat
   }
 }
 
-static bool IsGlyphRunSeparator(const UTF8Codepoint& codepoint) {
-  return codepoint.length == 1 && (codepoint.data[0] == '\n' || codepoint.data[0] == '\t');
-}
-
 // Static font mappings describe one glyph's confirmed UTF-8 scalar sequence; attached layout
 // separators and invalid scalar encodings stay unknown.
 static bool IsValidStaticUnicodeSequence(const std::string& sequence) {
@@ -382,138 +337,6 @@ static bool IsValidStaticUnicodeSequence(const std::string& sequence) {
   return true;
 }
 
-// Rejects code points that LineBreaker classifies as combining marks or emoji components, whose
-// glyph order or one-to-one source slot mapping cannot be verified from the slot-consuming PAGX
-// contract.
-static bool IsUnsafeMappingCodepoint(tgfx::Unichar unichar) {
-  return LineBreaker::GetLineBreakClass(unichar) == LineBreakClass::CM;
-}
-
-static bool HasUnsafeEmbeddedBidi(const std::string& text) {
-  if (text.empty()) {
-    return false;
-  }
-  auto bidi = BidiResolver::Resolve(text);
-  if (bidi.isRTL) {
-    return true;
-  }
-  for (const auto& run : bidi.runs) {
-    if (run.level != 0) {
-      return true;
-    }
-  }
-  return false;
-}
-
-static bool ConsumeEmbeddedCodepoint(const std::vector<UTF8Codepoint>& codepoints,
-                                     size_t* codepointIndex, std::string* pendingSeparators,
-                                     UTF8Codepoint* codepoint) {
-  while (*codepointIndex < codepoints.size() && IsGlyphRunSeparator(codepoints[*codepointIndex])) {
-    const auto& separator = codepoints[*codepointIndex];
-    pendingSeparators->append(separator.data, separator.length);
-    (*codepointIndex)++;
-  }
-  if (*codepointIndex >= codepoints.size()) {
-    return false;
-  }
-  *codepoint = codepoints[*codepointIndex];
-  (*codepointIndex)++;
-  return true;
-}
-
-static void FlushPendingSeparators(std::string* pendingSeparators, std::string* actualText) {
-  if (pendingSeparators->empty()) {
-    return;
-  }
-  actualText->append(*pendingSeparators);
-  pendingSeparators->clear();
-}
-
-static bool CollectEmbeddedRunTexts(const GlyphRun& run,
-                                    const std::vector<UTF8Codepoint>& codepoints,
-                                    size_t* codepointIndex, std::string* pendingSeparators,
-                                    ResolvedGlyphRun* resolved,
-                                    std::vector<EmbeddedGlyphMapping>* mappings) {
-  for (size_t i = 0; i < run.glyphs.size(); i++) {
-    UTF8Codepoint codepoint = {};
-    if (!ConsumeEmbeddedCodepoint(codepoints, codepointIndex, pendingSeparators, &codepoint)) {
-      return false;
-    }
-    FlushPendingSeparators(pendingSeparators, &resolved->actualText);
-    if (run.glyphs[i] != 0) {
-      resolved->actualText.append(codepoint.data, codepoint.length);
-      if (mappings != nullptr) {
-        EmbeddedGlyphMapping mapping = {};
-        mapping.font = run.font;
-        mapping.glyphID = run.glyphs[i];
-        mapping.unicodeSequence.assign(codepoint.data, codepoint.length);
-        mappings->push_back(mapping);
-      }
-    }
-  }
-  return true;
-}
-
-static bool ComputeEmbeddedMappingEligibility(const Text& text,
-                                              std::vector<UTF8Codepoint>* codepoints) {
-  bool sourceValid = ParseUTF8Codepoints(text.text, codepoints);
-  size_t sourceSlotCount = 0;
-  bool unsafeSource = false;
-  if (sourceValid) {
-    for (const auto& codepoint : *codepoints) {
-      if (IsGlyphRunSeparator(codepoint)) {
-        continue;
-      }
-      sourceSlotCount++;
-      if (!unsafeSource && IsUnsafeMappingCodepoint(codepoint.unichar)) {
-        unsafeSource = true;
-      }
-    }
-    if (!unsafeSource) {
-      unsafeSource = HasUnsafeEmbeddedBidi(text.text);
-    }
-  }
-  size_t glyphSlotCount = 0;
-  for (const auto* run : text.glyphRuns) {
-    if (run == nullptr || run->glyphs.empty()) {
-      continue;
-    }
-    glyphSlotCount += run->glyphs.size();
-  }
-  return sourceValid && !unsafeSource && sourceSlotCount == glyphSlotCount;
-}
-
-static bool CollectEmbeddedMappingEntries(const Text& text,
-                                          std::vector<EmbeddedGlyphMapping>* entries) {
-  std::vector<UTF8Codepoint> codepoints = {};
-  if (!ComputeEmbeddedMappingEligibility(text, &codepoints)) {
-    return false;
-  }
-  size_t codepointIndex = 0;
-  std::string pendingSeparators = {};
-  for (const auto* run : text.glyphRuns) {
-    if (run == nullptr || run->glyphs.empty()) {
-      continue;
-    }
-    ResolvedGlyphRun resolved = {};
-    if (!CollectEmbeddedRunTexts(*run, codepoints, &codepointIndex, &pendingSeparators, &resolved,
-                                 entries)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-static bool HasExplicitGlyphRunMetadata(const Text& text) {
-  for (const auto* run : text.glyphRuns) {
-    if (run != nullptr && (!run->clusterText.empty() || !run->clusterOffsets.empty() ||
-                           !run->glyphUnicodeSequences.empty())) {
-      return true;
-    }
-  }
-  return false;
-}
-
 static void CollectExplicitRunMappingEntries(const GlyphRun& run,
                                              std::vector<EmbeddedGlyphMapping>* entries) {
   if (run.glyphs.empty() || run.glyphUnicodeSequences.size() != run.glyphs.size()) {
@@ -531,21 +354,14 @@ static void CollectExplicitRunMappingEntries(const GlyphRun& run,
   }
 }
 
-static bool CollectTextMappingEntries(const Text& text,
+static void CollectTextMappingEntries(const Text& text,
                                       std::vector<EmbeddedGlyphMapping>* entries) {
-  if (!HasExplicitGlyphRunMetadata(text)) {
-    if (!text.allowLegacyGlyphTextInference) {
-      return false;
-    }
-    return CollectEmbeddedMappingEntries(text, entries);
-  }
   for (const auto* run : text.glyphRuns) {
     if (run == nullptr || run->glyphs.empty()) {
       continue;
     }
     CollectExplicitRunMappingEntries(*run, entries);
   }
-  return true;
 }
 
 static bool MappingCoversState(const GlyphRunMappingTable::Entry& entry,
@@ -591,7 +407,8 @@ std::shared_ptr<GlyphRunMappingTable> GlyphRunRenderer::BuildMappingTable(
     }
     const auto* text = static_cast<const Text*>(node.get());
     std::vector<EmbeddedGlyphMapping> entries = {};
-    if (!CollectTextMappingEntries(*text, &entries) || entries.empty()) {
+    CollectTextMappingEntries(*text, &entries);
+    if (entries.empty()) {
       continue;
     }
     std::unordered_map<Font*, FontMappingState> fontStates = {};
@@ -621,50 +438,14 @@ std::shared_ptr<GlyphRunMappingTable> GlyphRunRenderer::BuildMappingTable(
   return table;
 }
 
-static void SkipEmbeddedRunSource(size_t glyphCount, const std::vector<UTF8Codepoint>& codepoints,
-                                  size_t* codepointIndex, std::string* pendingSeparators) {
-  for (size_t i = 0; i < glyphCount; i++) {
-    UTF8Codepoint codepoint = {};
-    if (!ConsumeEmbeddedCodepoint(codepoints, codepointIndex, pendingSeparators, &codepoint)) {
-      break;
-    }
-  }
-}
-
-static void AppendTrailingEmbeddedSource(const std::vector<UTF8Codepoint>& codepoints,
-                                         size_t* codepointIndex, std::string* pendingSeparators,
-                                         ResolvedGlyphRun* resolved) {
-  FlushPendingSeparators(pendingSeparators, &resolved->actualText);
-  while (*codepointIndex < codepoints.size()) {
-    const auto& codepoint = codepoints[*codepointIndex];
-    (*codepointIndex)++;
-    resolved->actualText.append(codepoint.data, codepoint.length);
-  }
-}
-
 void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix,
                                      GlyphRunMappingTable* mappingTable) {
   if (text == nullptr || text->glyphData == nullptr) {
     return;
   }
 
-  const bool hasExplicitMetadata = HasExplicitGlyphRunMetadata(*text);
-  const bool allowLegacyInference = !hasExplicitMetadata && text->allowLegacyGlyphTextInference;
-  std::vector<UTF8Codepoint> codepoints = {};
-  bool mappingEligible = hasExplicitMetadata;
-  if (allowLegacyInference) {
-    mappingEligible = ComputeEmbeddedMappingEligibility(*text, &codepoints);
-  }
-
-  std::vector<ResolvedGlyphRun> resolvedRuns(text->glyphRuns.size());
+  std::vector<std::shared_ptr<tgfx::Typeface>> resolvedRuns(text->glyphRuns.size());
   std::vector<EmbeddedGlyphMapping> mappingEntries = {};
-  std::string pendingSeparators = {};
-  size_t codepointIndex = 0;
-  size_t lastOutputRun = 0;
-  bool hasOutputRun = false;
-
-  // Resolves legacy run text before writing the blob so leftover source can be appended to the
-  // last written run. Explicit metadata or disabled legacy inference skip legacy resolution.
   for (size_t runIndex = 0; runIndex < text->glyphRuns.size(); runIndex++) {
     const auto* run = text->glyphRuns[runIndex];
     if (run == nullptr || run->glyphs.empty()) {
@@ -672,31 +453,14 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
     }
     auto typeface = BuildTypefaceFromFont(run->font);
     if (typeface == nullptr) {
-      if (allowLegacyInference) {
-        SkipEmbeddedRunSource(run->glyphs.size(), codepoints, &codepointIndex, &pendingSeparators);
-      }
       continue;
     }
-    auto& resolved = resolvedRuns[runIndex];
-    resolved.typeface = std::move(typeface);
-    if (hasExplicitMetadata) {
-      CollectExplicitRunMappingEntries(*run, &mappingEntries);
-    } else if (allowLegacyInference &&
-               !CollectEmbeddedRunTexts(*run, codepoints, &codepointIndex, &pendingSeparators,
-                                        &resolved, &mappingEntries)) {
-      mappingEligible = false;
-    }
-    lastOutputRun = runIndex;
-    hasOutputRun = true;
-  }
-
-  if (hasOutputRun && allowLegacyInference) {
-    AppendTrailingEmbeddedSource(codepoints, &codepointIndex, &pendingSeparators,
-                                 &resolvedRuns[lastOutputRun]);
+    resolvedRuns[runIndex] = std::move(typeface);
+    CollectExplicitRunMappingEntries(*run, &mappingEntries);
   }
 
   std::unordered_map<Font*, std::shared_ptr<tgfx::Typeface>> mappedTypefaces = {};
-  if (mappingEligible && !mappingEntries.empty()) {
+  if (!mappingEntries.empty()) {
     std::unordered_map<Font*, FontMappingState> fontStates = {};
     AccumulateFontMappingState(&fontStates, mappingEntries);
     for (const auto& stateEntry : fontStates) {
@@ -720,12 +484,12 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
     if (run == nullptr || run->glyphs.empty()) {
       continue;
     }
-    const auto& resolved = resolvedRuns[runIndex];
-    if (resolved.typeface == nullptr) {
+    const auto& resolvedTypeface = resolvedRuns[runIndex];
+    if (resolvedTypeface == nullptr) {
       continue;
     }
 
-    auto typeface = resolved.typeface;
+    auto typeface = resolvedTypeface;
     auto mapped = mappedTypefaces.find(run->font);
     if (mapped != mappedTypefaces.end()) {
       typeface = mapped->second;
@@ -817,10 +581,9 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
 
     // Step 3: Write glyphs into the TextBlob with the determined mode.
     const bool hasClusterMetadata =
-        hasExplicitMetadata &&
         HasValidGlyphRunClusters(run->clusterText, run->clusterOffsets, count);
     WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode,
-                        resolved.actualText, hasClusterMetadata ? &run->clusterText : nullptr,
+                        hasClusterMetadata ? &run->clusterText : nullptr,
                         hasClusterMetadata ? &run->clusterOffsets : nullptr);
   }
 
@@ -830,23 +593,9 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
 
 std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
     const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix,
-    const std::string& actualText, bool emitPdfText) {
+    bool emitPdfText) {
   tgfx::TextBlobBuilder builder = {};
   builder.setEmitPdfText(emitPdfText);
-  bool hasRunActualText = false;
-  for (const auto& run : runs) {
-    if (run.glyphs.empty() || run.font.getTypeface() == nullptr) {
-      continue;
-    }
-    if (run.positions.size() < run.glyphs.size()) {
-      continue;
-    }
-    if (!run.actualText.empty() || !run.clusterText.empty() || !run.clusterOffsets.empty()) {
-      hasRunActualText = true;
-      break;
-    }
-  }
-  bool useFallbackText = !hasRunActualText;
 
   for (auto& run : runs) {
     if (run.glyphs.empty() || run.font.getTypeface() == nullptr) {
@@ -883,18 +632,9 @@ std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
     }
 
     // Step 3: Write glyphs into the TextBlob with the determined mode.
-    std::string runText = run.actualText;
-    if (useFallbackText) {
-      runText = actualText;
-      useFallbackText = false;
-    }
-    const bool hasClusterFields = !run.clusterText.empty() || !run.clusterOffsets.empty();
     const bool hasClusterText =
-        hasClusterFields && HasValidGlyphRunClusters(run.clusterText, run.clusterOffsets, count);
-    if (hasClusterFields && !hasClusterText) {
-      runText.clear();
-    }
-    WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode, runText,
+        HasValidGlyphRunClusters(run.clusterText, run.clusterOffsets, count);
+    WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode,
                         hasClusterText ? &run.clusterText : nullptr,
                         hasClusterText ? &run.clusterOffsets : nullptr);
   }

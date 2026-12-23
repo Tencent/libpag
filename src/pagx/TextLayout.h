@@ -44,17 +44,6 @@ struct TextLayoutSourceSpan {
 };
 
 /**
- * Builds a run's actualText from glyph cluster spans. Spans are clamped to the source text,
- * deduplicated by start offset, and ordered by logical start offset. actualText keeps the unique
- * cluster slices and also preserves whitespace and control characters in gaps between adjacent
- * clusters. Source text outside the span range is excluded. Null output pointers are ignored. A
- * subset of a run's glyphs can be passed to rebuild actualText for an embedded glyph subset.
- */
-void BuildLayoutGlyphRunText(const std::string& sourceText,
-                             const std::vector<TextLayoutSourceSpan>& spans,
-                             std::string* actualText);
-
-/**
  * A run of positioned glyphs with the same font, produced by the text layout engine.
  * Coordinates are in the layout coordinate system: TextBox coordinates for TextBox children,
  * Text local coordinates for standalone Text. GlyphIDs reference the original (source) font.
@@ -64,15 +53,17 @@ struct TextLayoutGlyphRun {
   std::vector<tgfx::GlyphID> glyphs = {};
   std::vector<tgfx::Point> positions = {};
   std::vector<tgfx::RSXform> xforms = {};
-  // Logical-order source UTF-8 of the run, including layout separators between visible clusters
-  // and excluding missing glyphs and overflow-hidden content.
-  std::string actualText = {};
   // Per-glyph HarfBuzz cluster byte range [start, end) in the shape source text, parallel to
   // glyphs; zero when unknown.
   std::vector<uint32_t> clusterStarts = {};
   std::vector<uint32_t> clusterEnds = {};
-  // Compact run-local UTF-8 source built from clusterStarts/clusterEnds and legal gap whitespace
-  // owned by the following cluster; empty when cluster metadata is unavailable.
+  // Explicit missing-glyph source spans [start, end), sorted and disjoint. Middle gaps belong to
+  // the following visible cluster and leading/trailing gaps, only when visible layout confirms
+  // them, to the first/last visible cluster. Stored on the owning run; glyph spans stay unchanged.
+  std::vector<TextLayoutSourceSpan> gapSpans = {};
+  // Compact run-local UTF-8 source built from clusterStarts/clusterEnds, explicit gapSpans, and
+  // legal gap whitespace owned by the following cluster; empty when cluster metadata is
+  // unavailable.
   std::string clusterText = {};
   // Per-glyph UTF-8 byte offsets into clusterText, parallel to glyphs; monotonic in glyph order
   // and repeating for glyphs that share one cluster.
@@ -83,10 +74,12 @@ struct TextLayoutGlyphRun {
  * Builds compact run-local UTF-8 source text and per-glyph UTF-8 byte offsets from the shape
  * source text and HarfBuzz cluster spans. `allGlyphSpans` are all visible glyph spans of
  * `sourceText` and assign legal gap whitespace to the following cluster; empty uses the selected
- * spans. `glyphIndices` selects glyphs from `run`; null encodes all glyphs. Returns false with
- * cleared outputs on invalid, overlapping, unmatched, or shared-cluster-split spans,
- * non-monotonic offsets, or invalid UTF-8. Embedded font sequences must slice the raw source span
- * of one unique single-glyph cluster, not clusterText.
+ * spans. `run.gapSpans` supplies confirmed missing-glyph ranges for this run's owned clusters;
+ * each range is emitted only by the selected fragment that owns its cluster. `glyphIndices`
+ * selects glyphs from `run`; null encodes all glyphs. Returns false with cleared outputs on
+ * invalid, overlapping, unmatched, or shared-cluster-split spans, non-monotonic offsets, or
+ * invalid UTF-8. Embedded font sequences must slice the raw source span of one unique single-glyph
+ * cluster, not clusterText.
  */
 bool BuildLayoutGlyphRunClusterText(const std::string& sourceText,
                                     const std::vector<TextLayoutSourceSpan>& allGlyphSpans,
