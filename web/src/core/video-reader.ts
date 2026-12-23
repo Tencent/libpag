@@ -95,6 +95,7 @@ export class VideoReader {
   private height = 0;
   private bitmapCanvas: OffscreenCanvas | null = null;
   private bitmapCtx: OffscreenCanvasRenderingContext2D | null = null;
+  private alignedStart = false;
 
   public constructor(
     source: Uint8Array | HTMLVideoElement,
@@ -159,20 +160,23 @@ export class VideoReader {
         });
       }
     } else {
-      if (Math.round(targetTime * this.frameRate) === Math.round(currentTime * this.frameRate)) {
-        // Current frame
-      } else if (this.staticTimeRanges?.contains(targetFrame)) {
+      if (this.staticTimeRanges?.contains(targetFrame)) {
         // Static frame
         await this.seek(targetTime, false);
         return;
-      } else if (Math.abs(currentTime - targetTime) < (1 / this.frameRate) * VIDEO_DECODE_WAIT_FRAME) {
-        // Within tolerable frame rate deviation
-      } else {
-        // Seek and play
-        this.isSought = true;
-        await this.seek(targetTime);
-        return;
       }
+      // Pause the video and seek to the middle of the target frame so the uploaded picture is
+      // deterministic and cannot advance between prepare and flush.
+      if (!this.videoEl!.paused) {
+        this.videoEl!.pause();
+      }
+      if (!this.alignedStart) {
+        this.isSought = true;
+      }
+      const seekTime = (targetFrame + 0.5) / this.frameRate;
+      await this.seek(seekTime, false);
+      this.alignedStart = true;
+      return;
     }
 
     const targetPlaybackRate = Math.min(Math.max(playbackRate, VIDEO_PLAYBACK_RATE_MIN), VIDEO_PLAYBACK_RATE_MAX);
