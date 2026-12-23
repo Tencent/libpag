@@ -1489,12 +1489,7 @@ bool HTMLWriter::canCSS(const std::vector<GeoInfo>& geos, const Fill* fill, cons
     }
   }
   if (!geos[0].modifiedPathData.empty()) {
-    bool groupLinearGradient = geos[0].unmodifiedGroupShape && fill != nullptr &&
-                               fill->color != nullptr &&
-                               fill->color->nodeType() == NodeType::LinearGradient;
-    if (!groupLinearGradient) {
-      return false;
-    }
+    return false;
   }
   auto t = geos[0].type;
   if (t != NodeType::Rectangle && t != NodeType::Ellipse) {

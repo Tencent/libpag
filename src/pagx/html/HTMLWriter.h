@@ -884,10 +884,6 @@ class HTMLWriter {
     // not its padding box). In that case we fall back to the absolute-pixel branch whose
     // left/top/width/height already reflect PAGX's padding-inset layout resolution.
     const Padding* parentPadding = nullptr;
-    // Set when flattenGroup turned an untransformed Rectangle/Ellipse into a path. The element
-    // still carries the exact geometry, so gradient-only CSS emission may use it directly while
-    // other flattened shapes keep their SVG fallback.
-    bool unmodifiedGroupShape = false;
   };
 
   struct PendingSVGDraw {

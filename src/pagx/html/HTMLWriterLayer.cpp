@@ -624,7 +624,6 @@ void HTMLWriter::writeElements(HTMLBuilder& out, const std::vector<Element*>& el
               PathData rounded = PathDataFromSVGString("");
               ApplyRoundCorner(pathData, roundCornerRadius, rounded);
               g.modifiedPathData = PathDataToSVGString(rounded);
-              g.unmodifiedGroupShape = false;
             }
           }
         }
@@ -822,6 +821,43 @@ struct ElementDispatchStateGuard {
   }
 };
 
+// A group that wraps one Rectangle/Ellipse with a single LinearGradient fill can keep its native
+// element geometry instead of baking a path, letting canCSS render it directly when the gradient
+// is CSS-compatible. Any other child or painter keeps the existing flattened-path behavior.
+static const Fill* FindSingleShapeLinearGradientFill(const Group* group,
+                                                     LayerPlacement targetPlacement) {
+  const Element* shape = nullptr;
+  const Fill* fill = nullptr;
+  for (auto* element : group->elements) {
+    if (element == nullptr) {
+      return nullptr;
+    }
+    auto type = element->nodeType();
+    if (type == NodeType::Rectangle || type == NodeType::Ellipse) {
+      if (shape != nullptr) {
+        return nullptr;
+      }
+      shape = element;
+    } else if (type == NodeType::Fill) {
+      if (fill != nullptr) {
+        return nullptr;
+      }
+      auto* candidate = static_cast<const Fill*>(element);
+      if (candidate->placement != targetPlacement) {
+        return nullptr;
+      }
+      fill = candidate;
+    } else {
+      return nullptr;
+    }
+  }
+  if (shape == nullptr || fill == nullptr || fill->color == nullptr ||
+      fill->color->nodeType() != NodeType::LinearGradient) {
+    return nullptr;
+  }
+  return fill;
+}
+
 void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha, bool distribute,
                               LayerPlacement targetPlacement, bool hasUpcomingRepeater,
                               const TextBox* curTextBox, ElementDispatchState& state,
@@ -855,16 +891,25 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
       PathData pathData = PathDataFromSVGString("");
       GeoToPathData(ge, gt, pathData);
       if (!pathData.isEmpty()) {
-        std::string svgPath =
-            gm.isIdentity() ? PathDataToSVGString(pathData) : TransformPathDataToSVG(pathData, gm);
+        bool keepNativeGradientShape = false;
+        if (gm.isIdentity() && !hasUpcomingRepeater) {
+          auto* gradientFill = FindSingleShapeLinearGradientFill(group, targetPlacement);
+          if (gradientFill != nullptr) {
+            GeoInfo candidate = {gt, ge, {}, groupPadding};
+            keepNativeGradientShape = canCSS({candidate}, gradientFill, nullptr, false, false);
+          }
+        }
+        std::string svgPath = {};
+        if (!keepNativeGradientShape) {
+          svgPath = gm.isIdentity() ? PathDataToSVGString(pathData)
+                                    : TransformPathDataToSVG(pathData, gm);
+        }
         if (!gm.isIdentity()) {
           // The path data carries the flattened Group's matrix, so every route that rebuilds `d`
           // has to reapply the same transform: the tag has no `transform` of its own left.
           _ctx->animation.bakedShapeMatrices[ge] = gm;
         }
         GeoInfo info = {gt, ge, svgPath, groupPadding};
-        info.unmodifiedGroupShape =
-            gm.isIdentity() && (gt == NodeType::Rectangle || gt == NodeType::Ellipse);
         state.geos.push_back(info);
         groupGeos.push_back(info);
       }
@@ -997,7 +1042,6 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
                                         ? PathDataToSVGString(pathData)
                                         : TransformPathDataToSVG(pathData, combined);
           }
-          copy.unmodifiedGroupShape = false;
           groupGeos.push_back(copy);
           state.geos.push_back(copy);
         }
@@ -1063,7 +1107,6 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
             std::string svgPath = gm.isIdentity() ? PathDataToSVGString(rounded)
                                                   : TransformPathDataToSVG(rounded, gm);
             g.modifiedPathData = svgPath;
-            g.unmodifiedGroupShape = false;
           }
         }
         // `geos` mirrors groupGeos — keep them in sync so the later paintGeos sees
@@ -1071,7 +1114,6 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
         size_t headSize = state.geos.size() - groupGeos.size();
         for (size_t i = 0; i < groupGeos.size(); i++) {
           state.geos[headSize + i].modifiedPathData = groupGeos[i].modifiedPathData;
-          state.geos[headSize + i].unmodifiedGroupShape = groupGeos[i].unmodifiedGroupShape;
         }
       }
     } else if (gt == NodeType::MergePath) {
