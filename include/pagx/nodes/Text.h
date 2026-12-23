@@ -101,6 +101,17 @@ class Text : public Element, public LayoutNode {
    */
   TextBaseline baseline = TextBaseline::LineBox;
 
+  /**
+   * Whether glyphs enter the PDF text layer; false for decorative copies. Defaults to true.
+   */
+  bool emitPdfText = true;
+
+  /**
+   * Whether glyph runs without explicit cluster metadata may use legacy slot-based text mapping.
+   * Defaults to true and is not serialized to XML.
+   */
+  bool allowLegacyGlyphTextInference = true;
+
   ~Text() override;
 
   /** Returns the text position adjusted to the layout bounds. */

@@ -71,7 +71,29 @@ struct TextLayoutGlyphRun {
   // glyphs; zero when unknown.
   std::vector<uint32_t> clusterStarts = {};
   std::vector<uint32_t> clusterEnds = {};
+  // Compact run-local UTF-8 source built from clusterStarts/clusterEnds and legal gap whitespace
+  // owned by the following cluster; empty when cluster metadata is unavailable.
+  std::string clusterText = {};
+  // Per-glyph UTF-8 byte offsets into clusterText, parallel to glyphs; monotonic in glyph order
+  // and repeating for glyphs that share one cluster.
+  std::vector<uint32_t> clusterOffsets = {};
 };
+
+/**
+ * Builds compact run-local UTF-8 source text and per-glyph UTF-8 byte offsets from the shape
+ * source text and HarfBuzz cluster spans. `allGlyphSpans` are all visible glyph spans of
+ * `sourceText` and assign legal gap whitespace to the following cluster; empty uses the selected
+ * spans. `glyphIndices` selects glyphs from `run`; null encodes all glyphs. Returns false with
+ * cleared outputs on invalid, overlapping, unmatched, or shared-cluster-split spans,
+ * non-monotonic offsets, or invalid UTF-8. Embedded font sequences must slice the raw source span
+ * of one unique single-glyph cluster, not clusterText.
+ */
+bool BuildLayoutGlyphRunClusterText(const std::string& sourceText,
+                                    const std::vector<TextLayoutSourceSpan>& allGlyphSpans,
+                                    const TextLayoutGlyphRun& run,
+                                    const std::vector<size_t>* glyphIndices,
+                                    std::string* clusterText,
+                                    std::vector<uint32_t>* clusterOffsets);
 
 struct Text::GlyphData {
   std::shared_ptr<tgfx::TextBlob> textBlob = nullptr;
@@ -109,6 +131,7 @@ struct PositionedGlyph {
   float y = 0;
   uint32_t clusterStart = 0;
   uint32_t clusterEnd = 0;
+  uint8_t bidiLevel = 0;
 };
 
 struct VerticalPositionedGlyph {
