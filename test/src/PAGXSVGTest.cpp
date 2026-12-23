@@ -23576,8 +23576,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FixedSquareDashUnprovableWidthRejectsOrFreezes)
     EXPECT_NE(svg.find("stroke=\"#FF0000\""), std::string::npos) << svg;
     EXPECT_NE(svg.find("stroke-dasharray=\"4,3\""), std::string::npos) << svg;
     EXPECT_TRUE(FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-width\"").empty()) << svg;
-    EXPECT_FALSE(
-        FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dashoffset\"").empty()) << svg;
+    EXPECT_FALSE(FindSvgOpenTag(svg, "animate", "attributeName=\"stroke-dashoffset\"").empty())
+        << svg;
     bool frozen = false;
     for (const auto& diagnostic : diagnostics) {
       frozen = frozen || (diagnostic.action == pagx::SVGDiagnosticAction::Frozen &&

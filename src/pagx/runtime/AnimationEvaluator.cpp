@@ -143,8 +143,8 @@ static bool IsFiniteRuntimeValue(const KeyValue& value) {
 static bool ResolveRuntimeValue(Node* targetNode, Channel* channel, PAGXDocument* contextDoc,
                                 int64_t microseconds, float frameRate,
                                 bool includeTrailingSpringTail, KeyValue* out) {
-  auto value = detail::EvaluateChannelAtTime(channel, microseconds, frameRate,
-                                             includeTrailingSpringTail);
+  auto value =
+      detail::EvaluateChannelAtTime(channel, microseconds, frameRate, includeTrailingSpringTail);
   if (targetNode->nodeType() == NodeType::Path &&
       IsValidPathPointChannel(targetNode, channel->name)) {
     if (!std::holds_alternative<float>(value) || !IsFiniteRuntimeValue(value)) {

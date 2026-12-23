@@ -925,8 +925,7 @@ static void CollectRuntimeShapeOverrides(const RuntimeBinding* binding,
       override.polystar.outerRoundness = runtime->outerRoundness();
       override.polystar.innerRoundness = runtime->innerRoundness();
       overrides->push_back(override);
-    } else if (element->nodeType() == NodeType::Group ||
-               element->nodeType() == NodeType::TextBox) {
+    } else if (element->nodeType() == NodeType::Group || element->nodeType() == NodeType::TextBox) {
       CollectRuntimeShapeOverrides(binding, static_cast<const Group*>(element)->elements,
                                    overrides);
     }
@@ -961,8 +960,7 @@ static void ApplyRuntimeModifierOverrides(const RuntimeBinding* binding,
         resolver->setRepeaterCopiesOverride(static_cast<const Repeater*>(element),
                                             runtime->copies());
       }
-    } else if (element->nodeType() == NodeType::Group ||
-               element->nodeType() == NodeType::TextBox) {
+    } else if (element->nodeType() == NodeType::Group || element->nodeType() == NodeType::TextBox) {
       ApplyRuntimeModifierOverrides(binding, static_cast<const Group*>(element)->elements,
                                     resolver);
     }
@@ -976,8 +974,7 @@ static Point SourceTextOrigin(const SourceDrawContext* context, const Text* text
   }
   KeyValue xValue;
   KeyValue yValue;
-  if (context->binding->read(text, "x", &xValue) &&
-      context->binding->read(text, "y", &yValue)) {
+  if (context->binding->read(text, "x", &xValue) && context->binding->read(text, "y", &yValue)) {
     const auto* x = std::get_if<float>(&xValue);
     const auto* y = std::get_if<float>(&yValue);
     if (x != nullptr && y != nullptr && std::isfinite(*x) && std::isfinite(*y)) {

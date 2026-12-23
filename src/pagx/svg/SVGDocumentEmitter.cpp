@@ -510,8 +510,8 @@ std::string ColorToSVGString(const Color& color) {
     snprintf(buf, sizeof(buf), "#%02X%02X%02X", bytes[0], bytes[1], bytes[2]);
     return buf;
   }
-  return "rgb(" + FloatToString(color.red * 100.0f) + "%," +
-         FloatToString(color.green * 100.0f) + "%," + FloatToString(color.blue * 100.0f) + "%)";
+  return "rgb(" + FloatToString(color.red * 100.0f) + "%," + FloatToString(color.green * 100.0f) +
+         "%," + FloatToString(color.blue * 100.0f) + "%)";
 }
 
 std::string ColorToDisplayP3String(const Color& color) {
@@ -665,8 +665,7 @@ bool AdaptiveDashWidthChangesPattern(const Stroke* stroke, const SVGAnimationWri
   if (stroke == nullptr || animator == nullptr) {
     return false;
   }
-  return animator->ClassifyStrokeDashWidth(stroke) ==
-         SVGStrokeDashWidthChange::AdaptiveConflict;
+  return animator->ClassifyStrokeDashWidth(stroke) == SVGStrokeDashWidthChange::AdaptiveConflict;
 }
 
 bool TryInvertAffineMatrix(const Matrix& matrix, Matrix* result) {
@@ -797,10 +796,10 @@ tgfx::Stroke MakeTGFXStroke(const Stroke* stroke) {
   result.cap = stroke->cap == LineCap::Round
                    ? tgfx::LineCap::Round
                    : (stroke->cap == LineCap::Square ? tgfx::LineCap::Square : tgfx::LineCap::Butt);
-  result.join = stroke->join == LineJoin::Round
-                    ? tgfx::LineJoin::Round
-                    : (stroke->join == LineJoin::Bevel ? tgfx::LineJoin::Bevel
-                                                       : tgfx::LineJoin::Miter);
+  result.join =
+      stroke->join == LineJoin::Round
+          ? tgfx::LineJoin::Round
+          : (stroke->join == LineJoin::Bevel ? tgfx::LineJoin::Bevel : tgfx::LineJoin::Miter);
   result.miterLimit = stroke->miterLimit;
   return result;
 }
@@ -861,7 +860,7 @@ AlignedBandStatus BuildAlignedStrokeBand(const tgfx::Path& geometry, const Strok
 }
 
 bool ScopeHasAnimatedRepeaterCopies(const std::vector<Element*>& elements,
-                                   const SVGAnimationWriter* writer) {
+                                    const SVGAnimationWriter* writer) {
   if (writer == nullptr) {
     return false;
   }
@@ -900,8 +899,7 @@ bool ScopeHasAnimatedPainter(const std::vector<Element*>& elements,
       if (writer->HasPainterAnimates(nullptr, static_cast<const Stroke*>(element))) {
         return true;
       }
-    } else if (element->nodeType() == NodeType::Group ||
-               element->nodeType() == NodeType::TextBox) {
+    } else if (element->nodeType() == NodeType::Group || element->nodeType() == NodeType::TextBox) {
       const auto& children = static_cast<const Group*>(element)->elements;
       if (ScopeHasAnimatedPainter(children, writer)) {
         return true;
@@ -1077,8 +1075,7 @@ void CollectTextModifierNodes(const std::vector<Element*>& elements,
     }
     if (element->nodeType() == NodeType::TextModifier) {
       modifiers->push_back(static_cast<const TextModifier*>(element));
-    } else if (element->nodeType() == NodeType::Group ||
-               element->nodeType() == NodeType::TextBox) {
+    } else if (element->nodeType() == NodeType::Group || element->nodeType() == NodeType::TextBox) {
       CollectTextModifierNodes(static_cast<const Group*>(element)->elements, modifiers);
     }
   }
@@ -1184,17 +1181,17 @@ float EvaluateTextSelectorFactor(const SVGAnimationWriter* animator,
     const auto* range = static_cast<const RangeSelector*>(selector);
     auto result = std::make_shared<tgfx::RangeSelector>();
     result->setStart(static_cast<float>(EvaluateTextBinding(animator, range, selectorNames[0],
-                                                           timeSeconds, range->start, animated)));
-    result->setEnd(static_cast<float>(EvaluateTextBinding(animator, range, selectorNames[1],
-                                                         timeSeconds, range->end, animated)));
-    result->setOffset(static_cast<float>(EvaluateTextBinding(animator, range, selectorNames[2],
-                                                            timeSeconds, range->offset, animated)));
-    result->setEaseIn(static_cast<float>(EvaluateTextBinding(animator, range, selectorNames[3],
-                                                            timeSeconds, range->easeIn, animated)));
-    result->setEaseOut(static_cast<float>(EvaluateTextBinding(animator, range, selectorNames[4],
-                                                             timeSeconds, range->easeOut, animated)));
-    result->setWeight(static_cast<float>(EvaluateTextBinding(animator, range, selectorNames[5],
-                                                            timeSeconds, range->weight, animated)));
+                                                            timeSeconds, range->start, animated)));
+    result->setEnd(static_cast<float>(
+        EvaluateTextBinding(animator, range, selectorNames[1], timeSeconds, range->end, animated)));
+    result->setOffset(static_cast<float>(EvaluateTextBinding(
+        animator, range, selectorNames[2], timeSeconds, range->offset, animated)));
+    result->setEaseIn(static_cast<float>(EvaluateTextBinding(
+        animator, range, selectorNames[3], timeSeconds, range->easeIn, animated)));
+    result->setEaseOut(static_cast<float>(EvaluateTextBinding(
+        animator, range, selectorNames[4], timeSeconds, range->easeOut, animated)));
+    result->setWeight(static_cast<float>(EvaluateTextBinding(
+        animator, range, selectorNames[5], timeSeconds, range->weight, animated)));
     result->setUnit(ToTGFX(range->unit));
     result->setShape(ToTGFX(range->shape));
     result->setMode(ToTGFX(range->mode));
@@ -1301,9 +1298,8 @@ struct TextGlyphAnimationSampler {
             animator, modifier, "scale.x", timeSeconds, modifier->scale.x, nullptr));
         auto scaleY = static_cast<float>(EvaluateTextBinding(
             animator, modifier, "scale.y", timeSeconds, modifier->scale.y, nullptr));
-        tgfx::Matrix transform =
-            BuildTextModifierMatrix(glyphAnchor, factor, anchorX, anchorY, positionX, positionY,
-                                    rotation, scaleX, scaleY);
+        tgfx::Matrix transform = BuildTextModifierMatrix(
+            glyphAnchor, factor, anchorX, anchorY, positionX, positionY, rotation, scaleX, scaleY);
         if (hasStaticInverse) {
           transform = transform * staticInverse;
         }
@@ -1312,12 +1308,12 @@ struct TextGlyphAnimationSampler {
     }
     double painterAlpha = 1.0;
     if (fill != nullptr) {
-      painterAlpha *= EvaluateTextBinding(animator, fill, "alpha", timeSeconds, fill->alpha,
-                                          nullptr);
+      painterAlpha *=
+          EvaluateTextBinding(animator, fill, "alpha", timeSeconds, fill->alpha, nullptr);
     }
     if (stroke != nullptr) {
-      painterAlpha *= EvaluateTextBinding(animator, stroke, "alpha", timeSeconds, stroke->alpha,
-                                          nullptr);
+      painterAlpha *=
+          EvaluateTextBinding(animator, stroke, "alpha", timeSeconds, stroke->alpha, nullptr);
     }
     tgfx::Matrix base = ToTGFX(baseTransform);
     tgfx::Matrix total = modifierMatrix * base;
@@ -1338,8 +1334,8 @@ std::string FormatTextTrackNumber(double value) {
 }
 
 std::string FormatTextTrackMatrix(const Matrix& matrix) {
-  return "matrix(" + FormatTextTrackNumber(matrix.a) + " " + FormatTextTrackNumber(matrix.b) +
-         " " + FormatTextTrackNumber(matrix.c) + " " + FormatTextTrackNumber(matrix.d) + " " +
+  return "matrix(" + FormatTextTrackNumber(matrix.a) + " " + FormatTextTrackNumber(matrix.b) + " " +
+         FormatTextTrackNumber(matrix.c) + " " + FormatTextTrackNumber(matrix.d) + " " +
          FormatTextTrackNumber(matrix.tx) + " " + FormatTextTrackNumber(matrix.ty) + ")";
 }
 
@@ -1352,8 +1348,10 @@ bool TextGlyphValuesEqual(const TextGlyphAnimationValue& a, const TextGlyphAnima
   if (std::fabs(a.opacity - b.opacity) > alphaTolerance) {
     return false;
   }
-  const double valuesA[] = {a.matrix.a, a.matrix.b, a.matrix.c, a.matrix.d, a.matrix.tx, a.matrix.ty};
-  const double valuesB[] = {b.matrix.a, b.matrix.b, b.matrix.c, b.matrix.d, b.matrix.tx, b.matrix.ty};
+  const double valuesA[] = {a.matrix.a, a.matrix.b,  a.matrix.c,
+                            a.matrix.d, a.matrix.tx, a.matrix.ty};
+  const double valuesB[] = {b.matrix.a, b.matrix.b,  b.matrix.c,
+                            b.matrix.d, b.matrix.tx, b.matrix.ty};
   for (size_t i = 0; i < 6; ++i) {
     if (std::fabs(valuesA[i] - valuesB[i]) > matrixTolerance) {
       return false;
@@ -1390,8 +1388,8 @@ bool RefineTextGlyphInterval(const TextGlyphAnimationSampler& sampler, double st
   if (flat || depth >= 4) {
     return true;
   }
-  if (!RefineTextGlyphInterval(sampler, startTime, midTime, startValue, midValue, depth + 1,
-                               times, values)) {
+  if (!RefineTextGlyphInterval(sampler, startTime, midTime, startValue, midValue, depth + 1, times,
+                               values)) {
     return false;
   }
   times->push_back(midTime);
@@ -1622,9 +1620,8 @@ bool SVGDocumentEmitter::reportAdaptiveDashAnimationConflict(const std::string& 
     return true;
   }
   if (drop) {
-    report(
-        message + " BestEffort drops the dashed stroke and keeps the remaining content.",
-        "stroke-dash-materialize", SVGDiagnosticAction::Dropped, source);
+    report(message + " BestEffort drops the dashed stroke and keeps the remaining content.",
+           "stroke-dash-materialize", SVGDiagnosticAction::Dropped, source);
   } else {
     report(message + " BestEffort freezes the dashed stroke at the template pose.",
            "stroke-dash-materialize", SVGDiagnosticAction::Frozen, source);
@@ -1687,8 +1684,8 @@ void SVGDocumentEmitter::writeLayerContents(XMLBuilder& out, const Layer* layer,
   }
   if (ScopeHasAnimatedRepeaterCopies(layer->contents, _animator) &&
       ScopeHasAnimatedPainter(layer->contents, _animator)) {
-    report("repeater copies animation cannot combine with an animated painter.",
-           "repeater-copies", SVGDiagnosticAction::Rejected, layer);
+    report("repeater copies animation cannot combine with an animated painter.", "repeater-copies",
+           SVGDiagnosticAction::Rejected, layer);
     return;
   }
   auto* previousContents = _layerContents;
@@ -1859,9 +1856,10 @@ std::vector<Element*> SVGDocumentEmitter::resolveElements(const std::vector<Elem
   }
   auto resolved = _resolver->resolve(elements);
   if (_resolver->status() == ResolveStatus::Failed) {
-    report("modifier resolution exceeded maxGeneratedElements or its geometry quota; the layer "
-           "has no complete vector output.",
-           "budget-exceeded", SVGDiagnosticAction::Rejected);
+    report(
+        "modifier resolution exceeded maxGeneratedElements or its geometry quota; the layer "
+        "has no complete vector output.",
+        "budget-exceeded", SVGDiagnosticAction::Rejected);
     return {};
   }
   return resolved;
@@ -2166,9 +2164,9 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
 }
 
 bool SVGDocumentEmitter::canMergeOutlineText(const AccumulatedGeometry& entry,
-                                               const FillStrokeInfo& fs) const {
-  if (!_outlineTextAsLayer || _textMode != SVGTextExportMode::Fidelity ||
-      fs.stroke != nullptr || fs.fill == nullptr || fs.fill->color == nullptr ||
+                                             const FillStrokeInfo& fs) const {
+  if (!_outlineTextAsLayer || _textMode != SVGTextExportMode::Fidelity || fs.stroke != nullptr ||
+      fs.fill == nullptr || fs.fill->color == nullptr ||
       fs.fill->color->nodeType() != NodeType::SolidColor || entry.element == nullptr ||
       entry.element->nodeType() != NodeType::Text) {
     return false;
@@ -2244,8 +2242,7 @@ void SVGDocumentEmitter::writeMergedOutlineText(
   applyElementIdentity(out, _currentEntry->source, fs);
   out.addAttribute("d", data);
   out.addAttribute("fill-rule", "nonzero");
-  out.addAttribute("fill", ColorToSVGString(
-                               static_cast<const SolidColor*>(fs.fill->color)->color));
+  out.addAttribute("fill", ColorToSVGString(static_cast<const SolidColor*>(fs.fill->color)->color));
   out.addAttribute("fill-opacity", CssFloatToString(std::clamp(alpha, 0.0f, 1.0f)));
   out.addAttribute("stroke", "none");
   out.closeElementSelfClosing();
@@ -2579,8 +2576,7 @@ bool SVGDocumentEmitter::writePendingElementAnimates(XMLBuilder& out, const Fill
   if (shapeGeometryAnimated && shapeSource != nullptr &&
       _animator->HasShapeGeometryAnimates(shapeSource)) {
     if (!_animator->WriteShapeGeometryAnimates(out, shapeSource,
-                                               _animatedAlignedStrokeHost ? nullptr
-                                                                          : fs.stroke)) {
+                                               _animatedAlignedStrokeHost ? nullptr : fs.stroke)) {
       report("shape geometry animation failed.", "animation-rejected",
              _rejectUnsupported ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Dropped,
              shapeSource);
@@ -3269,10 +3265,9 @@ void SVGDocumentEmitter::writeRectangle(XMLBuilder& out, const Rectangle* rect,
   const bool alignedStroke = strokePositive && fs.stroke->align != StrokeAlign::Center;
   const bool strokeAnimated =
       _animator != nullptr && _animator->HasPainterAnimates(nullptr, fs.stroke);
-  const auto dashWidthChange =
-      !adaptiveDash && strokePositive && _animator != nullptr
-          ? _animator->ClassifyStrokeDashWidth(fs.stroke)
-          : SVGStrokeDashWidthChange::None;
+  const auto dashWidthChange = !adaptiveDash && strokePositive && _animator != nullptr
+                                   ? _animator->ClassifyStrokeDashWidth(fs.stroke)
+                                   : SVGStrokeDashWidthChange::None;
   if ((dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported ||
        dashWidthChange == SVGStrokeDashWidthChange::AdaptiveConflict) &&
       reportAdaptiveDashAnimationConflict(
@@ -3633,10 +3628,9 @@ void SVGDocumentEmitter::writeEllipse(XMLBuilder& out, const Ellipse* ellipse,
   const bool alignedStroke = strokePositive && fs.stroke->align != StrokeAlign::Center;
   const bool strokeAnimated =
       _animator != nullptr && _animator->HasPainterAnimates(nullptr, fs.stroke);
-  const auto dashWidthChange =
-      !adaptiveDash && strokePositive && _animator != nullptr
-          ? _animator->ClassifyStrokeDashWidth(fs.stroke)
-          : SVGStrokeDashWidthChange::None;
+  const auto dashWidthChange = !adaptiveDash && strokePositive && _animator != nullptr
+                                   ? _animator->ClassifyStrokeDashWidth(fs.stroke)
+                                   : SVGStrokeDashWidthChange::None;
   if ((dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported ||
        dashWidthChange == SVGStrokeDashWidthChange::AdaptiveConflict) &&
       reportAdaptiveDashAnimationConflict(
@@ -3906,8 +3900,8 @@ void SVGDocumentEmitter::writePolystarPointCountBranches(XMLBuilder& out, const 
     }
     std::string startPath = PathDataToSVGString(startData);
     std::string endPath = {};
-    bool hasAnimation = spanSeconds > 1e-6 && branch.endFrame > branch.startFrame + 0.5 &&
-                        branches.size() > 1;
+    bool hasAnimation =
+        spanSeconds > 1e-6 && branch.endFrame > branch.startFrame + 0.5 && branches.size() > 1;
     if (hasAnimation) {
       Polystar endSnapshot = *star;
       auto endValue = SVGTrackCompiler::Evaluate(binding->channel, branch.endFrame);
@@ -4380,10 +4374,9 @@ void SVGDocumentEmitter::writePath(XMLBuilder& out, const Path* path, const Fill
       _currentEntry != nullptr &&
       hasPathDataAnimation(*_currentEntry, &dataTrack, &directPath, &directPolystar);
   const Element* source = _currentEntry == nullptr ? nullptr : _currentEntry->source;
-  const auto dashWidthChange =
-      !adaptiveDash && strokePositive && _animator != nullptr
-          ? _animator->ClassifyStrokeDashWidth(fs.stroke)
-          : SVGStrokeDashWidthChange::None;
+  const auto dashWidthChange = !adaptiveDash && strokePositive && _animator != nullptr
+                                   ? _animator->ClassifyStrokeDashWidth(fs.stroke)
+                                   : SVGStrokeDashWidthChange::None;
   if ((dashWidthChange == SVGStrokeDashWidthChange::FixedUnsupported ||
        dashWidthChange == SVGStrokeDashWidthChange::AdaptiveConflict) &&
       reportAdaptiveDashAnimationConflict(
@@ -4605,8 +4598,8 @@ bool SVGDocumentEmitter::canEmitNativeText(const Text* text) const {
       ContainsPrivateUse(text->text)) {
     return false;
   }
-  if (text->text.find('\n') != std::string::npos ||
-      text->text.find('\t') != std::string::npos || HasRTLParagraphBase(text->text)) {
+  if (text->text.find('\n') != std::string::npos || text->text.find('\t') != std::string::npos ||
+      HasRTLParagraphBase(text->text)) {
     return false;
   }
   if (text->glyphRuns.empty()) {
@@ -4819,9 +4812,8 @@ void SVGDocumentEmitter::writeNativeText(XMLBuilder& out, const Text* text,
   if (!canEmitNativeText(text)) {
     return;
   }
-  if (fs.textBox != nullptr &&
-      (fs.textBox->writingMode == WritingMode::Vertical ||
-       fs.textBox->textAlign == TextAlign::Justify)) {
+  if (fs.textBox != nullptr && (fs.textBox->writingMode == WritingMode::Vertical ||
+                                fs.textBox->textAlign == TextAlign::Justify)) {
     return;
   }
   auto renderPos = text->renderPosition();
@@ -5667,22 +5659,19 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
 
 bool SVGDocumentEmitter::hasTextGlyphAnimates(const FillStrokeInfo& fs) const {
   if (_animator == nullptr || _layerContents == nullptr || _currentEntry == nullptr ||
-      _currentEntry->element == nullptr ||
-      _currentEntry->element->nodeType() != NodeType::Text) {
+      _currentEntry->element == nullptr || _currentEntry->element->nodeType() != NodeType::Text) {
     return false;
   }
   std::vector<const TextModifier*> modifiers = {};
   CollectTextModifierNodes(*_layerContents, &modifiers);
   std::vector<const SVGAnimationBinding*> bindings = {};
-  static const char* modifierChannels[] = {"alpha",    "anchor.x", "anchor.y", "position.x",
+  static const char* modifierChannels[] = {"alpha",      "anchor.x", "anchor.y", "position.x",
                                            "position.y", "rotation", "scale.x",  "scale.y",
-                                           "skew",     "skewAxis"};
-  static const char* selectorChannels[] = {"start", "end", "offset",
-                                           "easeIn", "easeOut", "weight"};
+                                           "skew",       "skewAxis"};
+  static const char* selectorChannels[] = {"start", "end", "offset", "easeIn", "easeOut", "weight"};
   for (const auto* modifier : modifiers) {
     CollectTextAnimationBindings(_animator, modifier, modifierChannels,
-                                 sizeof(modifierChannels) / sizeof(modifierChannels[0]),
-                                 &bindings);
+                                 sizeof(modifierChannels) / sizeof(modifierChannels[0]), &bindings);
     for (const auto* selector : modifier->selectors) {
       CollectTextAnimationBindings(_animator, selector, selectorChannels,
                                    sizeof(selectorChannels) / sizeof(selectorChannels[0]),
@@ -5711,15 +5700,13 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
   std::vector<const TextModifier*> modifiers = {};
   CollectTextModifierNodes(*_layerContents, &modifiers);
   std::vector<const SVGAnimationBinding*> bindings = {};
-  static const char* modifierChannels[] = {"alpha",    "anchor.x", "anchor.y", "position.x",
+  static const char* modifierChannels[] = {"alpha",      "anchor.x", "anchor.y", "position.x",
                                            "position.y", "rotation", "scale.x",  "scale.y",
-                                           "skew",     "skewAxis"};
-  static const char* selectorChannels[] = {"start", "end", "offset",
-                                           "easeIn", "easeOut", "weight"};
+                                           "skew",       "skewAxis"};
+  static const char* selectorChannels[] = {"start", "end", "offset", "easeIn", "easeOut", "weight"};
   for (const auto* modifier : modifiers) {
     CollectTextAnimationBindings(_animator, modifier, modifierChannels,
-                                 sizeof(modifierChannels) / sizeof(modifierChannels[0]),
-                                 &bindings);
+                                 sizeof(modifierChannels) / sizeof(modifierChannels[0]), &bindings);
     for (const auto* selector : modifier->selectors) {
       CollectTextAnimationBindings(_animator, selector, selectorChannels,
                                    sizeof(selectorChannels) / sizeof(selectorChannels[0]),
@@ -5829,9 +5816,8 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
     if (!TextGlyphValuesEqual(trackValues.front(), trackValues[i], 0.001, 0.001)) {
       opacityChanged = opacityChanged ||
                        std::fabs(trackValues.front().opacity - trackValues[i].opacity) > 0.001f;
-      transformChanged =
-          transformChanged ||
-          !TextGlyphValuesEqual(trackValues.front(), trackValues[i], 0.001, 2.0f);
+      transformChanged = transformChanged ||
+                         !TextGlyphValuesEqual(trackValues.front(), trackValues[i], 0.001, 2.0f);
     }
   }
   if (mirror && !transformChanged && !opacityChanged) {
@@ -6465,8 +6451,8 @@ bool SVGDocumentEmitter::writeGlyphDrawItems(XMLBuilder& out, const Text* text,
 
 void SVGDocumentEmitter::writeGlyphOutlinePath(XMLBuilder& out, const GlyphDrawItem& item,
                                                const FillStrokeInfo& fs, float alpha, bool overlay,
-                                               const GlyphPaintStyle* style,
-                                               bool fitGradientToRun, bool forceStrokeNone) {
+                                               const GlyphPaintStyle* style, bool fitGradientToRun,
+                                               bool forceStrokeNone) {
   if (item.pathData == nullptr) {
     return;
   }
@@ -6509,8 +6495,8 @@ void SVGDocumentEmitter::writeGlyphOutlinePath(XMLBuilder& out, const GlyphDrawI
       float opacity = 0.0f;
       if (style->strokeColor.alpha > 0.0f) {
         strokeColor = ColorToSVGString(style->strokeColor);
-        opacity = std::clamp(style->strokeColor.alpha * stroke->alpha * alpha * style->alpha, 0.0f,
-                             1.0f);
+        opacity =
+            std::clamp(style->strokeColor.alpha * stroke->alpha * alpha * style->alpha, 0.0f, 1.0f);
       } else {
         float colorAlpha = 1.0f;
         strokeColor = getColorSourceRef(stroke->color, &colorAlpha, {});
@@ -6637,9 +6623,8 @@ void SVGDocumentEmitter::finishGradientDef(const Node* gradient, const Matrix& m
     degeneratelyCollapsed = radial->radius < 1e-4f && radial->radius >= 0.0f;
   }
   bool degradedGradient =
-      gradient != nullptr &&
-      (gradient->nodeType() == NodeType::ConicGradient ||
-       gradient->nodeType() == NodeType::DiamondGradient);
+      gradient != nullptr && (gradient->nodeType() == NodeType::ConicGradient ||
+                              gradient->nodeType() == NodeType::DiamondGradient);
   bool geometryAnimated = !degeneratelyCollapsed && !degradedGradient && _animator != nullptr &&
                           _animator->HasGradientGeometryAnimates(gradient);
   if (stops.empty() && !geometryAnimated) {
@@ -6761,10 +6746,9 @@ std::string SVGDocumentEmitter::writeImagePatternDef(const ImagePattern* pattern
                                &resolvedWidth, &resolvedHeight, &href, &mimeRecognized,
                                &failureReason) ||
       href.empty()) {
-    bool encodedBudgetFailure =
-        failureReason.find("encoded byte budget") != std::string::npos ||
-        failureReason.find("maxEncodedBytes") != std::string::npos ||
-        failureReason.find("budget") != std::string::npos;
+    bool encodedBudgetFailure = failureReason.find("encoded byte budget") != std::string::npos ||
+                                failureReason.find("maxEncodedBytes") != std::string::npos ||
+                                failureReason.find("budget") != std::string::npos;
     if (budgetFailed() || encodedBudgetFailure) {
       report("ImagePattern dropped: the encoded byte budget was exhausted.", "budget-exceeded",
              SVGDiagnosticAction::Rejected, pattern);
@@ -6912,9 +6896,8 @@ std::string SVGDocumentEmitter::getColorSourceRef(const ColorSource* source, flo
         collapsedColor = &grad->colorStops.back()->color;
       }
     }
-    bool animatedDegenerate =
-        collapsedColor != nullptr && _animator != nullptr &&
-        _animator->HasGradientGeometryAnimates(source);
+    bool animatedDegenerate = collapsedColor != nullptr && _animator != nullptr &&
+                              _animator->HasGradientGeometryAnimates(source);
     if (collapsedColor != nullptr && !animatedDegenerate) {
       if (outAlpha != nullptr) {
         *outAlpha = collapsedColor->alpha;

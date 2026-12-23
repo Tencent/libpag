@@ -515,8 +515,7 @@ bool SameStrokeDashState(tgfx::evaluation::DashPatternResult leftResult,
                          const tgfx::evaluation::DashPattern& left,
                          tgfx::evaluation::DashPatternResult rightResult,
                          const tgfx::evaluation::DashPattern& right) {
-  return leftResult == rightResult && left.mode == right.mode &&
-         left.intervals == right.intervals;
+  return leftResult == rightResult && left.mode == right.mode && left.intervals == right.intervals;
 }
 
 std::string StrokeDashArrayValue(tgfx::evaluation::DashPatternResult result,
@@ -581,15 +580,14 @@ bool EvaluateStrokeWidthAtTick(const Channel* channel, const SVGTrackClock& cloc
   return EvaluateStrokeWidthAtFrame(channel, frame, width);
 }
 
-bool FindStrokeThresholdTick(const Channel* channel, const SVGTrackClock& clock,
-                             double crossFrame, float gap, bool ascending, int64_t minTick,
-                             int64_t maxTick, int64_t* resultTick) {
+bool FindStrokeThresholdTick(const Channel* channel, const SVGTrackClock& clock, double crossFrame,
+                             float gap, bool ascending, int64_t minTick, int64_t maxTick,
+                             int64_t* resultTick) {
   if (resultTick == nullptr || minTick > maxTick) {
     return false;
   }
-  double seedFrame = ascending ? crossFrame
-                               : std::nextafter(crossFrame,
-                                                std::numeric_limits<double>::infinity());
+  double seedFrame =
+      ascending ? crossFrame : std::nextafter(crossFrame, std::numeric_limits<double>::infinity());
   // A threshold is visible at the first runtime microsecond tick whose evaluated float width
   // satisfies the crossing predicate.
   int64_t tick = 0;
@@ -650,8 +648,8 @@ bool BuildFixedStrokeDashSequence(const SVGAnimationWriter* writer, const Stroke
   if (writer == nullptr || stroke == nullptr || binding == nullptr || sequence == nullptr ||
       timing == nullptr || binding->channel == nullptr || binding->animation == nullptr ||
       stroke->dashAdaptive || stroke->cap != LineCap::Square || stroke->dashes.empty() ||
-      binding->channel->valueType() != ChannelValueType::Float ||
-      !std::isfinite(stroke->width) || stroke->width < 0.0f) {
+      binding->channel->valueType() != ChannelValueType::Float || !std::isfinite(stroke->width) ||
+      stroke->width < 0.0f) {
     return false;
   }
   const auto* bindings = writer->BindingsFor(stroke);
@@ -678,8 +676,7 @@ bool BuildFixedStrokeDashSequence(const SVGAnimationWriter* writer, const Stroke
         key.time > binding->animation->duration || (i > 0 && key.time <= previousTime)) {
       return false;
     }
-    if (i + 1 < channel->keyframes.size() &&
-        key.interpolation != KeyframeInterpolationType::None &&
+    if (i + 1 < channel->keyframes.size() && key.interpolation != KeyframeInterpolationType::None &&
         key.interpolation != KeyframeInterpolationType::Hold &&
         key.interpolation != KeyframeInterpolationType::Linear) {
       return false;
@@ -688,8 +685,7 @@ bool BuildFixedStrokeDashSequence(const SVGAnimationWriter* writer, const Stroke
   }
   SVGTrackClock clock = SVGTrackCompiler::Clock(*binding);
   if (!clock.playing || clock.loop != LoopMode::Once || clock.repeatStartUs != 0 ||
-      clock.evaluationOffset != 0 ||
-      (clock.hasResolvedOffset && clock.resolvedOffsetUs != 0) ||
+      clock.evaluationOffset != 0 || (clock.hasResolvedOffset && clock.resolvedOffsetUs != 0) ||
       !std::isfinite(clock.frameRate) || clock.frameRate <= 0 || clock.duration <= 0) {
     return false;
   }

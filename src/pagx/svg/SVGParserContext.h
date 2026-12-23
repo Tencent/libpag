@@ -388,7 +388,7 @@ class SVGParserContext {
   // across runs and do not race when several documents parse concurrently.
   int _maskInstanceSeq = 0;
   std::unordered_map<std::string, Image*> _imageSourceToId =
-      {};                                             // Maps image source to resource node.
+      {};  // Maps image source to resource node.
   // Decoded WOFF2 faces keyed by normalized font-family; PAGX Fonts are built lazily per family.
   std::unordered_map<std::string, Woff2FontFace> _woff2FontFaces = {};
   std::unordered_map<std::string, Font*> _woff2PAGXFonts = {};

@@ -2479,7 +2479,8 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
     SVGBuilder paintDefs(true, _indentSpaces, 0, 4096, _context->xmlBudget);
     SVGWriter nestedWriter(&paintDefs, _context, _indentSpaces, _convertTextToPath, _layoutContext,
                            _doc, _bakeUnsupported, _rasterScale, _warnings, _animWriter.plan(),
-                           _rejectUnsupported, _animationStrict, _diagnostics, _budget, _nativeText);
+                           _rejectUnsupported, _animationStrict, _diagnostics, _budget,
+                           _nativeText);
     nestedWriter._maskContentTransform = maskRelativeMatrix(maskLayer, owner);
     nestedWriter._nestedMaskRef = nestedMaskId;
     nestedWriter._clipPathContent = isClipPath;
@@ -2995,9 +2996,8 @@ SVGWriter::RasterizeResult SVGWriter::rasterizeLayerAsImage(SVGBuilder& out, con
   auto layerIt = buildResult.layerMap.find(layer);
   if (layerIt != buildResult.layerMap.end() && layerIt->second != nullptr &&
       layer->contents.empty() && layer->children.empty() && layer->composition == nullptr) {
-    auto coordinateSpace = layerIt->second->parent() != nullptr
-                               ? layerIt->second->parent()
-                               : buildResult.root.get();
+    auto coordinateSpace =
+        layerIt->second->parent() != nullptr ? layerIt->second->parent() : buildResult.root.get();
     if (ComputeRasterizedLayerBoundsInSpace(layerIt->second, coordinateSpace).isEmpty()) {
       return RasterizeResult::ValidEmpty;
     }
@@ -4517,9 +4517,8 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // Inner <g> carrying the layer's own transform + filter + scrollRect clip. Only
   // emitted when the outer container took the mask attribute; otherwise everything
   // already lives on the outer container.
-  bool needsInnerWrapper =
-      hasMask && (!BuildLayerTransform(layer).empty() || scrollRectClip || transformAnimated ||
-                  !filterId.empty());
+  bool needsInnerWrapper = hasMask && (!BuildLayerTransform(layer).empty() || scrollRectClip ||
+                                       transformAnimated || !filterId.empty());
   size_t transformHosts = 0;
 
   out.closeElementStart();
@@ -4827,9 +4826,8 @@ SVGExportOptions NormalizeSVGExportOptions(const SVGExportOptions& options) {
       options, offsetof(SVGExportOptions, outlineTextAsLayer), result.outlineTextAsLayer);
   result.exportAnimation = ReadExportOption(options, offsetof(SVGExportOptions, exportAnimation),
                                             result.exportAnimation);
-  result.includeProvenance = ReadExportOption(options,
-                                              offsetof(SVGExportOptions, includeProvenance),
-                                              result.includeProvenance);
+  result.includeProvenance = ReadExportOption(
+      options, offsetof(SVGExportOptions, includeProvenance), result.includeProvenance);
   const size_t readableSize = std::min<size_t>(options.structSize, sizeof(SVGExportOptions));
   if (options.structSize != 0 && offsetof(SVGExportOptions, animation) <= readableSize &&
       sizeof(SVGAnimationOptions) <= readableSize - offsetof(SVGExportOptions, animation)) {
