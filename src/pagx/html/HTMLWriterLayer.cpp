@@ -821,43 +821,6 @@ struct ElementDispatchStateGuard {
   }
 };
 
-// A group that wraps one Rectangle/Ellipse with a single LinearGradient fill can keep its native
-// element geometry instead of baking a path, letting canCSS render it directly when the gradient
-// is CSS-compatible. Any other child or painter keeps the existing flattened-path behavior.
-static const Fill* FindSingleShapeLinearGradientFill(const Group* group,
-                                                     LayerPlacement targetPlacement) {
-  const Element* shape = nullptr;
-  const Fill* fill = nullptr;
-  for (auto* element : group->elements) {
-    if (element == nullptr) {
-      return nullptr;
-    }
-    auto type = element->nodeType();
-    if (type == NodeType::Rectangle || type == NodeType::Ellipse) {
-      if (shape != nullptr) {
-        return nullptr;
-      }
-      shape = element;
-    } else if (type == NodeType::Fill) {
-      if (fill != nullptr) {
-        return nullptr;
-      }
-      auto* candidate = static_cast<const Fill*>(element);
-      if (candidate->placement != targetPlacement) {
-        return nullptr;
-      }
-      fill = candidate;
-    } else {
-      return nullptr;
-    }
-  }
-  if (shape == nullptr || fill == nullptr || fill->color == nullptr ||
-      fill->color->nodeType() != NodeType::LinearGradient) {
-    return nullptr;
-  }
-  return fill;
-}
-
 void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha, bool distribute,
                               LayerPlacement targetPlacement, bool hasUpcomingRepeater,
                               const TextBox* curTextBox, ElementDispatchState& state,
@@ -891,19 +854,8 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
       PathData pathData = PathDataFromSVGString("");
       GeoToPathData(ge, gt, pathData);
       if (!pathData.isEmpty()) {
-        bool keepNativeGradientShape = false;
-        if (gm.isIdentity() && !hasUpcomingRepeater) {
-          auto* gradientFill = FindSingleShapeLinearGradientFill(group, targetPlacement);
-          if (gradientFill != nullptr) {
-            GeoInfo candidate = {gt, ge, {}, groupPadding};
-            keepNativeGradientShape = canCSS({candidate}, gradientFill, nullptr, false, false);
-          }
-        }
-        std::string svgPath = {};
-        if (!keepNativeGradientShape) {
-          svgPath = gm.isIdentity() ? PathDataToSVGString(pathData)
-                                    : TransformPathDataToSVG(pathData, gm);
-        }
+        std::string svgPath =
+            gm.isIdentity() ? PathDataToSVGString(pathData) : TransformPathDataToSVG(pathData, gm);
         if (!gm.isIdentity()) {
           // The path data carries the flattened Group's matrix, so every route that rebuilds `d`
           // has to reapply the same transform: the tag has no `transform` of its own left.

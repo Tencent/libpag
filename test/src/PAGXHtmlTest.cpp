@@ -12168,7 +12168,9 @@ CLI_TEST(PAGXHtmlTest, ImagePatternTileRoundTripPreservesTiledBackground) {
   auto inner = exportedHtml.substr(bodyStart + 6, bodyEnd - bodyStart - 6);
   // The standalone document wrapper marks the viewport with a boolean attribute; give it an
   // explicit value so the XML-based HTML parser accepts the wrapper as well.
-  inner.replace(inner.find("data-pagx-viewport"), 18, "data-pagx-viewport=\"\"");
+  auto viewportPos = inner.find("data-pagx-viewport");
+  ASSERT_NE(viewportPos, std::string::npos);
+  inner.replace(viewportPos, 18, "data-pagx-viewport=\"\"");
   auto wrapped = "<html><body style=\"width:1600px;height:1200px\">" + inner + "</body></html>";
   pagx::HTMLImporter::Options importOptions;
   importOptions.basePath = dir + "/";
@@ -12279,6 +12281,25 @@ CLI_TEST(PAGXHtmlTest, LinearGradientRotationScaleTranslationExportAsCSS) {
       << nonUniformOrthogonal;
   EXPECT_NE(nonUniformOrthogonal.find("background:linear-gradient(135deg,"), std::string::npos)
       << nonUniformOrthogonal;
+
+  const char* fitTranslatedXml = R"(<pagx width="200" height="200">
+    <Layer width="200" height="200">
+      <Rectangle position="50,50" size="100,100"/>
+      <Fill>
+        <LinearGradient startPoint="0,0" endPoint="1,0" matrix="1,0,0,1,0.25,0">
+          <ColorStop offset="0" color="#FF0000"/>
+          <ColorStop offset="1" color="#0000FF"/>
+        </LinearGradient>
+      </Fill>
+    </Layer>
+  </pagx>)";
+  auto fitTranslated = LoadXMLAndConvert(fitTranslatedXml, options);
+  ASSERT_FALSE(fitTranslated.empty());
+  EXPECT_EQ(fitTranslated.find("<linearGradient"), std::string::npos) << fitTranslated;
+  EXPECT_NE(
+      fitTranslated.find("background:linear-gradient(90deg,#FF0000 0%,#FF0000 25%,#0000FF 125%)"),
+      std::string::npos)
+      << fitTranslated;
 }
 
 CLI_TEST(PAGXHtmlTest, LinearGradientShearAndNonSquareFitKeepSVGFallback) {
@@ -12352,44 +12373,6 @@ CLI_TEST(PAGXHtmlTest, TextLinearGradientUsesLayoutBoxForAbsoluteCoordinates) {
       << html;
   EXPECT_NE(html.find("#0000FF 100%)"), std::string::npos) << html;
   EXPECT_EQ(html.find("#FF0000 0%,#0000FF 100%)"), std::string::npos) << html;
-}
-
-CLI_TEST(PAGXHtmlTest, GroupWrappedLinearGradientTilesExportAsCSS) {
-  pagx::HTMLExportOptions options;
-  options.extractStyleSheet = false;
-  const char* xml = R"(<pagx width="80" height="40">
-    <Layer width="80" height="40">
-      <Group>
-        <Rectangle position="20,20" size="40,40"/>
-        <Fill>
-          <LinearGradient startPoint="0,0" endPoint="1,0" fitsToGeometry="false"
-                          matrix="40,0,0,40,0,0">
-            <ColorStop offset="0" color="#FF0000"/>
-            <ColorStop offset="1" color="#0000FF"/>
-          </LinearGradient>
-        </Fill>
-      </Group>
-      <Group>
-        <Rectangle position="60,20" size="40,40"/>
-        <Fill>
-          <LinearGradient startPoint="0,0" endPoint="1,0" fitsToGeometry="false"
-                          matrix="40,0,0,40,40,0">
-            <ColorStop offset="0" color="#FF0000"/>
-            <ColorStop offset="1" color="#00FF00"/>
-          </LinearGradient>
-        </Fill>
-      </Group>
-    </Layer>
-  </pagx>)";
-  auto html = LoadXMLAndConvert(xml, options);
-  ASSERT_FALSE(html.empty());
-  EXPECT_EQ(html.find("<linearGradient"), std::string::npos) << html;
-  EXPECT_NE(html.find("background:linear-gradient(90deg,#FF0000 0%,#0000FF 100%)"),
-            std::string::npos)
-      << html;
-  EXPECT_NE(html.find("background:linear-gradient(90deg,#FF0000 0%,#00FF00 100%)"),
-            std::string::npos)
-      << html;
 }
 
 }  // namespace pag
