@@ -91,6 +91,7 @@ export class VideoReader {
     private readonly framePresentedCallback = this.onFramePresented.bind(this);
     private presentationWait: PresentationWait | null = null;
     private tailPaused = false;
+    private alignedStart = false;
     private visibilityHandle: (() => void) | null = null;
 
     public constructor(
@@ -174,24 +175,27 @@ export class VideoReader {
                     return;
                 }
             } else {
-                if (Math.round(targetTime * this.frameRate) === Math.round(currentTime * this.frameRate)) {
-                    // Current frame
-                } else if (this.staticTimeRanges?.contains(targetFrame)) {
+                if (this.staticTimeRanges?.contains(targetFrame)) {
                     // Static frame
                     await this.seek(targetTime, false);
                     this.currentFrame = targetFrame;
                     resolve();
                     return;
-                } else if ((Math.abs(currentTime - targetTime) < (1 / this.frameRate) * VIDEO_DECODE_WAIT_FRAME) && !this.videoEl!.paused) {
-                    // Within tolerable frame rate deviation
-                } else {
-                    // Seek and play
-                    this.isSought = true;
-                    await this.seek(targetTime);
-                    this.currentFrame = targetFrame;
-                    resolve();
-                    return;
                 }
+                // Pause the video and seek to the middle of the target frame so the uploaded
+                // picture is deterministic and cannot advance between prepare and flush.
+                if (!this.videoEl!.paused) {
+                    this.videoEl!.pause();
+                }
+                if (!this.alignedStart) {
+                    this.isSought = true;
+                }
+                const seekTime = (targetFrame + 0.5) / this.frameRate;
+                await this.seek(seekTime, false);
+                this.alignedStart = true;
+                this.currentFrame = targetFrame;
+                resolve();
+                return;
             }
 
             if (this.isDestroyed || !this.videoEl) {
