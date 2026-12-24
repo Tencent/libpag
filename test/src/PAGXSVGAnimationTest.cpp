@@ -175,12 +175,6 @@ const SMILTestElement* FindSMILClockById(const std::vector<SMILTestElement>& clo
   return nullptr;
 }
 
-bool SMILIdHasPrefix(const SMILTestElement& element, const char* prefix) {
-  auto id = SMILAttribute(element, "id");
-  std::string expected(prefix);
-  return id.size() >= expected.size() && id.compare(0, expected.size(), expected) == 0;
-}
-
 bool SMILHasCustomMetadata(const SMILTestElement& element) {
   return element.attributes.find("data-pagx") != std::string::npos;
 }
@@ -2303,7 +2297,7 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
   auto xml = output.release();
   ASSERT_FALSE(xml.empty());
   EXPECT_FALSE(writer.failed());
-  EXPECT_NE(xml.find("pagx_key_clock_"), std::string::npos) << xml;
+  EXPECT_EQ(xml.find("pagx_key_"), std::string::npos) << xml;
   EXPECT_EQ(xml.find("id=\"pagx_clock_"), std::string::npos) << xml;
   EXPECT_EQ(xml.find("data-pagx"), std::string::npos) << xml;
   EXPECT_EQ(xml.find("additive=\"sum\""), std::string::npos) << xml;
@@ -2316,23 +2310,27 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
   std::vector<SMILTestElement> opacityPreludes = {};
   for (const auto& element : elements) {
     auto attributeName = SMILAttribute(element, "attributeName");
-    if (SMILIdHasPrefix(element, "pagx_key_clock_")) {
+    if (!SMILAttribute(element, "id").empty()) {
       clocks.push_back(element);
-    } else if (SMILIdHasPrefix(element, "pagx_key_track_")) {
-      if (attributeName == "transform") {
-        transforms.push_back(element);
-      } else if (attributeName == "opacity") {
-        opacities.push_back(element);
-      }
-    } else if (SMILIdHasPrefix(element, "pagx_key_prelude_")) {
+    } else if (SMILAttribute(element, "fill") == "remove") {
       if (attributeName == "transform") {
         transformPreludes.push_back(element);
       } else if (attributeName == "opacity") {
         opacityPreludes.push_back(element);
       }
+    } else if (attributeName == "transform") {
+      transforms.push_back(element);
+    } else if (attributeName == "opacity") {
+      opacities.push_back(element);
     }
   }
   ASSERT_EQ(clocks.size(), 2u) << xml;
+  for (const auto& clock : clocks) {
+    auto clockId = SMILAttribute(clock, "id");
+    ASSERT_GT(clockId.size(), 1u) << xml;
+    EXPECT_EQ(clockId.front(), 'k') << clockId;
+    EXPECT_EQ(clockId.find_first_not_of("0123456789", 1), std::string::npos) << clockId;
+  }
   ASSERT_EQ(transforms.size(), 1u) << xml;
   ASSERT_EQ(transformPreludes.size(), 1u) << xml;
   ASSERT_EQ(opacities.size(), 1u) << xml;
@@ -2340,7 +2338,7 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
 
   const auto& transform = transforms.front();
   EXPECT_EQ(transform.tag, "animateTransform");
-  EXPECT_TRUE(SMILIdHasPrefix(transform, "pagx_key_track_")) << xml;
+  EXPECT_EQ(SMILAttribute(transform, "id"), "") << xml;
   EXPECT_EQ(SMILAttribute(transform, "attributeName"), "transform");
   EXPECT_EQ(SMILAttribute(transform, "type"), "translate");
   EXPECT_EQ(SMILAttribute(transform, "additive"), "replace");
@@ -2355,7 +2353,7 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
 
   const auto& opacity = opacities.front();
   EXPECT_EQ(opacity.tag, "animate");
-  EXPECT_TRUE(SMILIdHasPrefix(opacity, "pagx_key_track_")) << xml;
+  EXPECT_EQ(SMILAttribute(opacity, "id"), "") << xml;
   EXPECT_EQ(SMILAttribute(opacity, "attributeName"), "opacity");
   EXPECT_EQ(SMILAttribute(opacity, "values"), "0;0;1;0;0");
   EXPECT_EQ(SMILAttribute(opacity, "calcMode"), "spline");
@@ -2373,7 +2371,10 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
   ASSERT_NE(transformDot, std::string::npos) << transformBegin;
   auto transformClockId = transformBegin.substr(0, transformDot);
   EXPECT_EQ(transformBegin.substr(transformDot), ".begin+0.633333s");
-  EXPECT_EQ(transformClockId.rfind("pagx_key_clock_", 0), 0u) << transformClockId;
+  EXPECT_GT(transformClockId.size(), 1u) << transformClockId;
+  EXPECT_EQ(transformClockId.front(), 'k') << transformClockId;
+  EXPECT_EQ(transformClockId.find_first_not_of("0123456789", 1), std::string::npos)
+      << transformClockId;
   const auto* transformClock = FindSMILClockById(clocks, transformClockId);
   ASSERT_NE(transformClock, nullptr) << xml;
   EXPECT_EQ(transformClock->tag, "animate");
@@ -2394,7 +2395,9 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
   ASSERT_NE(opacityDot, std::string::npos) << opacityBegin;
   auto opacityClockId = opacityBegin.substr(0, opacityDot);
   EXPECT_EQ(opacityBegin.substr(opacityDot), ".begin+0.633333s");
-  EXPECT_EQ(opacityClockId.rfind("pagx_key_clock_", 0), 0u) << opacityClockId;
+  EXPECT_GT(opacityClockId.size(), 1u) << opacityClockId;
+  EXPECT_EQ(opacityClockId.front(), 'k') << opacityClockId;
+  EXPECT_EQ(opacityClockId.find_first_not_of("0123456789", 1), std::string::npos) << opacityClockId;
   EXPECT_NE(transformClockId, opacityClockId);
   const auto* opacityClock = FindSMILClockById(clocks, opacityClockId);
   ASSERT_NE(opacityClock, nullptr) << xml;
@@ -2413,7 +2416,7 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
 
   const auto& transformPrelude = transformPreludes.front();
   EXPECT_EQ(transformPrelude.tag, "animateTransform");
-  EXPECT_TRUE(SMILIdHasPrefix(transformPrelude, "pagx_key_prelude_")) << xml;
+  EXPECT_EQ(SMILAttribute(transformPrelude, "id"), "") << xml;
   EXPECT_EQ(SMILAttribute(transformPrelude, "attributeName"), "transform");
   EXPECT_EQ(SMILAttribute(transformPrelude, "type"), "translate");
   EXPECT_EQ(SMILAttribute(transformPrelude, "additive"), "replace");
@@ -2430,7 +2433,7 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
 
   const auto& opacityPrelude = opacityPreludes.front();
   EXPECT_EQ(opacityPrelude.tag, "set");
-  EXPECT_TRUE(SMILIdHasPrefix(opacityPrelude, "pagx_key_prelude_")) << xml;
+  EXPECT_EQ(SMILAttribute(opacityPrelude, "id"), "") << xml;
   EXPECT_EQ(SMILAttribute(opacityPrelude, "attributeName"), "opacity");
   EXPECT_EQ(SMILAttribute(opacityPrelude, "from"), "");
   EXPECT_EQ(SMILAttribute(opacityPrelude, "to"), "0");
@@ -2442,6 +2445,12 @@ TEST(PAGXSVGAnimationTest, ExactLayerTranslateAndOpacityUseCompactLocalClocks) {
   EXPECT_EQ(SMILAttribute(opacityPrelude, "values"), "");
   EXPECT_EQ(SMILAttribute(opacityPrelude, "keyTimes"), "");
   EXPECT_EQ(SMILAttribute(opacity, "href"), SMILAttribute(opacityPrelude, "href"));
+
+  // Short k<num> references resolve through the same id lookup as the legacy clock names.
+  EXPECT_NEAR(SMILBeginSeconds(transform, elements, 0, 0), 0.633333, 1e-9);
+  EXPECT_NEAR(SMILBeginSeconds(opacity, elements, 0, 0), 0.633333, 1e-9);
+  EXPECT_NEAR(SMILBeginSeconds(transformPrelude, elements, 0, 0), 0.0, 1e-9);
+  EXPECT_NEAR(SMILBeginSeconds(opacityPrelude, elements, 0, 0), 0.0, 1e-9);
 
   const double frames[] = {38, 106, 258, 300, 398};
   const SMILTestElement* tracks[] = {&transform, &opacity};

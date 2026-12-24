@@ -56,6 +56,7 @@ class Rectangle;
 class Stroke;
 class Text;
 class TextBox;
+class TextModifier;
 class XMLBuilder;
 struct GlyphDrawItem;
 struct GlyphPaintStyle;
@@ -178,6 +179,7 @@ class SVGDocumentEmitter {
     const TextBox* textBox = nullptr;
     std::vector<GlyphPaintStyle> glyphStyles = {};
     std::vector<GlyphTransformOverride> glyphTransforms = {};
+    std::vector<const TextModifier*> appliedTextModifiers = {};
     bool textModifierApplied = false;
     bool textPathApplied = false;
     std::vector<SVGDocumentRepeaterCopy> copies = {};
@@ -294,22 +296,33 @@ class SVGDocumentEmitter {
                            float alpha, const Matrix& m,
                            const std::vector<GlyphPaintStyle>& styles);
   void writeNativeText(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m,
-                       float alpha, bool* handled);
+                       float alpha, const std::vector<GlyphTransformOverride>& transforms,
+                       bool* handled);
   bool writeAuthoredNativeText(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs,
-                               const Matrix& m, float alpha);
+                               const Matrix& m, float alpha,
+                               const std::vector<GlyphTransformOverride>& transforms);
   bool canEmitNativeText(const Text* text) const;
   bool canMergeOutlineText(const AccumulatedGeometry& entry, const FillStrokeInfo& fs) const;
+  bool canHostGroupOpacityOnElement(const AccumulatedGeometry& entry, const FillStrokeInfo& fs,
+                                    size_t paintGroupStepCount, float* staticOpacity) const;
   void writeMergedOutlineText(XMLBuilder& out,
                               const std::vector<const AccumulatedGeometry*>& entries,
                               const FillStrokeInfo& fs, float alpha);
   bool hasTextGlyphAnimates(const FillStrokeInfo& fs) const;
+  bool resolveTextModifierTranslationHost(const Text* text, size_t glyphIndex,
+                                          const FillStrokeInfo& fs,
+                                          const TextModifier** modifier, float* factor,
+                                          std::vector<const TextModifier*>* scopeModifiers) const;
+  bool hasTextModifierTranslationHost(const Text* text, size_t glyphIndex,
+                                      const FillStrokeInfo& fs) const;
   bool writeTextGlyphAnimates(XMLBuilder& out, const Text* text, size_t glyphIndex,
                               const Matrix& baseTransform, const FillStrokeInfo& fs, float alpha,
-                              bool relativeTransform = false);
+                              bool relativeTransform = false, bool translationHost = false);
   void writePolystarPointCountBranches(XMLBuilder& out, const class Polystar* star,
                                        const FillStrokeInfo& fs, const Matrix& m, float alpha);
   void writeWoff2Text(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m,
-                      float alpha, bool* handled);
+                      float alpha, const std::vector<GlyphTransformOverride>& transforms,
+                      bool* handled);
 
   void writeRectangle(XMLBuilder& out, const Rectangle* rect, const FillStrokeInfo& fs,
                       const Matrix& m, float alpha);
@@ -412,6 +425,8 @@ class SVGDocumentEmitter {
 
   const AccumulatedGeometry* _currentEntry = nullptr;
   size_t _currentPaintGroupStepCount = 0;
+  bool _elementGroupOpacityHosted = false;
+  float _hostedGroupOpacity = 1.0f;
   bool _suppressElementTransform = false;
   bool _currentShapeGeometryAnimated = false;
   bool _animatedAlignedStrokeHost = false;

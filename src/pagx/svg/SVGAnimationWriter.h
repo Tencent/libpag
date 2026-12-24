@@ -56,6 +56,7 @@ class Repeater;
 class RoundCorner;
 class Stroke;
 class SVGAnimationPlan;
+class TextModifier;
 class TrimPath;
 class XMLBuilder;
 
@@ -104,6 +105,9 @@ struct SVGSampledDataTrack {
   std::vector<std::string> values = {};
   std::vector<double> keyTimes = {};
   bool discrete = false;
+  /** Interior samples added beyond the source key frames, for sampling diagnostics. */
+  size_t addedSamples = 0;
+  std::string sampledReason = {};
 };
 
 /** One animated channel feeding a baked shape frame, with the node it targets. */
@@ -256,6 +260,10 @@ class SVGAnimationWriter {
   /** Retains the diagnostic sink so rejected and frozen tracks report their first cause. */
   void SetDiagnostics(std::vector<SVGDiagnostic>* diagnostics) {
     _diagnostics = diagnostics;
+  }
+
+  bool HasDiagnostics() const {
+    return _diagnostics != nullptr;
   }
 
   /** Reports a mandatory track compilation failure so the exporter can fail atomically. */
@@ -475,6 +483,30 @@ class SVGAnimationWriter {
   bool WriteTextPositionAnimates(XMLBuilder& out, const Node* text);
 
   /**
+   * Reports whether a fixed-glyph TextModifier position track is exactly representable as one
+   * relative per-glyph translation: selectors are static, the named modifier is the only active
+   * modifier in the scope vector, only its position.x/position.y channels are bound, its selector
+   * weight is `factor`, all other geometry fields are static defaults, and no painter channel is
+   * bound. Returns false without side effects when any condition fails.
+   */
+  bool HasTextModifierTranslationAnimates(const std::vector<const TextModifier*>& modifiers,
+                                          const TextModifier* modifier, float factor,
+                                          const Fill* fill, const Stroke* stroke) const;
+
+  /**
+   * Emits a standard `animateTransform type="translate" additive="replace"` for the relative
+   * per-glyph delta `(position(t) - modifier->position) * factor` into the caller's outer glyph
+   * translation host. The inner emitter keeps the glyph base matrix and painting, so the value is
+   * independent of the glyph placement matrix. Source keys, easing and clock semantics are
+   * preserved; returns false without writing bytes when the preconditions or sequence construction
+   * fail.
+   */
+  bool WriteTextModifierTranslationAnimates(XMLBuilder& out,
+                                            const std::vector<const TextModifier*>& modifiers,
+                                            const TextModifier* modifier, float factor,
+                                            const Fill* fill, const Stroke* stroke);
+
+  /**
    * Returns true when every channel bound to the Polystar is a roundness track, which is the
    * geometry subset whose content bounds (and therefore layout placement) stay static.
    */
@@ -600,6 +632,13 @@ class SVGAnimationWriter {
    */
   bool WriteSampledDataAnimates(XMLBuilder& out, const SVGSampledDataTrack& track);
 
+  /**
+   * Reports one adaptive sampled output over the pre-mirror single-pass range in seconds when the
+   * diagnostics sink exists and addedSamples is non-zero.
+   */
+  void ReportSampledRange(const Node* source, const char* output, double startSeconds,
+                          double endSeconds, size_t addedSamples, const char* reason);
+
   /** Emits the complete Group alpha product with an explicitly ungrouped constant multiplier. */
   bool WriteElementOpacityAnimates(XMLBuilder& out, const SVGGroupTransformStep* steps,
                                    size_t count, float nonGroupAlphaMultiplier,
@@ -620,12 +659,6 @@ class SVGAnimationWriter {
    * Returns true when the shape's own geometry channels (position / size / roundness) are animated.
    */
   bool HasShapeGeometryAnimates(const Node* element) const;
-
-  /**
-   * Returns true when the Rectangle or Ellipse can emit its geometry animation as direct native
-   * keyframes on the primitive host instead of a sampled contour track.
-   */
-  bool HasNativeShapeGeometryFastPath(const Node* element) const;
 
   /**
    * Returns true when a Rectangle or Ellipse is driven only by certified position.x / position.y
@@ -746,6 +779,16 @@ class SVGAnimationWriter {
 
   bool HasFilterBlurAnimates(const Node* node) const;
 
+  /** Reports whether one axis of a split feGaussianBlur primitive owns an exportable blur track. */
+  bool HasFilterBlurAxisAnimates(const Node* node, bool yAxis) const;
+
+  /**
+   * Emits one axis of a split feGaussianBlur as a paired stdDeviation track ("x 0" or "0 y").
+   * The caller owns the second blur primitive and any separability proof. Returns false when the
+   * named axis has no binding.
+   */
+  bool WriteFilterBlurAxisAnimates(XMLBuilder& out, const Node* node, bool yAxis);
+
   bool HasFilterOffsetAnimates(const Node* node) const;
 
   /**
@@ -853,6 +896,12 @@ class SVGAnimationWriter {
   // resources or preserve its discrete boundaries must fail instead of emitting a wrong reference.
   void RejectFatalTrack(const std::string& message, const char* reasonCode = "animation-rejected",
                         const Node* source = nullptr);
+
+  void ReportTrackSubdivision(const Node* source, const char* output,
+                              const SVGCompiledNumericTrack& track, const char* reason);
+
+  void ReportTrackSubdivision(const Node* source, const char* output, const SVGCompiledTrack& track,
+                              const char* reason);
 };
 
 }  // namespace pagx

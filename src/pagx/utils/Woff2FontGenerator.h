@@ -43,7 +43,8 @@ struct Woff2FontResult {
   uint16_t unitsPerEm = 0;
   // Scale applied to PAGX font design values before writing them into the generated font.
   float designScale = 1.0f;
-  // Unicode mappings actually written to the generated cmap in addition to the PUA fallback.
+  // Unicode mappings actually written to the generated cmap in addition to the PUA fallback,
+  // covering valid BMP and supplementary-plane entries.
   std::unordered_map<uint32_t, uint16_t> unicodeToGlyph = {};
   std::unordered_map<uint16_t, uint32_t> glyphToUnicode = {};
 };
@@ -51,8 +52,10 @@ struct Woff2FontResult {
 /**
  * Builds a WOFF2 font file from a PAGX Font node containing vector outlines or bitmap glyphs.
  * Returns an empty result if the font has no glyphs or contains incompatible glyph data.
- * When `unicodeToGlyph` is supplied, its BMP entries are added to the cmap alongside the PUA
- * fallback; invalid entries are ignored.
+ * When `unicodeToGlyph` is supplied, its valid Unicode entries are added to the cmap alongside
+ * the PUA fallback; invalid, reserved or private-use entries are ignored. BMP mappings stay in
+ * the format 4 subtable, and any valid supplementary-plane entry emits an additional Windows
+ * Unicode full repertoire (format 12) subtable covering the complete mapping.
  */
 Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId,
                                    const Woff2UnicodeMap* unicodeToGlyph = nullptr);

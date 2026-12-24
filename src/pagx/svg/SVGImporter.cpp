@@ -420,6 +420,9 @@ struct SoftLightInnerShadowParams {
   float blurY = 0.0f;
   Color color = {0.0f, 0.0f, 0.0f, 1.0f};
   BlendMode blendMode = BlendMode::Normal;
+  std::shared_ptr<DOMNode> blurNode = nullptr;
+  std::shared_ptr<DOMNode> offsetNode = nullptr;
+  std::shared_ptr<DOMNode> colorNode = nullptr;
 };
 
 struct SoftLightInnerShadowGroupData {
@@ -572,6 +575,98 @@ static bool SoftLightParseMixBlendStyle(const std::shared_ptr<DOMNode>& node,
   return found;
 }
 
+static bool SoftLightAllowedAnimationAttribute(const std::string& primitiveName,
+                                               const std::string& attributeName) {
+  if (primitiveName == "feGaussianBlur") {
+    return attributeName == "stdDeviation";
+  }
+  if (primitiveName == "feOffset") {
+    return attributeName == "dx" || attributeName == "dy";
+  }
+  if (primitiveName == "feColorMatrix") {
+    return attributeName == "values";
+  }
+  return false;
+}
+
+static bool SoftLightParseClockHostNode(const std::shared_ptr<DOMNode>& node) {
+  if (node == nullptr || node->name != "animate" || node->getFirstChild() != nullptr) {
+    return false;
+  }
+  static const char* const allowedAttributes[] = {
+      "id", "href", "xlink:href", "attributeName", "values", "begin", "dur", "fill"};
+  if (!SoftLightHasOnlyAllowedAttributes(node, allowedAttributes, 8)) {
+    return false;
+  }
+  const std::string* id = node->findAttribute("id");
+  if (id == nullptr || id->empty()) {
+    return false;
+  }
+  const std::string* href = node->findAttribute("href");
+  const std::string* xlinkHref = node->findAttribute("xlink:href");
+  const std::string* effectiveHref = href != nullptr ? href : xlinkHref;
+  if (effectiveHref == nullptr || TrimWhitespace(*effectiveHref) != "#" + *id) {
+    return false;
+  }
+  if (!SoftLightHasAttributeValue(node, "attributeName", "visibility") ||
+      !SoftLightHasAttributeValue(node, "values", "visible;visible") ||
+      !SoftLightHasAttributeValue(node, "fill", "freeze")) {
+    return false;
+  }
+  const std::string* begin = node->findAttribute("begin");
+  if (begin == nullptr) {
+    return false;
+  }
+  std::string trimmedBegin = TrimWhitespace(*begin);
+  const std::string selfEnd = *id + ".end";
+  bool validBegin = trimmedBegin == "0s";
+  auto separator = trimmedBegin.find(';');
+  if (!validBegin && separator != std::string::npos) {
+    validBegin = TrimWhitespace(trimmedBegin.substr(0, separator)) == "0s" &&
+                 TrimWhitespace(trimmedBegin.substr(separator + 1)) == selfEnd;
+  }
+  if (!validBegin) {
+    return false;
+  }
+  const std::string* dur = node->findAttribute("dur");
+  if (dur == nullptr) {
+    return false;
+  }
+  std::string trimmedDur = TrimWhitespace(*dur);
+  if (trimmedDur.size() < 2 || trimmedDur.back() != 's') {
+    return false;
+  }
+  float seconds = 0.0f;
+  if (!SoftLightParseStrictFloat(trimmedDur.substr(0, trimmedDur.size() - 1), &seconds) ||
+      seconds <= 0.0f) {
+    return false;
+  }
+  return true;
+}
+
+static bool SoftLightValidatePrimitiveChildren(const std::shared_ptr<DOMNode>& primitive,
+                                               const std::string& primitiveName) {
+  if (primitive == nullptr) {
+    return false;
+  }
+  for (auto child = primitive->getFirstChild(); child; child = child->getNextSibling()) {
+    if (!IsSvgElement(child) || (child->name != "animate" && child->name != "set") ||
+        child->getFirstChild() != nullptr) {
+      return false;
+    }
+    const std::string* attributeName = child->findAttribute("attributeName");
+    if (attributeName != nullptr &&
+        SoftLightAllowedAnimationAttribute(primitiveName, TrimWhitespace(*attributeName))) {
+      continue;
+    }
+    if (child->name == "animate" && SoftLightParseClockHostNode(child)) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 static bool SoftLightParseShadowFilter(const std::shared_ptr<DOMNode>& filter,
                                        const std::string& expectedId,
                                        SoftLightInnerShadowParams* result) {
@@ -608,10 +703,11 @@ static bool SoftLightParseShadowFilter(const std::shared_ptr<DOMNode>& filter,
       primitives[3]->name != "feColorMatrix") {
     return false;
   }
-  for (const auto& primitive : primitives) {
-    if (primitive->getFirstChild() != nullptr) {
-      return false;
-    }
+  if (primitives[2]->getFirstChild() != nullptr ||
+      !SoftLightValidatePrimitiveChildren(primitives[0], "feGaussianBlur") ||
+      !SoftLightValidatePrimitiveChildren(primitives[1], "feOffset") ||
+      !SoftLightValidatePrimitiveChildren(primitives[3], "feColorMatrix")) {
+    return false;
   }
 
   const char* const blurAttributes[] = {"in", "stdDeviation", "result"};
@@ -709,6 +805,9 @@ static bool SoftLightParseShadowFilter(const std::shared_ptr<DOMNode>& filter,
   result->blurX = blurX;
   result->blurY = blurY;
   result->color = {values[4], values[9], values[14], values[18], ColorSpace::SRGB};
+  result->blurNode = primitives[0];
+  result->offsetNode = primitives[1];
+  result->colorNode = primitives[3];
   return true;
 }
 
@@ -1248,6 +1347,31 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
         style->color = shadow.color;
         style->blendMode = shadow.blendMode;
         style->excludeChildEffects = true;
+        const std::shared_ptr<DOMNode> styleSourceNodes[3] = {shadow.blurNode, shadow.offsetNode,
+                                                             shadow.colorNode};
+        bool animatedStyle = false;
+        for (const auto& sourceNode : styleSourceNodes) {
+          if (sourceNode != nullptr &&
+              _smilAnimations.find(sourceNode.get()) != _smilAnimations.end()) {
+            animatedStyle = true;
+            break;
+          }
+        }
+        if (animatedStyle) {
+          style->id = generateUniqueId("innerShadowStyle");
+          detail::DocumentAccess::RegisterNode(*_document, style, style->id);
+          for (const auto& sourceNode : styleSourceNodes) {
+            if (sourceNode == nullptr ||
+                _smilAnimations.find(sourceNode.get()) == _smilAnimations.end()) {
+              continue;
+            }
+            AnimatedNodeInfo info = {};
+            info.targetStyle = style;
+            info.targetId = style->id;
+            info.domElement = sourceNode;
+            _animatedNodeMap[sourceNode.get()].push_back(std::move(info));
+          }
+        }
         layer->styles.push_back(style);
       }
       layer->passThroughBackground = true;
@@ -2236,9 +2360,15 @@ static void CollectWoff2StyleText(const std::shared_ptr<DOMNode>& node, std::str
   }
 }
 
-static void ParseWoff2FontFaceDeclarations(const std::string& body, std::string* family,
-                                           std::string* dataUri) {
-  if (family == nullptr || dataUri == nullptr) {
+struct ParsedWoff2FontFace {
+  std::string family = {};
+  std::string weight = {};
+  std::string style = {};
+  std::string dataUri = {};
+};
+
+static void ParseWoff2FontFaceDeclarations(const std::string& body, ParsedWoff2FontFace* face) {
+  if (face == nullptr) {
     return;
   }
   size_t pos = 0;
@@ -2310,7 +2440,15 @@ static void ParseWoff2FontFaceDeclarations(const std::string& body, std::string*
     }
     std::string lowerName = ToLowerAscii(name);
     if (lowerName == "font-family") {
-      *family = FirstFontFamily(value);
+      face->family = FirstFontFamily(value);
+      continue;
+    }
+    if (lowerName == "font-weight") {
+      face->weight = TrimWhitespace(value);
+      continue;
+    }
+    if (lowerName == "font-style") {
+      face->style = TrimWhitespace(value);
       continue;
     }
     if (lowerName != "src") {
@@ -2348,7 +2486,7 @@ static void ParseWoff2FontFaceDeclarations(const std::string& body, std::string*
       inner = TrimWhitespace(inner);
       std::string prefix = ToLowerAscii(inner.substr(0, std::min<size_t>(inner.size(), 24)));
       if (prefix.rfind("data:font/woff2", 0) == 0) {
-        *dataUri = inner;
+        face->dataUri = inner;
         break;
       }
     }
@@ -2356,7 +2494,7 @@ static void ParseWoff2FontFaceDeclarations(const std::string& body, std::string*
 }
 
 static void ParseWoff2FontFaceRules(const std::string& cssContent,
-                                    std::unordered_map<std::string, std::string>* fontFaces) {
+                                    std::vector<ParsedWoff2FontFace>* fontFaces) {
   if (fontFaces == nullptr) {
     return;
   }
@@ -2402,16 +2540,95 @@ static void ParseWoff2FontFaceRules(const std::string& cssContent,
     if (closeBrace == std::string::npos) {
       break;
     }
-    std::string family = {};
-    std::string dataUri = {};
+    ParsedWoff2FontFace face = {};
     ParseWoff2FontFaceDeclarations(cssContent.substr(openBrace + 1, closeBrace - openBrace - 1),
-                                   &family, &dataUri);
-    std::string familyKey = ToLowerAscii(TrimWhitespace(family));
-    if (!familyKey.empty() && !dataUri.empty()) {
-      (*fontFaces)[familyKey] = dataUri;
+                                   &face);
+    std::string familyKey = ToLowerAscii(TrimWhitespace(face.family));
+    if (!familyKey.empty() && !face.dataUri.empty()) {
+      face.family = familyKey;
+      fontFaces->push_back(std::move(face));
     }
     pos = closeBrace + 1;
   }
+}
+
+static std::string NormalizeWoff2Weight(const std::string& value) {
+  const std::string lower = ToLowerAscii(TrimWhitespace(value));
+  if (lower.empty() || lower == "normal") {
+    return "400";
+  }
+  if (lower == "bold" || lower == "bolder") {
+    return "700";
+  }
+  if (lower == "lighter") {
+    return "300";
+  }
+  char* end = nullptr;
+  long number = std::strtol(lower.c_str(), &end, 10);
+  if (end == lower.c_str() || number <= 0) {
+    return "400";
+  }
+  if (number < 1) {
+    number = 1;
+  }
+  if (number > 1000) {
+    number = 1000;
+  }
+  return std::to_string(number);
+}
+
+static std::string NormalizeWoff2Style(const std::string& value) {
+  const std::string lower = ToLowerAscii(TrimWhitespace(value));
+  return (lower == "italic" || lower == "oblique") ? "italic" : "normal";
+}
+
+static std::string MakeWoff2FaceKey(const std::string& family, const std::string& weight,
+                                    const std::string& style) {
+  return family + "\x1f" + NormalizeWoff2Weight(weight) + "\x1f" + NormalizeWoff2Style(style);
+}
+
+template <typename FaceMap>
+static std::string SelectWoff2FaceKey(const FaceMap& faces, const std::string& fontFamilyList,
+                                      const std::string& weight, const std::string& style) {
+  const std::string wantedWeight = NormalizeWoff2Weight(weight);
+  const std::string wantedStyle = NormalizeWoff2Style(style);
+  const int wantedWeightNumber = std::atoi(wantedWeight.c_str());
+  for (const auto& family : ParseFontFamilyList(fontFamilyList)) {
+    const std::string familyKey = ToLowerAscii(family);
+    std::string bestKey = {};
+    int bestWeightDistance = 0;
+    bool bestStyleMatched = false;
+    for (const auto& entry : faces) {
+      const auto& key = entry.first;
+      std::string faceFamily = key;
+      std::string faceWeight = "400";
+      std::string faceStyle = "normal";
+      const auto firstSeparator = key.find('\x1f');
+      if (firstSeparator != std::string::npos) {
+        faceFamily = key.substr(0, firstSeparator);
+        const auto secondSeparator = key.find('\x1f', firstSeparator + 1);
+        if (secondSeparator != std::string::npos) {
+          faceWeight = key.substr(firstSeparator + 1, secondSeparator - firstSeparator - 1);
+          faceStyle = key.substr(secondSeparator + 1);
+        }
+      }
+      if (faceFamily != familyKey) {
+        continue;
+      }
+      const bool styleMatched = faceStyle == wantedStyle;
+      const int distance = std::abs(std::atoi(faceWeight.c_str()) - wantedWeightNumber);
+      if (bestKey.empty() || (styleMatched && !bestStyleMatched) ||
+          (styleMatched == bestStyleMatched && distance < bestWeightDistance)) {
+        bestKey = key;
+        bestWeightDistance = distance;
+        bestStyleMatched = styleMatched;
+      }
+    }
+    if (!bestKey.empty()) {
+      return bestKey;
+    }
+  }
+  return {};
 }
 
 void SVGParserContext::collectWoff2FontFaces(const std::shared_ptr<DOMNode>& root) {
@@ -2423,11 +2640,11 @@ void SVGParserContext::collectWoff2FontFaces(const std::shared_ptr<DOMNode>& roo
   if (cssText.empty()) {
     return;
   }
-  std::unordered_map<std::string, std::string> fontFaces = {};
+  std::vector<ParsedWoff2FontFace> fontFaces = {};
   ParseWoff2FontFaceRules(cssText, &fontFaces);
   static constexpr size_t MAX_WOFF2_DECODED_SIZE = 64u * 1024u * 1024u;
   for (const auto& entry : fontFaces) {
-    auto decoded = DecodeBase64DataURI(entry.second);
+    auto decoded = DecodeBase64DataURI(entry.dataUri);
     if (decoded == nullptr || decoded->empty()) {
       continue;
     }
@@ -2443,7 +2660,9 @@ void SVGParserContext::collectWoff2FontFaces(const std::shared_ptr<DOMNode>& roo
     if (typeface == nullptr) {
       continue;
     }
-    auto& face = _woff2FontFaces[entry.first];
+    const std::string faceKey =
+        MakeWoff2FaceKey(entry.family, entry.weight, entry.style);
+    auto& face = _woff2FontFaces[faceKey];
     face.typeface = std::move(typeface);
   }
 }
@@ -2513,7 +2732,13 @@ std::string SVGParserContext::findWoff2FamilyKey(const std::string& fontFamilyLi
       return key;
     }
   }
-  return {};
+  const std::string selected = SelectWoff2FaceKey(_woff2FontFaces, fontFamilyList, "", "");
+  if (selected.empty()) {
+    return {};
+  }
+  auto found = _woff2FontFaces.find(selected);
+  return found != _woff2FontFaces.end() && found->second.typeface != nullptr ? selected
+                                                                            : std::string();
 }
 
 bool SVGParserContext::hasWoff2TextFont(const std::shared_ptr<DOMNode>& element,
@@ -2525,7 +2750,11 @@ bool SVGParserContext::hasWoff2TextFont(const std::shared_ptr<DOMNode>& element,
   if (hostFamily.empty()) {
     hostFamily = inheritedStyle.fontFamily;
   }
-  if (!findWoff2FamilyKey(hostFamily).empty()) {
+  std::string hostWeight =
+      ResolveStyleValue(getAttribute(element, "font-weight"), inheritedStyle.fontWeight);
+  std::string hostStyle =
+      ResolveStyleValue(getAttribute(element, "font-style"), inheritedStyle.fontStyle);
+  if (!SelectWoff2FaceKey(_woff2FontFaces, hostFamily, hostWeight, hostStyle).empty()) {
     return true;
   }
   for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
@@ -2536,7 +2765,10 @@ bool SVGParserContext::hasWoff2TextFont(const std::shared_ptr<DOMNode>& element,
     if (tspanFamily.empty()) {
       tspanFamily = hostFamily;
     }
-    if (!findWoff2FamilyKey(tspanFamily).empty()) {
+    std::string tspanWeight =
+        ResolveStyleValue(getAttribute(child, "font-weight"), hostWeight);
+    std::string tspanStyle = ResolveStyleValue(getAttribute(child, "font-style"), hostStyle);
+    if (!SelectWoff2FaceKey(_woff2FontFaces, tspanFamily, tspanWeight, tspanStyle).empty()) {
       return true;
     }
   }
@@ -2571,6 +2803,8 @@ static bool HasDirectChild(const std::shared_ptr<DOMNode>& element, const std::s
 struct Woff2TextRunSpec {
   std::shared_ptr<DOMNode> node = nullptr;
   std::string familyKey = {};
+  std::string fontWeight = {};
+  std::string fontStyle = {};
   std::string rawText = {};
   float fontSize = DEFAULT_FONT_SIZE;
   std::vector<float> xValues = {};
@@ -2602,7 +2836,12 @@ Group* SVGParserContext::convertWoff2Text(const std::shared_ptr<DOMNode>& elemen
   if (hostFamilyRaw.empty()) {
     hostFamilyRaw = inheritedStyle.fontFamily;
   }
-  const std::string hostFamilyKey = findWoff2FamilyKey(hostFamilyRaw);
+  std::string hostWeight =
+      ResolveStyleValue(getAttribute(element, "font-weight"), inheritedStyle.fontWeight);
+  std::string hostStyle =
+      ResolveStyleValue(getAttribute(element, "font-style"), inheritedStyle.fontStyle);
+  const std::string hostFamilyKey =
+      SelectWoff2FaceKey(_woff2FontFaces, hostFamilyRaw, hostWeight, hostStyle);
   std::string hostFontSizeAttr = getAttribute(element, "font-size");
   if (hostFontSizeAttr.empty()) {
     hostFontSizeAttr = inheritedStyle.fontSize;
@@ -2644,7 +2883,10 @@ Group* SVGParserContext::convertWoff2Text(const std::shared_ptr<DOMNode>& elemen
         if (tspanFamily.empty()) {
           tspanFamily = hostFamilyRaw;
         }
-        spec.familyKey = findWoff2FamilyKey(tspanFamily);
+        spec.fontWeight = ResolveStyleValue(getAttribute(child, "font-weight"), hostWeight);
+        spec.fontStyle = ResolveStyleValue(getAttribute(child, "font-style"), hostStyle);
+        spec.familyKey =
+            SelectWoff2FaceKey(_woff2FontFaces, tspanFamily, spec.fontWeight, spec.fontStyle);
         std::string tspanSizeAttr = getAttribute(child, "font-size");
         if (tspanSizeAttr.empty()) {
           tspanSizeAttr = hostFontSizeAttr;
@@ -2661,6 +2903,8 @@ Group* SVGParserContext::convertWoff2Text(const std::shared_ptr<DOMNode>& elemen
           continue;
         }
         spec.familyKey = hostFamilyKey;
+        spec.fontWeight = hostWeight;
+        spec.fontStyle = hostStyle;
         spec.fontSize = hostFontSize;
       } else {
         continue;
@@ -2679,6 +2923,8 @@ Group* SVGParserContext::convertWoff2Text(const std::shared_ptr<DOMNode>& elemen
       spec.rawText = NormalizeTextWhitespace(spec.rawText);
     }
     spec.familyKey = hostFamilyKey;
+    spec.fontWeight = hostWeight;
+    spec.fontStyle = hostStyle;
     spec.fontSize = hostFontSize;
     if (!spec.rawText.empty()) {
       spec.xValues = ParseFloatList(getAttribute(element, "x"));
@@ -2790,17 +3036,9 @@ Group* SVGParserContext::convertWoff2Text(const std::shared_ptr<DOMNode>& elemen
   if (!fontFamily.empty()) {
     text->fontFamily = fontFamily;
   }
-  std::string fontWeight = getAttribute(element, "font-weight");
-  if (fontWeight.empty()) {
-    fontWeight = inheritedStyle.fontWeight;
-  }
-  std::string fontStyleAttr = getAttribute(element, "font-style");
-  if (fontStyleAttr.empty()) {
-    fontStyleAttr = inheritedStyle.fontStyle;
-  }
   // Standard CSS only carries the real face weight and slant; map them back to PAGX fontStyle and
   // keep italic's synthesis fallback instead of inventing synthetic flags.
-  const auto fontStyle = ResolveFontStyleSynthesis(fontWeight, fontStyleAttr);
+  const auto fontStyle = ResolveFontStyleSynthesis(hostWeight, hostStyle);
   text->fontStyle = fontStyle.fontStyleName;
   text->fauxBold = fontStyle.fauxBold;
   text->fauxItalic = fontStyle.fauxItalic;
@@ -2936,20 +3174,17 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
 
     // Font weight: element attribute > inherited style.
     // SVG font-weight maps to fontStyle in PAGX (e.g., "Bold", "Light", "Black").
-    std::string fontWeight = getAttribute(element, "font-weight");
-    if (fontWeight.empty()) {
-      fontWeight = inheritedStyle.fontWeight;
-    }
+    std::string fontWeight =
+        ResolveStyleValue(getAttribute(element, "font-weight"), inheritedStyle.fontWeight);
     // Font style: element attribute > inherited style.
-    std::string fontStyleAttr = getAttribute(element, "font-style");
-    if (fontStyleAttr.empty()) {
-      fontStyleAttr = inheritedStyle.fontStyle;
-    }
+    std::string fontStyleAttr =
+        ResolveStyleValue(getAttribute(element, "font-style"), inheritedStyle.fontStyle);
     // Combine font-weight and font-style into the PAGX fontStyle attribute. Numeric
     // weights are rounded to the nearest 100 and mapped to OpenType keywords (Thin,
     // Light, Medium, SemiBold, Bold, ExtraBold, Black) so that 900 does not collapse
     // to 700.
-    const std::string fontStyleName = ResolveFontStyleName(fontWeight, fontStyleAttr);
+    const auto fontStyleSynthesis = ResolveFontStyleSynthesis(fontWeight, fontStyleAttr);
+    const std::string fontStyleName = fontStyleSynthesis.fontStyleName;
 
     // Letter spacing: element attribute > inherited style.
     std::string letterSpacing = getAttribute(element, "letter-spacing");
@@ -3013,6 +3248,8 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
       // SVG <text> y attribute specifies the alphabetic baseline position.
       text->baseline = TextBaseline::Alphabetic;
       text->fontStyle = fontStyleName;
+      text->fauxBold = fontStyleSynthesis.fauxBold;
+      text->fauxItalic = fontStyleSynthesis.fauxItalic;
       if (hasLetterSpacing) {
         text->letterSpacing = letterSpacingValue;
       }

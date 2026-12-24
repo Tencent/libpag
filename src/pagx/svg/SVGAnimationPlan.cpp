@@ -215,6 +215,45 @@ void AddPlanDiagnostic(std::vector<SVGDiagnostic>* diagnostics, const SVGAnimati
                     action, target);
 }
 
+SVGAnimationBinding MakePlanBinding(const SVGAnimationDriver& driver, const Animation* animation,
+                                    const Node* target, const Channel* channel,
+                                    size_t channelOrdinal) {
+  SVGAnimationBinding binding = {};
+  binding.channel = channel;
+  binding.animation = animation;
+  binding.timeline = driver.timeline;
+  binding.contextDoc = driver.contextDoc;
+  binding.instancePath = driver.instancePath;
+  binding.driverOrdinal = driver.driverOrdinal;
+  binding.writeOrdinal = channelOrdinal;
+  if (target != nullptr && target->nodeType() == NodeType::Layer && driver.actors != nullptr &&
+      driver.runtimeBinding != nullptr) {
+    auto* layer = static_cast<const Layer*>(target);
+    auto copies = driver.actors->layerCopies.find(layer);
+    auto endpoint = driver.runtimeBinding->get<tgfx::Layer>(layer);
+    if (copies != driver.actors->layerCopies.end()) {
+      for (size_t i = 0; i < copies->second.size(); i++) {
+        if (copies->second[i] == endpoint) {
+          binding.targetLayerCopy = i;
+          break;
+        }
+      }
+    }
+  }
+  binding.offsetUs = driver.offsetUs;
+  binding.playing = driver.playing;
+  return binding;
+}
+
+void AddPlanCandidate(SVGAnimationPlan::NodeBindings* nodes, const SVGAnimationDriver& driver,
+                      const Node* target, const Channel* channel, size_t channelOrdinal) {
+  if (nodes == nullptr || target == nullptr || channel == nullptr) {
+    return;
+  }
+  (*nodes)[target].push_back(
+      MakePlanBinding(driver, driver.animation, target, channel, channelOrdinal));
+}
+
 bool ImageReferencesExist(const Channel* channel, const SVGAnimationDriver& driver,
                           std::string* reason) {
   if (channel == nullptr || channel->valueType() != ChannelValueType::ImageRef) {
@@ -700,6 +739,10 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
                          "' is frozen to its static endpoint color.";
           if (strict) {
             plan->_rejected = true;
+            if (!IsNoOpChannel(target.first, channel)) {
+              AddPlanCandidate(&plan->_instanceCandidates[driver.instancePath], driver,
+                               target.first, channel, channelOrdinal);
+            }
             AddWarning(warnings, driver, message);
             AddPlanDiagnostic(diagnostics, driver, "animation-rejected", channel->name, message,
                               SVGDiagnosticAction::Rejected, target.first);
@@ -717,6 +760,11 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
           auto message = "channel 'color' on '" + target.first->id +
                          "' has no feBlend equivalent for its Plus blend mode; that composition "
                          "is class B.";
+          if (!IsNoOpChannel(target.first, channel) &&
+              !InactiveNoise(drivers, driver, target.first)) {
+            AddPlanCandidate(&plan->_instanceCandidates[driver.instancePath], driver, target.first,
+                             channel, channelOrdinal);
+          }
           AddWarning(warnings, driver, message);
           AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
                             channel->name, message,
@@ -731,17 +779,35 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
               InactiveNoise(drivers, driver, target.first)) {
             continue;
           }
-          plan->_rejected = plan->_rejected || strict;
+          AddPlanCandidate(&plan->_instanceCandidates[driver.instancePath], driver, target.first,
+                           channel, channelOrdinal);
+          auto message = "channel '" + channel->name + "' on '" + target.first->id + "'";
           if (descriptor.capability == SVGCapabilityClass::Baked) {
-            reason = " requires a finite-scene bake (class B), which is disabled.";
-          } else {
-            reason = " has no SMIL equivalent for its output dependency";
-            if (!descriptor.note.empty()) {
-              reason += " (" + descriptor.note + ")";
+            message += " requires a finite-scene bake (class B), which is disabled.";
+            SVGDiagnostic deferred = {};
+            deferred.reasonCode = strict ? "animation-rejected" : "animation-frozen";
+            deferred.instancePath = driver.instancePath;
+            deferred.nodeId = target.first->id;
+            deferred.sourceLine = target.first->sourceLine;
+            deferred.channelOrOutput = channel->name;
+            deferred.outputClass = strict ? "none" : "native";
+            deferred.stateSource = "template-static";
+            deferred.message = message;
+            deferred.action = strict ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Frozen;
+            if (!strict) {
+              deferred.consumedRangeOrFreezeTime = "template-static:t=0";
             }
-            reason += ".";
+            plan->_deferredDiagnostics[driver.instancePath][target.first].push_back(
+                std::move(deferred));
+            plan->_deferredCandidateCount++;
+            continue;
           }
-          auto message = "channel '" + channel->name + "' on '" + target.first->id + "'" + reason;
+          plan->_rejected = plan->_rejected || strict;
+          message += " has no SMIL equivalent for its output dependency";
+          if (!descriptor.note.empty()) {
+            message += " (" + descriptor.note + ")";
+          }
+          message += ".";
           AddWarning(warnings, driver, message);
           AddPlanDiagnostic(diagnostics, driver, strict ? "animation-rejected" : "animation-frozen",
                             channel->name, message,
@@ -749,31 +815,9 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
                             target.first);
           continue;
         }
-        SVGAnimationBinding binding = {};
-        binding.channel = channel;
-        binding.animation = animation;
-        binding.timeline = driver.timeline;
-        binding.contextDoc = driver.contextDoc;
-        binding.instancePath = driver.instancePath;
-        binding.driverOrdinal = driver.driverOrdinal;
-        binding.writeOrdinal = channelOrdinal;
-        if (target.first->nodeType() == NodeType::Layer && driver.actors != nullptr) {
-          auto* layer = static_cast<const Layer*>(target.first);
-          auto copies = driver.actors->layerCopies.find(layer);
-          auto endpoint = driver.runtimeBinding->get<tgfx::Layer>(layer);
-          if (copies != driver.actors->layerCopies.end()) {
-            for (size_t i = 0; i < copies->second.size(); i++) {
-              if (copies->second[i] == endpoint) {
-                binding.targetLayerCopy = i;
-                break;
-              }
-            }
-          }
-        }
-        binding.offsetUs = driver.offsetUs;
-        binding.playing = driver.playing;
         auto& bindings = plan->_instanceBindings[driver.instancePath][target.first];
-        bindings.push_back(std::move(binding));
+        bindings.push_back(
+            MakePlanBinding(driver, animation, target.first, channel, channelOrdinal));
         plan->_bindingCount++;
       }
     }
@@ -813,8 +857,10 @@ std::unique_ptr<SVGAnimationPlan> SVGAnimationPlan::Build(
       const Animation* failedAnimation = textBinding == nullptr ? nullptr : textBinding->animation;
       const Node* failedTarget = node->first;
       size_t removed = 0;
+      auto& candidates = plan->_instanceCandidates[scope->first][node->first];
       for (auto binding = node->second.begin(); binding != node->second.end();) {
         if (binding->channel != nullptr && binding->channel->name == "text") {
+          candidates.push_back(*binding);
           binding = node->second.erase(binding);
           ++removed;
         } else {
@@ -842,6 +888,32 @@ const SVGAnimationPlan::NodeBindings& SVGAnimationPlan::AllBindings() const {
   static const NodeBindings Empty = {};
   auto iter = _instanceBindings.find("root");
   return iter == _instanceBindings.end() ? Empty : iter->second;
+}
+
+const SVGAnimationPlan::NodeBindings& SVGAnimationPlan::AllCandidateBindings() const {
+  static const NodeBindings Empty = {};
+  auto iter = _instanceCandidates.find("root");
+  return iter == _instanceCandidates.end() ? Empty : iter->second;
+}
+
+const std::vector<SVGAnimationBinding>* SVGAnimationPlan::CandidateBindingsFor(
+    const std::string& instancePath, const Node* node) const {
+  auto scope = _instanceCandidates.find(instancePath);
+  if (scope == _instanceCandidates.end() || node == nullptr) {
+    return nullptr;
+  }
+  auto iter = scope->second.find(node);
+  return iter == scope->second.end() ? nullptr : &iter->second;
+}
+
+const std::vector<SVGDiagnostic>* SVGAnimationPlan::DeferredDiagnosticsFor(
+    const std::string& instancePath, const Node* node) const {
+  auto scope = _deferredDiagnostics.find(instancePath);
+  if (scope == _deferredDiagnostics.end() || node == nullptr) {
+    return nullptr;
+  }
+  auto iter = scope->second.find(node);
+  return iter == scope->second.end() ? nullptr : &iter->second;
 }
 
 namespace {

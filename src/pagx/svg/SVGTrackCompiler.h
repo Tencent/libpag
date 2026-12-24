@@ -60,6 +60,7 @@ struct SVGTrackBudget {
   size_t maxTotalSamples = 1048576;
   size_t totalSamples = 0;
   size_t nextTrackId = 0;
+  size_t nextSourceKeyClockId = 0;
   size_t maxDepth = 32;
   double tolerance = 0.001;
   double colorTolerance = 1.0 / 255;

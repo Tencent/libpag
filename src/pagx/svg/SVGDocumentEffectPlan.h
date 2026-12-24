@@ -67,6 +67,8 @@ enum class SVGDocumentEffectKind : uint8_t {
 enum class SVGDocumentEffectAnimation : uint8_t {
   None,
   GaussianBlur,
+  GaussianBlurX,
+  GaussianBlurY,
   Offset,
   FloodColor,
   TurbulenceSize,
@@ -82,6 +84,7 @@ struct SVGDocumentEffectSourceInputs {
   std::string ownGeometryId = {};
   std::string contentWithoutChildEffectsId = {};
   std::string contourWithoutChildEffectsId = {};
+  Rect contourWithoutChildEffectsBounds = {};
   std::string backgroundId = {};
   std::string spreadId = {};
   std::string spreadBaseId = {};
@@ -252,6 +255,9 @@ bool CaptureSVGDocumentStyle(const LayerStyle* style, SVGDocumentEffectSpec* spe
 
 /** Resolves finite layer content bounds and whether the static source envelope is complete. */
 bool ResolveSVGDocumentEffectBounds(const Layer& layer, Rect* bounds, bool* complete);
+
+/** Resolves finite layer-local bounds of the rendered content with every effect suppressed. */
+bool ResolveSVGDocumentContourBounds(const Layer& layer, Rect* bounds, bool* complete);
 
 /** Builds the ordered filter chain, each stage consuming the previous stage's complete output. */
 SVGDocumentEffectPlan BuildSVGDocumentFilterPlan(const Layer& layer,

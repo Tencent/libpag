@@ -199,34 +199,34 @@ std::vector<SVGChannelEntry> BuildLedger() {
                      "stop-color/stop-opacity in linear/radial; conic/diamond "
                      "consumers are rejected"});
 
-  // Layer styles
-  // A style graph always needs a source-produced viewport image, which the writer cannot certify.
+  // Layer styles. Binding keeps every legal dynamic candidate; the document effect graph decides
+  // whether its actual source input and primitive chain certify the visual result.
   entries.push_back(
-      {NodeType::DropShadowStyle, "offsetX", P, "feOffset needs a source-produced viewport image"});
+      {NodeType::DropShadowStyle, "offsetX", S, "feOffset dx attribute track in the effect graph"});
   entries.push_back(
-      {NodeType::DropShadowStyle, "offsetY", P, "feOffset needs a source-produced viewport image"});
-  entries.push_back({NodeType::DropShadowStyle, "blurX", P,
-                     "non-zero blur needs a source-produced viewport image and pixel grid"});
-  entries.push_back({NodeType::DropShadowStyle, "blurY", P,
-                     "non-zero blur needs a source-produced viewport image and pixel grid"});
-  entries.push_back({NodeType::DropShadowStyle, "spread", P,
-                     "analytic spread needs a source-produced viewport image"});
+      {NodeType::DropShadowStyle, "offsetY", S, "feOffset dy attribute track in the effect graph"});
+  entries.push_back({NodeType::DropShadowStyle, "blurX", S,
+                     "stdDeviation track in the effect graph; kernel residual is reported there"});
+  entries.push_back({NodeType::DropShadowStyle, "blurY", S,
+                     "stdDeviation track in the effect graph; kernel residual is reported there"});
+  entries.push_back({NodeType::DropShadowStyle, "spread", S,
+                     "derived feMorphology radius track; contour equivalence is certified there"});
   entries.push_back(
-      {NodeType::DropShadowStyle, "color", P, "feFlood needs a source-produced viewport image"});
-  entries.push_back({NodeType::DropShadowStyle, "showBehindLayer", P,
-                     "contour knock-out needs a source-produced viewport image"});
-  entries.push_back({NodeType::InnerShadowStyle, "offsetX", P,
-                     "feOffset needs a source-produced viewport image"});
-  entries.push_back({NodeType::InnerShadowStyle, "offsetY", P,
-                     "feOffset needs a source-produced viewport image"});
-  entries.push_back({NodeType::InnerShadowStyle, "blurX", P,
-                     "non-zero blur needs a source-produced viewport image and pixel grid"});
-  entries.push_back({NodeType::InnerShadowStyle, "blurY", P,
-                     "non-zero blur needs a source-produced viewport image and pixel grid"});
-  entries.push_back({NodeType::InnerShadowStyle, "spread", P,
-                     "analytic spread needs a source-produced viewport image"});
+      {NodeType::DropShadowStyle, "color", S, "flood/color-source track in the effect graph"});
+  entries.push_back({NodeType::DropShadowStyle, "showBehindLayer", S,
+                     "discrete filter-reference gate raised by the filter variants"});
+  entries.push_back({NodeType::InnerShadowStyle, "offsetX", S,
+                     "feOffset dx attribute track in the effect graph"});
+  entries.push_back({NodeType::InnerShadowStyle, "offsetY", S,
+                     "feOffset dy attribute track in the effect graph"});
+  entries.push_back({NodeType::InnerShadowStyle, "blurX", S,
+                     "stdDeviation track in the effect graph; kernel residual is reported there"});
+  entries.push_back({NodeType::InnerShadowStyle, "blurY", S,
+                     "stdDeviation track in the effect graph; kernel residual is reported there"});
+  entries.push_back({NodeType::InnerShadowStyle, "spread", S,
+                     "derived feMorphology radius track; contour equivalence is certified there"});
   entries.push_back(
-      {NodeType::InnerShadowStyle, "color", P, "feFlood needs a source-produced viewport image"});
+      {NodeType::InnerShadowStyle, "color", S, "flood/color-source track in the effect graph"});
   entries.push_back({NodeType::BackgroundBlurStyle, "blurX", P,
                      "active blur needs a source-produced backdrop composite"});
   entries.push_back({NodeType::BackgroundBlurStyle, "blurY", P,
@@ -260,19 +260,24 @@ std::vector<SVGChannelEntry> BuildLedger() {
   entries.push_back(
       {NodeType::NoiseStyle, "opacity", P, "per-mode compositing needs a closed composite bake"});
 
-  // Layer filters
-  entries.push_back({NodeType::BlurFilter, "blurX", P,
-                     "non-zero blur requires a source pixel grid and no downsampling"});
-  entries.push_back({NodeType::BlurFilter, "blurY", P,
-                     "non-zero blur requires a source pixel grid and no downsampling"});
+  // Layer filters. Blur binding stays exact for aligned axes and clamps at the real crossing;
+  // the document effect graph owns the kernel and pixel-grid approximation decision.
+  entries.push_back(
+      {NodeType::BlurFilter, "blurX", S,
+       "stdDeviation attribute track; kernel residual is reported by the effect graph"});
+  entries.push_back(
+      {NodeType::BlurFilter, "blurY", S,
+       "stdDeviation attribute track; kernel residual is reported by the effect graph"});
   entries.push_back({NodeType::DropShadowFilter, "offsetX", S,
                      "feOffset dx in AddEffectShadow's full-time zero-blur graph"});
   entries.push_back({NodeType::DropShadowFilter, "offsetY", S,
                      "feOffset dy in AddEffectShadow's full-time zero-blur graph"});
-  entries.push_back({NodeType::DropShadowFilter, "blurX", P,
-                     "non-zero shadow blur requires a source pixel grid and no downsampling"});
-  entries.push_back({NodeType::DropShadowFilter, "blurY", P,
-                     "non-zero shadow blur requires a source pixel grid and no downsampling"});
+  entries.push_back(
+      {NodeType::DropShadowFilter, "blurX", S,
+       "stdDeviation attribute track; kernel residual is reported by the effect graph"});
+  entries.push_back(
+      {NodeType::DropShadowFilter, "blurY", S,
+       "stdDeviation attribute track; kernel residual is reported by the effect graph"});
   entries.push_back({NodeType::DropShadowFilter, "color", S,
                      "feFlood in AddEffectShadow's full-time zero-blur graph"});
   entries.push_back({NodeType::DropShadowFilter, "shadowOnly", S,
@@ -281,10 +286,12 @@ std::vector<SVGChannelEntry> BuildLedger() {
                      "feOffset dx in AddEffectShadow's full-time zero-blur graph"});
   entries.push_back({NodeType::InnerShadowFilter, "offsetY", S,
                      "feOffset dy in AddEffectShadow's full-time zero-blur graph"});
-  entries.push_back({NodeType::InnerShadowFilter, "blurX", P,
-                     "non-zero shadow blur requires a source pixel grid and no downsampling"});
-  entries.push_back({NodeType::InnerShadowFilter, "blurY", P,
-                     "non-zero shadow blur requires a source pixel grid and no downsampling"});
+  entries.push_back(
+      {NodeType::InnerShadowFilter, "blurX", S,
+       "stdDeviation attribute track; kernel residual is reported by the effect graph"});
+  entries.push_back(
+      {NodeType::InnerShadowFilter, "blurY", S,
+       "stdDeviation attribute track; kernel residual is reported by the effect graph"});
   entries.push_back({NodeType::InnerShadowFilter, "color", S,
                      "feFlood in AddEffectShadow's full-time zero-blur graph"});
   entries.push_back({NodeType::InnerShadowFilter, "shadowOnly", S,
@@ -498,9 +505,6 @@ bool IsBakeOnlyChannel(NodeType type, const std::string& channel) {
     case NodeType::ConicGradient:
     case NodeType::DiamondGradient:
       return true;
-    case NodeType::DropShadowStyle:
-    case NodeType::InnerShadowStyle:
-      return true;
     case NodeType::BackgroundBlurStyle:
       return channel == "blurX" || channel == "blurY";
     case NodeType::GlassStyle:
@@ -508,11 +512,6 @@ bool IsBakeOnlyChannel(NodeType type, const std::string& channel) {
     case NodeType::NoiseStyle:
     case NodeType::NoiseFilter:
       return true;
-    case NodeType::BlurFilter:
-      return channel == "blurX" || channel == "blurY";
-    case NodeType::DropShadowFilter:
-    case NodeType::InnerShadowFilter:
-      return channel == "blurX" || channel == "blurY";
     default:
       return false;
   }
@@ -533,6 +532,10 @@ SVGCapabilityClass CapabilityOf(const SVGChannelEntry& entry,
   if (entry.type == NodeType::Group || entry.type == NodeType::TextBox) {
     return std::string(entry.channel) == "alpha" ? SVGCapabilityClass::Native
                                                  : SVGCapabilityClass::Generated;
+  }
+  if ((entry.type == NodeType::DropShadowStyle || entry.type == NodeType::InnerShadowStyle) &&
+      std::string(entry.channel) == "spread") {
+    return SVGCapabilityClass::Generated;
   }
   return representation == SVGChannelRepresentation::SampledData ? SVGCapabilityClass::Generated
                                                                  : SVGCapabilityClass::Native;

@@ -519,17 +519,19 @@ PAGX_TEST(PAGXPreparedSVGTest, GeometryGlyphAndBakeBudgetsRejectBeforeOutput) {
   }
 }
 
-PAGX_TEST(PAGXPreparedSVGTest, FoldedLayerIdNormalizesIllegalIdAndKeepsLegalId) {
+PAGX_TEST(PAGXPreparedSVGTest, FoldedLayerIdOmitsIllegalIdAndKeepsLegalId) {
   auto illegalDocument = MakeFoldedIdDocument("2:86");
   auto illegal = pagx::SVGExporter::ToSVG(*illegalDocument);
   ASSERT_FALSE(illegal.empty()) << illegal;
-  EXPECT_NE(illegal.find("id=\"pagx_id_323a3836\""), std::string::npos) << illegal;
-  EXPECT_EQ(illegal.find("id=\"2:86\""), std::string::npos) << illegal;
+  EXPECT_EQ(illegal.find(" id=\""), std::string::npos) << illegal;
+  EXPECT_EQ(illegal.find("2:86"), std::string::npos) << illegal;
+  EXPECT_EQ(illegal.find("pagx_id_"), std::string::npos) << illegal;
 
   auto legalDocument = MakeFoldedIdDocument("abc");
   auto legal = pagx::SVGExporter::ToSVG(*legalDocument);
   ASSERT_FALSE(legal.empty()) << legal;
   EXPECT_NE(legal.find("id=\"abc\""), std::string::npos) << legal;
+  EXPECT_EQ(legal.find("pagx_id_"), std::string::npos) << legal;
 }
 
 PAGX_TEST(PAGXPreparedSVGTest, CrossInstanceTextKeepsEachCompositionCopy) {

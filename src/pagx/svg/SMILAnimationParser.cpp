@@ -28,12 +28,15 @@
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include "pagx/DocumentAccess.h"
 #include "pagx/nodes/BlurFilter.h"
 #include "pagx/nodes/DropShadowFilter.h"
+#include "pagx/nodes/DropShadowStyle.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/InnerShadowFilter.h"
+#include "pagx/nodes/InnerShadowStyle.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
@@ -56,6 +59,9 @@ static constexpr size_t kMaxTiledKeyframes = 200000;
 // Internal parse resolution: one output frame is split into this many ticks so sub-frame SMIL
 // segments stay distinct until composition is quantized to the output clock.
 static constexpr double kSubFrameTicks = 1048576.0;
+// Internal float channel carrying an animated feFlood flood-opacity track until it is merged into
+// the owning shadow filter's Color channel.
+static constexpr char FilterColorAlphaChannelName[] = "__pagx_color_alpha";
 
 static void ReportUnsupportedTextureAnimation(PAGXDocument* doc, const DOMNode* node,
                                               const std::string& attributeName) {
@@ -178,7 +184,7 @@ std::vector<double> SMILAnimationParser::parseKeyTimes(const std::string& value)
     }
     char* endPtr = nullptr;
     double num = std::strtod(value.c_str() + pos, &endPtr);
-    if (endPtr == value.c_str() + pos) {
+    if (endPtr == value.c_str() + pos || !std::isfinite(num) || num < 0.0 || num > 1.0) {
       return {};
     }
     result.push_back(num);
@@ -222,7 +228,7 @@ std::vector<BezierControlPoints> SMILAnimationParser::parseKeySplines(const std:
       }
       char* endPtr = nullptr;
       double num = std::strtod(value.c_str() + pos, &endPtr);
-      if (endPtr == value.c_str() + pos) {
+      if (endPtr == value.c_str() + pos || !std::isfinite(num)) {
         return {};
       }
       nums[filled++] = static_cast<float>(num);
@@ -231,8 +237,11 @@ std::vector<BezierControlPoints> SMILAnimationParser::parseKeySplines(const std:
     if (filled != 4) {
       return {};
     }
-    // X components must stay within [0,1] so the bezier is a proper easing curve.
-    if (nums[0] < 0.0f || nums[0] > 1.0f || nums[2] < 0.0f || nums[2] > 1.0f) {
+    // X components must stay within [0,1] so the bezier is a proper easing curve; all four
+    // components must be finite so a malformed spline cannot poison the keyframe evaluator.
+    if (!std::isfinite(nums[0]) || !std::isfinite(nums[1]) || !std::isfinite(nums[2]) ||
+        !std::isfinite(nums[3]) || nums[0] < 0.0f || nums[0] > 1.0f || nums[2] < 0.0f ||
+        nums[2] > 1.0f) {
       return {};
     }
     BezierControlPoints controls = {};
@@ -302,6 +311,44 @@ static std::vector<float> ParseFloatParams(const std::string& token) {
   return result;
 }
 
+// Reads one axis of an SVG stdDeviation token. A single value applies to both axes.
+static float ParseStdDeviationAxisValue(const std::string& token, size_t axisIndex) {
+  auto params = ParseFloatParams(token);
+  if (params.empty()) {
+    return 0.0f;
+  }
+  if (axisIndex < params.size()) {
+    return params[axisIndex];
+  }
+  return axisIndex == 1 ? params[0] : 0.0f;
+}
+
+static Color ParseShadowColorMatrixColor(const std::string& token) {
+  auto params = ParseFloatParams(token);
+  if (params.size() < 19) {
+    return Color{0.0f, 0.0f, 0.0f, 1.0f, ColorSpace::SRGB};
+  }
+  return Color{params[4], params[9], params[14], params[18], ColorSpace::SRGB};
+}
+
+static bool HasSiblingAttributeAnimate(const std::shared_ptr<DOMNode>& element,
+                                       const char* attributeName) {
+  if (element == nullptr || element->parent == nullptr || attributeName == nullptr) {
+    return false;
+  }
+  for (auto child = element->parent->getFirstChild(); child; child = child->getNextSibling()) {
+    if (child.get() == element.get() ||
+        (child->name != "animate" && child->name != "set")) {
+      continue;
+    }
+    const auto* name = child->findAttribute("attributeName");
+    if (name != nullptr && *name == attributeName) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Computes the bezier handles for keyframe i given the interpolation mode and splines list.
 // Returns {bezierOut, bezierIn} via out params; both are zero when interpolation is not Bezier
 // or i is the last keyframe.
@@ -351,6 +398,13 @@ static double ParseRepeatCount(const std::string& value) {
 // the total duration of the repetitions, so the equivalent count is repeatDur / dur. When both
 // are set, the one that expires first wins; "indefinite" repeatCount wins outright. Returns -1.0
 // for indefinite, otherwise a count >= 1.0.
+static double ClampRepeatCount(double count) {
+  if (!std::isfinite(count) || count < 0.0) {
+    return count;
+  }
+  return count > kMaxRepeatCount ? kMaxRepeatCount : count;
+}
+
 static double ResolveRepeatCount(const std::string& repeatCountStr, const std::string& repeatDurStr,
                                  double durSeconds) {
   double count = ParseRepeatCount(repeatCountStr);
@@ -362,14 +416,13 @@ static double ResolveRepeatCount(const std::string& repeatCountStr, const std::s
     }
     const double repeatDurSeconds = SMILAnimationParser::parseSMILClockValue(repeatDurStr);
     if (durSeconds > 0.0 && repeatDurSeconds > 0.0) {
-      count = repeatDurSeconds / durSeconds;
-      return count;
+      return ClampRepeatCount(repeatDurSeconds / durSeconds);
     }
     return -1.0;
   }
   // repeatDur="indefinite" is the duration-side spelling of an endless repeat.
   if (repeatDurStr == "indefinite") {
-    return repeatCountStr.empty() ? -1.0 : count;
+    return repeatCountStr.empty() ? -1.0 : ClampRepeatCount(count);
   }
   double repeatDurSeconds = SMILAnimationParser::parseSMILClockValue(repeatDurStr);
   if (repeatDurSeconds > 0.0 && durSeconds > 0.0) {
@@ -382,7 +435,7 @@ static double ResolveRepeatCount(const std::string& repeatCountStr, const std::s
       count = fromDur;
     }
   }
-  return count;
+  return ClampRepeatCount(count);
 }
 
 // A finite `end` bounds a repeatCount="indefinite" animation: SMIL stops the active duration at
@@ -390,11 +443,13 @@ static double ResolveRepeatCount(const std::string& repeatCountStr, const std::s
 // early. Shared by every parse entry so <animate>, <animateTransform> and <animateMotion> agree.
 static double BoundRepeatCountByEnd(double repeatCount, const ResolvedTiming& timing,
                                     double durSeconds) {
-  if (repeatCount >= 0.0 || durSeconds <= 0.0 || timing.endSeconds < 0.0 ||
-      timing.endSeconds <= timing.beginSeconds) {
+  if (repeatCount >= 0.0 || durSeconds <= 0.0 || timing.endSeconds < 0.0) {
     return repeatCount;
   }
-  return (timing.endSeconds - timing.beginSeconds) / durSeconds;
+  if (timing.endSeconds <= timing.beginSeconds) {
+    return 0.0;
+  }
+  return ClampRepeatCount((timing.endSeconds - timing.beginSeconds) / durSeconds);
 }
 
 // A single syncbase reference parsed from a begin/end list item:
@@ -496,41 +551,6 @@ static SyncBaseRef ParseSyncBase(const std::string& token) {
 // keyframes beyond it, and appends a Hold keyframe carrying the evaluated value so fill="freeze"
 // holds the end-time value and fill="remove" (whose base-value keyframe is added later at
 // endFrame+1 by AddBaseValueKeyframes) reverts from there.
-// Linear interpolation over a transform parameter sequence. A looping animation with a negative
-// begin has to move that phase into the values: a PAGX track cannot start before frame 0 (the
-// runtime and Ardot both clamp negative times to the first keyframe).
-static std::vector<float> SampleTransformParams(const std::vector<std::vector<float>>& sets,
-                                                const std::vector<double>& times, double u) {
-  if (sets.empty() || times.size() != sets.size()) {
-    return {};
-  }
-  if (u <= times.front()) {
-    return sets.front();
-  }
-  if (u >= times.back()) {
-    return sets.back();
-  }
-  for (size_t k = 1; k < times.size(); ++k) {
-    if (u > times[k]) {
-      continue;
-    }
-    const double span = times[k] - times[k - 1];
-    const double t = span > 0.0 ? (u - times[k - 1]) / span : 0.0;
-    const auto& a = sets[k - 1];
-    const auto& b = sets[k];
-    std::vector<float> out = {};
-    const size_t count = std::max(a.size(), b.size());
-    out.reserve(count);
-    for (size_t j = 0; j < count; ++j) {
-      const float av = j < a.size() ? a[j] : (j < b.size() ? b[j] : 0.0f);
-      const float bv = j < b.size() ? b[j] : av;
-      out.push_back(static_cast<float>(av + (bv - av) * t));
-    }
-    return out;
-  }
-  return sets.back();
-}
-
 // Truncates one typed channel at endFrame. When a keyframe already sits on endFrame its value is
 // overwritten instead of appended, so tracks keyed by timestamp do not drop a duplicate key.
 template <typename T>
@@ -1322,8 +1342,22 @@ static KeyValue ReadBaseValue(const ChannelTarget& target) {
       if (target.channelName == "blurY") return f->blurY;
       if (target.channelName == "offsetX") return f->offsetX;
       if (target.channelName == "offsetY") return f->offsetY;
+      if (target.channelName == FilterColorAlphaChannelName) return f->color.alpha;
     } else if (nodeType == NodeType::InnerShadowFilter) {
       auto* f = static_cast<InnerShadowFilter*>(target.node);
+      if (target.channelName == "blurX") return f->blurX;
+      if (target.channelName == "blurY") return f->blurY;
+      if (target.channelName == "offsetX") return f->offsetX;
+      if (target.channelName == "offsetY") return f->offsetY;
+      if (target.channelName == FilterColorAlphaChannelName) return f->color.alpha;
+    } else if (nodeType == NodeType::DropShadowStyle) {
+      auto* f = static_cast<DropShadowStyle*>(target.node);
+      if (target.channelName == "blurX") return f->blurX;
+      if (target.channelName == "blurY") return f->blurY;
+      if (target.channelName == "offsetX") return f->offsetX;
+      if (target.channelName == "offsetY") return f->offsetY;
+    } else if (nodeType == NodeType::InnerShadowStyle) {
+      auto* f = static_cast<InnerShadowStyle*>(target.node);
       if (target.channelName == "blurX") return f->blurX;
       if (target.channelName == "blurY") return f->blurY;
       if (target.channelName == "offsetX") return f->offsetX;
@@ -1340,6 +1374,18 @@ static KeyValue ReadBaseValue(const ChannelTarget& target) {
     }
     if (source != nullptr && source->nodeType() == NodeType::SolidColor) {
       return static_cast<SolidColor*>(source)->color;
+    }
+    if (nodeType == NodeType::DropShadowFilter) {
+      return static_cast<DropShadowFilter*>(target.node)->color;
+    }
+    if (nodeType == NodeType::InnerShadowFilter) {
+      return static_cast<InnerShadowFilter*>(target.node)->color;
+    }
+    if (nodeType == NodeType::DropShadowStyle) {
+      return static_cast<DropShadowStyle*>(target.node)->color;
+    }
+    if (nodeType == NodeType::InnerShadowStyle) {
+      return static_cast<InnerShadowStyle*>(target.node)->color;
     }
     return Color{0.0f, 0.0f, 0.0f, 1.0f};
   }
@@ -1666,11 +1712,42 @@ ChannelTarget SMILAnimationParser::resolveAnimateTarget(SVGParserContext& ctx, P
   // node's blur/offset channels. stdDeviation maps to blurX+blurY (a single animate drives
   // both channels, mirroring how `r` drives both size.width and size.height on a circle); the
   // two-value "sx sy" form is split in parseAnimate's stdDeviation special case.
+  if (nodeInfo.targetStyle != nullptr) {
+    if (attributeName == "stdDeviation") {
+      target.node = nodeInfo.targetStyle;
+      target.nodeId = nodeInfo.targetId;
+      target.channelName = nodeInfo.filterBlurAxis == 2 ? "blurY" : "blurX";
+      target.valueType = ChannelValueType::Float;
+      return target;
+    }
+    if (attributeName == "dx") {
+      target.node = nodeInfo.targetStyle;
+      target.nodeId = nodeInfo.targetId;
+      target.channelName = "offsetX";
+      target.valueType = ChannelValueType::Float;
+      return target;
+    }
+    if (attributeName == "dy") {
+      target.node = nodeInfo.targetStyle;
+      target.nodeId = nodeInfo.targetId;
+      target.channelName = "offsetY";
+      target.valueType = ChannelValueType::Float;
+      return target;
+    }
+    if (attributeName == "values") {
+      target.node = nodeInfo.targetStyle;
+      target.nodeId = nodeInfo.targetId;
+      target.channelName = "color";
+      target.valueType = ChannelValueType::Color;
+      return target;
+    }
+    return target;
+  }
   if (nodeInfo.targetFilter != nullptr) {
     if (attributeName == "stdDeviation") {
       target.node = nodeInfo.targetFilter;
       target.nodeId = nodeInfo.targetId;
-      target.channelName = "blurX";
+      target.channelName = nodeInfo.filterBlurAxis == 2 ? "blurY" : "blurX";
       target.valueType = ChannelValueType::Float;
       return target;
     }
@@ -1686,6 +1763,17 @@ ChannelTarget SMILAnimationParser::resolveAnimateTarget(SVGParserContext& ctx, P
       target.nodeId = nodeInfo.targetId;
       target.channelName = "offsetY";
       target.valueType = ChannelValueType::Float;
+      return target;
+    }
+    if ((attributeName == "flood-color" || attributeName == "flood-opacity") &&
+        (nodeInfo.targetFilter->nodeType() == NodeType::DropShadowFilter ||
+         nodeInfo.targetFilter->nodeType() == NodeType::InnerShadowFilter)) {
+      target.node = nodeInfo.targetFilter;
+      target.nodeId = nodeInfo.targetId;
+      target.channelName =
+          attributeName == "flood-color" ? "color" : FilterColorAlphaChannelName;
+      target.valueType =
+          attributeName == "flood-color" ? ChannelValueType::Color : ChannelValueType::Float;
       return target;
     }
     // Unsupported filter attributeName — fall through to return empty target.
@@ -1814,6 +1902,24 @@ KeyValue SMILAnimationParser::parseValue(SVGParserContext& ctx, const std::strin
     default:
       return str;
   }
+}
+
+KeyValue SMILAnimationParser::ParseTrackToken(SVGParserContext& ctx,
+                                              const AnimatedNodeInfo& nodeInfo,
+                                              const std::string& attributeName,
+                                              const ChannelTarget& target,
+                                              const std::string& str) {
+  if (attributeName == "stdDeviation" && nodeInfo.filterBlurAxis == 2 &&
+      target.valueType == ChannelValueType::Float) {
+    return ParseStdDeviationAxisValue(str, 1);
+  }
+  if (nodeInfo.targetStyle != nullptr && attributeName == "values" &&
+      target.valueType == ChannelValueType::Color &&
+      (nodeInfo.targetStyle->nodeType() == NodeType::DropShadowStyle ||
+       nodeInfo.targetStyle->nodeType() == NodeType::InnerShadowStyle)) {
+    return ParseShadowColorMatrixColor(str);
+  }
+  return parseValue(ctx, str, target.valueType);
 }
 
 // Creates a TypedChannel<T> for the given value type, populated with the supplied keyframes.
@@ -2088,6 +2194,13 @@ KeyValue SMILAnimationParser::ReadAttributeBase(SVGParserContext& ctx,
   if (nodeInfo.domElement != nullptr) {
     std::string attribute = ctx.getAttribute(nodeInfo.domElement, attributeName);
     if (!attribute.empty()) {
+      if (attributeName == "stdDeviation" && nodeInfo.filterBlurAxis == 2) {
+        return ParseStdDeviationAxisValue(attribute, 1);
+      }
+      if (attributeName == "values" && nodeInfo.targetStyle != nullptr &&
+          target.valueType == ChannelValueType::Color) {
+        return ParseShadowColorMatrixColor(attribute);
+      }
       return parseValue(ctx, attribute, target.valueType);
     }
   }
@@ -2097,7 +2210,7 @@ KeyValue SMILAnimationParser::ReadAttributeBase(SVGParserContext& ctx,
   if (target.valueType == ChannelValueType::Color || target.valueType == ChannelValueType::Bool ||
       attributeName == "opacity" || attributeName == "fill-opacity" ||
       attributeName == "stroke-opacity" || attributeName == "stroke-width" ||
-      attributeName == "stroke-miterlimit") {
+      attributeName == "stroke-miterlimit" || attributeName == "flood-opacity") {
     return ReadBaseValue(target);
   }
   return parseValue(ctx, "0", target.valueType);
@@ -2130,6 +2243,89 @@ void SMILAnimationParser::AppendSizeAnchorChannel(PAGXDocument* doc,
   channels.push_back(anchorChannel);
 }
 
+static bool SameKeyValueForConstantTrack(const KeyValue& a, const KeyValue& b,
+                                          ChannelValueType valueType) {
+  switch (valueType) {
+    case ChannelValueType::Float: {
+      const auto* left = std::get_if<float>(&a);
+      const auto* right = std::get_if<float>(&b);
+      if (left == nullptr || right == nullptr) {
+        return false;
+      }
+      if (std::isnan(*left) && std::isnan(*right)) {
+        return true;
+      }
+      const float scale = std::max(1.0f, std::max(std::fabs(*left), std::fabs(*right)));
+      return std::fabs(*left - *right) <= 1e-6f * scale;
+    }
+    case ChannelValueType::Color: {
+      const auto* left = std::get_if<Color>(&a);
+      const auto* right = std::get_if<Color>(&b);
+      if (left == nullptr || right == nullptr) {
+        return false;
+      }
+      return left->red == right->red && left->green == right->green &&
+             left->blue == right->blue && left->alpha == right->alpha;
+    }
+    case ChannelValueType::Bool: {
+      const auto* left = std::get_if<bool>(&a);
+      const auto* right = std::get_if<bool>(&b);
+      return left != nullptr && right != nullptr && *left == *right;
+    }
+    case ChannelValueType::Matrix: {
+      const auto* left = std::get_if<Matrix>(&a);
+      const auto* right = std::get_if<Matrix>(&b);
+      if (left == nullptr || right == nullptr) {
+        return false;
+      }
+      return left->a == right->a && left->b == right->b && left->c == right->c &&
+             left->d == right->d && left->tx == right->tx && left->ty == right->ty;
+    }
+    case ChannelValueType::Int: {
+      const auto* left = std::get_if<int>(&a);
+      const auto* right = std::get_if<int>(&b);
+      return left != nullptr && right != nullptr && *left == *right;
+    }
+    case ChannelValueType::String: {
+      const auto* left = std::get_if<std::string>(&a);
+      const auto* right = std::get_if<std::string>(&b);
+      return left != nullptr && right != nullptr && *left == *right;
+    }
+    default:
+      return false;
+  }
+}
+
+static bool AllKeyValuesEqual(const std::vector<KeyValue>& values, ChannelValueType valueType) {
+  if (values.empty()) {
+    return false;
+  }
+  for (size_t index = 1; index < values.size(); ++index) {
+    if (!SameKeyValueForConstantTrack(values.front(), values[index], valueType)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool KeyValuesAreFinite(const std::vector<KeyValue>& values, ChannelValueType valueType) {
+  if (valueType != ChannelValueType::Float) {
+    return true;
+  }
+  for (const auto& value : values) {
+    const auto* number = std::get_if<float>(&value);
+    if (number == nullptr || !std::isfinite(*number)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool KeySplinesCoverSegments(const std::vector<BezierControlPoints>& splines,
+                                    size_t keyCount) {
+  return keyCount >= 2 && splines.size() == keyCount - 1;
+}
+
 std::vector<Channel*> SMILAnimationParser::parseAnimate(
     SVGParserContext& ctx, PAGXDocument* doc, const std::shared_ptr<DOMNode>& animElement,
     const AnimatedNodeInfo& nodeInfo, float frameRate, const ResolvedTiming& timing,
@@ -2160,18 +2356,22 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
 
   // Parse timing attributes.
   auto durStr = ctx.getAttribute(animElement, "dur");
+  const bool indefiniteDuration = durStr == "indefinite";
   double durSeconds = parseSMILClockValue(durStr);
-  if (!std::isfinite(durSeconds) || durSeconds <= 0.0) {
+  if (!indefiniteDuration && (!std::isfinite(durSeconds) || durSeconds <= 0.0)) {
     // No duration: cannot build keyframes.
     return channels;
   }
   if (durSeconds > kMaxDurationSeconds) {
     durSeconds = kMaxDurationSeconds;
   }
-  Frame durFrames = static_cast<Frame>(std::round(durSeconds * frameRate));
-  if (durFrames < 1) {
-    // A sub-frame duration would collapse every keyframe onto frame 0.
-    durFrames = 1;
+  Frame durFrames = 0;
+  if (!indefiniteDuration) {
+    durFrames = static_cast<Frame>(std::round(durSeconds * frameRate));
+    if (durFrames < 1) {
+      // A sub-frame duration would collapse every keyframe onto frame 0.
+      durFrames = 1;
+    }
   }
 
   // begin comes pre-resolved by buildAnimation (syncbase references like "id.end" solved against
@@ -2196,15 +2396,15 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
   if (!valuesStr.empty()) {
     auto tokens = SplitSemicolons(valuesStr);
     for (const auto& token : tokens) {
-      keyValues.push_back(parseValue(ctx, token, target.valueType));
+      keyValues.push_back(ParseTrackToken(ctx, nodeInfo, attributeName, target, token));
     }
   } else if (!fromStr.empty() && !toStr.empty()) {
-    keyValues.push_back(parseValue(ctx, fromStr, target.valueType));
-    keyValues.push_back(parseValue(ctx, toStr, target.valueType));
+    keyValues.push_back(ParseTrackToken(ctx, nodeInfo, attributeName, target, fromStr));
+    keyValues.push_back(ParseTrackToken(ctx, nodeInfo, attributeName, target, toStr));
   } else if (!fromStr.empty() && !byStr.empty()) {
     // to = from + by (numeric only; by is ignored for non-numeric types).
-    KeyValue fromValue = parseValue(ctx, fromStr, target.valueType);
-    KeyValue byValue = parseValue(ctx, byStr, target.valueType);
+    KeyValue fromValue = ParseTrackToken(ctx, nodeInfo, attributeName, target, fromStr);
+    KeyValue byValue = ParseTrackToken(ctx, nodeInfo, attributeName, target, byStr);
     keyValues.push_back(fromValue);
     if (target.valueType == ChannelValueType::Float) {
       keyValues.push_back(std::get<float>(fromValue) + std::get<float>(byValue));
@@ -2215,11 +2415,11 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
   } else if (!toStr.empty()) {
     // to-only: SMIL animates from the element's current value to `to`.
     keyValues.push_back(ReadAttributeBase(ctx, nodeInfo, target, attributeName));
-    keyValues.push_back(parseValue(ctx, toStr, target.valueType));
+    keyValues.push_back(ParseTrackToken(ctx, nodeInfo, attributeName, target, toStr));
   } else if (!byStr.empty()) {
     // by-only: from the base value to base + by (numeric additive types only).
     KeyValue byBase = ReadAttributeBase(ctx, nodeInfo, target, attributeName);
-    KeyValue byValue = parseValue(ctx, byStr, target.valueType);
+    KeyValue byValue = ParseTrackToken(ctx, nodeInfo, attributeName, target, byStr);
     keyValues.push_back(byBase);
     if (target.valueType == ChannelValueType::Float) {
       keyValues.push_back(std::get<float>(byBase) + std::get<float>(byValue));
@@ -2238,6 +2438,49 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
     return channels;
   }
 
+  if (!KeyValuesAreFinite(keyValues, target.valueType)) {
+    return channels;
+  }
+  if (attributeName == "flood-color" && target.valueType == ChannelValueType::Color &&
+      target.node != nullptr &&
+      (target.node->nodeType() == NodeType::DropShadowFilter ||
+       target.node->nodeType() == NodeType::InnerShadowFilter) &&
+      !HasSiblingAttributeAnimate(animElement, "flood-opacity")) {
+    // SMIL animates flood-color and flood-opacity separately while the PAGX shadow stores one
+    // color. Animated flood-color tokens normally omit alpha, so fold the static shadow alpha
+    // (from flood-opacity) back in instead of turning the shadow opaque.
+    const float staticAlpha =
+        target.node->nodeType() == NodeType::DropShadowFilter
+            ? static_cast<DropShadowFilter*>(target.node)->color.alpha
+            : static_cast<InnerShadowFilter*>(target.node)->color.alpha;
+    if (std::isfinite(staticAlpha) && staticAlpha >= 0.0f && staticAlpha <= 1.0f) {
+      for (auto& value : keyValues) {
+        auto* color = std::get_if<Color>(&value);
+        if (color != nullptr) {
+          color->alpha = std::clamp(color->alpha * staticAlpha, 0.0f, 1.0f);
+        }
+      }
+    }
+  }
+  if (indefiniteDuration) {
+    // An indefinite simple duration cannot advance through a finite curve: only a constant
+    // sequence is defined and held forever like a <set>. Reject moving curves instead of
+    // inventing a finite cycle or a wrong interpolation.
+    if (!AllKeyValuesEqual(keyValues, target.valueType)) {
+      return channels;
+    }
+    auto* constantChannel = CreateChannelForType(doc, target.valueType, target.channelName);
+    if (constantChannel == nullptr) {
+      return channels;
+    }
+    AppendKeyframe(constantChannel, target.valueType, beginFrames, keyValues.front(),
+                   KeyframeInterpolationType::Hold, {}, {});
+    channels.push_back(constantChannel);
+    ApplyAttributeUnitConversions(ctx, doc, attributeName, nodeInfo, target, channels);
+    AppendSizeAnchorChannel(doc, nodeInfo, attributeName, channels);
+    return channels;
+  }
+
   if (keyValues.size() < 2) {
     return channels;
   }
@@ -2245,14 +2488,10 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
   // Parse keyTimes.
   auto keyTimesStr = ctx.getAttribute(animElement, "keyTimes");
   auto keyTimes = parseKeyTimes(keyTimesStr);
-  if (keyTimes.empty()) {
-    // Default: uniform distribution in [0, 1].
-    keyTimes.resize(keyValues.size());
-    for (size_t i = 0; i < keyValues.size(); ++i) {
-      keyTimes[i] = static_cast<double>(i) / static_cast<double>(keyValues.size() - 1);
-    }
-  } else if (keyTimes.size() != keyValues.size()) {
-    // Mismatch: fall back to uniform.
+  const bool hasExplicitKeyTimes =
+      !keyTimes.empty() && keyTimes.size() == keyValues.size();
+  if (!hasExplicitKeyTimes) {
+    // Default: uniform distribution in [0, 1]; discrete overrides this below.
     keyTimes.resize(keyValues.size());
     for (size_t i = 0; i < keyValues.size(); ++i) {
       keyTimes[i] = static_cast<double>(i) / static_cast<double>(keyValues.size() - 1);
@@ -2265,7 +2504,7 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
   std::vector<BezierControlPoints> splines = {};
   if (calcMode == "discrete") {
     interpolation = KeyframeInterpolationType::Hold;
-    if (keyTimesStr.empty()) {
+    if (!hasExplicitKeyTimes) {
       // Each discrete value owns one equal slot. The linear default (i / (n - 1)) would show the
       // last value only at the very end of the animation instead of for the last 1/n of it.
       for (size_t i = 0; i < keyTimes.size(); ++i) {
@@ -2275,6 +2514,12 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
   } else if (calcMode == "spline") {
     interpolation = KeyframeInterpolationType::Bezier;
     splines = parseKeySplines(ctx.getAttribute(animElement, "keySplines"));
+    if (!KeySplinesCoverSegments(splines, keyValues.size())) {
+      // Missing, extra or malformed keySplines would otherwise leave zeroed bezier handles and
+      // bend the track with an invented ease. Fall back to the linear rule instead.
+      interpolation = KeyframeInterpolationType::Linear;
+      splines.clear();
+    }
   } else if (calcMode == "paced") {
     // Recompute keyTimes based on value distance so the animation progresses at constant speed.
     interpolation = KeyframeInterpolationType::Linear;
@@ -2319,10 +2564,11 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
   // value (or copy blurX when only one value was given per token). Re-parses the raw values/from
   // /to strings so the second number is not lost.
   if (attributeName == "stdDeviation" && target.valueType == ChannelValueType::Float &&
-      target.node != nullptr) {
+      target.node != nullptr && nodeInfo.filterBlurAxis == 0) {
     auto nt = target.node->nodeType();
     if (nt == NodeType::BlurFilter || nt == NodeType::DropShadowFilter ||
-        nt == NodeType::InnerShadowFilter) {
+        nt == NodeType::InnerShadowFilter || nt == NodeType::DropShadowStyle ||
+        nt == NodeType::InnerShadowStyle) {
       auto* blurYChannel = CreateChannelForType(doc, ChannelValueType::Float, "blurY");
       if (blurYChannel != nullptr) {
         // Collect the raw value tokens in document order (values, or from+to).
@@ -2455,7 +2701,7 @@ std::vector<Channel*> SMILAnimationParser::parseSet(SVGParserContext& ctx, PAGXD
     return channels;
   }
 
-  KeyValue value = parseValue(ctx, toStr, target.valueType);
+  KeyValue value = ParseTrackToken(ctx, nodeInfo, attributeName, target, toStr);
   AppendKeyframe(channel, target.valueType, beginFrames, value, KeyframeInterpolationType::Hold, {},
                  {});
 
@@ -2535,6 +2781,13 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
   } else {
     return channels;
   }
+  for (const auto& params : paramSets) {
+    for (float value : params) {
+      if (!std::isfinite(value)) {
+        return channels;
+      }
+    }
+  }
 
   // Parse timing attributes (same logic as parseAnimate, inlined to keep this method
   // self-contained and avoid exposing internal timing structs in the header).
@@ -2592,7 +2845,9 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
 
   auto keyTimesStr = ctx.getAttribute(animElement, "keyTimes");
   auto keyTimes = parseKeyTimes(keyTimesStr);
-  if (keyTimes.empty() || keyTimes.size() != paramSets.size()) {
+  const bool hasExplicitKeyTimes =
+      !keyTimes.empty() && keyTimes.size() == paramSets.size();
+  if (!hasExplicitKeyTimes) {
     keyTimes.resize(paramSets.size());
     for (size_t i = 0; i < paramSets.size(); ++i) {
       keyTimes[i] = static_cast<double>(i) / static_cast<double>(paramSets.size() - 1);
@@ -2604,9 +2859,18 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
   std::vector<BezierControlPoints> splines = {};
   if (calcMode == "discrete") {
     interpolation = KeyframeInterpolationType::Hold;
+    if (!hasExplicitKeyTimes) {
+      for (size_t i = 0; i < keyTimes.size(); ++i) {
+        keyTimes[i] = static_cast<double>(i) / static_cast<double>(keyTimes.size());
+      }
+    }
   } else if (calcMode == "spline") {
     interpolation = KeyframeInterpolationType::Bezier;
     splines = parseKeySplines(ctx.getAttribute(animElement, "keySplines"));
+    if (!KeySplinesCoverSegments(splines, paramSets.size())) {
+      interpolation = KeyframeInterpolationType::Linear;
+      splines.clear();
+    }
   }
 
   // Rotate interpolation on the matrix channel goes through DecomposeAffine/MixDecomposed,
@@ -2671,21 +2935,6 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
     keyTimes = std::move(expandedTimes);
   }
 
-  if (phaseShift > 0.0 && !paramSets.empty()) {
-    std::vector<std::vector<float>> resampled = {};
-    resampled.reserve(paramSets.size());
-    for (size_t i = 0; i < paramSets.size(); ++i) {
-      double u = keyTimes[i] + phaseShift;
-      u -= std::floor(u);
-      auto params = SampleTransformParams(paramSets, keyTimes, u);
-      if (params.empty()) {
-        params = paramSets[i];
-      }
-      resampled.push_back(std::move(params));
-    }
-    paramSets = std::move(resampled);
-  }
-
   // Bake each keyframe's transform params into a full Matrix on a single "matrix" channel
   // targeting the Layer. The runtime evaluates Matrix keyframes with decomposition interpolation
   // (LerpKeyframeValue<Matrix>) and applies keySplines bezier easing through the same
@@ -2715,6 +2964,12 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
     AppendKeyframe(ch, ChannelValueType::Matrix, time, m, interpolation, bo, bi);
   }
   channels.push_back(ch);
+
+  // Fold a negative begin on a looping transform into the authored keyframes after baking so the
+  // phase wrap keeps each key's interpolation and bezier handles instead of resampling linearly.
+  if (phaseShift > 0.0) {
+    ShiftChannelPhase(ch, durFrames, phaseShift);
+  }
 
   double repeatCount = ResolveRepeatCount(ctx.getAttribute(animElement, "repeatCount"),
                                           ctx.getAttribute(animElement, "repeatDur"), durSeconds);
@@ -3057,28 +3312,89 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateMotion(
   return channels;
 }
 
+static bool SmilNearlyEqual(float a, float b);
+static bool SmilNearlyEqual(const Color& a, const Color& b);
+static bool SmilNearlyEqual(bool a, bool b);
+static bool SmilNearlyEqual(const Matrix& a, const Matrix& b);
+
+template <typename T>
+static bool KeyframeTimeAscending(const Keyframe<T>& a, const Keyframe<T>& b) {
+  return a.time < b.time;
+}
+
 // An element with repeatCount="indefinite" only carries one cycle of keyframes, while the timeline
 // runs for the longest animation in the document (a 3s orbit next to a 4s spin lasts 4s). Tile the
 // cycle so the object keeps moving until the timeline loops instead of freezing on its last pose.
 template <typename T>
-static void TileTypedChannel(TypedChannel<T>* channel, Frame period, Frame maxEnd) {
-  if (channel == nullptr || period <= 0) {
+static void TileTypedChannelFrom(TypedChannel<T>* channel, Frame period, Frame cycleStart,
+                                 Frame maxEnd) {
+  if (channel == nullptr || period <= 0 || channel->keyframes.empty()) {
+    return;
+  }
+  const Frame cycleEnd = cycleStart + period;
+  if (maxEnd <= cycleEnd) {
     return;
   }
   // A tiled copy of the first keyframe lands exactly on the cycle's last keyframe, and runtime
   // evaluation rejects a channel whose keyframe times are not unique (the whole track then falls
   // back to the static pose, which looks like "nothing animates"). Drop such duplicates.
-  std::unordered_set<Frame> usedTimes;
-  for (const auto& keyframe : channel->keyframes) {
+  std::vector<Keyframe<T>> result = channel->keyframes;
+  std::unordered_set<Frame> usedTimes = {};
+  for (const auto& keyframe : result) {
     usedTimes.insert(keyframe.time);
   }
-  const auto base = channel->keyframes;
-  for (Frame offset = period; offset < maxEnd; offset += period) {
-    if (channel->keyframes.size() >= kMaxTiledKeyframes) {
+  Keyframe<T> startKey = {};
+  bool hasStartKey = false;
+  Keyframe<T> endKey = {};
+  bool hasEndKey = false;
+  for (const auto& keyframe : channel->keyframes) {
+    if (keyframe.time == cycleStart) {
+      startKey = keyframe;
+      hasStartKey = true;
+    } else if (keyframe.time == cycleEnd) {
+      endKey = keyframe;
+      hasEndKey = true;
+    }
+  }
+  if (!hasStartKey) {
+    return;
+  }
+  if (!hasEndKey) {
+    endKey = channel->keyframes.back();
+    endKey.time = cycleEnd;
+    endKey.interpolation = KeyframeInterpolationType::Hold;
+    endKey.bezierOut = {};
+    result.push_back(endKey);
+    usedTimes.insert(cycleEnd);
+    hasEndKey = true;
+  }
+  if (!hasStartKey || !hasEndKey) {
+    return;
+  }
+  const bool seamDiscontinuous = !SmilNearlyEqual(startKey.value, endKey.value);
+  // The seam key carries both the approaching curve's incoming handle and the outgoing curve's
+  // start easing, so the repeated cycle keeps the authored spline across the seam.
+  for (auto& keyframe : result) {
+    if (keyframe.time == cycleEnd) {
+      keyframe.interpolation =
+          seamDiscontinuous ? KeyframeInterpolationType::Hold : startKey.interpolation;
+      keyframe.bezierOut = seamDiscontinuous ? Point{} : startKey.bezierOut;
+      break;
+    }
+  }
+  std::vector<Keyframe<T>> base = {};
+  for (const auto& keyframe : channel->keyframes) {
+    if (keyframe.time > cycleStart && keyframe.time < cycleEnd) {
+      base.push_back(keyframe);
+    }
+  }
+  const Frame available = maxEnd - cycleStart;
+  for (Frame offset = period; offset <= available; offset += period) {
+    if (result.size() >= kMaxTiledKeyframes) {
       break;
     }
     for (const auto& source : base) {
-      Frame time = source.time + offset;
+      const Frame time = source.time + offset;
       if (time > maxEnd) {
         break;
       }
@@ -3087,27 +3403,51 @@ static void TileTypedChannel(TypedChannel<T>* channel, Frame period, Frame maxEn
       }
       auto copy = source;
       copy.time = time;
-      channel->keyframes.push_back(copy);
+      result.push_back(copy);
+      if (result.size() >= kMaxTiledKeyframes) {
+        break;
+      }
+    }
+    const Frame seamTime = cycleEnd + offset;
+    if (seamTime <= maxEnd && usedTimes.insert(seamTime).second &&
+        result.size() < kMaxTiledKeyframes) {
+      Keyframe<T> seam = endKey;
+      seam.time = seamTime;
+      seam.interpolation =
+          seamDiscontinuous ? KeyframeInterpolationType::Hold : startKey.interpolation;
+      seam.bezierOut = seamDiscontinuous ? Point{} : startKey.bezierOut;
+      result.push_back(seam);
+    }
+    if (seamDiscontinuous && result.size() < kMaxTiledKeyframes) {
+      const Frame nextTime = cycleStart + offset + 1;
+      if (nextTime <= maxEnd && usedTimes.insert(nextTime).second) {
+        Keyframe<T> startCopy = startKey;
+        startCopy.time = nextTime;
+        result.push_back(startCopy);
+      }
     }
   }
+  std::sort(result.begin(), result.end(), KeyframeTimeAscending<T>);
+  channel->keyframes = std::move(result);
 }
 
-static void TileChannelKeyframes(Channel* channel, Frame period, Frame maxEnd) {
+static void TileChannelKeyframesFrom(Channel* channel, Frame period, Frame cycleStart,
+                                     Frame maxEnd) {
   if (channel == nullptr) {
     return;
   }
   switch (channel->valueType()) {
     case ChannelValueType::Float:
-      TileTypedChannel(static_cast<TypedChannel<float>*>(channel), period, maxEnd);
+      TileTypedChannelFrom(static_cast<TypedChannel<float>*>(channel), period, cycleStart, maxEnd);
       break;
     case ChannelValueType::Color:
-      TileTypedChannel(static_cast<TypedChannel<Color>*>(channel), period, maxEnd);
+      TileTypedChannelFrom(static_cast<TypedChannel<Color>*>(channel), period, cycleStart, maxEnd);
       break;
     case ChannelValueType::Matrix:
-      TileTypedChannel(static_cast<TypedChannel<Matrix>*>(channel), period, maxEnd);
+      TileTypedChannelFrom(static_cast<TypedChannel<Matrix>*>(channel), period, cycleStart, maxEnd);
       break;
     case ChannelValueType::Bool:
-      TileTypedChannel(static_cast<TypedChannel<bool>*>(channel), period, maxEnd);
+      TileTypedChannelFrom(static_cast<TypedChannel<bool>*>(channel), period, cycleStart, maxEnd);
       break;
     default:
       break;
@@ -3285,9 +3625,6 @@ static SmilContributionTiming ComputeContributionTiming(const std::shared_ptr<DO
     return result;
   }
   if (durStr == "indefinite") {
-    if (kind != SmilElementKind::AnimateTransform) {
-      return result;
-    }
     const Frame beginTick = static_cast<Frame>(std::round(timing.beginSeconds * parseRate));
     result.beginTick = beginTick;
     if (timing.endSeconds >= 0.0 && timing.endSeconds > timing.beginSeconds) {
@@ -3318,6 +3655,12 @@ static SmilContributionTiming ComputeContributionTiming(const std::shared_ptr<DO
   result.beginTick = beginTick;
   double repeatCount = ResolveRepeatCount(attrs.repeatCount, attrs.repeatDur, effectiveDur);
   repeatCount = BoundRepeatCountByEnd(repeatCount, timing, effectiveDur);
+  if (repeatCount <= 0.0) {
+    result.activeEndTick = beginTick;
+    result.timelineEndTick = beginTick;
+    result.fillFreeze = attrs.fill == "freeze";
+    return result;
+  }
   const bool repeatIndefinite = repeatCount < 0.0;
   Frame outEnd = beginTick + durTicks;
   if (repeatCount > 1.0) {
@@ -3364,7 +3707,13 @@ static bool EvaluateContributionAt(const SmilChannelContribution* contribution, 
     if (wrapped < 0.0) {
       wrapped = 0.0;
     }
-    const double sample = static_cast<double>(timing.beginTick) + wrapped;
+    double sample = static_cast<double>(timing.beginTick) + wrapped;
+    if (wrapped == 0.0 && local > 0.0) {
+      // At an exact iteration boundary the seam key holds the end-of-cycle limit so a keyframe
+      // segment approaching the boundary keeps its authored end value; the next tick starts the
+      // new iteration.
+      sample = static_cast<double>(timing.beginTick) + period;
+    }
     *value = EvaluateChannelAtTick(channel, sample);
     return true;
   }
@@ -3583,6 +3932,56 @@ static SmilSegmentInfo<T> ContributionSegmentInfo(const SmilChannelContribution*
   return FindSegmentInfo<T>(channel, tick);
 }
 
+static bool SegmentValuesAreExactlyEqual(float a, float b) {
+  return a == b;
+}
+
+static bool SegmentValuesAreExactlyEqual(const Color& a, const Color& b) {
+  return a.colorSpace == b.colorSpace && a.red == b.red && a.green == b.green &&
+         a.blue == b.blue && a.alpha == b.alpha;
+}
+
+static bool SegmentValuesAreExactlyEqual(bool a, bool b) {
+  return a == b;
+}
+
+static bool SegmentValuesAreExactlyEqual(const Matrix& a, const Matrix& b) {
+  return a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d && a.tx == b.tx && a.ty == b.ty;
+}
+
+template <typename T>
+static bool SegmentIsStaticallyConstant(const SmilSegmentInfo<T>& segment) {
+  if (!segment.valid || segment.interpolation == KeyframeInterpolationType::Hold ||
+      segment.interpolation == KeyframeInterpolationType::None) {
+    return true;
+  }
+  return SegmentValuesAreExactlyEqual(segment.leftValue, segment.rightValue);
+}
+
+// True only when every active contribution that can affect the result is provably a hold or a
+// constant-value segment at the sample point. Cancellation or a midpoint that merely happens to
+// equal the left key is not enough evidence for a hold.
+template <typename T>
+static bool CompositeIsStaticallyConstant(
+    const std::vector<SmilChannelContribution*>& contributions, const T& baseValue,
+    bool hasReplace, double tick) {
+  (void)baseValue;
+  (void)hasReplace;
+  CompositeState<T> state = {};
+  CollectCompositeState<T>(contributions, tick, false, &state);
+  if (state.active.empty()) {
+    return true;
+  }
+  const size_t start = EffectiveActiveStart(state);
+  for (size_t index = start; index < state.active.size(); ++index) {
+    const auto segment = ContributionSegmentInfo<T>(state.active[index].contribution, tick);
+    if (!SegmentIsStaticallyConstant(segment)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 template <typename T>
 static bool StateHasChangingBezier(const CompositeState<T>& state, double tick) {
   const size_t start = EffectiveActiveStart(state);
@@ -3692,9 +4091,6 @@ static bool CollectAlignedFrames(const std::vector<SmilChannelContribution*>& co
       return false;
     }
     const auto& timing = contribution->timing;
-    if (timing.repeatIndefinite) {
-      return false;
-    }
     Frame beginFrame = 0;
     if (!TryTickToFrame(timing.beginTick, ticksPerFrame, kFrameEpsilon, &beginFrame)) {
       return false;
@@ -4023,6 +4419,21 @@ static TypedChannel<T>* ComposeSampledChannel(
     key.interpolation = KeyframeInterpolationType::Linear;
     out->keyframes.push_back(key);
   }
+  if (sampleStep == 1) {
+    for (size_t i = 0; i + 1 < out->keyframes.size(); ++i) {
+      auto& key = out->keyframes[i];
+      const auto& next = out->keyframes[i + 1];
+      if (next.time != key.time + 1) {
+        continue;
+      }
+      const double midTick = (static_cast<double>(key.time) + 0.5) * ticksPerFrame;
+      if (CompositeIsStaticallyConstant<T>(contributions, baseValue, hasReplace, midTick)) {
+        // A held value that jumps on the next frame must stay a step: linear interpolation would
+        // ramp across the frame instead of keeping the authored discrete/held value.
+        key.interpolation = KeyframeInterpolationType::Hold;
+      }
+    }
+  }
   const T lastValue = EvaluateCompositeAt<T>(contributions, baseValue, hasReplace,
                                              static_cast<double>(endFrame) * ticksPerFrame, true);
   const T afterValue =
@@ -4291,21 +4702,148 @@ static bool ElementIdHasPrefix(const std::shared_ptr<DOMNode>& element, const ch
   return IdHasPrefix(ElementAttribute(element, "id"), prefix);
 }
 
-static bool BeginReferencesSourceKeyClock(const std::shared_ptr<DOMNode>& element,
-                                          bool requireZeroOffset) {
+static bool BeginReferencesClock(const std::shared_ptr<DOMNode>& element,
+                                 const std::unordered_set<std::string>& clockIds,
+                                 bool requireZeroOffset) {
   auto tokens = SplitSemicolons(ElementAttribute(element, "begin"));
   for (const auto& token : tokens) {
     SyncBaseRef ref = ParseSyncBase(token);
-    if (ref.valid && ref.eventKind == 0 && (!requireZeroOffset || ref.offsetSeconds == 0.0) &&
-        IdHasPrefix(ref.targetId, SourceKeyClockIdPrefix)) {
+    if (!ref.valid || ref.eventKind != 0 || (requireZeroOffset && ref.offsetSeconds != 0.0)) {
+      continue;
+    }
+    if (IdHasPrefix(ref.targetId, SourceKeyClockIdPrefix) || clockIds.count(ref.targetId) != 0) {
       return true;
     }
   }
   return false;
 }
 
-static bool IsSourceKeyClockHostElement(const std::shared_ptr<DOMNode>& element) {
-  return ElementIdHasPrefix(element, SourceKeyClockIdPrefix);
+static bool IsClockHostBeginWhitelisted(const std::shared_ptr<DOMNode>& element,
+                                        const std::string& id) {
+  const auto tokens = SplitSemicolons(ElementAttribute(element, "begin"));
+  if (tokens.size() == 1) {
+    return tokens[0] == "0s";
+  }
+  if (tokens.size() == 2) {
+    return tokens[0] == "0s" && tokens[1] == id + ".end";
+  }
+  return false;
+}
+
+// A structural clock host is the exact self-targeted no-op emitter shape: a visibility animate on
+// href="#id" with values="visible;visible", begin="0s" or "0s;id.end", a finite positive dur and
+// fill="freeze", carrying no other SMIL semantics. A short generated id may replace the legacy
+// pagx_key_clock_ prefix only when this exact shape is referenced by another element's begin and
+// the id is unique in the document. The old prefix remains accepted independently for old files.
+static bool IsStructuralClockHost(const std::shared_ptr<DOMNode>& element) {
+  if (element == nullptr || element->name != "animate") {
+    return false;
+  }
+  const std::string id = ElementAttribute(element, "id");
+  if (id.empty()) {
+    return false;
+  }
+  static const char* const allowedAttributes[] = {
+      "id", "href", "xlink:href", "attributeName", "values", "begin", "dur", "fill"};
+  for (const auto& attribute : element->attributes) {
+    bool allowed = false;
+    for (const auto* allowedName : allowedAttributes) {
+      if (attribute.name == allowedName) {
+        allowed = true;
+        break;
+      }
+    }
+    if (!allowed) {
+      return false;
+    }
+  }
+  auto href = ElementAttribute(element, "href");
+  if (href.empty()) {
+    href = ElementAttribute(element, "xlink:href");
+  }
+  if (href != "#" + id || ElementAttribute(element, "attributeName") != "visibility" ||
+      ElementAttribute(element, "values") != "visible;visible" ||
+      ElementAttribute(element, "fill") != "freeze") {
+    return false;
+  }
+  if (!IsClockHostBeginWhitelisted(element, id)) {
+    return false;
+  }
+  const std::string dur = ElementAttribute(element, "dur");
+  if (dur.empty() || dur == "indefinite") {
+    return false;
+  }
+  const double seconds = SMILAnimationParser::parseSMILClockValue(dur);
+  return std::isfinite(seconds) && seconds > 0.0;
+}
+
+static void AppendGroupSmilElements(const SMILAnimationGroup& group,
+                                    std::vector<std::shared_ptr<DOMNode>>* out) {
+  if (out == nullptr) {
+    return;
+  }
+  for (const auto* list :
+       {&group.animates, &group.sets, &group.animateTransforms, &group.animateMotions}) {
+    for (const auto& element : *list) {
+      if (element != nullptr) {
+        out->push_back(element);
+      }
+    }
+  }
+}
+
+static std::unordered_set<std::string> CollectSourceKeyClockIds(
+    const std::unordered_map<const DOMNode*, SMILAnimationGroup>& smilAnimations) {
+  std::vector<std::shared_ptr<DOMNode>> elements = {};
+  for (const auto& entry : smilAnimations) {
+    AppendGroupSmilElements(entry.second, &elements);
+  }
+  std::unordered_map<std::string, int> idCounts = {};
+  for (const auto& element : elements) {
+    const std::string id = ElementAttribute(element, "id");
+    if (!id.empty()) {
+      idCounts[id] += 1;
+    }
+  }
+  std::unordered_set<std::string> referencedBeginIds = {};
+  for (const auto& element : elements) {
+    const std::string id = ElementAttribute(element, "id");
+    for (const auto& token : SplitSemicolons(ElementAttribute(element, "begin"))) {
+      SyncBaseRef ref = ParseSyncBase(token);
+      if (ref.valid && ref.eventKind == 0 && !ref.targetId.empty() &&
+          (element == nullptr || id != ref.targetId)) {
+        referencedBeginIds.insert(ref.targetId);
+      }
+    }
+  }
+  std::unordered_set<std::string> clockIds = {};
+  for (const auto& element : elements) {
+    const std::string id = ElementAttribute(element, "id");
+    if (id.empty()) {
+      continue;
+    }
+    if (IdHasPrefix(id, SourceKeyClockIdPrefix)) {
+      clockIds.insert(id);
+      continue;
+    }
+    if (idCounts[id] == 1 && referencedBeginIds.count(id) != 0 &&
+        IsStructuralClockHost(element)) {
+      clockIds.insert(id);
+    }
+  }
+  return clockIds;
+}
+
+static bool IsSourceKeyClockHostElement(const std::shared_ptr<DOMNode>& element,
+                                        const std::unordered_set<std::string>& clockIds) {
+  if (element == nullptr) {
+    return false;
+  }
+  if (ElementIdHasPrefix(element, SourceKeyClockIdPrefix)) {
+    return true;
+  }
+  const std::string id = ElementAttribute(element, "id");
+  return !id.empty() && clockIds.count(id) != 0 && IsStructuralClockHost(element);
 }
 
 static bool ClockRestartsOnSelfEnd(const std::shared_ptr<DOMNode>& element) {
@@ -4323,14 +4861,15 @@ static bool ClockRestartsOnSelfEnd(const std::shared_ptr<DOMNode>& element) {
   return false;
 }
 
-static bool IsSourceKeyTrackElement(const std::shared_ptr<DOMNode>& element) {
+static bool IsSourceKeyTrackElement(const std::shared_ptr<DOMNode>& element,
+                                    const std::unordered_set<std::string>& clockIds) {
   if (element == nullptr) {
     return false;
   }
   if (ElementIdHasPrefix(element, SourceKeyTrackIdPrefix)) {
     return true;
   }
-  if (IsSourceKeyClockHostElement(element) ||
+  if (IsSourceKeyClockHostElement(element, clockIds) ||
       ElementIdHasPrefix(element, SourceKeyPreludeIdPrefix)) {
     return false;
   }
@@ -4338,11 +4877,12 @@ static bool IsSourceKeyTrackElement(const std::shared_ptr<DOMNode>& element) {
   if (values == nullptr || values->empty()) {
     return false;
   }
-  return BeginReferencesSourceKeyClock(element, false);
+  return BeginReferencesClock(element, clockIds, false);
 }
 
 static bool IsSourceKeyPreludeElement(SmilElementKind kind,
-                                      const std::shared_ptr<DOMNode>& element) {
+                                      const std::shared_ptr<DOMNode>& element,
+                                      const std::unordered_set<std::string>& clockIds) {
   if (element == nullptr) {
     return false;
   }
@@ -4359,7 +4899,349 @@ static bool IsSourceKeyPreludeElement(SmilElementKind kind,
       element->findAttribute("keyTimes") != nullptr) {
     return false;
   }
-  return BeginReferencesSourceKeyClock(element, true);
+  return BeginReferencesClock(element, clockIds, true);
+}
+
+static bool ResolveIndefiniteTile(const std::vector<SmilChannelContribution*>& contributions,
+                                  double ticksPerFrame, Frame* periodFrames,
+                                  Frame* cycleStartFrames) {
+  if (contributions.empty() || periodFrames == nullptr || cycleStartFrames == nullptr) {
+    return false;
+  }
+  Frame periodTick = 0;
+  Frame beginTick = 0;
+  bool hasFirst = false;
+  for (const auto* contribution : contributions) {
+    if (contribution == nullptr || !contribution->timing.repeatIndefinite) {
+      return false;
+    }
+    const auto& timing = contribution->timing;
+    if (timing.periodTick <= 0) {
+      return false;
+    }
+    if (!hasFirst) {
+      periodTick = timing.periodTick;
+      beginTick = timing.beginTick;
+      hasFirst = true;
+      continue;
+    }
+    if (timing.periodTick != periodTick || timing.beginTick != beginTick) {
+      return false;
+    }
+  }
+  Frame period = 0;
+  Frame cycleStart = 0;
+  if (!TryTickToFrame(periodTick, ticksPerFrame, 1e-5, &period) || period <= 0 ||
+      !TryTickToFrame(beginTick, ticksPerFrame, 1e-5, &cycleStart)) {
+    return false;
+  }
+  *periodFrames = period;
+  *cycleStartFrames = cycleStart;
+  return true;
+}
+
+static void ReportFilterColorAlphaDiagnostic(PAGXDocument* doc, const std::string& targetId,
+                                           const std::string& message) {
+  if (doc == nullptr) {
+    return;
+  }
+  const std::string fullMessage =
+      "filter target '" + targetId + "': " + message;
+  doc->errors.push_back("warning: " + fullMessage);
+  doc->diagnostics.push_back({-1, fullMessage});
+}
+
+static Color ColorWithAlphaValue(const Color& color, float alpha) {
+  Color result = color;
+  result.alpha = std::clamp(alpha, 0.0f, 1.0f);
+  return result;
+}
+
+static bool ColorRgbEquals(const Color& a, const Color& b) {
+  return a.colorSpace == b.colorSpace && a.red == b.red && a.green == b.green && a.blue == b.blue;
+}
+
+static bool SameColorAlphaKeySchedule(const std::vector<Keyframe<Color>>& colorKeys,
+                                      const std::vector<Keyframe<float>>& alphaKeys) {
+  if (colorKeys.size() != alphaKeys.size() || colorKeys.empty()) {
+    return false;
+  }
+  for (size_t index = 0; index < colorKeys.size(); ++index) {
+    const auto& colorKey = colorKeys[index];
+    const auto& alphaKey = alphaKeys[index];
+    if (colorKey.time != alphaKey.time || colorKey.interpolation != alphaKey.interpolation) {
+      return false;
+    }
+    if (colorKey.interpolation == KeyframeInterpolationType::Bezier &&
+        (colorKey.bezierOut.x != alphaKey.bezierOut.x ||
+         colorKey.bezierOut.y != alphaKey.bezierOut.y ||
+         colorKey.bezierIn.x != alphaKey.bezierIn.x ||
+         colorKey.bezierIn.y != alphaKey.bezierIn.y)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool AlphaTrackIsConstant(const TypedChannel<float>* alpha) {
+  if (alpha == nullptr || alpha->keyframes.empty()) {
+    return false;
+  }
+  const float value = alpha->keyframes.front().value;
+  for (const auto& key : alpha->keyframes) {
+    if (key.value != value) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool ColorTrackHasConstantRgb(const TypedChannel<Color>* color) {
+  if (color == nullptr || color->keyframes.empty()) {
+    return false;
+  }
+  const Color& value = color->keyframes.front().value;
+  for (const auto& key : color->keyframes) {
+    if (!ColorRgbEquals(key.value, value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename T>
+static bool KeyframesAreAllLinear(const std::vector<Keyframe<T>>& keys) {
+  if (keys.empty()) {
+    return false;
+  }
+  for (size_t index = 0; index + 1 < keys.size(); ++index) {
+    if (keys[index].interpolation != KeyframeInterpolationType::Linear) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename T>
+static bool KeyframesAreAllHold(const std::vector<Keyframe<T>>& keys) {
+  if (keys.empty()) {
+    return false;
+  }
+  for (size_t index = 0; index + 1 < keys.size(); ++index) {
+    if (keys[index].interpolation != KeyframeInterpolationType::Hold &&
+        keys[index].interpolation != KeyframeInterpolationType::None) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static TypedChannel<Color>* ComposeExactColorAlpha(PAGXDocument* doc,
+                                                   const TypedChannel<Color>* color,
+                                                   const TypedChannel<float>* alpha) {
+  auto* out = doc->makeNode<TypedChannel<Color>>();
+  if (out == nullptr) {
+    return nullptr;
+  }
+  out->name = "color";
+  out->keyframes.reserve(color->keyframes.size());
+  for (size_t index = 0; index < color->keyframes.size(); ++index) {
+    const auto& colorKey = color->keyframes[index];
+    const auto& alphaKey = alpha->keyframes[index];
+    Keyframe<Color> key = colorKey;
+    key.value = ColorWithAlphaValue(colorKey.value, alphaKey.value);
+    out->keyframes.push_back(key);
+  }
+  return out;
+}
+
+static TypedChannel<Color>* ColorChannelFromAlphaTrack(PAGXDocument* doc,
+                                                       const TypedChannel<float>* alpha,
+                                                       const Color& staticColor) {
+  if (alpha == nullptr || alpha->keyframes.empty()) {
+    return nullptr;
+  }
+  auto* out = doc->makeNode<TypedChannel<Color>>();
+  if (out == nullptr) {
+    return nullptr;
+  }
+  out->name = "color";
+  out->keyframes.reserve(alpha->keyframes.size());
+  for (const auto& alphaKey : alpha->keyframes) {
+    Keyframe<Color> key = {};
+    key.time = alphaKey.time;
+    key.value = ColorWithAlphaValue(staticColor, alphaKey.value);
+    key.interpolation = alphaKey.interpolation;
+    key.bezierOut = alphaKey.bezierOut;
+    key.bezierIn = alphaKey.bezierIn;
+    out->keyframes.push_back(key);
+  }
+  return out;
+}
+
+static TypedChannel<Color>* ApplyConstantAlphaToColorTrack(PAGXDocument* doc,
+                                                           const TypedChannel<Color>* color,
+                                                           float alphaValue) {
+  if (color == nullptr || color->keyframes.empty()) {
+    return nullptr;
+  }
+  auto* out = doc->makeNode<TypedChannel<Color>>();
+  if (out == nullptr) {
+    return nullptr;
+  }
+  out->name = "color";
+  out->keyframes.reserve(color->keyframes.size());
+  for (const auto& colorKey : color->keyframes) {
+    Keyframe<Color> key = colorKey;
+    key.value = ColorWithAlphaValue(colorKey.value, alphaValue);
+    out->keyframes.push_back(key);
+  }
+  return out;
+}
+
+// PAGX Color interpolation (LerpColor) is straight per-channel linear interpolation in the start
+// key's color space plus per-channel clamping, while SVG animates flood-color and flood-opacity as
+// separate straight RGB/alpha tracks. Two purely linear tracks or two purely held tracks can be
+// merged exactly at the union of their key times; mixed linear/hold timing is not representable by
+// one keyframe interpolation and falls back to a diagnosed approximation.
+static TypedChannel<Color>* ComposeUnionColorAlpha(PAGXDocument* doc,
+                                                   const TypedChannel<Color>* color,
+                                                   const TypedChannel<float>* alpha,
+                                                   KeyframeInterpolationType interpolation) {
+  if (color == nullptr || alpha == nullptr || color->keyframes.empty() ||
+      alpha->keyframes.empty()) {
+    return nullptr;
+  }
+  std::vector<Frame> times = {};
+  times.reserve(color->keyframes.size() + alpha->keyframes.size());
+  for (const auto& key : color->keyframes) {
+    times.push_back(key.time);
+  }
+  for (const auto& key : alpha->keyframes) {
+    times.push_back(key.time);
+  }
+  std::sort(times.begin(), times.end());
+  times.erase(std::unique(times.begin(), times.end()), times.end());
+  if (times.empty() || times.size() > kMaxTiledKeyframes) {
+    return nullptr;
+  }
+  auto* out = doc->makeNode<TypedChannel<Color>>();
+  if (out == nullptr) {
+    return nullptr;
+  }
+  out->name = "color";
+  out->keyframes.reserve(times.size());
+  for (const Frame time : times) {
+    const Color colorValue = std::get<Color>(color->evaluateAt(time));
+    const float alphaValue = std::get<float>(alpha->evaluateAt(time));
+    Keyframe<Color> key = {};
+    key.time = time;
+    key.value = ColorWithAlphaValue(colorValue, alphaValue);
+    key.interpolation = interpolation;
+    out->keyframes.push_back(key);
+  }
+  return out;
+}
+
+static TypedChannel<Color>* SampleColorAlphaTrack(PAGXDocument* doc,
+                                                  const TypedChannel<Color>* color,
+                                                  const TypedChannel<float>* alpha,
+                                                  size_t* outFrameCount) {
+  if (color == nullptr || alpha == nullptr || color->keyframes.empty() ||
+      alpha->keyframes.empty()) {
+    return nullptr;
+  }
+  Frame minTick = color->keyframes.front().time;
+  Frame maxTick = minTick;
+  for (const auto& key : color->keyframes) {
+    minTick = std::min(minTick, key.time);
+    maxTick = std::max(maxTick, key.time);
+  }
+  for (const auto& key : alpha->keyframes) {
+    minTick = std::min(minTick, key.time);
+    maxTick = std::max(maxTick, key.time);
+  }
+  if (maxTick < minTick) {
+    return nullptr;
+  }
+  const double frameCountValue =
+      static_cast<double>(maxTick) - static_cast<double>(minTick) + 1.0;
+  if (!std::isfinite(frameCountValue) || frameCountValue < 1.0 ||
+      frameCountValue > static_cast<double>(kMaxTiledKeyframes)) {
+    return nullptr;
+  }
+  const size_t frameCount = static_cast<size_t>(frameCountValue);
+  auto* out = doc->makeNode<TypedChannel<Color>>();
+  if (out == nullptr) {
+    return nullptr;
+  }
+  out->name = "color";
+  out->keyframes.reserve(frameCount);
+  for (size_t index = 0; index < frameCount; ++index) {
+    const Frame frame = minTick + static_cast<Frame>(index);
+    const Color colorValue = std::get<Color>(color->evaluateAt(frame));
+    const float alphaValue = std::get<float>(alpha->evaluateAt(frame));
+    Keyframe<Color> key = {};
+    key.time = frame;
+    key.value = ColorWithAlphaValue(colorValue, alphaValue);
+    key.interpolation = KeyframeInterpolationType::Linear;
+    out->keyframes.push_back(key);
+  }
+  if (outFrameCount != nullptr) {
+    *outFrameCount = frameCount;
+  }
+  return out;
+}
+
+static TypedChannel<Color>* CombineFilterColorAlpha(PAGXDocument* doc,
+                                                    const std::string& targetId,
+                                                    const TypedChannel<Color>* color,
+                                                    const TypedChannel<float>* alpha,
+                                                    const Color& staticColor) {
+  if (alpha == nullptr) {
+    return nullptr;
+  }
+  if (color == nullptr || color->keyframes.empty()) {
+    return ColorChannelFromAlphaTrack(doc, alpha, staticColor);
+  }
+  if (AlphaTrackIsConstant(alpha)) {
+    return ApplyConstantAlphaToColorTrack(doc, color, alpha->keyframes.front().value);
+  }
+  if (ColorTrackHasConstantRgb(color)) {
+    TypedChannel<Color>* merged =
+        ColorChannelFromAlphaTrack(doc, alpha, color->keyframes.front().value);
+    return merged;
+  }
+  if (SameColorAlphaKeySchedule(color->keyframes, alpha->keyframes)) {
+    return ComposeExactColorAlpha(doc, color, alpha);
+  }
+  const bool bothLinear =
+      KeyframesAreAllLinear(color->keyframes) && KeyframesAreAllLinear(alpha->keyframes);
+  const bool bothHold =
+      KeyframesAreAllHold(color->keyframes) && KeyframesAreAllHold(alpha->keyframes);
+  if (bothLinear || bothHold) {
+    TypedChannel<Color>* exact = ComposeUnionColorAlpha(
+        doc, color, alpha,
+        bothHold ? KeyframeInterpolationType::Hold : KeyframeInterpolationType::Linear);
+    if (exact != nullptr) {
+      return exact;
+    }
+  }
+  size_t frameCount = 0;
+  TypedChannel<Color>* sampled = SampleColorAlphaTrack(doc, color, alpha, &frameCount);
+  if (sampled != nullptr) {
+    ReportFilterColorAlphaDiagnostic(
+        doc, targetId,
+        "flood-color and flood-opacity tracks use different non-linear timing; combined into a "
+        "sampled color track (" +
+            std::to_string(frameCount) + " frames).");
+    return sampled;
+  }
+  ReportFilterColorAlphaDiagnostic(
+      doc, targetId,
+      "flood-color and flood-opacity tracks use different non-linear timing and exceed the color "
+      "keyframe budget; flood-opacity animation was dropped.");
+  return nullptr;
 }
 
 Animation* SMILAnimationParser::buildAnimation(
@@ -4376,15 +5258,17 @@ Animation* SMILAnimationParser::buildAnimation(
   animation->loop = LoopMode::Once;
   Frame maxEndFrame = 0;
   bool hasIndefiniteLoop = false;
-  // Objects whose SMIL element repeats forever. Their keyframes only cover one cycle, so they are
-  // tiled up to the timeline duration once it is known (periods differ per element: 3s vs 4s).
-  struct InfiniteObjectEntry {
-    AnimationObject* object = nullptr;
+  // Channels whose contributing SMIL elements all repeat forever. Their keyframes cover one
+  // cycle, which is tiled per channel up to the timeline duration once it is known.
+  struct TiledChannelEntry {
+    Channel* channel = nullptr;
     Frame period = 0;
+    Frame cycleStart = 0;
   };
-  std::vector<InfiniteObjectEntry> infiniteObjects = {};
+  std::vector<TiledChannelEntry> tiledChannels = {};
   const float parseRate = frameRate * static_cast<float>(kSubFrameTicks);
   const double ticksPerFrame = static_cast<double>(parseRate) / static_cast<double>(frameRate);
+  const auto sourceKeyClockIds = CollectSourceKeyClockIds(smilAnimations);
 
   // Solve begin/end timing for every SMIL element up front (syncbase references like
   // begin="id.end" need cross-element dependency resolution before any parsing).
@@ -4439,11 +5323,9 @@ Animation* SMILAnimationParser::buildAnimation(
     const auto& group = smilIt->second;
     for (const auto& nodeInfo : pair.second) {
       const bool isTextureFilterTarget = IsTextureFilterAnimationTarget(nodeInfo);
-      bool elementIndefinite = false;
 
       std::vector<SmilChannelContribution> layerEntries = {};
       Frame layerEndFrame = 0;
-      Frame indefinitePeriod = 0;
 
       const auto orderedElements = CollectOrderedSmilElements(group, nodeInfo.domElement);
       for (size_t order = 0; order < orderedElements.size(); ++order) {
@@ -4453,7 +5335,7 @@ Animation* SMILAnimationParser::buildAnimation(
         }
         const ResolvedTiming elementTiming =
             timings.count(item.node.get()) ? timings[item.node.get()] : defaultTiming;
-        if (IsSourceKeyClockHostElement(item.node)) {
+        if (IsSourceKeyClockHostElement(item.node, sourceKeyClockIds)) {
           const Frame period = RepeatPeriodFrames(ctx, item.node, frameRate);
           if (period > maxEndFrame) {
             maxEndFrame = period;
@@ -4464,7 +5346,7 @@ Animation* SMILAnimationParser::buildAnimation(
           }
           continue;
         }
-        if (IsSourceKeyPreludeElement(item.kind, item.node)) {
+        if (IsSourceKeyPreludeElement(item.kind, item.node, sourceKeyClockIds)) {
           continue;
         }
         Frame endFrame = 0;
@@ -4501,7 +5383,8 @@ Animation* SMILAnimationParser::buildAnimation(
           attributes.fill = ctx.getAttribute(item.node, "fill");
           SmilContributionTiming contributionTiming =
               ComputeContributionTiming(item.node, elementTiming, parseRate, item.kind, attributes);
-          contributionTiming.sourceKeyTrack = IsSourceKeyTrackElement(item.node);
+          contributionTiming.sourceKeyTrack =
+              IsSourceKeyTrackElement(item.node, sourceKeyClockIds);
           for (auto* channel : parsedChannels) {
             if (channel == nullptr) {
               continue;
@@ -4519,14 +5402,11 @@ Animation* SMILAnimationParser::buildAnimation(
           if (timelineEndFrame > layerEndFrame) {
             layerEndFrame = timelineEndFrame;
           }
-        }
-        // parseAnimate rejects TextureFilter animations; they must not change the loop mode of
-        // the timeline shared with supported animations.
-        if (!isTextureFilterTarget && IsIndefiniteRepeat(item.node)) {
-          hasIndefiniteLoop = true;
-          elementIndefinite = true;
-          if (indefinitePeriod <= 0) {
-            indefinitePeriod = RepeatPeriodFrames(ctx, item.node, frameRate);
+          // parseAnimate rejects TextureFilter animations; they must not change the loop mode of
+          // the timeline shared with supported animations. Rejected/empty parses also leave the
+          // timeline single-shot even when their raw attributes spell an indefinite repeat.
+          if (!isTextureFilterTarget && IsIndefiniteRepeat(item.node)) {
+            hasIndefiniteLoop = true;
           }
         }
       }
@@ -4569,6 +5449,92 @@ Animation* SMILAnimationParser::buildAnimation(
             entry.channel = composed;
             entry.additive = !hasReplace;
             channels.push_back(entry);
+            Frame periodFrames = 0;
+            Frame cycleStartFrames = 0;
+            if (ResolveIndefiniteTile(contributions, ticksPerFrame, &periodFrames,
+                                      &cycleStartFrames)) {
+              tiledChannels.push_back({composed, periodFrames, cycleStartFrames});
+            }
+          }
+        }
+        auto* targetNode = doc->findNode(targetId);
+        if (targetNode != nullptr &&
+            (targetNode->nodeType() == NodeType::DropShadowFilter ||
+             targetNode->nodeType() == NodeType::InnerShadowFilter)) {
+          int colorIndex = -1;
+          int alphaIndex = -1;
+          for (size_t index = 0; index < channels.size(); ++index) {
+            if (channels[index].channel == nullptr) {
+              continue;
+            }
+            if (channels[index].channel->name == "color" &&
+                channels[index].channel->valueType() == ChannelValueType::Color) {
+              colorIndex = static_cast<int>(index);
+            } else if (channels[index].channel->name == FilterColorAlphaChannelName &&
+                       channels[index].channel->valueType() == ChannelValueType::Float) {
+              alphaIndex = static_cast<int>(index);
+            }
+          }
+          if (alphaIndex >= 0) {
+            auto* colorChannel =
+                colorIndex >= 0
+                    ? static_cast<TypedChannel<Color>*>(channels[colorIndex].channel)
+                    : nullptr;
+            auto* alphaChannel =
+                static_cast<TypedChannel<float>*>(channels[alphaIndex].channel);
+            Channel* oldColor = colorChannel;
+            Channel* oldAlpha = alphaChannel;
+            const Color staticColor =
+                targetNode->nodeType() == NodeType::DropShadowFilter
+                    ? static_cast<DropShadowFilter*>(targetNode)->color
+                    : static_cast<InnerShadowFilter*>(targetNode)->color;
+            auto* combined = CombineFilterColorAlpha(doc, targetId, colorChannel, alphaChannel,
+                                                     staticColor);
+            if (combined != nullptr) {
+              std::vector<ComposedEntry> remaining = {};
+              remaining.reserve(channels.size());
+              for (const auto& entry : channels) {
+                if (entry.channel != oldColor && entry.channel != oldAlpha) {
+                  remaining.push_back(entry);
+                }
+              }
+              ComposedEntry merged = {};
+              merged.channel = combined;
+              merged.additive = false;
+              remaining.push_back(merged);
+              channels = std::move(remaining);
+              bool tileKept = false;
+              for (size_t index = 0; index < tiledChannels.size();) {
+                if (tiledChannels[index].channel == oldColor ||
+                    tiledChannels[index].channel == oldAlpha) {
+                  if (!tileKept) {
+                    tiledChannels[index].channel = combined;
+                    tileKept = true;
+                    ++index;
+                  } else {
+                    tiledChannels.erase(tiledChannels.begin() + static_cast<std::ptrdiff_t>(index));
+                  }
+                } else {
+                  ++index;
+                }
+              }
+            } else {
+              std::vector<ComposedEntry> remaining = {};
+              remaining.reserve(channels.size());
+              for (const auto& entry : channels) {
+                if (entry.channel != oldAlpha) {
+                  remaining.push_back(entry);
+                }
+              }
+              channels = std::move(remaining);
+              for (size_t index = 0; index < tiledChannels.size();) {
+                if (tiledChannels[index].channel == oldAlpha) {
+                  tiledChannels.erase(tiledChannels.begin() + static_cast<std::ptrdiff_t>(index));
+                } else {
+                  ++index;
+                }
+              }
+            }
           }
         }
         if (channels.empty()) {
@@ -4596,7 +5562,6 @@ Animation* SMILAnimationParser::buildAnimation(
             replaceNames.insert(entry.channel->name);
           }
         }
-        auto* targetNode = doc->findNode(targetId);
         if (hasMatrixChannel && replaceNames.count("matrix") == 0) {
           if (targetNode != nullptr && targetNode->nodeType() == NodeType::Layer) {
             const auto& staticPose = static_cast<Layer*>(targetNode)->matrix;
@@ -4619,10 +5584,6 @@ Animation* SMILAnimationParser::buildAnimation(
         }
         if (!obj->channels.empty()) {
           animation->objects.push_back(obj);
-          if (elementIndefinite && layerEndFrame > 0) {
-            infiniteObjects.push_back(
-                {obj, indefinitePeriod > 0 ? indefinitePeriod : layerEndFrame});
-          }
         }
       }
       if (layerEndFrame > maxEndFrame) {
@@ -4638,13 +5599,12 @@ Animation* SMILAnimationParser::buildAnimation(
   // Timeline length is the longest animation; shorter infinite repetitions are tiled up to it so
   // they keep moving instead of freezing on their last pose.
   animation->duration = maxEndFrame;
-  for (const auto& entry : infiniteObjects) {
-    if (entry.object == nullptr || entry.period <= 0 || entry.period >= maxEndFrame) {
+  for (const auto& entry : tiledChannels) {
+    if (entry.channel == nullptr || entry.period <= 0 ||
+        entry.cycleStart + entry.period >= maxEndFrame) {
       continue;
     }
-    for (auto* channel : entry.object->channels) {
-      TileChannelKeyframes(channel, entry.period, maxEndFrame);
-    }
+    TileChannelKeyframesFrom(entry.channel, entry.period, entry.cycleStart, maxEndFrame);
   }
   if (hasIndefiniteLoop) {
     animation->loop = LoopMode::Loop;

@@ -104,6 +104,36 @@ class SVGAnimationPlan {
     return _instanceBindings;
   }
 
+  /**
+   * Effective writes retained for dependency and timing analysis when they are not emitted as
+   * SMIL tracks (for example Baked backdrop/noise/gradient channels or frozen text/structural
+   * writes). Closed composite planning must treat these like emitted bindings so an animated
+   * dependency is never baked as a static frame.
+   */
+  const std::unordered_map<std::string, NodeBindings>& InstanceCandidates() const {
+    return _instanceCandidates;
+  }
+
+  /** Returns candidate bindings in the root scope; nested scopes are queried by instance path. */
+  const NodeBindings& AllCandidateBindings() const;
+
+  /** Returns ordered non-emitted candidate writes for node in the specified scope, or nullptr. */
+  const std::vector<SVGAnimationBinding>* CandidateBindingsFor(const std::string& instancePath,
+                                                               const Node* node) const;
+
+  /**
+   * Returns deferred diagnostics for Baked candidates on node. They are reported only when the
+   * final output (or a closed composite) does not consume the candidate; malformed payloads,
+   * unresolved targets and unsupported dependencies are still rejected immediately.
+   */
+  const std::vector<SVGDiagnostic>* DeferredDiagnosticsFor(const std::string& instancePath,
+                                                           const Node* node) const;
+
+  /** Reports whether any Baked candidate had its final rejection/degradation deferred. */
+  bool hasDeferredCandidates() const {
+    return _deferredCandidateCount > 0;
+  }
+
   bool rejected() const {
     return _rejected;
   }
@@ -149,6 +179,10 @@ class SVGAnimationPlan {
   SVGAnimationPlan() = default;
 
   std::unordered_map<std::string, NodeBindings> _instanceBindings = {};
+  std::unordered_map<std::string, NodeBindings> _instanceCandidates = {};
+  std::unordered_map<std::string, std::unordered_map<const Node*, std::vector<SVGDiagnostic>>>
+      _deferredDiagnostics = {};
+  size_t _deferredCandidateCount = 0;
   size_t _bindingCount = 0;
   size_t _skippedAnimations = 0;
   bool _rejected = false;

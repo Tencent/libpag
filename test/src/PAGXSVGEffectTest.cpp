@@ -18,9 +18,11 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include "pagx/PAGXDocument.h"
 #include "pagx/SVGExporter.h"
+#include "pagx/SVGImporter.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -30,6 +32,7 @@
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/DropShadowStyle.h"
 #include "pagx/nodes/Fill.h"
+#include "pagx/nodes/GlassStyle.h"
 #include "pagx/nodes/InnerShadowFilter.h"
 #include "pagx/nodes/InnerShadowStyle.h"
 #include "pagx/nodes/Layer.h"
@@ -629,6 +632,597 @@ PAG_TEST(PAGXSVGEffectTest, AnimatedTextureMaskRejectsPreserveAppearanceBake) {
         bestEffortRejected || (diagnostic.action == pagx::SVGDiagnosticAction::Rejected);
   }
   EXPECT_FALSE(bestEffortRejected);
+}
+
+static pagx::Animation* MakeEffectAnimation(pagx::PAGXDocument* document, pagx::Frame duration,
+                                            pagx::LoopMode loop) {
+  auto* animation = document->makeNode<pagx::Animation>("anim");
+  animation->duration = duration;
+  animation->frameRate = 60.0f;
+  animation->loop = loop;
+  document->animations.push_back(animation);
+  return animation;
+}
+
+static pagx::AnimationObject* MakeEffectAnimationObject(pagx::PAGXDocument* document,
+                                                        pagx::Animation* animation,
+                                                        const std::string& targetId) {
+  auto* object = document->makeNode<pagx::AnimationObject>();
+  object->target = targetId;
+  animation->objects.push_back(object);
+  return object;
+}
+
+template <typename T>
+static pagx::TypedChannel<T>* MakeEffectChannel(pagx::PAGXDocument* document,
+                                                pagx::AnimationObject* object,
+                                                const std::string& name) {
+  auto* channel = document->makeNode<pagx::TypedChannel<T>>();
+  channel->name = name;
+  object->channels.push_back(channel);
+  return channel;
+}
+
+static void AttachEffectTimeline(pagx::Layer* layer, const std::string& animationId) {
+  auto timeline = std::make_unique<pagx::AnimationTimeline>();
+  timeline->animationId = animationId;
+  timeline->evaluationOffset = 0;
+  timeline->playing = true;
+  layer->timelines.push_back(std::move(timeline));
+}
+
+static pagx::Layer* AddEffectGlassLayer(pagx::PAGXDocument* document, const std::string& id,
+                                        float x, float y, float width, float height,
+                                        const pagx::Color& color) {
+  auto* layer = document->makeNode<pagx::Layer>(id);
+  auto* rect = document->makeNode<pagx::Rectangle>(id + "Rect");
+  rect->position = {x + width * 0.5f, y + height * 0.5f};
+  rect->size = {width, height};
+  auto* fill = document->makeNode<pagx::Fill>(id + "Fill");
+  auto* solid = document->makeNode<pagx::SolidColor>(id + "Color");
+  solid->color = color;
+  fill->color = solid;
+  layer->contents = {rect, fill};
+  layer->styles = {document->makeNode<pagx::GlassStyle>(id + "Glass")};
+  return layer;
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeClosedBackdropEffectDocument() {
+  auto document = pagx::PAGXDocument::Make(200, 200);
+  auto* backdrop = document->makeNode<pagx::Layer>("backdrop");
+  auto* backdropRect = document->makeNode<pagx::Rectangle>("backdropRect");
+  backdropRect->position = {80, 100};
+  backdropRect->size = {100, 100};
+  auto* backdropFill = document->makeNode<pagx::Fill>("backdropFill");
+  auto* backdropColor = document->makeNode<pagx::SolidColor>("backdropColor");
+  backdropColor->color = {1, 0, 0, 1};
+  backdropFill->color = backdropColor;
+  backdrop->contents = {backdropRect, backdropFill};
+  document->layers = {
+      backdrop,
+      AddEffectGlassLayer(document.get(), "glass", 90, 80, 80, 80, {0, 0, 1, 1}),
+  };
+  document->applyLayout();
+  return document;
+}
+
+static void AttachVisibilityTrack(pagx::PAGXDocument* document, pagx::Layer* layer,
+                                  pagx::LoopMode loop,
+                                  pagx::KeyframeInterpolationType interpolation,
+                                  const std::vector<std::pair<pagx::Frame, bool>>& keys) {
+  auto* animation = MakeEffectAnimation(document, 60, loop);
+  auto* object = MakeEffectAnimationObject(document, animation, layer->id);
+  auto* channel = MakeEffectChannel<bool>(document, object, "visible");
+  for (const auto& key : keys) {
+    channel->keyframes.push_back({key.first, key.second, interpolation, {}, {}});
+  }
+  AttachEffectTimeline(layer, animation->id);
+}
+
+static void AttachIndependentBlurTracks(pagx::PAGXDocument* document, pagx::Layer* layer,
+                                        const std::string& filterId) {
+  auto* animation = MakeEffectAnimation(document, 60, pagx::LoopMode::Once);
+  auto* object = MakeEffectAnimationObject(document, animation, filterId);
+  auto* xChannel = MakeEffectChannel<float>(document, object, "blurX");
+  xChannel->keyframes.push_back({0, 2.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  xChannel->keyframes.push_back({30, 6.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  xChannel->keyframes.push_back({60, 10.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  auto* yChannel = MakeEffectChannel<float>(document, object, "blurY");
+  yChannel->keyframes.push_back(
+      {0, 4.0f, pagx::KeyframeInterpolationType::Bezier, {0.2f, 0.0f}, {}});
+  yChannel->keyframes.push_back(
+      {60, 14.0f, pagx::KeyframeInterpolationType::Bezier, {}, {0.8f, 1.0f}});
+  AttachEffectTimeline(layer, animation->id);
+}
+
+static std::vector<std::string> CollectSvgOpenTags(const std::string& svg, const std::string& tag,
+                                                   const std::string& required) {
+  std::vector<std::string> result = {};
+  const std::string prefix = "<" + tag + " ";
+  size_t position = 0;
+  while ((position = svg.find(prefix, position)) != std::string::npos) {
+    auto end = svg.find('>', position);
+    if (end == std::string::npos) {
+      break;
+    }
+    auto openTag = svg.substr(position, end - position + 1);
+    if (openTag.find(required) != std::string::npos) {
+      result.push_back(openTag);
+    }
+    position = end + 1;
+  }
+  return result;
+}
+
+static void ExpectSplitBlurKernels(const std::string& svg,
+                                   const std::vector<pagx::SVGDiagnostic>& diagnostics) {
+  ASSERT_EQ(CountOccurrences(svg, "<feGaussianBlur "), 2u) << svg;
+  auto xTag = OpenTag(svg, "feGaussianBlur");
+  ASSERT_FALSE(xTag.empty()) << svg;
+  const auto xPosition = svg.find(xTag);
+  auto yTag = OpenTag(svg, "feGaussianBlur", xPosition + 1);
+  ASSERT_FALSE(yTag.empty()) << svg;
+  const auto yPosition = svg.find(yTag, xPosition + 1);
+  EXPECT_EQ(TagAttribute(xTag, "stdDeviation"), "2 0") << svg;
+  EXPECT_EQ(TagAttribute(yTag, "stdDeviation"), "0 4") << svg;
+  const auto xResult = TagAttribute(xTag, "result");
+  ASSERT_FALSE(xResult.empty()) << svg;
+  EXPECT_EQ(TagAttribute(yTag, "in"), xResult) << svg;
+  auto xAnimate = OpenTag(svg, "animate", xPosition);
+  ASSERT_FALSE(xAnimate.empty()) << svg;
+  EXPECT_EQ(TagAttribute(xAnimate, "attributeName"), "stdDeviation") << svg;
+  EXPECT_EQ(TagAttribute(xAnimate, "values"), "2 0;6 0;10 0") << svg;
+  EXPECT_EQ(TagAttribute(xAnimate, "keyTimes"), "0;0.5;1") << svg;
+  auto yAnimate = OpenTag(svg, "animate", yPosition);
+  ASSERT_FALSE(yAnimate.empty()) << svg;
+  EXPECT_EQ(TagAttribute(yAnimate, "attributeName"), "stdDeviation") << svg;
+  EXPECT_EQ(TagAttribute(yAnimate, "values"), "0 4;0 14") << svg;
+  EXPECT_EQ(TagAttribute(yAnimate, "keyTimes"), "0;1") << svg;
+  bool approximated = false;
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.action == pagx::SVGDiagnosticAction::Rejected) {
+      rejected = true;
+    }
+    if (diagnostic.reasonCode == "effect-plan-approximated" &&
+        diagnostic.action == pagx::SVGDiagnosticAction::Approximated) {
+      approximated = true;
+    }
+  }
+  EXPECT_TRUE(approximated);
+  EXPECT_FALSE(rejected);
+}
+
+static void CollectLayerFilters(pagx::Layer* layer, std::vector<pagx::LayerFilter*>* filters) {
+  if (layer == nullptr || filters == nullptr) {
+    return;
+  }
+  for (auto* filter : layer->filters) {
+    filters->push_back(filter);
+  }
+  for (auto* child : layer->children) {
+    CollectLayerFilters(child, filters);
+  }
+}
+
+static std::vector<pagx::LayerFilter*> CollectImportedFilters(pagx::PAGXDocument* document) {
+  std::vector<pagx::LayerFilter*> filters = {};
+  if (document == nullptr) {
+    return filters;
+  }
+  for (auto* layer : document->layers) {
+    CollectLayerFilters(layer, &filters);
+  }
+  return filters;
+}
+
+static std::vector<pagx::TypedChannel<float>*> FindFloatChannelsForTarget(
+    pagx::PAGXDocument* document, const std::string& targetId, const std::string& channelName) {
+  std::vector<pagx::TypedChannel<float>*> result = {};
+  if (document == nullptr) {
+    return result;
+  }
+  for (auto* animationNode : document->animations) {
+    if (animationNode == nullptr || animationNode->nodeType() != pagx::NodeType::Animation) {
+      continue;
+    }
+    auto* animation = static_cast<pagx::Animation*>(animationNode);
+    for (auto* object : animation->objects) {
+      if (object == nullptr || object->target != targetId) {
+        continue;
+      }
+      for (auto* channel : object->channels) {
+        if (channel != nullptr && channel->name == channelName &&
+            channel->valueType() == pagx::ChannelValueType::Float) {
+          result.push_back(static_cast<pagx::TypedChannel<float>*>(channel));
+        }
+      }
+    }
+  }
+  return result;
+}
+
+static std::vector<pagx::Channel*> CollectChannelsForTarget(pagx::PAGXDocument* document,
+                                                            const std::string& targetId) {
+  std::vector<pagx::Channel*> result = {};
+  if (document == nullptr) {
+    return result;
+  }
+  for (auto* animationNode : document->animations) {
+    if (animationNode == nullptr || animationNode->nodeType() != pagx::NodeType::Animation) {
+      continue;
+    }
+    auto* animation = static_cast<pagx::Animation*>(animationNode);
+    for (auto* object : animation->objects) {
+      if (object == nullptr || object->target != targetId) {
+        continue;
+      }
+      for (auto* channel : object->channels) {
+        if (channel != nullptr) {
+          result.push_back(channel);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+static void ExpectImportedBlurAxes(pagx::PAGXDocument* imported, pagx::LayerFilter* filter) {
+  ASSERT_NE(filter, nullptr);
+  ASSERT_FALSE(filter->id.empty());
+  auto xChannels = FindFloatChannelsForTarget(imported, filter->id, "blurX");
+  auto yChannels = FindFloatChannelsForTarget(imported, filter->id, "blurY");
+  ASSERT_EQ(xChannels.size(), 1u);
+  ASSERT_EQ(yChannels.size(), 1u);
+  auto* xChannel = xChannels.front();
+  auto* yChannel = yChannels.front();
+  ASSERT_EQ(xChannel->keyframes.size(), 3u);
+  EXPECT_EQ(xChannel->keyframes[0].time, 0);
+  EXPECT_FLOAT_EQ(xChannel->keyframes[0].value, 2.0f);
+  EXPECT_EQ(xChannel->keyframes[1].time, 30);
+  EXPECT_FLOAT_EQ(xChannel->keyframes[1].value, 6.0f);
+  EXPECT_EQ(xChannel->keyframes[2].time, 60);
+  EXPECT_FLOAT_EQ(xChannel->keyframes[2].value, 10.0f);
+  EXPECT_EQ(xChannel->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Linear);
+  EXPECT_EQ(xChannel->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Linear);
+  ASSERT_EQ(yChannel->keyframes.size(), 2u);
+  EXPECT_EQ(yChannel->keyframes[0].time, 0);
+  EXPECT_FLOAT_EQ(yChannel->keyframes[0].value, 4.0f);
+  EXPECT_EQ(yChannel->keyframes[1].time, 60);
+  EXPECT_FLOAT_EQ(yChannel->keyframes[1].value, 14.0f);
+  EXPECT_EQ(yChannel->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Bezier);
+  EXPECT_FLOAT_EQ(yChannel->keyframes[0].bezierOut.x, 0.2f);
+  EXPECT_FLOAT_EQ(yChannel->keyframes[0].bezierOut.y, 0.0f);
+  EXPECT_FLOAT_EQ(yChannel->keyframes[1].bezierIn.x, 0.8f);
+  EXPECT_FLOAT_EQ(yChannel->keyframes[1].bezierIn.y, 1.0f);
+}
+
+PAG_TEST(PAGXSVGEffectTest, ClosedBackdropDiscreteVisibilityLoopsEventWindows) {
+  auto document = MakeClosedBackdropEffectDocument();
+  auto* backdrop = document->layers.front();
+  AttachVisibilityTrack(document.get(), backdrop, pagx::LoopMode::Loop,
+                        pagx::KeyframeInterpolationType::Hold, {{0, true}, {30, false}});
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<rect"), 0u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 0u) << svg;
+
+  auto tracks = CollectSvgOpenTags(svg, "animate", "attributeName=\"visibility\"");
+  ASSERT_EQ(tracks.size(), 2u) << svg;
+  EXPECT_EQ(TagAttribute(tracks[0], "values"), "visible;hidden") << svg;
+  EXPECT_EQ(TagAttribute(tracks[0], "keyTimes"), "0;0.5") << svg;
+  EXPECT_EQ(TagAttribute(tracks[1], "values"), "hidden;visible") << svg;
+  EXPECT_EQ(TagAttribute(tracks[1], "keyTimes"), "0;0.5") << svg;
+  for (const auto& track : tracks) {
+    EXPECT_EQ(TagAttribute(track, "calcMode"), "discrete") << svg;
+    EXPECT_EQ(TagAttribute(track, "dur"), "1s") << svg;
+    EXPECT_EQ(TagAttribute(track, "repeatCount"), "indefinite") << svg;
+  }
+
+  auto frames = CollectSvgOpenTags(svg, "image", "visibility=\"hidden\"");
+  ASSERT_EQ(frames.size(), 2u) << svg;
+  const std::string dataPrefix = "data:image/png;base64,";
+  for (const auto& frame : frames) {
+    const auto href = TagAttribute(frame, "href");
+    EXPECT_EQ(href.compare(0, dataPrefix.size(), dataPrefix), 0) << svg;
+    EXPECT_FALSE(TagAttribute(frame, "x").empty()) << svg;
+    EXPECT_FALSE(TagAttribute(frame, "y").empty()) << svg;
+    EXPECT_FALSE(TagAttribute(frame, "width").empty()) << svg;
+    EXPECT_FALSE(TagAttribute(frame, "height").empty()) << svg;
+  }
+  EXPECT_EQ(TagAttribute(frames[0], "x"), TagAttribute(frames[1], "x")) << svg;
+  EXPECT_EQ(TagAttribute(frames[0], "y"), TagAttribute(frames[1], "y")) << svg;
+  EXPECT_EQ(TagAttribute(frames[0], "width"), TagAttribute(frames[1], "width")) << svg;
+  EXPECT_EQ(TagAttribute(frames[0], "height"), TagAttribute(frames[1], "height")) << svg;
+
+  bool windowDiagnostic = false;
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.reasonCode == "backdrop-composite" &&
+        diagnostic.action == pagx::SVGDiagnosticAction::Approximated &&
+        diagnostic.message.find("2 discrete window(s) over 1s at a fixed replacement region") !=
+            std::string::npos) {
+      windowDiagnostic = true;
+    }
+    if (diagnostic.action == pagx::SVGDiagnosticAction::Rejected) {
+      rejected = true;
+    }
+  }
+  EXPECT_TRUE(windowDiagnostic);
+  EXPECT_FALSE(rejected);
+}
+
+PAG_TEST(PAGXSVGEffectTest, ClosedBackdropDiscreteVisibilityOneShotFreezesTerminalEvent) {
+  auto document = MakeClosedBackdropEffectDocument();
+  auto* backdrop = document->layers.front();
+  AttachVisibilityTrack(document.get(), backdrop, pagx::LoopMode::Once,
+                        pagx::KeyframeInterpolationType::Hold,
+                        {{0, true}, {30, false}, {60, true}});
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+
+  auto tracks = CollectSvgOpenTags(svg, "animate", "attributeName=\"visibility\"");
+  ASSERT_EQ(tracks.size(), 3u) << svg;
+  EXPECT_EQ(TagAttribute(tracks[0], "values"), "visible;hidden") << svg;
+  EXPECT_EQ(TagAttribute(tracks[0], "keyTimes"), "0;0.5") << svg;
+  EXPECT_EQ(TagAttribute(tracks[1], "values"), "hidden;visible;hidden") << svg;
+  EXPECT_EQ(TagAttribute(tracks[1], "keyTimes"), "0;0.5;1") << svg;
+  EXPECT_EQ(TagAttribute(tracks[2], "values"), "hidden;visible") << svg;
+  EXPECT_EQ(TagAttribute(tracks[2], "keyTimes"), "0;1") << svg;
+  for (const auto& track : tracks) {
+    EXPECT_EQ(TagAttribute(track, "calcMode"), "discrete") << svg;
+    EXPECT_EQ(TagAttribute(track, "dur"), "1s") << svg;
+    EXPECT_EQ(TagAttribute(track, "fill"), "freeze") << svg;
+    EXPECT_TRUE(TagAttribute(track, "repeatCount").empty()) << svg;
+  }
+  auto frames = CollectSvgOpenTags(svg, "image", "visibility=\"hidden\"");
+  ASSERT_EQ(frames.size(), 3u) << svg;
+  const std::string dataPrefix = "data:image/png;base64,";
+  for (const auto& frame : frames) {
+    const auto href = TagAttribute(frame, "href");
+    EXPECT_EQ(href.compare(0, dataPrefix.size(), dataPrefix), 0) << svg;
+    EXPECT_EQ(TagAttribute(frame, "width"), TagAttribute(frames[0], "width")) << svg;
+    EXPECT_EQ(TagAttribute(frame, "height"), TagAttribute(frames[0], "height")) << svg;
+  }
+
+  bool windowDiagnostic = false;
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.reasonCode == "backdrop-composite" &&
+        diagnostic.action == pagx::SVGDiagnosticAction::Approximated &&
+        diagnostic.message.find("3 discrete window(s) over 1s at a fixed replacement region") !=
+            std::string::npos) {
+      windowDiagnostic = true;
+    }
+    if (diagnostic.action == pagx::SVGDiagnosticAction::Rejected) {
+      rejected = true;
+    }
+  }
+  EXPECT_TRUE(windowDiagnostic);
+  EXPECT_FALSE(rejected);
+}
+
+PAG_TEST(PAGXSVGEffectTest, ClosedBackdropContinuousVisibilityStillRejected) {
+  auto document = MakeClosedBackdropEffectDocument();
+  auto* backdrop = document->layers.front();
+  AttachVisibilityTrack(document.get(), backdrop, pagx::LoopMode::Loop,
+                        pagx::KeyframeInterpolationType::Linear, {{0, true}, {30, false}});
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  EXPECT_TRUE(svg.empty());
+  bool rejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    rejected = rejected ||
+               (diagnostic.reasonCode == "animation-rejected" &&
+                diagnostic.action == pagx::SVGDiagnosticAction::Rejected &&
+                diagnostic.message.find("cannot be baked without freezing") != std::string::npos);
+  }
+  EXPECT_TRUE(rejected);
+}
+
+PAG_TEST(PAGXSVGEffectTest, ClosedBackdropDiscreteVisibilityEnforcesFrameBudget) {
+  auto document = MakeClosedBackdropEffectDocument();
+  auto* backdrop = document->layers.front();
+  AttachVisibilityTrack(document.get(), backdrop, pagx::LoopMode::Loop,
+                        pagx::KeyframeInterpolationType::Hold,
+                        {{0, true}, {20, false}, {40, true}});
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.budget.maxGeneratedElements = 1;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  EXPECT_TRUE(svg.empty());
+  bool budgetRejected = false;
+  for (const auto& diagnostic : diagnostics) {
+    budgetRejected = budgetRejected || (diagnostic.reasonCode == "budget-exceeded" &&
+                                        diagnostic.action == pagx::SVGDiagnosticAction::Rejected);
+  }
+  EXPECT_TRUE(budgetRejected);
+
+  auto sampleLimitedDocument = MakeClosedBackdropEffectDocument();
+  auto* sampleLimitedBackdrop = sampleLimitedDocument->layers.front();
+  AttachVisibilityTrack(sampleLimitedDocument.get(), sampleLimitedBackdrop, pagx::LoopMode::Loop,
+                        pagx::KeyframeInterpolationType::Hold,
+                        {{0, true}, {20, false}, {40, true}});
+  std::vector<pagx::SVGDiagnostic> sampleDiagnostics = {};
+  pagx::SVGExportOptions sampleOptions = {};
+  sampleOptions.budget.maxTotalSamples = 1;
+  sampleOptions.diagnostics = &sampleDiagnostics;
+  auto sampleSvg = pagx::SVGExporter::ToSVG(*sampleLimitedDocument, sampleOptions);
+  EXPECT_TRUE(sampleSvg.empty());
+  bool sampleRejected = false;
+  for (const auto& diagnostic : sampleDiagnostics) {
+    sampleRejected = sampleRejected || (diagnostic.reasonCode == "budget-exceeded" &&
+                                        diagnostic.action == pagx::SVGDiagnosticAction::Rejected);
+  }
+  EXPECT_TRUE(sampleRejected);
+}
+
+PAG_TEST(PAGXSVGEffectTest, SplitAxisBlurFilterRoundTripKeepsIndependentAxisTracks) {
+  auto document = MakeEffectTestDocument();
+  auto* layer = document->layers.front();
+  auto* blur = document->makeNode<pagx::BlurFilter>("blur");
+  blur->blurX = 2.0f;
+  blur->blurY = 4.0f;
+  layer->filters = {blur};
+  AttachIndependentBlurTracks(document.get(), layer, blur->id);
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  ExpectSplitBlurKernels(svg, diagnostics);
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr);
+  auto filters = CollectImportedFilters(imported.get());
+  ASSERT_EQ(filters.size(), 1u);
+  ASSERT_EQ(filters[0]->nodeType(), pagx::NodeType::BlurFilter);
+  auto* importedBlur = static_cast<pagx::BlurFilter*>(filters[0]);
+  EXPECT_FLOAT_EQ(importedBlur->blurX, 2.0f);
+  EXPECT_FLOAT_EQ(importedBlur->blurY, 4.0f);
+  ExpectImportedBlurAxes(imported.get(), importedBlur);
+}
+
+PAG_TEST(PAGXSVGEffectTest, SplitAxisShadowFilterRoundTripKeepsIndependentAxisTracks) {
+  auto document = MakeEffectTestDocument();
+  auto* layer = document->layers.front();
+  auto* shadow = document->makeNode<pagx::DropShadowFilter>("shadow");
+  shadow->offsetX = 4.0f;
+  shadow->offsetY = 4.0f;
+  shadow->blurX = 2.0f;
+  shadow->blurY = 4.0f;
+  shadow->color = {0, 0, 1, 1};
+  layer->filters = {shadow};
+  AttachIndependentBlurTracks(document.get(), layer, shadow->id);
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  ExpectSplitBlurKernels(svg, diagnostics);
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr);
+  auto filters = CollectImportedFilters(imported.get());
+  ASSERT_EQ(filters.size(), 1u);
+  ASSERT_EQ(filters[0]->nodeType(), pagx::NodeType::DropShadowFilter);
+  auto* importedShadow = static_cast<pagx::DropShadowFilter*>(filters[0]);
+  EXPECT_FLOAT_EQ(importedShadow->offsetX, 4.0f);
+  EXPECT_FLOAT_EQ(importedShadow->offsetY, 4.0f);
+  EXPECT_FLOAT_EQ(importedShadow->blurX, 2.0f);
+  EXPECT_FLOAT_EQ(importedShadow->blurY, 4.0f);
+  ExpectImportedBlurAxes(imported.get(), importedShadow);
+}
+
+PAG_TEST(PAGXSVGEffectTest, ShadowFilterIndependentFloodOpacityRoundTripPreservesAlphaKeys) {
+  auto document = MakeEffectTestDocument();
+  auto* layer = document->layers.front();
+  auto* shadow = document->makeNode<pagx::DropShadowFilter>("shadow");
+  shadow->offsetX = 4.0f;
+  shadow->offsetY = 4.0f;
+  shadow->blurX = 0.0f;
+  shadow->blurY = 0.0f;
+  shadow->color = {1, 0, 0, 0.25f};
+  layer->filters = {shadow};
+  auto* animation = MakeEffectAnimation(document.get(), 60, pagx::LoopMode::Once);
+  auto* object = MakeEffectAnimationObject(document.get(), animation, shadow->id);
+  auto* colorChannel = MakeEffectChannel<pagx::Color>(document.get(), object, "color");
+  colorChannel->keyframes.push_back(
+      {0, pagx::Color{1, 0, 0, 0.25f}, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  colorChannel->keyframes.push_back(
+      {15, pagx::Color{1, 0, 0, 0.75f}, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  colorChannel->keyframes.push_back(
+      {60, pagx::Color{1, 0, 0, 0.5f}, pagx::KeyframeInterpolationType::Linear, {}, {}});
+  AttachEffectTimeline(layer, animation->id);
+
+  std::vector<pagx::SVGDiagnostic> diagnostics = {};
+  pagx::SVGExportOptions options = {};
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find("<feFlood"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("attributeName=\"flood-opacity\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("values=\"0.25;0.75;0.5\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("to=\"#FF0000\""), std::string::npos) << svg;
+
+  auto imported = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(imported, nullptr);
+  auto filters = CollectImportedFilters(imported.get());
+  ASSERT_EQ(filters.size(), 1u);
+  ASSERT_EQ(filters[0]->nodeType(), pagx::NodeType::DropShadowFilter);
+  auto* importedShadow = static_cast<pagx::DropShadowFilter*>(filters[0]);
+  EXPECT_FLOAT_EQ(importedShadow->color.red, 1.0f);
+  EXPECT_FLOAT_EQ(importedShadow->color.green, 0.0f);
+  EXPECT_FLOAT_EQ(importedShadow->color.blue, 0.0f);
+  EXPECT_NEAR(importedShadow->color.alpha, 0.25f, 1e-4f);
+  ASSERT_FALSE(importedShadow->id.empty());
+  auto channels = CollectChannelsForTarget(imported.get(), importedShadow->id);
+  ASSERT_EQ(channels.size(), 1u);
+  ASSERT_EQ(channels.front()->name, "color");
+  ASSERT_EQ(channels.front()->valueType(), pagx::ChannelValueType::Color);
+  auto* importedColor = static_cast<pagx::TypedChannel<pagx::Color>*>(channels.front());
+  ASSERT_EQ(importedColor->keyframes.size(), 3u);
+  EXPECT_EQ(importedColor->keyframes[0].time, 0);
+  EXPECT_EQ(importedColor->keyframes[1].time, 15);
+  EXPECT_EQ(importedColor->keyframes[2].time, 60);
+  EXPECT_FLOAT_EQ(importedColor->keyframes[0].value.red, 1.0f);
+  EXPECT_FLOAT_EQ(importedColor->keyframes[0].value.green, 0.0f);
+  EXPECT_FLOAT_EQ(importedColor->keyframes[0].value.blue, 0.0f);
+  EXPECT_FLOAT_EQ(importedColor->keyframes[0].value.alpha, 0.25f);
+  EXPECT_FLOAT_EQ(importedColor->keyframes[1].value.alpha, 0.75f);
+  EXPECT_FLOAT_EQ(importedColor->keyframes[2].value.alpha, 0.5f);
+  EXPECT_EQ(importedColor->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Linear);
+  EXPECT_EQ(importedColor->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Linear);
+}
+
+PAG_TEST(PAGXSVGEffectTest, SplitAxisBlurFromZeroFixtureKeepsYSetStep) {
+  auto imported = pagx::SVGImporter::Parse(
+      ProjectPath::Absolute("resources/svg/animation/split_axis_blur_from_zero.svg"));
+  ASSERT_NE(imported, nullptr);
+  auto filters = CollectImportedFilters(imported.get());
+  ASSERT_EQ(filters.size(), 1u);
+  ASSERT_EQ(filters[0]->nodeType(), pagx::NodeType::BlurFilter);
+  auto* blur = static_cast<pagx::BlurFilter*>(filters[0]);
+  EXPECT_FLOAT_EQ(blur->blurX, 0.0f);
+  EXPECT_FLOAT_EQ(blur->blurY, 0.0f);
+  ASSERT_FALSE(blur->id.empty());
+
+  auto xChannels = FindFloatChannelsForTarget(imported.get(), blur->id, "blurX");
+  auto yChannels = FindFloatChannelsForTarget(imported.get(), blur->id, "blurY");
+  ASSERT_EQ(xChannels.size(), 1u);
+  ASSERT_EQ(yChannels.size(), 1u);
+  auto* xChannel = xChannels.front();
+  auto* yChannel = yChannels.front();
+  ASSERT_EQ(xChannel->keyframes.size(), 2u);
+  EXPECT_EQ(xChannel->keyframes[0].time, 0);
+  EXPECT_FLOAT_EQ(xChannel->keyframes[0].value, 0.0f);
+  EXPECT_EQ(xChannel->keyframes[1].time, 60);
+  EXPECT_FLOAT_EQ(xChannel->keyframes[1].value, 8.0f);
+  EXPECT_EQ(xChannel->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Linear);
+  EXPECT_FLOAT_EQ(std::get<float>(xChannel->evaluateAt(0)), 0.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(xChannel->evaluateAt(30)), 4.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(xChannel->evaluateAt(60)), 8.0f);
+
+  ASSERT_EQ(yChannel->keyframes.size(), 2u);
+  EXPECT_EQ(yChannel->keyframes[0].time, 0);
+  EXPECT_FLOAT_EQ(yChannel->keyframes[0].value, 0.0f);
+  EXPECT_EQ(yChannel->keyframes[1].time, 30);
+  EXPECT_FLOAT_EQ(yChannel->keyframes[1].value, 6.0f);
+  EXPECT_EQ(yChannel->keyframes[0].interpolation, pagx::KeyframeInterpolationType::Hold);
+  EXPECT_EQ(yChannel->keyframes[1].interpolation, pagx::KeyframeInterpolationType::Hold);
+  EXPECT_FLOAT_EQ(std::get<float>(yChannel->evaluateAt(0)), 0.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(yChannel->evaluateAt(15)), 0.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(yChannel->evaluateAt(30)), 6.0f);
+  EXPECT_FLOAT_EQ(std::get<float>(yChannel->evaluateAt(60)), 6.0f);
 }
 
 }  // namespace pag

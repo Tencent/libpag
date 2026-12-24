@@ -19,6 +19,7 @@
 #include "pagx/svg/SVGDocumentSceneRuntime.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <unordered_set>
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -58,6 +59,54 @@ SVGBudget ResolveDocumentSceneBudget(const SVGBudget& input) {
       ResolveLimit(input.maxGeneratedElements, defaults.maxGeneratedElements);
   result.maxTotalSamples = ResolveLimit(input.maxTotalSamples, defaults.maxTotalSamples);
   return result;
+}
+
+const char* ResourceFailureCode(ResourceState state) {
+  if (state == ResourceState::Missing) {
+    return "resource-missing";
+  }
+  if (state == ResourceState::Invalid) {
+    return "resource-invalid";
+  }
+  return "resource-failed";
+}
+
+bool ResourceFailureReasonIsBudget(const std::string& reason) {
+  if (reason.rfind("budget exceeded", 0) == 0 ||
+      reason.rfind("image resource cache allocation size overflow", 0) == 0 ||
+      reason.rfind("image data URI allocation size overflow", 0) == 0) {
+    return true;
+  }
+  return reason.find(" budget exceeded") != std::string::npos ||
+         reason.find("allocation budget exceeded") != std::string::npos ||
+         reason.find("allocation limits") != std::string::npos ||
+         reason.find("allocation size overflow") != std::string::npos;
+}
+
+bool ResourceFailureIsBudget(const RuntimeResourceFailure& failure) {
+  return ResourceFailureReasonIsBudget(failure.reason);
+}
+
+std::string ResourceFailureKey(const std::string& instancePath,
+                               const RuntimeResourceFailure& failure) {
+  const Node* node = failure.node;
+  std::string key = instancePath + "|" + std::to_string(static_cast<int>(failure.state)) + "|";
+  key += node == nullptr ? std::string() : node->id;
+  key += "|" + std::to_string(node == nullptr ? -1 : node->sourceLine) + "|";
+  key += std::to_string(reinterpret_cast<uintptr_t>(node)) + "|" + failure.reason;
+  return key;
+}
+
+std::string ResourceFailureMessage(const RuntimeResourceFailure& failure) {
+  std::string message =
+      failure.reason.empty() ? "An actual image source could not be resolved." : failure.reason;
+  if (failure.node != nullptr && failure.node->nodeType() == NodeType::Image) {
+    const auto* image = static_cast<const Image*>(failure.node);
+    if (!image->filePath.empty()) {
+      message += " (" + image->filePath + ")";
+    }
+  }
+  return message;
 }
 
 void CollectElementOwners(const Layer* owner, const std::vector<Element*>& elements,
@@ -132,8 +181,7 @@ std::shared_ptr<const ResourceResult> SVGDocumentSceneRuntime::resolveImage(
       result->state == ResourceState::Missing ? "resource-missing" : "resource-failed";
   std::string message =
       result->reason.empty() ? "The runtime image could not be resolved." : result->reason;
-  const bool budgetFailure = result->reason.find("budget") != std::string::npos ||
-                             budget->failureReason().find("budget") != std::string::npos;
+  const bool budgetFailure = ResourceFailureReasonIsBudget(result->reason);
   if (options.staticPolicy == SVGStaticExportPolicy::BestEffort && !budgetFailure) {
     reportDropped(code, instancePath.empty() ? "root" : instancePath, image, message);
   } else {
@@ -436,37 +484,67 @@ std::shared_ptr<SVGDocumentSceneFrame> SVGDocumentSceneRuntime::buildActors(
                              : LayerBuilder::BuildCompositionSubtree(scope.composition, true);
     }
     if (!instance->actors.resourceFailures.empty()) {
-      const auto& failure = instance->actors.resourceFailures.front();
-      const char* code = "resource-failed";
-      if (failure.state == ResourceState::Missing) {
-        code = "resource-missing";
-      } else if (failure.state == ResourceState::Invalid) {
-        code = "resource-invalid";
+      const bool bestEffort = options.staticPolicy == SVGStaticExportPolicy::BestEffort;
+      std::vector<char> budgetFailures(instance->actors.resourceFailures.size(), 0);
+      std::vector<char> freshFailures(instance->actors.resourceFailures.size(), 0);
+      bool budgetFailure = false;
+      bool reportedBudgetFailure = false;
+      for (size_t index = 0; index < instance->actors.resourceFailures.size(); index++) {
+        const auto& failure = instance->actors.resourceFailures[index];
+        budgetFailures[index] = ResourceFailureIsBudget(failure) ? 1 : 0;
+        budgetFailure = budgetFailure || budgetFailures[index] != 0;
+        freshFailures[index] =
+            reportedResourceDiagnostics.insert(ResourceFailureKey(scope.instancePath, failure))
+                .second
+                ? 1
+                : 0;
       }
-      std::string message =
-          failure.reason.empty() ? "An actual image source could not be resolved." : failure.reason;
-      if (failure.node != nullptr && failure.node->nodeType() == NodeType::Image) {
-        const auto* image = static_cast<const Image*>(failure.node);
-        if (!image->filePath.empty()) {
-          message += " (" + image->filePath + ")";
+      // Budget failures stay fatal under every policy and latch the shared budget before any
+      // non-budget failure is reported, so mixed failures keep budget-exceeded as the primary
+      // cause.
+      for (size_t index = 0; index < instance->actors.resourceFailures.size(); index++) {
+        if (!budgetFailures[index] || !freshFailures[index]) {
+          continue;
+        }
+        reportedBudgetFailure = true;
+        const auto& failure = instance->actors.resourceFailures[index];
+        report("budget-exceeded", scope.instancePath, failure.node,
+               ResourceFailureMessage(failure));
+        reportedBudgetDiagnostic = true;
+      }
+      if (budgetFailure && !reportedBudgetFailure && !reportedBudgetDiagnostic &&
+          !budget->failureReason().empty()) {
+        std::string key = scope.instancePath + "|budget|" + budget->failureReason();
+        if (reportedResourceDiagnostics.insert(std::move(key)).second) {
+          report("budget-exceeded", scope.instancePath, nullptr, budget->failureReason());
+          reportedBudgetDiagnostic = true;
         }
       }
-      if (options.staticPolicy == SVGStaticExportPolicy::BestEffort &&
-          failure.reason.find("budget") == std::string::npos) {
-        // The runtime builder already left the affected paint empty. BestEffort keeps the rest of
-        // the document, matching the export panel's "a missing image only loses that image" rule;
-        // allocation budget failures stay fatal under every policy.
-        reportDropped(code, scope.instancePath, failure.node, message);
-      } else {
-        report(code, scope.instancePath, failure.node, message);
+      // BestEffort keeps the document and reports every dropped image paint; the other policies
+      // reject and report every unresolved image instead of stopping at the first one.
+      for (size_t index = 0; index < instance->actors.resourceFailures.size(); index++) {
+        if (budgetFailures[index] || !freshFailures[index]) {
+          continue;
+        }
+        const auto& failure = instance->actors.resourceFailures[index];
+        const char* code = ResourceFailureCode(failure.state);
+        const std::string message = ResourceFailureMessage(failure);
+        if (bestEffort) {
+          reportDropped(code, scope.instancePath, failure.node, message);
+        } else {
+          report(code, scope.instancePath, failure.node, message);
+        }
+      }
+      if (!bestEffort || budgetFailure) {
         return nullptr;
       }
     }
     if (!instance->actors.textFailures.empty()) {
-      const auto& failure = instance->actors.textFailures.front();
-      report(failure.reason == nullptr ? "text-layout-failed" : failure.reason, scope.instancePath,
-             failure.node,
-             "An actual text input failed to produce a complete layout or glyph blob.");
+      for (const auto& failure : instance->actors.textFailures) {
+        report(failure.reason == nullptr ? "text-layout-failed" : failure.reason,
+               scope.instancePath, failure.node,
+               "An actual text input failed to produce a complete layout or glyph blob.");
+      }
       return nullptr;
     }
     if (instance->actors.root == nullptr) {

@@ -22,9 +22,11 @@
 #include <cstdio>
 #include <limits>
 #include <unordered_set>
+#include "pagx/nodes/Animation.h"
 #include "pagx/nodes/BackgroundBlurStyle.h"
 #include "pagx/nodes/BlendFilter.h"
 #include "pagx/nodes/BlurFilter.h"
+#include "pagx/nodes/Channel.h"
 #include "pagx/nodes/ColorMatrixFilter.h"
 #include "pagx/nodes/DropShadowFilter.h"
 #include "pagx/nodes/DropShadowStyle.h"
@@ -461,8 +463,15 @@ bool ResolveStyleImage(EffectPlanState* state, const SVGDocumentEffectSpec& spec
     *id = inputId;
     return true;
   }
+  Rect imageBounds = bounds;
+  const Rect& excludedBounds = state->context.inputs.contourWithoutChildEffectsBounds;
+  if (spec.excludesChildEffects && state->layer != nullptr &&
+      LayerHasChildEffects(*state->layer) && FiniteRect(excludedBounds) &&
+      excludedBounds.width > 0 && excludedBounds.height > 0) {
+    imageBounds = excludedBounds;
+  }
   std::string imageId = {};
-  if (!AddInputImage(state, inputId, bounds, &imageId)) {
+  if (!AddInputImage(state, inputId, imageBounds, &imageId)) {
     *reason = "Style input image cannot be emitted inside the effect graph.";
     return false;
   }
@@ -524,6 +533,98 @@ bool AddConvolutionPass(EffectPlanState* state, const std::string& input, const 
       {"preserveAlpha", "false"},
       {"kernelUnitLength", unit}};
   return AddPrimitive(state, "feConvolveMatrix", bounds, std::move(attributes), {}, {}, outputId);
+}
+
+// Same key times, clock and effective easing keep one coupled stdDeviation track even when the
+// two key values differ; only genuinely different tracks prove that separate axis blur is needed.
+bool BlurChannelKeyframesEqual(const Channel* left, const Channel* right) {
+  if (left == right) {
+    return true;
+  }
+  if (left == nullptr || right == nullptr || left->valueType() != ChannelValueType::Float ||
+      right->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  const auto* first = static_cast<const TypedChannel<float>*>(left);
+  const auto* second = static_cast<const TypedChannel<float>*>(right);
+  if (first->keyframes.size() != second->keyframes.size()) {
+    return false;
+  }
+  for (size_t index = 0; index < first->keyframes.size(); index++) {
+    const auto& a = first->keyframes[index];
+    const auto& b = second->keyframes[index];
+    if (static_cast<double>(a.time) != static_cast<double>(b.time) ||
+        a.interpolation != b.interpolation || a.bezierOut.x != b.bezierOut.x ||
+        a.bezierOut.y != b.bezierOut.y || a.bezierIn.x != b.bezierIn.x ||
+        a.bezierIn.y != b.bezierIn.y) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool BlurAxesShareTrack(const SVGAnimationWriter* writer, const Node* node) {
+  if (writer == nullptr || node == nullptr) {
+    return false;
+  }
+  const auto* xBinding = writer->FindBinding(node, "blurX");
+  const auto* yBinding = writer->FindBinding(node, "blurY");
+  if (xBinding == nullptr && yBinding == nullptr) {
+    return true;
+  }
+  if (xBinding == nullptr || yBinding == nullptr || xBinding->playing != yBinding->playing ||
+      xBinding->offsetUs != yBinding->offsetUs) {
+    return false;
+  }
+  if (xBinding->timeline != yBinding->timeline) {
+    return false;
+  }
+  const auto* xAnimation = xBinding->animation;
+  const auto* yAnimation = yBinding->animation;
+  if (xAnimation == nullptr || yAnimation == nullptr) {
+    return false;
+  }
+  if (xAnimation != yAnimation &&
+      (xAnimation->duration != yAnimation->duration ||
+       xAnimation->frameRate != yAnimation->frameRate || xAnimation->loop != yAnimation->loop)) {
+    return false;
+  }
+  return BlurChannelKeyframesEqual(xBinding->channel, yBinding->channel);
+}
+
+void AddGaussianBlurDiagnostics(EffectPlanState* state, const Node* node, TileMode tileMode) {
+  if (!HasDiagnostic(*state, node, "effect-plan-approximated")) {
+    AddDiagnostic(state, node, "effect-plan-approximated", SVGDiagnosticAction::Approximated,
+                  "Gaussian blur uses the SVG Gaussian primitive without a document-level kernel "
+                  "certificate.");
+  }
+  state->approximate = true;
+  if (tileMode != TileMode::Decal && !HasDiagnostic(*state, node, "effect-plan-tile-mode")) {
+    AddDiagnostic(state, node, "effect-plan-tile-mode", SVGDiagnosticAction::Approximated,
+                  "Blur tile mode is not Decal; SVG edgeMode=none approximates the edge rule.");
+  }
+}
+
+// Independent axes are emitted as two one-dimensional Gaussian primitives only when the SVG
+// consumer proves decal sRGB premultiplied separability and the two source tracks really differ.
+bool CanSplitBlurAxes(const EffectPlanState& state, const Node* node, TileMode tileMode,
+                      float highX, float highY) {
+  const auto* writer = state.animation;
+  if (writer == nullptr || node == nullptr || highX <= 0.0f || highY <= 0.0f ||
+      tileMode != TileMode::Decal) {
+    return false;
+  }
+  if (writer->FindBinding(node, "blurX") == nullptr ||
+      writer->FindBinding(node, "blurY") == nullptr ||
+      !writer->HasFilterBlurAxisAnimates(node, false) ||
+      !writer->HasFilterBlurAxisAnimates(node, true)) {
+    return false;
+  }
+  const auto& target = state.context.target;
+  if (!target.srgb || !target.premultipliedConvolution || !target.primitiveRegions) {
+    return false;
+  }
+  return !BlurAxesShareTrack(writer, node);
 }
 
 bool AddBlurGraph(EffectPlanState* state, const Node* node, const std::string& input,
@@ -591,6 +692,41 @@ bool AddBlurGraph(EffectPlanState* state, const Node* node, const std::string& i
       }
     }
   }
+  if (CanSplitBlurAxes(*state, node, tileMode, highX, highY)) {
+    std::string xResult = {};
+    std::vector<std::pair<std::string, std::string>> xAttributes = {
+        {"in", input},
+        {"stdDeviation", EffectNumber(blurX) + " 0"},
+        {"edgeMode", "none"}};
+    std::vector<SVGDocumentEffectAnimationBinding> xAnimations = {};
+    SVGDocumentEffectAnimationBinding xBinding = {};
+    xBinding.kind = SVGDocumentEffectAnimation::GaussianBlurX;
+    xBinding.node = node;
+    xAnimations.push_back(std::move(xBinding));
+    if (!AddPrimitive(state, "feGaussianBlur", bounds, std::move(xAttributes), {},
+                      std::move(xAnimations), &xResult)) {
+      return false;
+    }
+    std::string yResult = {};
+    std::vector<std::pair<std::string, std::string>> yAttributes = {
+        {"in", xResult},
+        {"stdDeviation", "0 " + EffectNumber(blurY)},
+        {"edgeMode", "none"}};
+    std::vector<SVGDocumentEffectAnimationBinding> yAnimations = {};
+    SVGDocumentEffectAnimationBinding yBinding = {};
+    yBinding.kind = SVGDocumentEffectAnimation::GaussianBlurY;
+    yBinding.node = node;
+    yAnimations.push_back(std::move(yBinding));
+    if (!AddPrimitive(state, "feGaussianBlur", bounds, std::move(yAttributes), {},
+                      std::move(yAnimations), &yResult)) {
+      return false;
+    }
+    AddGaussianBlurDiagnostics(state, node, tileMode);
+    if (outputId != nullptr) {
+      *outputId = yResult;
+    }
+    return true;
+  }
   std::vector<std::pair<std::string, std::string>> attributes = {
       {"in", input},
       {"stdDeviation", EffectNumber(blurX) + " " + EffectNumber(blurY)},
@@ -607,17 +743,7 @@ bool AddBlurGraph(EffectPlanState* state, const Node* node, const std::string& i
                     std::move(animations), &result)) {
     return false;
   }
-  if (!HasDiagnostic(*state, node, "effect-plan-approximated")) {
-    AddDiagnostic(state, node, "effect-plan-approximated", SVGDiagnosticAction::Approximated,
-                  "Gaussian blur uses the SVG Gaussian primitive without a document-level kernel "
-                  "certificate.");
-  }
-  state->approximate = true;
-  if (tileMode != TileMode::Decal && !HasDiagnostic(*state, node, "effect-plan-tile-mode")) {
-    AddDiagnostic(state, node, "effect-plan-tile-mode", SVGDiagnosticAction::Approximated,
-                  "Blur tile mode is not Decal; SVG edgeMode=none approximates the edge rule.");
-    state->approximate = true;
-  }
+  AddGaussianBlurDiagnostics(state, node, tileMode);
   if (outputId != nullptr) {
     *outputId = result;
   }
@@ -1287,6 +1413,21 @@ bool StartEffectPlan(EffectPlanState* state, const std::string& suffix) {
                 "effect-plan-unsupported", nullptr);
     return false;
   }
+  if (state->layer != nullptr &&
+      (!state->layer->children.empty() || state->layer->composition != nullptr)) {
+    Rect subtree = {};
+    bool subtreeComplete = false;
+    if (!CollectLayerContentLocalBounds(*state->layer, true, state->animation, context.scale,
+                                        &subtree, &subtreeComplete, 0) ||
+        !subtreeComplete) {
+      SetFallback(state, SVGDocumentEffectCapability::Baked,
+                  "Effect source subtree bounds are incomplete or non-finite for full-time "
+                  "filter coverage.",
+                  "effect-plan-unsupported", nullptr);
+      return false;
+    }
+    context.fullTimeBounds = subtree;
+  }
   plan.inputBounds = context.fullTimeBounds;
   plan.outputBounds = plan.inputBounds;
   plan.outputId = plan.inputId;
@@ -1435,6 +1576,14 @@ StyleBranchStatus BuildStyleBranch(EffectPlanState* state, const Layer& layer,
       if (spreadAnimated) {
         const int animatedDirection = state->animation->SpreadDirection(node);
         if (animatedDirection == 0) {
+          const bool strict = state->animation->TrackBudget().strict;
+          if (strict) {
+            SetFallbackWithAction(state, SVGDocumentEffectCapability::Baked,
+                                  "Shadow spread changes sign; feMorphology operator cannot be "
+                                  "animated across zero.",
+                                  "animation-rejected", node, SVGDiagnosticAction::Rejected);
+            return StyleBranchStatus::Failed;
+          }
           AddDiagnostic(state, node, "animation-rejected", SVGDiagnosticAction::Dropped,
                         "Shadow spread changes sign; feMorphology operator cannot be animated and "
                         "the static spread is used.");
@@ -1485,6 +1634,21 @@ StyleBranchStatus BuildStyleBranch(EffectPlanState* state, const Layer& layer,
             baseInput = baseImage;
           }
           state->generated = true;
+        }
+      }
+      if (spreadAnimated && state->animation != nullptr) {
+        if (state->animation->TrackBudget().strict) {
+          SetFallbackWithAction(
+              state, SVGDocumentEffectCapability::Baked,
+              "Animated shadow spread has no certified outline equivalence for feMorphology.",
+              "animation-rejected", node, SVGDiagnosticAction::Rejected);
+          return StyleBranchStatus::Failed;
+        }
+        if (spreadDirection < 0) {
+          AddDiagnostic(state, node, "animation-rejected", SVGDiagnosticAction::Dropped,
+                        "Animated erode shadow spread has an unsigned feMorphology radius; the "
+                        "radius track is dropped and the static spread is used.");
+          spreadAnimated = false;
         }
       }
       Rect shadowOut = {};
@@ -1660,6 +1824,10 @@ bool EffectAnimationApplies(const SVGAnimationWriter* writer,
   switch (binding.kind) {
     case SVGDocumentEffectAnimation::GaussianBlur:
       return writer->HasFilterBlurAnimates(binding.node);
+    case SVGDocumentEffectAnimation::GaussianBlurX:
+      return writer->HasFilterBlurAxisAnimates(binding.node, false);
+    case SVGDocumentEffectAnimation::GaussianBlurY:
+      return writer->HasFilterBlurAxisAnimates(binding.node, true);
     case SVGDocumentEffectAnimation::Offset:
       return writer->HasFilterOffsetAnimates(binding.node);
     case SVGDocumentEffectAnimation::FloodColor:
@@ -1687,6 +1855,10 @@ bool WriteEffectAnimation(SVGAnimationWriter* writer, XMLBuilder& defs,
   switch (binding.kind) {
     case SVGDocumentEffectAnimation::GaussianBlur:
       return writer->WriteFilterBlurAnimates(defs, binding.node);
+    case SVGDocumentEffectAnimation::GaussianBlurX:
+      return writer->WriteFilterBlurAxisAnimates(defs, binding.node, false);
+    case SVGDocumentEffectAnimation::GaussianBlurY:
+      return writer->WriteFilterBlurAxisAnimates(defs, binding.node, true);
     case SVGDocumentEffectAnimation::Offset:
       return writer->WriteFilterOffsetAnimates(defs, binding.node);
     case SVGDocumentEffectAnimation::FloodColor:
@@ -1703,6 +1875,248 @@ bool WriteEffectAnimation(SVGAnimationWriter* writer, XMLBuilder& defs,
       return true;
   }
   return true;
+}
+
+float AnimatedChannelHigh(const SVGAnimationWriter* animation, const Node* node, const char* name,
+                          float fallback) {
+  if (animation == nullptr || node == nullptr || name == nullptr) {
+    return fallback;
+  }
+  return animation->MaxChannelValue(node, name, fallback);
+}
+
+float AnimatedChannelMagnitude(const SVGAnimationWriter* animation, const Node* node,
+                               const char* name, float fallback) {
+  if (animation == nullptr || node == nullptr || name == nullptr) {
+    return fallback;
+  }
+  return animation->MaxChannelMagnitude(node, name, fallback);
+}
+
+bool LayerEffectHalo(const Layer& layer, const SVGAnimationWriter* animation, float scale,
+                     float* haloX, float* haloY) {
+  if (haloX == nullptr || haloY == nullptr || !FiniteFloat(scale) || scale <= 0.0f) {
+    return false;
+  }
+  float x = 0.0f;
+  float y = 0.0f;
+  for (const auto* filter : layer.filters) {
+    if (filter == nullptr) {
+      continue;
+    }
+    switch (filter->nodeType()) {
+      case NodeType::BlurFilter: {
+        const auto* blur = static_cast<const BlurFilter*>(filter);
+        if (!FiniteFloat(blur->blurX) || !FiniteFloat(blur->blurY) || blur->blurX < 0.0f ||
+            blur->blurY < 0.0f) {
+          return false;
+        }
+        const float blurX =
+            std::max(blur->blurX, AnimatedChannelHigh(animation, filter, "blurX", blur->blurX));
+        const float blurY =
+            std::max(blur->blurY, AnimatedChannelHigh(animation, filter, "blurY", blur->blurY));
+        if (!FiniteFloat(blurX) || !FiniteFloat(blurY) || blurX < 0.0f || blurY < 0.0f) {
+          return false;
+        }
+        x = std::max(x, std::ceil(3.0f * blurX * scale) / scale);
+        y = std::max(y, std::ceil(3.0f * blurY * scale) / scale);
+        break;
+      }
+      case NodeType::DropShadowFilter: {
+        const auto* shadow = static_cast<const DropShadowFilter*>(filter);
+        if (!FiniteFloat(shadow->blurX) || !FiniteFloat(shadow->blurY) || shadow->blurX < 0.0f ||
+            shadow->blurY < 0.0f) {
+          return false;
+        }
+        const float blurX =
+            std::max(shadow->blurX, AnimatedChannelHigh(animation, filter, "blurX", shadow->blurX));
+        const float blurY =
+            std::max(shadow->blurY, AnimatedChannelHigh(animation, filter, "blurY", shadow->blurY));
+        const float offsetX =
+            AnimatedChannelMagnitude(animation, filter, "offsetX", shadow->offsetX);
+        const float offsetY =
+            AnimatedChannelMagnitude(animation, filter, "offsetY", shadow->offsetY);
+        if (!FiniteFloat(blurX) || !FiniteFloat(blurY) || !FiniteFloat(offsetX) ||
+            !FiniteFloat(offsetY) || blurX < 0.0f || blurY < 0.0f) {
+          return false;
+        }
+        x = std::max(x, std::ceil(3.0f * blurX * scale) / scale + std::fabs(offsetX));
+        y = std::max(y, std::ceil(3.0f * blurY * scale) / scale + std::fabs(offsetY));
+        break;
+      }
+      case NodeType::InnerShadowFilter:
+      case NodeType::BlendFilter:
+      case NodeType::ColorMatrixFilter:
+      case NodeType::NoiseFilter:
+        break;
+      default:
+        return false;
+    }
+  }
+  for (const auto* style : layer.styles) {
+    if (style == nullptr) {
+      continue;
+    }
+    switch (style->nodeType()) {
+      case NodeType::DropShadowStyle: {
+        const auto* shadow = static_cast<const DropShadowStyle*>(style);
+        if (!FiniteFloat(shadow->blurX) || !FiniteFloat(shadow->blurY) || shadow->blurX < 0.0f ||
+            shadow->blurY < 0.0f) {
+          return false;
+        }
+        const float blurX =
+            std::max(shadow->blurX, AnimatedChannelHigh(animation, style, "blurX", shadow->blurX));
+        const float blurY =
+            std::max(shadow->blurY, AnimatedChannelHigh(animation, style, "blurY", shadow->blurY));
+        const float offsetX =
+            AnimatedChannelMagnitude(animation, style, "offsetX", shadow->offsetX);
+        const float offsetY =
+            AnimatedChannelMagnitude(animation, style, "offsetY", shadow->offsetY);
+        const float spread = AnimatedChannelMagnitude(animation, style, "spread", shadow->spread);
+        if (!FiniteFloat(blurX) || !FiniteFloat(blurY) || !FiniteFloat(offsetX) ||
+            !FiniteFloat(offsetY) || !FiniteFloat(spread) || blurX < 0.0f || blurY < 0.0f) {
+          return false;
+        }
+        x = std::max(x, std::ceil(3.0f * blurX * scale) / scale + std::fabs(offsetX) +
+                           std::fabs(spread));
+        y = std::max(y, std::ceil(3.0f * blurY * scale) / scale + std::fabs(offsetY) +
+                           std::fabs(spread));
+        break;
+      }
+      case NodeType::InnerShadowStyle:
+      case NodeType::NoiseStyle:
+      case NodeType::BackgroundBlurStyle:
+      case NodeType::GlassStyle:
+        break;
+      default:
+        return false;
+    }
+  }
+  *haloX = x;
+  *haloY = y;
+  return true;
+}
+
+bool CollectLayerContentLocalBounds(const Layer& layer, bool includeChildEffects,
+                                    const SVGAnimationWriter* animation, float scale,
+                                    Rect* bounds, bool* complete, size_t depth) {
+  if (bounds == nullptr) {
+    return false;
+  }
+  bool isComplete = depth <= 64;
+  if (!layer.matrix3D.isIdentity() || layer.rotationX != 0.0f || layer.rotationY != 0.0f ||
+      layer.perspective != 0.0f) {
+    isComplete = false;
+  }
+  Rect local = {};
+  bool hasLocal = false;
+  if (layer.composition != nullptr) {
+    for (const auto* compositionLayer : layer.composition->layers) {
+      if (compositionLayer == nullptr) {
+        isComplete = false;
+        continue;
+      }
+      if (!compositionLayer->visible) {
+        continue;
+      }
+      Rect childBounds = {};
+      bool childComplete = true;
+      const bool childHas = CollectLayerContentLocalBounds(
+          *compositionLayer, includeChildEffects, animation, scale, &childBounds, &childComplete,
+          depth + 1);
+      isComplete = isComplete && childComplete;
+      if (!childHas) {
+        continue;
+      }
+      Rect expanded = childBounds;
+      if (includeChildEffects) {
+        float haloX = 0.0f;
+        float haloY = 0.0f;
+        if (!LayerEffectHalo(*compositionLayer, animation, scale, &haloX, &haloY)) {
+          isComplete = false;
+        } else {
+          OutsetRect(&expanded, haloX, haloY);
+        }
+      }
+      const Matrix matrix = BuildLayerMatrix(compositionLayer);
+      if (!FiniteMatrix(matrix)) {
+        isComplete = false;
+        continue;
+      }
+      Rect mapped = {};
+      MapRect(expanded, matrix, &mapped);
+      if (mapped.width > 0 && mapped.height > 0) {
+        JoinRect(&local, mapped);
+        hasLocal = true;
+      }
+    }
+  } else if (!layer.contents.empty()) {
+    bool contentComplete = true;
+    CollectElementBounds(layer.contents, &local, &contentComplete);
+    isComplete = isComplete && contentComplete;
+    float strokeExtent = 0.0f;
+    if (!CollectStrokeExtent(layer.contents, &strokeExtent)) {
+      isComplete = false;
+    } else if (contentComplete && strokeExtent > 0.0f) {
+      OutsetRect(&local, strokeExtent / 2.0f, strokeExtent / 2.0f);
+    }
+    if (local.width > 0 && local.height > 0) {
+      hasLocal = true;
+    }
+  } else if (layer.children.empty()) {
+    const Rect layout = layer.layoutBounds();
+    if (FiniteRect(layout) && layout.width > 0 && layout.height > 0) {
+      local = layout;
+      hasLocal = true;
+    } else {
+      isComplete = false;
+    }
+  }
+  for (const auto* child : layer.children) {
+    if (child == nullptr) {
+      continue;
+    }
+    if (!child->visible) {
+      continue;
+    }
+    Rect childBounds = {};
+    bool childComplete = true;
+    const bool childHas = CollectLayerContentLocalBounds(
+        *child, includeChildEffects, animation, scale, &childBounds, &childComplete, depth + 1);
+    isComplete = isComplete && childComplete;
+    if (!childHas) {
+      continue;
+    }
+    Rect expanded = childBounds;
+    if (includeChildEffects) {
+      float haloX = 0.0f;
+      float haloY = 0.0f;
+      if (!LayerEffectHalo(*child, animation, scale, &haloX, &haloY)) {
+        isComplete = false;
+      } else {
+        OutsetRect(&expanded, haloX, haloY);
+      }
+    }
+    const Matrix matrix = BuildLayerMatrix(child);
+    if (!FiniteMatrix(matrix)) {
+      isComplete = false;
+      continue;
+    }
+    Rect mapped = {};
+    MapRect(expanded, matrix, &mapped);
+    if (mapped.width > 0 && mapped.height > 0) {
+      JoinRect(&local, mapped);
+      hasLocal = true;
+    }
+  }
+  if (!FiniteRect(local)) {
+    isComplete = false;
+  }
+  *bounds = hasLocal && FiniteRect(local) ? local : Rect{};
+  if (complete != nullptr) {
+    *complete = isComplete && hasLocal && local.width > 0 && local.height > 0;
+  }
+  return hasLocal && FiniteRect(local) && local.width > 0 && local.height > 0;
 }
 
 }  // namespace
@@ -1956,21 +2370,9 @@ bool ResolveSVGDocumentEffectBounds(const Layer& layer, Rect* bounds, bool* comp
   if (bounds == nullptr) {
     return false;
   }
-  bool isComplete = true;
   Rect local = {};
-  if (!layer.contents.empty()) {
-    CollectElementBounds(layer.contents, &local, &isComplete);
-    float strokeExtent = 0.0f;
-    if (!CollectStrokeExtent(layer.contents, &strokeExtent)) {
-      isComplete = false;
-    }
-    if (isComplete && strokeExtent > 0.0f) {
-      OutsetRect(&local, strokeExtent / 2.0f, strokeExtent / 2.0f);
-    }
-  } else {
-    local = layer.layoutBounds();
-  }
-  if (!FiniteRect(local) || local.width <= 0 || local.height <= 0) {
+  bool isComplete = true;
+  if (!CollectLayerContentLocalBounds(layer, true, nullptr, 1.0f, &local, &isComplete, 0)) {
     *bounds = {};
     if (complete != nullptr) {
       *complete = false;
@@ -1996,12 +2398,33 @@ bool ResolveSVGDocumentEffectBounds(const Layer& layer, Rect* bounds, bool* comp
     return false;
   }
   *bounds = mapped;
-  if (!layer.children.empty() || layer.composition != nullptr ||
-      !layer.compositionFilePath.empty() || layer.externalDoc != nullptr) {
+  if (!layer.compositionFilePath.empty() || layer.externalDoc != nullptr) {
     isComplete = false;
   }
   if (complete != nullptr) {
     *complete = isComplete;
+  }
+  return true;
+}
+
+bool ResolveSVGDocumentContourBounds(const Layer& layer, Rect* bounds, bool* complete) {
+  if (bounds == nullptr) {
+    return false;
+  }
+  Rect local = {};
+  bool isComplete = true;
+  const bool hasBounds =
+      CollectLayerContentLocalBounds(layer, false, nullptr, 1.0f, &local, &isComplete, 0);
+  if (!hasBounds || !FiniteRect(local) || local.width <= 0 || local.height <= 0) {
+    *bounds = {};
+    if (complete != nullptr) {
+      *complete = false;
+    }
+    return false;
+  }
+  *bounds = local;
+  if (complete != nullptr) {
+    *complete = isComplete && layer.compositionFilePath.empty() && layer.externalDoc == nullptr;
   }
   return true;
 }
@@ -2199,7 +2622,6 @@ bool EmitSVGDocumentEffectPlan(XMLBuilder& defs, const SVGDocumentEffectPlan& pl
       }
     }
     defs.openElement(primitive.tag.c_str());
-    defs.addRequiredAttribute("id", primitive.id);
     defs.addRequiredAttribute("x", primitive.bounds.x);
     defs.addRequiredAttribute("y", primitive.bounds.y);
     defs.addRequiredAttribute("width", primitive.bounds.width);

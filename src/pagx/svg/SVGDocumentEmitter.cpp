@@ -262,6 +262,29 @@ void WriteSVGTextAttributes(XMLBuilder& out, const std::string& family,
   }
 }
 
+void WriteTextRunSpan(XMLBuilder& out, const SVGNativeTextRunSpec& run, bool includeFamily,
+                      bool spanSpace, float hostFontSize, const SVGTextFontStyle& hostFontStyle) {
+  out.openElement("tspan");
+  if (includeFamily) {
+    out.addAttribute("font-family", run.family);
+  }
+  out.addRequiredAttribute("x", run.xList);
+  out.addRequiredAttribute("y", run.yList);
+  if (std::fabs(run.fontSize - hostFontSize) > 1e-4f * std::max(1.0f, hostFontSize)) {
+    out.addRequiredAttribute("font-size", run.fontSize);
+  }
+  if (run.weight != hostFontStyle.weight) {
+    out.addRequiredAttribute("font-weight", run.weight.empty() ? "normal" : run.weight);
+  }
+  if (run.style != hostFontStyle.style) {
+    out.addRequiredAttribute("font-style", run.style.empty() ? "normal" : run.style);
+  }
+  if (spanSpace && run.text.find_first_of(" \t\n\r") != std::string::npos) {
+    out.addAttribute("xml:space", "preserve");
+  }
+  out.closeElementWithText(run.text);
+}
+
 std::string ElementPathFor(const std::vector<Element*>& elements, const Element* target,
                            const std::string& prefix) {
   if (target == nullptr) {
@@ -320,6 +343,26 @@ bool ContainsPrivateUse(const std::string& text) {
       continue;
     }
     if (IsPrivateUseCodePoint(codePoint)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ContainsBidiReorderingCodePoint(const std::string& text) {
+  size_t index = 0;
+  while (index < text.size()) {
+    uint32_t codePoint = 0;
+    if (!DecodeSVGUtf8CodePoint(text, &index, &codePoint)) {
+      ++index;
+      continue;
+    }
+    if ((codePoint >= 0x0590u && codePoint <= 0x08FFu) ||
+        (codePoint >= 0xFB1Du && codePoint <= 0xFDFFu) ||
+        (codePoint >= 0xFE70u && codePoint <= 0xFEFFu) ||
+        (codePoint >= 0x200Eu && codePoint <= 0x200Fu) ||
+        (codePoint >= 0x202Au && codePoint <= 0x202Eu) ||
+        (codePoint >= 0x2066u && codePoint <= 0x2069u)) {
       return true;
     }
   }
@@ -414,6 +457,22 @@ bool GlyphHasLocalTransform(const GlyphRun* run, size_t index) {
   return false;
 }
 
+bool HasValidGlyphTransform(const std::vector<GlyphTransformOverride>& transforms) {
+  for (const auto& transform : transforms) {
+    if (transform.valid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool GlyphTransformMatchesScale(const Matrix& matrix, float scale) {
+  constexpr float tolerance = 1e-5f;
+  const float limit = tolerance * std::fabs(scale);
+  return std::fabs(matrix.a - scale) <= limit && std::fabs(matrix.d - scale) <= limit &&
+         std::fabs(matrix.b) <= limit && std::fabs(matrix.c) <= limit;
+}
+
 void AppendUtf8CodePoint(std::string* result, uint32_t codePoint) {
   if (result == nullptr) {
     return;
@@ -439,9 +498,13 @@ void AppendUtf8CodePoint(std::string* result, uint32_t codePoint) {
   result->push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
 }
 
+// XML 1.0 cannot carry plane-end noncharacters, and PUA glyph slots must not pose as authored text.
 bool IsDirectUnicode(uint32_t codePoint) {
-  return codePoint != 0 && codePoint >= 0x20 && codePoint != 0x7F && codePoint <= 0xFFFF &&
-         codePoint != 0xFFFF && !IsPrivateUseCodePoint(codePoint);
+  if (codePoint < 0x20 || codePoint == 0x7F || codePoint > 0x10FFFF ||
+      (codePoint >= 0xD800 && codePoint <= 0xDFFF) || (codePoint & 0xFFFFu) >= 0xFFFEu) {
+    return false;
+  }
+  return !IsPrivateUseCodePoint(codePoint);
 }
 
 }  // namespace
@@ -461,20 +524,6 @@ bool IsValidSVGId(const std::string& value) {
     }
   }
   return true;
-}
-
-std::string NormalizeSVGId(const std::string& value) {
-  if (value.empty() || IsValidSVGId(value)) {
-    return value;
-  }
-  static constexpr char HEX[] = "0123456789abcdef";
-  std::string result = "pagx_id_";
-  for (auto byte : value) {
-    auto code = static_cast<unsigned char>(byte);
-    result += HEX[code >> 4];
-    result += HEX[code & 15];
-  }
-  return result;
 }
 
 namespace {
@@ -1007,6 +1056,81 @@ bool ResolveTextGlyphCount(const Text* text, size_t* count) {
   return true;
 }
 
+struct TextModifierScopeEntry {
+  const TextModifier* modifier = nullptr;
+  size_t totalGlyphs = 0;
+};
+
+struct TextModifierScopeMatch {
+  size_t baseIndex = 0;
+  std::vector<TextModifierScopeEntry> modifiers = {};
+};
+
+// Mirrors the modifier scope order: only preceding sibling texts and following modifiers in one
+// vector scope share the selector glyph domain.
+bool MatchTextModifierScope(const std::vector<Element*>& elements, const Text* targetText,
+                            TextModifierScopeMatch* match) {
+  if (targetText == nullptr || match == nullptr) {
+    return false;
+  }
+  size_t targetIndex = elements.size();
+  for (size_t index = 0; index < elements.size(); ++index) {
+    if (elements[index] == targetText) {
+      targetIndex = index;
+      break;
+    }
+  }
+  if (targetIndex == elements.size()) {
+    for (const auto* element : elements) {
+      if (element == nullptr ||
+          (element->nodeType() != NodeType::Group && element->nodeType() != NodeType::TextBox)) {
+        continue;
+      }
+      if (MatchTextModifierScope(static_cast<const Group*>(element)->elements, targetText, match)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  size_t totalGlyphs = 0;
+  for (size_t index = 0; index < targetIndex; ++index) {
+    const auto* element = elements[index];
+    if (element == nullptr || element->nodeType() != NodeType::Text) {
+      continue;
+    }
+    size_t count = 0;
+    if (!ResolveTextGlyphCount(static_cast<const Text*>(element), &count) ||
+        count > std::numeric_limits<size_t>::max() - totalGlyphs) {
+      return false;
+    }
+    totalGlyphs += count;
+  }
+  match->baseIndex = totalGlyphs;
+  size_t targetCount = 0;
+  if (!ResolveTextGlyphCount(targetText, &targetCount) ||
+      targetCount > std::numeric_limits<size_t>::max() - totalGlyphs) {
+    return false;
+  }
+  totalGlyphs += targetCount;
+  for (size_t index = targetIndex + 1; index < elements.size(); ++index) {
+    const auto* element = elements[index];
+    if (element == nullptr) {
+      continue;
+    }
+    if (element->nodeType() == NodeType::Text) {
+      size_t count = 0;
+      if (!ResolveTextGlyphCount(static_cast<const Text*>(element), &count) ||
+          count > std::numeric_limits<size_t>::max() - totalGlyphs) {
+        return false;
+      }
+      totalGlyphs += count;
+    } else if (element->nodeType() == NodeType::TextModifier) {
+      match->modifiers.push_back({static_cast<const TextModifier*>(element), totalGlyphs});
+    }
+  }
+  return true;
+}
+
 bool BuildLayoutGlyphDrawItems(const std::vector<TextLayoutGlyphRun>& runs, float originX,
                                float originY, const std::vector<GlyphTransformOverride>& transforms,
                                RuntimeGlyphItems* out) {
@@ -1411,6 +1535,16 @@ bool RefineTextGlyphInterval(const TextGlyphAnimationSampler& sampler, double st
                                  values);
 }
 
+// Matches SVGTrackClock::resolve's int64 microsecond range; 2^63 itself is outside int64.
+bool MicrosecondsToInt64Checked(double microseconds, int64_t* out) {
+  if (out == nullptr || !std::isfinite(microseconds) || microseconds < -0x1p63 ||
+      microseconds >= 0x1p63) {
+    return false;
+  }
+  *out = static_cast<int64_t>(std::llround(microseconds));
+  return true;
+}
+
 int64_t GcdInt64(int64_t a, int64_t b) {
   while (b != 0) {
     int64_t temp = a % b;
@@ -1418,6 +1552,185 @@ int64_t GcdInt64(int64_t a, int64_t b) {
     b = temp;
   }
   return a < 0 ? -a : a;
+}
+
+bool IsTextGlyphSelectorChannel(const std::string& name) {
+  return name == "start" || name == "end" || name == "offset" || name == "easeIn" ||
+         name == "easeOut" || name == "weight";
+}
+
+bool IsTextGlyphNonlinearTransformChannel(const std::string& name) {
+  return name == "rotation" || name == "scale.x" || name == "scale.y" || name == "skew" ||
+         name == "skewAxis";
+}
+
+bool CollectTextGlyphSampleEvents(const SVGAnimationWriter* animator,
+                                  const std::vector<const SVGAnimationBinding*>& bindings,
+                                  int64_t basePeriodUs, std::vector<double>* events) {
+  if (animator == nullptr || events == nullptr || basePeriodUs <= 0) {
+    return false;
+  }
+  events->clear();
+  SVGTrackBudget local = animator->TrackBudget();
+  local.shared = nullptr;
+  local.failed = false;
+  local.failureReason.clear();
+  local.totalSamples = 0;
+  const size_t eventLimit = local.maxSamplesPerTrack;
+  if (eventLimit == 0) {
+    return false;
+  }
+  constexpr double Tolerance = 1e-9;
+  const double basePeriodSeconds = static_cast<double>(basePeriodUs) / 1000000.0;
+  for (const auto* binding : bindings) {
+    if (binding == nullptr || binding->channel == nullptr || binding->animation == nullptr ||
+        binding->channel->valueType() != ChannelValueType::Float) {
+      return false;
+    }
+    const Animation* animation = binding->animation;
+    const double fps =
+        animation->frameRate > 0.0f ? static_cast<double>(animation->frameRate) : 60.0;
+    if (!std::isfinite(fps) || fps <= 0.0) {
+      return false;
+    }
+    const double periodSeconds = static_cast<double>(animation->duration) / fps;
+    if (!std::isfinite(periodSeconds) || periodSeconds <= 0.0) {
+      return false;
+    }
+    const double periodMicroseconds = periodSeconds * 1000000.0;
+    int64_t periodUs = 0;
+    if (!MicrosecondsToInt64Checked(periodMicroseconds, &periodUs) || periodUs <= 0 ||
+        std::fabs(static_cast<double>(periodUs) - periodMicroseconds) > 1e-3) {
+      return false;
+    }
+    SVGTrackClock clock = SVGTrackCompiler::Clock(*binding);
+    // The glyph sampler starts every binding at time zero and wraps only Loop clocks; embedded
+    // offsets and per-binding PingPong mirrors are outside its single forward pass.
+    clock.hasResolvedOffset = true;
+    clock.resolvedOffsetUs = 0;
+    clock.evaluationOffset = 0;
+    clock.playing = true;
+    clock.repeatStartUs = 0;
+    if (clock.loop == LoopMode::PingPong) {
+      clock.loop = LoopMode::Once;
+    }
+    int64_t durationUs = 0;
+    int64_t offsetUs = 0;
+    if (!clock.resolve(&durationUs, &offsetUs) || offsetUs != 0 || durationUs != periodUs) {
+      return false;
+    }
+    const auto* typed = static_cast<const TypedChannel<float>*>(binding->channel);
+    for (const auto& key : typed->keyframes) {
+      if (key.time < 0 || key.time > animation->duration) {
+        return false;
+      }
+    }
+    std::vector<double> keyFrames = {};
+    if (!SVGTrackCompiler::CollectFrames(binding->channel,
+                                         static_cast<double>(animation->duration), &keyFrames) ||
+        keyFrames.empty()) {
+      return false;
+    }
+    for (double frame : keyFrames) {
+      if (!std::isfinite(frame) || frame < 0 ||
+          frame > static_cast<double>(animation->duration)) {
+        return false;
+      }
+      if (clock.loop == LoopMode::Loop) {
+        double second = std::fmod(frame / fps, periodSeconds);
+        if (second < 0) {
+          second += periodSeconds;
+        }
+        if (second >= periodSeconds - Tolerance) {
+          second = 0;
+        }
+        while (second <= basePeriodSeconds + Tolerance) {
+          if (events->size() >= eventLimit) {
+            return false;
+          }
+          events->push_back(second);
+          double next = second + periodSeconds;
+          if (!(next > second)) {
+            return false;
+          }
+          second = next;
+        }
+      } else {
+        const double second = frame / fps;
+        if (second <= basePeriodSeconds + Tolerance) {
+          if (events->size() >= eventLimit) {
+            return false;
+          }
+          events->push_back(second);
+        }
+      }
+    }
+    std::vector<double> ticks = {};
+    if (!SVGTrackCompiler::CollectClockFrames(binding->channel, clock, basePeriodUs, &local,
+                                              &ticks)) {
+      return false;
+    }
+    for (double tick : ticks) {
+      if (!std::isfinite(tick) || tick < 0 || tick > static_cast<double>(basePeriodUs)) {
+        return false;
+      }
+      if (events->size() >= eventLimit) {
+        return false;
+      }
+      events->push_back(tick / 1000000.0);
+    }
+  }
+  return true;
+}
+
+size_t CountTextGlyphAddedSamples(const std::vector<double>& times, double basePeriod,
+                                  const std::vector<double>& events) {
+  if (times.size() <= 2 || !std::isfinite(basePeriod) || basePeriod <= 0.0) {
+    return 0;
+  }
+  constexpr double Tolerance = 1e-9;
+  std::vector<double> sortedEvents = events;
+  std::sort(sortedEvents.begin(), sortedEvents.end());
+  size_t added = 0;
+  for (size_t index = 1; index + 1 < times.size(); ++index) {
+    const double time = times[index];
+    if (!std::isfinite(time) || time <= Tolerance || time >= basePeriod - Tolerance) {
+      continue;
+    }
+    const auto event = std::lower_bound(sortedEvents.begin(), sortedEvents.end(), time);
+    const bool isSourceEvent =
+        (event != sortedEvents.end() && std::fabs(*event - time) <= Tolerance) ||
+        (event != sortedEvents.begin() && std::fabs(*(event - 1) - time) <= Tolerance);
+    if (!isSourceEvent) {
+      ++added;
+    }
+  }
+  return added;
+}
+
+std::string BuildTextGlyphSampledReason(bool transformOutput, bool nonlinearGlyphTransform,
+                                        bool dynamicSelector, bool multiProperty) {
+  std::string causes = {};
+  if (transformOutput && nonlinearGlyphTransform) {
+    causes = "nonlinear glyph transform";
+  }
+  if (dynamicSelector) {
+    if (!causes.empty()) {
+      causes += " and ";
+    }
+    causes += "dynamic selector";
+  }
+  if (multiProperty) {
+    if (!causes.empty()) {
+      causes += " and ";
+    }
+    causes += "multiple animated glyph properties";
+  }
+  if (causes.empty()) {
+    causes = "derived glyph property";
+  }
+  return std::string("glyph ") + (transformOutput ? "transform" : "opacity") +
+         " is adaptively sampled from " + causes;
 }
 
 std::string ReportName(const Node* node) {
@@ -1806,6 +2119,8 @@ std::string SVGDocumentEmitter::writeLayerEffectDefs(const Layer* layer, bool bo
       }
       return {};
     }
+    const bool strictAnimation =
+        _animator != nullptr && _animator->TrackBudget().strict;
     if (layer->styles.empty()) {
       report(message + " The legacy aggregated filter is kept as an explicit approximation.",
              "effect-plan-unsupported", SVGDiagnosticAction::Approximated, layer);
@@ -1815,7 +2130,11 @@ std::string SVGDocumentEmitter::writeLayerEffectDefs(const Layer* layer, bool bo
     for (const auto& diagnostic : plan.diagnostics) {
       auto action = diagnostic.action;
       if (action == SVGDiagnosticAction::Rejected) {
-        action = SVGDiagnosticAction::Approximated;
+        const bool animationDiagnostic = diagnostic.reasonCode == "animation-rejected";
+        if (!animationDiagnostic ||
+            (!strictAnimation && !filterId.empty())) {
+          action = SVGDiagnosticAction::Approximated;
+        }
       }
       report(diagnostic.message, diagnostic.reasonCode.c_str(), action, diagnostic.source);
     }
@@ -2549,6 +2868,7 @@ void SVGDocumentEmitter::processVectorScope(XMLBuilder& out, const std::vector<E
           }
           ApplyTextModifierPaint(*modifier, baseIndex, totalGlyphs, &entry.glyphStyles);
           entry.textModifierApplied = true;
+          entry.appliedTextModifiers.push_back(modifier);
           baseIndex += count;
         }
         break;
@@ -2680,7 +3000,11 @@ bool SVGDocumentEmitter::canMergeOutlineText(const AccumulatedGeometry& entry,
     return false;
   }
   const auto* solid = static_cast<const SolidColor*>(fs.fill->color);
-  if (solid->color.alpha < 1.0f || fs.fill->alpha < 1.0f) {
+  // The merged compound path writes one nonzero sRGB fill without blend style, so other paints
+  // stay per-glyph.
+  if (solid->color.alpha < 1.0f || fs.fill->alpha < 1.0f ||
+      solid->color.colorSpace != ColorSpace::SRGB || fs.fill->blendMode != BlendMode::Normal ||
+      fs.fill->fillRule != FillRule::Winding) {
     return false;
   }
   if (HasGlyphPaintOverrides(entry.glyphStyles)) {
@@ -3051,6 +3375,33 @@ bool SVGDocumentEmitter::hasPendingElementAnimates(const FillStrokeInfo& fs,
   return false;
 }
 
+bool SVGDocumentEmitter::canHostGroupOpacityOnElement(const AccumulatedGeometry& entry,
+                                                      const FillStrokeInfo& fs,
+                                                      size_t paintGroupStepCount,
+                                                      float* staticOpacity) const {
+  if (_animator == nullptr || entry.element == nullptr || fs.fill == nullptr ||
+      fs.stroke != nullptr || !entry.copies.empty() || fs.fill->blendMode != BlendMode::Normal) {
+    return false;
+  }
+  const auto type = entry.element->nodeType();
+  if (type != NodeType::Rectangle && type != NodeType::Ellipse && type != NodeType::Path) {
+    return false;
+  }
+  const size_t stepCount = std::min(paintGroupStepCount, entry.groupSteps.size());
+  if (stepCount == 0 || !_animator->HasElementOpacityAnimates(entry.groupSteps.data(), stepCount) ||
+      !_animator->HasPainterOpacityAnimates(fs.fill, nullptr)) {
+    return false;
+  }
+  // Only a single fill layer yields the same product whether group alpha is applied on the element
+  // or on its fill paint; adding another group would change blend and overlap composition.
+  float product = 1.0f;
+  for (size_t index = 0; index < stepCount; ++index) {
+    product *= entry.groupSteps[index].group->alpha;
+  }
+  *staticOpacity = product;
+  return true;
+}
+
 bool SVGDocumentEmitter::writePendingElementAnimates(XMLBuilder& out, const FillStrokeInfo& fs,
                                                      float alpha, const Element* shapeSource,
                                                      bool shapeGeometryAnimated) {
@@ -3065,35 +3416,46 @@ bool SVGDocumentEmitter::writePendingElementAnimates(XMLBuilder& out, const Fill
   const size_t opacityStepCount = std::min(_currentPaintGroupStepCount, steps.size());
   if (_animator->HasElementOpacityAnimates(steps.data(), opacityStepCount)) {
     bool wroteOpacity = false;
-    if (fs.fill != nullptr) {
-      float fillColorAlpha = 1.0f;
-      if (fs.fill->color != nullptr && fs.fill->color->nodeType() == NodeType::SolidColor) {
-        fillColorAlpha = static_cast<const SolidColor*>(fs.fill->color)->color.alpha;
-      }
-      if (!_animator->WriteElementOpacityAnimates(
-              out, steps.data(), opacityStepCount,
-              entry.outerAlpha * fs.fill->alpha * fillColorAlpha, "fill-opacity")) {
+    if (_elementGroupOpacityHosted) {
+      if (!_animator->WriteElementOpacityAnimates(out, steps.data(), opacityStepCount, 1.0f,
+                                                  "opacity")) {
         report("group opacity animation failed.", "animation-rejected",
                _rejectUnsupported ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Dropped,
                entry.source);
         return false;
       }
       wroteOpacity = true;
-    }
-    if (fs.stroke != nullptr) {
-      float strokeColorAlpha = 1.0f;
-      if (fs.stroke->color != nullptr && fs.stroke->color->nodeType() == NodeType::SolidColor) {
-        strokeColorAlpha = static_cast<const SolidColor*>(fs.stroke->color)->color.alpha;
+    } else {
+      if (fs.fill != nullptr) {
+        float fillColorAlpha = 1.0f;
+        if (fs.fill->color != nullptr && fs.fill->color->nodeType() == NodeType::SolidColor) {
+          fillColorAlpha = static_cast<const SolidColor*>(fs.fill->color)->color.alpha;
+        }
+        if (!_animator->WriteElementOpacityAnimates(
+                out, steps.data(), opacityStepCount,
+                entry.outerAlpha * fs.fill->alpha * fillColorAlpha, "fill-opacity")) {
+          report("group opacity animation failed.", "animation-rejected",
+                 _rejectUnsupported ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Dropped,
+                 entry.source);
+          return false;
+        }
+        wroteOpacity = true;
       }
-      if (!_animator->WriteElementOpacityAnimates(
-              out, steps.data(), opacityStepCount,
-              entry.outerAlpha * fs.stroke->alpha * strokeColorAlpha, "stroke-opacity")) {
-        report("group opacity animation failed.", "animation-rejected",
-               _rejectUnsupported ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Dropped,
-               entry.source);
-        return false;
+      if (fs.stroke != nullptr) {
+        float strokeColorAlpha = 1.0f;
+        if (fs.stroke->color != nullptr && fs.stroke->color->nodeType() == NodeType::SolidColor) {
+          strokeColorAlpha = static_cast<const SolidColor*>(fs.stroke->color)->color.alpha;
+        }
+        if (!_animator->WriteElementOpacityAnimates(
+                out, steps.data(), opacityStepCount,
+                entry.outerAlpha * fs.stroke->alpha * strokeColorAlpha, "stroke-opacity")) {
+          report("group opacity animation failed.", "animation-rejected",
+                 _rejectUnsupported ? SVGDiagnosticAction::Rejected : SVGDiagnosticAction::Dropped,
+                 entry.source);
+          return false;
+        }
+        wroteOpacity = true;
       }
-      wroteOpacity = true;
     }
     if (!wroteOpacity) {
       if (!_animator->WriteElementOpacityAnimates(out, steps.data(), opacityStepCount,
@@ -3192,25 +3554,33 @@ void SVGDocumentEmitter::emitGeometryWithFs(XMLBuilder& out, const AccumulatedGe
   } else {
     _suppressElementTransform = false;
   }
+  float hostedGroupOpacity = 1.0f;
+  const bool hostElementOpacity =
+      canHostGroupOpacityOnElement(entry, localFs, paintGroupStepCount, &hostedGroupOpacity);
+  const float paintAlpha = hostElementOpacity ? entry.outerAlpha : alpha;
+  _elementGroupOpacityHosted = hostElementOpacity;
+  _hostedGroupOpacity = hostedGroupOpacity;
   switch (entry.element->nodeType()) {
     case NodeType::Rectangle:
       writeRectangle(out, static_cast<const Rectangle*>(entry.element), localFs, entry.transform,
-                     alpha);
+                     paintAlpha);
       break;
     case NodeType::Ellipse:
       writeEllipse(out, static_cast<const Ellipse*>(entry.element), localFs, entry.transform,
-                   alpha);
+                   paintAlpha);
       break;
     case NodeType::Path:
-      writePath(out, static_cast<const Path*>(entry.element), localFs, entry.transform, alpha);
+      writePath(out, static_cast<const Path*>(entry.element), localFs, entry.transform, paintAlpha);
       break;
     case NodeType::Text:
-      writeText(out, static_cast<const Text*>(entry.element), localFs, entry.transform, alpha,
+      writeText(out, static_cast<const Text*>(entry.element), localFs, entry.transform, paintAlpha,
                 entry.glyphStyles, entry.glyphTransforms, forceGlyphOutline);
       break;
     default:
       break;
   }
+  _elementGroupOpacityHosted = false;
+  _hostedGroupOpacity = 1.0f;
   if (textBoxWrapOpened) {
     for (size_t index = 0; index < textBoxHostCount; ++index) {
       out.closeElement();
@@ -3317,6 +3687,9 @@ void SVGDocumentEmitter::applyPainters(XMLBuilder& out, const FillStrokeInfo& fs
   std::string p3Style = {};
   applyFillAttributes(out, fs.fill, shapeBounds, &p3Style, alpha);
   applyStrokeAttributes(out, fs.stroke, shapeBounds, &p3Style, alpha);
+  if (_elementGroupOpacityHosted && _hostedGroupOpacity != 1.0f) {
+    out.addAttribute("opacity", CssFloatToString(_hostedGroupOpacity));
+  }
   applyP3Style(out, p3Style);
   _gradientUserSpaceBounds = savedBounds;
 }
@@ -5339,9 +5712,10 @@ bool BuildRuntimeNativeRunSpec(const Text* text, const std::string& content,
 
 void SVGDocumentEmitter::writeNativeText(XMLBuilder& out, const Text* text,
                                          const FillStrokeInfo& fs, const Matrix& m, float alpha,
+                                         const std::vector<GlyphTransformOverride>& transforms,
                                          bool* handled) {
   *handled = false;
-  if (!canEmitNativeText(text)) {
+  if (HasValidGlyphTransform(transforms) || !canEmitNativeText(text)) {
     return;
   }
   if (fs.textBox != nullptr && (fs.textBox->writingMode == WritingMode::Vertical ||
@@ -5458,19 +5832,7 @@ bool SVGDocumentEmitter::emitNativeTextRuns(XMLBuilder& out, const Text* text,
       out.beginInline();
       out.closeElementStart();
       for (const auto& run : runs) {
-        out.openElement("tspan");
-        out.addRequiredAttribute("x", run.xList);
-        out.addRequiredAttribute("y", run.yList);
-        if (std::fabs(run.fontSize - hostFontSize) > 1e-4f * std::max(1.0f, hostFontSize)) {
-          out.addRequiredAttribute("font-size", run.fontSize);
-        }
-        if (run.weight != hostFontStyle.weight) {
-          out.addRequiredAttribute("font-weight", run.weight.empty() ? "normal" : run.weight);
-        }
-        if (run.style != hostFontStyle.style) {
-          out.addRequiredAttribute("font-style", run.style.empty() ? "normal" : run.style);
-        }
-        out.closeElementWithText(run.text);
+        WriteTextRunSpan(out, run, false, false, hostFontSize, hostFontStyle);
       }
       out.closeElement();
       out.endInline(true);
@@ -5488,13 +5850,7 @@ bool SVGDocumentEmitter::emitNativeTextRuns(XMLBuilder& out, const Text* text,
     out.addTextContent(runs.front().text);
   } else {
     for (const auto& run : runs) {
-      out.openElement("tspan");
-      out.addRequiredAttribute("x", run.xList);
-      out.addRequiredAttribute("y", run.yList);
-      if (std::fabs(run.fontSize - hostFontSize) > 1e-4f * std::max(1.0f, hostFontSize)) {
-        out.addRequiredAttribute("font-size", run.fontSize);
-      }
-      out.closeElementWithText(run.text);
+      WriteTextRunSpan(out, run, false, false, hostFontSize, hostFontStyle);
     }
   }
   out.closeElement();
@@ -5502,10 +5858,11 @@ bool SVGDocumentEmitter::emitNativeTextRuns(XMLBuilder& out, const Text* text,
   return true;
 }
 
-bool SVGDocumentEmitter::writeAuthoredNativeText(XMLBuilder& out, const Text* text,
-                                                 const FillStrokeInfo& fs, const Matrix& m,
-                                                 float alpha) {
-  if (text == nullptr || text->text.empty() || ContainsPrivateUse(text->text)) {
+bool SVGDocumentEmitter::writeAuthoredNativeText(
+    XMLBuilder& out, const Text* text, const FillStrokeInfo& fs, const Matrix& m, float alpha,
+    const std::vector<GlyphTransformOverride>& transforms) {
+  if (text == nullptr || text->text.empty() || ContainsPrivateUse(text->text) ||
+      HasValidGlyphTransform(transforms)) {
     return false;
   }
   auto renderPos = text->renderPosition();
@@ -5565,9 +5922,14 @@ bool SVGDocumentEmitter::writeAuthoredNativeText(XMLBuilder& out, const Text* te
 }
 
 void SVGDocumentEmitter::writeWoff2Text(XMLBuilder& out, const Text* text, const FillStrokeInfo& fs,
-                                        const Matrix& m, float alpha, bool* handled) {
+                                        const Matrix& m, float alpha,
+                                        const std::vector<GlyphTransformOverride>& transforms,
+                                        bool* handled) {
   *handled = false;
-  if (text == nullptr || text->text.empty() || text->glyphRuns.empty() || _host == nullptr) {
+  // Bidi reordering cannot be reproduced by positional <text> glyphs, so those layouts stay on
+  // the vector outline path.
+  if (text == nullptr || text->text.empty() || text->glyphRuns.empty() || _host == nullptr ||
+      ContainsBidiReorderingCodePoint(text->text)) {
     return;
   }
   auto renderPos = text->renderPosition();
@@ -5623,12 +5985,18 @@ void SVGDocumentEmitter::writeWoff2Text(XMLBuilder& out, const Text* text, const
       float advance = glyph->advance * scale;
       auto placement = ResolveGlyphRunPlacement(*run, index, advance, cursorX);
       cursorX += advance;
-      float x = renderPos.x + placement.position.x + glyph->offset.x * scale;
-      float y = renderPos.y + placement.position.y + glyph->offset.y * scale;
+      // The embedded face bakes Glyph.offset into each outline, so x/y only carries the pen
+      // position; adding the offset again would translate the glyph twice.
+      float x = renderPos.x + placement.position.x;
+      float y = renderPos.y + placement.position.y;
       const size_t absoluteGlyph = glyphOrdinal + index;
-      if (_currentEntry != nullptr && absoluteGlyph < _currentEntry->glyphTransforms.size() &&
-          _currentEntry->glyphTransforms[absoluteGlyph].valid) {
-        const auto& override = _currentEntry->glyphTransforms[absoluteGlyph].transform;
+      if (absoluteGlyph < transforms.size() && transforms[absoluteGlyph].valid) {
+        const auto& override = transforms[absoluteGlyph].transform;
+        // The x/y list only moves the pen; rotated, skewed or differently scaled glyph bases
+        // cannot be carried by the shared font-size.
+        if (!GlyphTransformMatchesScale(override, scale)) {
+          return;
+        }
         x = override.tx;
         y = override.ty;
       }
@@ -5695,23 +6063,7 @@ void SVGDocumentEmitter::writeWoff2Text(XMLBuilder& out, const Text* text, const
       out.beginInline();
       out.closeElementStart();
       for (const auto& run : runs) {
-        out.openElement("tspan");
-        out.addAttribute("font-family", run.family);
-        out.addRequiredAttribute("x", run.xList);
-        out.addRequiredAttribute("y", run.yList);
-        if (std::fabs(run.fontSize - hostFontSize) > 1e-4f * std::max(1.0f, hostFontSize)) {
-          out.addRequiredAttribute("font-size", run.fontSize);
-        }
-        if (run.weight != hostFontStyle.weight) {
-          out.addRequiredAttribute("font-weight", run.weight.empty() ? "normal" : run.weight);
-        }
-        if (run.style != hostFontStyle.style) {
-          out.addRequiredAttribute("font-style", run.style.empty() ? "normal" : run.style);
-        }
-        if (run.text.find_first_of(" \t\n\r") != std::string::npos) {
-          out.addAttribute("xml:space", "preserve");
-        }
-        out.closeElementWithText(run.text);
+        WriteTextRunSpan(out, run, true, true, hostFontSize, hostFontStyle);
       }
       out.closeElement();
       out.endInline(true);
@@ -5730,14 +6082,7 @@ void SVGDocumentEmitter::writeWoff2Text(XMLBuilder& out, const Text* text, const
     out.addTextContent(runs.front().text);
   } else {
     for (const auto& run : runs) {
-      out.openElement("tspan");
-      out.addAttribute("font-family", run.family);
-      out.addRequiredAttribute("x", run.xList);
-      out.addRequiredAttribute("y", run.yList);
-      if (std::fabs(run.fontSize - hostFontSize) > 1e-4f * std::max(1.0f, hostFontSize)) {
-        out.addRequiredAttribute("font-size", run.fontSize);
-      }
-      out.closeElementWithText(run.text);
+      WriteTextRunSpan(out, run, true, true, hostFontSize, hostFontStyle);
     }
   }
   out.closeElement();
@@ -6109,9 +6454,9 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
   if (runtimeShaped) {
     if (nativeRequested) {
       if (text->text.find('\n') != std::string::npos) {
-        handled = writeAuthoredNativeText(out, text, fs, innerMatrix, alpha);
+        handled = writeAuthoredNativeText(out, text, fs, innerMatrix, alpha, transforms);
       } else {
-        writeNativeText(out, text, fs, innerMatrix, alpha, &handled);
+        writeNativeText(out, text, fs, innerMatrix, alpha, transforms, &handled);
       }
     }
     if (!handled) {
@@ -6137,7 +6482,7 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
     return;
   }
   if (nativeRequested) {
-    writeNativeText(out, text, fs, innerMatrix, alpha, &handled);
+    writeNativeText(out, text, fs, innerMatrix, alpha, transforms, &handled);
     if (!handled && _nativeFallbackReported.insert(text).second) {
       bool hasDrawableGlyph = false;
       for (const auto* run : text->glyphRuns) {
@@ -6179,7 +6524,7 @@ void SVGDocumentEmitter::writeText(XMLBuilder& out, const Text* text, const Fill
   }
   if (!handled && _textMode == SVGTextExportMode::Fidelity && _embedFontsAsWoff2 &&
       !_outlineTextAsLayer && !hasGlyphStyleOverride && !glyphOutlineStroke && !forceGlyphOutline) {
-    writeWoff2Text(out, text, fs, innerMatrix, alpha, &handled);
+    writeWoff2Text(out, text, fs, innerMatrix, alpha, transforms, &handled);
   }
   if (!handled) {
     writeGlyphGeometry(out, text, renderPos.x, renderPos.y, fs, alpha, innerMatrix, styles,
@@ -6225,13 +6570,93 @@ bool SVGDocumentEmitter::hasTextGlyphAnimates(const FillStrokeInfo& fs) const {
   return !bindings.empty();
 }
 
+bool SVGDocumentEmitter::resolveTextModifierTranslationHost(
+    const Text* text, size_t glyphIndex, const FillStrokeInfo& fs, const TextModifier** modifier,
+    float* factor, std::vector<const TextModifier*>* scopeModifiers) const {
+  if (_animator == nullptr || _layerContents == nullptr || _currentEntry == nullptr ||
+      text == nullptr || modifier == nullptr || factor == nullptr || scopeModifiers == nullptr) {
+    return false;
+  }
+  const Element* source = _currentEntry->source;
+  if (source == nullptr || source->nodeType() != NodeType::Text) {
+    source = text;
+  }
+  if (source == nullptr || source->nodeType() != NodeType::Text) {
+    return false;
+  }
+  TextModifierScopeMatch match = {};
+  if (!MatchTextModifierScope(*_layerContents, static_cast<const Text*>(source), &match) ||
+      match.modifiers.empty()) {
+    return false;
+  }
+  scopeModifiers->clear();
+  scopeModifiers->reserve(match.modifiers.size());
+  for (const auto& entry : match.modifiers) {
+    scopeModifiers->push_back(entry.modifier);
+  }
+  for (const auto& entry : match.modifiers) {
+    const auto* candidate = entry.modifier;
+    if (candidate == nullptr || entry.totalGlyphs == 0 ||
+        glyphIndex > std::numeric_limits<size_t>::max() - match.baseIndex) {
+      continue;
+    }
+    const size_t ordinal = match.baseIndex + glyphIndex;
+    if (ordinal >= entry.totalGlyphs) {
+      continue;
+    }
+    const bool baked =
+        std::find(_currentEntry->appliedTextModifiers.begin(),
+                  _currentEntry->appliedTextModifiers.end(),
+                  candidate) == _currentEntry->appliedTextModifiers.end();
+    if (!baked && (candidate->position.x != 0.0f || candidate->position.y != 0.0f)) {
+      continue;
+    }
+    TextSelectorEvaluator evaluator(candidate->selectors, entry.totalGlyphs);
+    const float weight = evaluator.weight(ordinal);
+    if (!std::isfinite(weight) || weight == 0.0f) {
+      continue;
+    }
+    if (_animator->HasTextModifierTranslationAnimates(*scopeModifiers, candidate, weight, fs.fill,
+                                                      fs.stroke)) {
+      *modifier = candidate;
+      *factor = weight;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SVGDocumentEmitter::hasTextModifierTranslationHost(const Text* text, size_t glyphIndex,
+                                                        const FillStrokeInfo& fs) const {
+  const TextModifier* modifier = nullptr;
+  float factor = 0.0f;
+  std::vector<const TextModifier*> scopeModifiers = {};
+  return resolveTextModifierTranslationHost(text, glyphIndex, fs, &modifier, &factor,
+                                            &scopeModifiers);
+}
+
 bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* text,
                                                 size_t glyphIndex, const Matrix& baseTransform,
                                                 const FillStrokeInfo& fs, float alpha,
-                                                bool relativeTransform) {
+                                                bool relativeTransform, bool translationHost) {
   (void)alpha;
   if (_animator == nullptr || _layerContents == nullptr || text == nullptr) {
     return false;
+  }
+  if (translationHost) {
+    const TextModifier* modifier = nullptr;
+    float factor = 0.0f;
+    std::vector<const TextModifier*> scopeModifiers = {};
+    if (resolveTextModifierTranslationHost(text, glyphIndex, fs, &modifier, &factor,
+                                           &scopeModifiers)) {
+      if (_animator->WriteTextModifierTranslationAnimates(out, scopeModifiers, modifier, factor,
+                                                          fs.fill, fs.stroke)) {
+        return true;
+      }
+      if (out.failed() || _animator->failed()) {
+        return false;
+      }
+    }
   }
   std::vector<const TextModifier*> modifiers = {};
   CollectTextModifierNodes(*_layerContents, &modifiers);
@@ -6270,8 +6695,8 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
     if (!std::isfinite(period) || period <= 0.0) {
       continue;
     }
-    int64_t periodUs = static_cast<int64_t>(std::llround(period * 1000000.0));
-    if (periodUs <= 0) {
+    int64_t periodUs = 0;
+    if (!MicrosecondsToInt64Checked(period * 1000000.0, &periodUs) || periodUs <= 0) {
       continue;
     }
     maxPeriodUs = std::max(maxPeriodUs, periodUs);
@@ -6279,11 +6704,12 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
       commonUs = periodUs;
     } else {
       int64_t g = GcdInt64(commonUs, periodUs);
-      double lcm = static_cast<double>(commonUs / g) * static_cast<double>(periodUs);
-      if (lcm > 120000000.0) {
+      const double lcm = static_cast<double>(commonUs / g) * static_cast<double>(periodUs);
+      int64_t lcmUs = 0;
+      if (!MicrosecondsToInt64Checked(lcm, &lcmUs) || lcm > 120000000.0) {
         commonUs = maxPeriodUs;
       } else {
-        commonUs = static_cast<int64_t>(lcm);
+        commonUs = lcmUs;
       }
     }
     if (binding->animation->loop != LoopMode::Once) {
@@ -6374,6 +6800,8 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
     keyTimes += FormatTextTrackNumber(normalizedTimes[i]);
   }
   bool wrote = false;
+  bool transformWrote = false;
+  bool opacityWrote = false;
   if (transformChanged) {
     Matrix inverseBase = {};
     const bool canRelative =
@@ -6402,6 +6830,7 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
       }
       out.addAttribute("fill", "freeze");
       out.closeElementSelfClosing();
+      transformWrote = !out.failed();
       wrote = true;
     }
   }
@@ -6424,7 +6853,51 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
     }
     out.addAttribute("fill", "freeze");
     out.closeElementSelfClosing();
+    opacityWrote = !out.failed();
     wrote = true;
+  }
+  if (wrote && !out.failed() && _animator->HasDiagnostics() && times.size() > 2 &&
+      (transformWrote || opacityWrote)) {
+    bool nonlinearGlyphTransform = false;
+    bool dynamicSelector = false;
+    for (const auto* binding : bindings) {
+      if (binding == nullptr || binding->channel == nullptr) {
+        continue;
+      }
+      const auto& name = binding->channel->name;
+      if (IsTextGlyphSelectorChannel(name)) {
+        dynamicSelector = true;
+      }
+      if (IsTextGlyphNonlinearTransformChannel(name)) {
+        nonlinearGlyphTransform = true;
+      }
+    }
+    for (const auto* modifier : modifiers) {
+      if (modifier != nullptr &&
+          (modifier->rotation != 0.0f || modifier->scale.x != 1.0f ||
+           modifier->scale.y != 1.0f || modifier->skew != 0.0f || modifier->skewAxis != 0.0f)) {
+        nonlinearGlyphTransform = true;
+      }
+    }
+    const bool multiProperty = bindings.size() > 1;
+    std::vector<double> sourceEvents = {};
+    if (CollectTextGlyphSampleEvents(_animator, bindings, commonUs, &sourceEvents)) {
+      const size_t addedSamples = CountTextGlyphAddedSamples(times, basePeriod, sourceEvents);
+      if (addedSamples > 0) {
+        if (transformWrote) {
+          const std::string reason = BuildTextGlyphSampledReason(
+              true, nonlinearGlyphTransform, dynamicSelector, multiProperty);
+          _animator->ReportSampledRange(text, "transform", 0.0, basePeriod, addedSamples,
+                                        reason.c_str());
+        }
+        if (opacityWrote) {
+          const std::string reason =
+              BuildTextGlyphSampledReason(false, false, dynamicSelector, multiProperty);
+          _animator->ReportSampledRange(text, "opacity", 0.0, basePeriod, addedSamples,
+                                        reason.c_str());
+        }
+      }
+    }
   }
   return wrote;
 }
@@ -6812,11 +7285,25 @@ bool SVGDocumentEmitter::writeGlyphDrawItems(XMLBuilder& out, const Text* text,
         FillStrokeInfo identityPathFs = {};
         identityPathFs.stroke = fs.stroke;
         const bool animatedOwner = ownerText != nullptr && hasTextGlyphAnimates(strokePathFs);
+        bool translationHost = false;
+        if (animatedOwner) {
+          translationHost =
+              hasTextModifierTranslationHost(ownerText, item.glyphIndex, strokePathFs);
+        }
+        if (translationHost) {
+          out.openElement("g");
+          out.closeElementStart();
+        }
         out.openElement("path");
         applyElementIdentity(out, glyphSource, identityPathFs, item.glyphIndex, false);
         out.addAttribute("d", dashedData);
         out.addAttribute("fill", "none");
-        if (animatedOwner) {
+        if (translationHost) {
+          out.closeElementSelfClosing();
+          writeTextGlyphAnimates(out, ownerText, item.glyphIndex, item.transform, strokePathFs,
+                                 alpha, true, true);
+          out.closeElement();
+        } else if (animatedOwner) {
           out.closeElementStart();
           writeTextGlyphAnimates(out, ownerText, item.glyphIndex, item.transform, strokePathFs,
                                  alpha, true);
@@ -6850,6 +7337,13 @@ bool SVGDocumentEmitter::writeGlyphDrawItems(XMLBuilder& out, const Text* text,
           }
         } else if (!strokeEmpty) {
           const float opacity = baseAnimatedOwner ? alpha : alpha * style->alpha;
+          const bool translationHost =
+              baseAnimatedOwner &&
+              hasTextModifierTranslationHost(ownerText, item.glyphIndex, strokePathFs);
+          if (translationHost) {
+            out.openElement("g");
+            out.closeElementStart();
+          }
           out.openElement("path");
           applyElementIdentity(out, glyphSource, identityPathFs, item.glyphIndex, false);
           out.addAttribute("d", dashedData);
@@ -6860,7 +7354,12 @@ bool SVGDocumentEmitter::writeGlyphDrawItems(XMLBuilder& out, const Text* text,
           std::string p3 = {};
           applyStrokeAttributes(out, &clearedStroke, {}, &p3, opacity);
           applyP3Style(out, p3);
-          if (baseAnimatedOwner) {
+          if (translationHost) {
+            out.closeElementSelfClosing();
+            writeTextGlyphAnimates(out, ownerText, item.glyphIndex, item.transform, strokePathFs,
+                                   alpha, true, true);
+            out.closeElement();
+          } else if (baseAnimatedOwner) {
             out.closeElementStart();
             writeTextGlyphAnimates(out, ownerText, item.glyphIndex, item.transform, strokePathFs,
                                    alpha, true);
@@ -6997,6 +7496,12 @@ void SVGDocumentEmitter::writeGlyphOutlinePath(XMLBuilder& out, const GlyphDrawI
                               ? static_cast<const Text*>(ownerElement)
                               : nullptr;
   const bool animatedOwner = !overlay && ownerText != nullptr && hasTextGlyphAnimates(fs);
+  const bool translationHost =
+      animatedOwner && hasTextModifierTranslationHost(ownerText, item.glyphIndex, fs);
+  if (translationHost) {
+    out.openElement("g");
+    out.closeElementStart();
+  }
   out.openElement("path");
   applyElementIdentity(out, _currentEntry == nullptr ? nullptr : _currentEntry->source, fs,
                        item.glyphIndex, overlay);
@@ -7084,6 +7589,12 @@ void SVGDocumentEmitter::writeGlyphOutlinePath(XMLBuilder& out, const GlyphDrawI
         applyStrokeAttributes(out, fs.stroke, {}, nullptr, opacity);
       }
     }
+  }
+  if (translationHost) {
+    out.closeElementSelfClosing();
+    writeTextGlyphAnimates(out, ownerText, item.glyphIndex, item.transform, fs, alpha, true, true);
+    out.closeElement();
+    return;
   }
   if (animatedOwner) {
     out.closeElementStart();

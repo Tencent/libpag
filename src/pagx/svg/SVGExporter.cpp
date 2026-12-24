@@ -86,6 +86,7 @@
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGCoverageLedger.h"
 #include "pagx/svg/SVGDocumentComposite.h"
+#include "pagx/svg/SVGDocumentEffectPlan.h"
 #include "pagx/svg/SVGDocumentEmitter.h"
 #include "pagx/svg/SVGDocumentSceneRuntime.h"
 #include "pagx/svg/SVGExportBudget.h"
@@ -632,43 +633,53 @@ class SVGWriterContext {
   }
 
   // Returns a legal id derived from `desired`, suffixing it when already taken. The first
-  // occurrence of an author id keeps its name; repeated composition instances get `_1`, `_2`... .
-  // An illegal XML name maps to a fixed-prefix form that never shadows an authored id.
+  // occurrence of an authored legal id keeps its name; repeated composition instances get `_1`,
+  // `_2`... . An illegal XML name cannot be a public SVG anchor and becomes a short allocator id.
   std::string uniqueId(const std::string& desired) {
     if (desired.empty()) {
       return {};
     }
-    auto normalized = NormalizeSVGId(desired);
-    if (normalized == desired) {
-      if (usedIds.insert(normalized).second) {
-        return normalized;
-      }
-    } else if (reservedIds.count(normalized) == 0 && usedIds.insert(normalized).second) {
-      return normalized;
+    if (!IsValidSVGId(desired)) {
+      return generateId("id");
+    }
+    if (usedIds.insert(desired).second) {
+      return desired;
     }
     for (int suffix = 1;; ++suffix) {
-      auto candidate = normalized + "_" + std::to_string(suffix);
+      auto candidate = desired + "_" + std::to_string(suffix);
       if (reservedIds.count(candidate) == 0 && usedIds.insert(candidate).second) {
         return candidate;
       }
     }
   }
 
-  // Returns a legal def id derived from `desired` without taking any authored id.
-  std::string uniqueDefinitionId(const std::string& desired) {
+  // Returns a legal def id derived from `desired` without taking any authored id. An illegal
+  // source name cannot be referenced and falls back to a short allocator id under `fallbackPrefix`.
+  std::string uniqueDefinitionId(const std::string& desired, const char* fallbackPrefix = "def") {
     if (desired.empty()) {
       return {};
     }
-    auto normalized = NormalizeSVGId(desired);
-    if (reservedIds.count(normalized) == 0 && usedIds.insert(normalized).second) {
-      return normalized;
+    if (!IsValidSVGId(desired)) {
+      return generateId(fallbackPrefix != nullptr ? fallbackPrefix : "def");
+    }
+    if (reservedIds.count(desired) == 0 && usedIds.insert(desired).second) {
+      return desired;
     }
     for (int suffix = 1;; ++suffix) {
-      auto candidate = normalized + "_" + std::to_string(suffix);
+      auto candidate = desired + "_" + std::to_string(suffix);
       if (reservedIds.count(candidate) == 0 && usedIds.insert(candidate).second) {
         return candidate;
       }
     }
+  }
+
+  // Ordinary output nodes keep legal authored ids as public anchors. Illegal XML names are omitted
+  // because no SVG reference targets them and readback allocates fresh internal target ids.
+  std::string layerOutputId(const std::string& desired) {
+    if (desired.empty() || !IsValidSVGId(desired)) {
+      return {};
+    }
+    return uniqueId(desired);
   }
 
   // Ids the document already claims, collected once before any output is written.
@@ -869,11 +880,19 @@ class SVGWriter : private SVGDocumentEmitterHost {
 
   // Closed composite replacements, keyed by every layer path the patch consumes. A fully consumed
   // layer is skipped; a partially consumed pass-through container keeps its remaining children.
-  struct CompositePatch {
+  struct CompositePatchFrame {
     std::string href = {};
+    int64_t startUs = 0;
+    int64_t endUs = 0;
+  };
+  struct CompositePatch {
+    std::vector<CompositePatchFrame> frames = {};
     tgfx::Rect region = tgfx::Rect::MakeEmpty();
     const tgfx::Layer* coordinateSpace = nullptr;
     std::string blendStyle = {};
+    int64_t periodUs = 0;
+    bool repeat = false;
+    bool dynamic = false;
     bool emitted = false;
   };
   struct CompositeLayerUse {
@@ -1087,6 +1106,18 @@ class SVGWriter : private SVGDocumentEmitterHost {
   bool isSoftLightInnerShadowLayer(const Layer* layer) const;
   void writeSoftLightInnerShadowLayer(SVGBuilder& out, const Layer* layer);
 
+  // Builds a hidden raw contour copy without descendant effects for excludeChildEffects styles.
+  bool canPrepareEffectContourInput(const Layer* layer) const;
+  std::string prepareEffectContourInput(SVGDocumentEmitter& emitter, const Layer* layer);
+  void writeEffectContourLayer(SVGBuilder& out, SVGDocumentEmitter& emitter, const Layer* layer,
+                               const Matrix& transform, bool rootLayer);
+
+  // Finalizes deferred Baked animation candidates that no closed composite consumption replaced.
+  void collectCompositeConsumedNodes(const Node* node,
+                                     std::unordered_set<const Node*>* nodes) const;
+  void reportUnconsumedDeferredCandidates();
+  std::unordered_map<std::string, std::unordered_set<const Node*>> _compositeConsumedNodes = {};
+
   // Filter defs (write to _defs)
   // Returns an alpha-only input for the next filter stage: SourceAlpha for the original graphic,
   // otherwise a feColorMatrix that keeps the current chain output's alpha channel so chained
@@ -1225,6 +1256,8 @@ class SVGWriter : private SVGDocumentEmitterHost {
   // mask->getRelativeMatrix3D(owner), which resolves to the parent space when mask and owner share
   // a parent).
   void writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer);
+  // Writes a legal authored layer id on an ordinary output node; illegal XML names are omitted.
+  void writeLayerOutputId(SVGBuilder& out, const Layer* layer);
   // Inner-container attributes (transform + filter + scrollRect clip). Applied below the outer
   // container so the layer's own transform never reinterprets the mask, and so userSpaceOnUse
   // filter bounds stay in the same local space as the content.
@@ -2446,7 +2479,7 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
         desired += "_c";
         break;
     }
-    defId = _context->uniqueDefinitionId(desired);
+    defId = _context->uniqueDefinitionId(desired, idPrefix);
   }
   // A mask body can itself be masked. The inner def must exist before the outer <mask> start tag
   // is written, because a def cannot be nested inside another def's body.
@@ -2510,6 +2543,9 @@ std::string SVGWriter::writeMaskOrClipDef(const Layer* maskLayer, const Layer* o
   return defId;
 }
 
+static bool LayerContentsHaveEffects(const Layer* layer);
+static bool LayerHasExcludeChildEffectsStyle(const Layer* layer);
+
 void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   if (layer == nullptr) {
     return;
@@ -2518,7 +2554,19 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
   if (!layer->filters.empty() || !layer->styles.empty()) {
     const bool hasTextureFilter =
         std::any_of(layer->filters.begin(), layer->filters.end(), IsTextureFilterNode);
-    if (hasTextureFilter) {
+    const bool excludeChildEffectsInputs =
+        LayerHasExcludeChildEffectsStyle(layer) && LayerContentsHaveEffects(layer);
+    if (excludeChildEffectsInputs) {
+      addWarning("mask layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
+                     "' uses excludeChildEffects with child effects that cannot be separated "
+                     "into an independent vector contour input; the style is dropped from the "
+                     "mask.",
+                 "style-exclude-child-effects", SVGDiagnosticAction::Dropped, layer);
+      if (!layer->filters.empty()) {
+        filterId =
+            writeFilterAndStyleDefs(layer->filters, {}, layer, nullptr, nullptr, false);
+      }
+    } else if (hasTextureFilter) {
       filterId =
           writeFilterAndStyleDefs(layer->filters, layer->styles, layer, nullptr, nullptr, false);
     } else {
@@ -3074,6 +3122,7 @@ static SVGBudget DocumentCompositeBudgetLimits(const std::shared_ptr<SVGExportBu
   limits.maxGeneratedElements = shared->remaining(SVGBudgetKind::GeneratedElements);
   limits.maxGeometryPoints = shared->remaining(SVGBudgetKind::GeometryPoints);
   limits.maxGlyphs = shared->remaining(SVGBudgetKind::Glyphs);
+  limits.maxTotalSamples = shared->remaining(SVGBudgetKind::Samples);
   limits.maxRasterPixels = shared->remaining(SVGBudgetKind::RasterPixels);
   limits.maxEncodedBytes = shared->remaining(SVGBudgetKind::EncodedBytes);
   return limits;
@@ -3086,6 +3135,7 @@ static bool CommitDocumentCompositeBudget(const std::shared_ptr<SVGExportBudget>
          shared->consume(SVGBudgetKind::GeometryPoints,
                          local.used(SVGBudgetKind::GeometryPoints)) &&
          shared->consume(SVGBudgetKind::Glyphs, local.used(SVGBudgetKind::Glyphs)) &&
+         shared->consume(SVGBudgetKind::Samples, local.used(SVGBudgetKind::Samples)) &&
          shared->consume(SVGBudgetKind::RasterPixels, local.used(SVGBudgetKind::RasterPixels)) &&
          shared->consume(SVGBudgetKind::EncodedBytes, local.used(SVGBudgetKind::EncodedBytes));
 }
@@ -3111,6 +3161,18 @@ void SVGWriter::reportClosedCompositeFailure(const std::string& reason, const ch
              code, SVGDiagnosticAction::Dropped);
 }
 
+static std::string FormatNativeTrimCloseRatio(int64_t closeAtUs, int64_t durationUs);
+
+static std::string FormatCompositePhase(int64_t phaseUs, int64_t periodUs) {
+  if (periodUs <= 0 || phaseUs <= 0) {
+    return "0";
+  }
+  if (phaseUs >= periodUs) {
+    return "1";
+  }
+  return FormatNativeTrimCloseRatio(phaseUs, periodUs);
+}
+
 void SVGWriter::writeCompositePatch(SVGBuilder& out, size_t patchIndex,
                                     const std::string& layerPath, const Layer* anchorLayer,
                                     bool fullyConsumed) {
@@ -3122,7 +3184,7 @@ void SVGWriter::writeCompositePatch(SVGBuilder& out, size_t patchIndex,
     return;
   }
   patch.emitted = true;
-  if (patch.href.empty() || patch.region.isEmpty()) {
+  if (patch.region.isEmpty() || patch.frames.empty()) {
     return;
   }
   const tgfx::Layer* targetSpace = nullptr;
@@ -3146,24 +3208,247 @@ void SVGWriter::writeCompositePatch(SVGBuilder& out, size_t patchIndex,
     _rejected = true;
     return;
   }
-  out.openElement("image");
-  if (fullyConsumed && !_definitionBody && !_clipPathContent && anchorLayer != nullptr &&
-      !anchorLayer->id.empty()) {
-    out.addAttribute("id", _context->uniqueId(anchorLayer->id));
+  const std::string transform = MatrixToSVGTransform(FromTGFX(matrix));
+  const bool animatedFrames =
+      patch.dynamic && patch.periodUs > 0 &&
+      !(patch.frames.size() == 1 && patch.frames.front().startUs <= 0 &&
+        patch.frames.front().endUs >= patch.periodUs);
+  if (!animatedFrames) {
+    const std::string& href = patch.frames.front().href;
+    if (href.empty()) {
+      return;
+    }
+    out.openElement("image");
+    if (fullyConsumed && !_definitionBody && !_clipPathContent) {
+      writeLayerOutputId(out, anchorLayer);
+    }
+    out.addAttribute("href", href);
+    if (!patch.blendStyle.empty()) {
+      out.addAttribute("style", patch.blendStyle);
+    }
+    out.addRequiredAttribute("x", patch.region.left);
+    out.addRequiredAttribute("y", patch.region.top);
+    out.addRequiredAttribute("width", patch.region.width());
+    out.addRequiredAttribute("height", patch.region.height());
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    out.closeElementSelfClosing();
+    return;
   }
-  out.addAttribute("href", patch.href);
-  if (!patch.blendStyle.empty()) {
-    out.addAttribute("style", patch.blendStyle);
+  bool hasVisibleFrame = false;
+  bool hasTerminalFrame = false;
+  for (const auto& frame : patch.frames) {
+    if (!frame.href.empty()) {
+      hasVisibleFrame = true;
+    }
+    if (frame.startUs >= patch.periodUs) {
+      hasTerminalFrame = true;
+    }
   }
-  out.addRequiredAttribute("x", patch.region.left);
-  out.addRequiredAttribute("y", patch.region.top);
-  out.addRequiredAttribute("width", patch.region.width());
-  out.addRequiredAttribute("height", patch.region.height());
-  auto transform = MatrixToSVGTransform(FromTGFX(matrix));
-  if (!transform.empty()) {
-    out.addAttribute("transform", transform);
+  if (!hasVisibleFrame) {
+    return;
   }
-  out.closeElementSelfClosing();
+  bool idAssigned = false;
+  for (const auto& frame : patch.frames) {
+    if (frame.href.empty()) {
+      continue;
+    }
+    const int64_t startUs = std::clamp(frame.startUs, static_cast<int64_t>(0), patch.periodUs);
+    const int64_t endUs = std::clamp(frame.endUs, startUs, patch.periodUs);
+    out.openElement("image");
+    if (!idAssigned && fullyConsumed && !_definitionBody && !_clipPathContent) {
+      writeLayerOutputId(out, anchorLayer);
+    }
+    idAssigned = true;
+    out.addAttribute("href", frame.href);
+    if (!patch.blendStyle.empty()) {
+      out.addAttribute("style", patch.blendStyle);
+    }
+    out.addRequiredAttribute("x", patch.region.left);
+    out.addRequiredAttribute("y", patch.region.top);
+    out.addRequiredAttribute("width", patch.region.width());
+    out.addRequiredAttribute("height", patch.region.height());
+    if (!transform.empty()) {
+      out.addAttribute("transform", transform);
+    }
+    out.addAttribute("visibility", "hidden");
+    out.closeElementStart();
+    const std::string startKey = FormatCompositePhase(startUs, patch.periodUs);
+    const std::string endKey = FormatCompositePhase(endUs, patch.periodUs);
+    const bool hasTerminalAfter =
+        hasTerminalFrame && startUs < patch.periodUs && endUs >= patch.periodUs;
+    out.openElement("animate");
+    out.addAttribute("attributeName", "visibility");
+    if (startUs <= 0) {
+      out.addAttribute("values", "visible;hidden");
+      out.addAttribute("keyTimes", "0;" + endKey);
+    } else if (endUs >= patch.periodUs) {
+      if (hasTerminalAfter) {
+        out.addAttribute("values", "hidden;visible;hidden");
+        out.addAttribute("keyTimes", "0;" + startKey + ";1");
+      } else {
+        out.addAttribute("values", "hidden;visible");
+        out.addAttribute("keyTimes", "0;" + startKey);
+      }
+    } else {
+      out.addAttribute("values", "hidden;visible;hidden");
+      out.addAttribute("keyTimes", "0;" + startKey + ";" + endKey);
+    }
+    out.addAttribute("calcMode", "discrete");
+    out.addAttribute("dur", FormatMicroseconds(patch.periodUs));
+    if (patch.repeat) {
+      out.addAttribute("repeatCount", "indefinite");
+    } else {
+      out.addAttribute("fill", "freeze");
+    }
+    out.closeElementSelfClosing();
+    out.closeElement();
+  }
+}
+
+void SVGWriter::collectCompositeConsumedNodes(const Node* node,
+                                              std::unordered_set<const Node*>* nodes) const {
+  if (node == nullptr || nodes == nullptr || !nodes->insert(node).second) {
+    return;
+  }
+  switch (node->nodeType()) {
+    case NodeType::Layer: {
+      const auto* layer = static_cast<const Layer*>(node);
+      for (const auto* style : layer->styles) {
+        collectCompositeConsumedNodes(style, nodes);
+      }
+      for (const auto* filter : layer->filters) {
+        collectCompositeConsumedNodes(filter, nodes);
+      }
+      for (const auto* element : layer->contents) {
+        collectCompositeConsumedNodes(element, nodes);
+      }
+      break;
+    }
+    case NodeType::Group:
+    case NodeType::TextBox: {
+      for (const auto* element : static_cast<const Group*>(node)->elements) {
+        collectCompositeConsumedNodes(element, nodes);
+      }
+      break;
+    }
+    case NodeType::Fill:
+      collectCompositeConsumedNodes(static_cast<const Fill*>(node)->color, nodes);
+      break;
+    case NodeType::Stroke:
+      collectCompositeConsumedNodes(static_cast<const Stroke*>(node)->color, nodes);
+      break;
+    case NodeType::ImagePattern:
+      collectCompositeConsumedNodes(static_cast<const ImagePattern*>(node)->image, nodes);
+      break;
+    case NodeType::LinearGradient:
+    case NodeType::RadialGradient:
+    case NodeType::ConicGradient:
+    case NodeType::DiamondGradient: {
+      for (const auto* stop : static_cast<const Gradient*>(node)->colorStops) {
+        collectCompositeConsumedNodes(stop, nodes);
+      }
+      break;
+    }
+    case NodeType::Text: {
+      for (const auto* run : static_cast<const Text*>(node)->glyphRuns) {
+        collectCompositeConsumedNodes(run, nodes);
+      }
+      break;
+    }
+    case NodeType::TextModifier: {
+      for (const auto* selector : static_cast<const TextModifier*>(node)->selectors) {
+        collectCompositeConsumedNodes(selector, nodes);
+      }
+      break;
+    }
+    case NodeType::TextPath:
+      collectCompositeConsumedNodes(static_cast<const TextPath*>(node)->path, nodes);
+      break;
+    default:
+      break;
+  }
+}
+
+void SVGWriter::reportUnconsumedDeferredCandidates() {
+  if (_context == nullptr || _context->sceneRuntime == nullptr) {
+    return;
+  }
+  const auto* plan = _context->sceneRuntime->animationPlan();
+  if (plan == nullptr || !plan->hasDeferredCandidates()) {
+    return;
+  }
+  struct DeferredCandidateOutput {
+    std::string instancePath = {};
+    std::string nodeId = {};
+    int sourceLine = -1;
+    int nodeType = 0;
+    const std::vector<SVGDiagnostic>* diagnostics = nullptr;
+
+    bool operator<(const DeferredCandidateOutput& other) const {
+      if (instancePath != other.instancePath) {
+        return instancePath < other.instancePath;
+      }
+      if (nodeId != other.nodeId) {
+        return nodeId < other.nodeId;
+      }
+      if (sourceLine != other.sourceLine) {
+        return sourceLine < other.sourceLine;
+      }
+      if (nodeType != other.nodeType) {
+        return nodeType < other.nodeType;
+      }
+      const auto& ownMessage =
+          diagnostics == nullptr || diagnostics->empty() ? std::string()
+                                                          : diagnostics->front().message;
+      const auto& otherMessage =
+          other.diagnostics == nullptr || other.diagnostics->empty()
+              ? std::string()
+              : other.diagnostics->front().message;
+      return ownMessage < otherMessage;
+    }
+  };
+  std::vector<DeferredCandidateOutput> outputs = {};
+  const auto& candidates = plan->InstanceCandidates();
+  for (const auto& scope : candidates) {
+    auto consumedScope = _compositeConsumedNodes.find(scope.first);
+    for (const auto& entry : scope.second) {
+      const Node* node = entry.first;
+      if (node == nullptr) {
+        continue;
+      }
+      if (consumedScope != _compositeConsumedNodes.end() &&
+          consumedScope->second.count(node) != 0) {
+        continue;
+      }
+      const auto* diagnostics = plan->DeferredDiagnosticsFor(scope.first, node);
+      if (diagnostics == nullptr || diagnostics->empty()) {
+        continue;
+      }
+      DeferredCandidateOutput output = {};
+      output.instancePath = scope.first;
+      output.nodeId = node->id;
+      output.sourceLine = node->sourceLine;
+      output.nodeType = static_cast<int>(node->nodeType());
+      output.diagnostics = diagnostics;
+      outputs.push_back(std::move(output));
+    }
+  }
+  std::sort(outputs.begin(), outputs.end());
+  for (const auto& output : outputs) {
+    for (const auto& diagnostic : *output.diagnostics) {
+      if (_warnings != nullptr) {
+        _warnings->push_back(output.instancePath + ": " + diagnostic.message);
+      }
+      if (_diagnostics != nullptr) {
+        _diagnostics->push_back(diagnostic);
+      }
+      if (diagnostic.action == SVGDiagnosticAction::Rejected || _animationStrict) {
+        _rejected = true;
+      }
+    }
+  }
 }
 
 bool SVGWriter::prepareClosedCompositeBakes() {
@@ -3209,8 +3494,16 @@ bool SVGWriter::prepareClosedCompositeBakes() {
                                  budget->failed() ? "budget-exceeded" : "backdrop-composite");
     return false;
   }
+  if (budget->failed()) {
+    reportClosedCompositeFailure(budget->failureReason(), "budget-exceeded");
+    return false;
+  }
   for (const auto& consumption : plan.consumptions) {
-    if (consumption.needsAnimationCompilation || consumption.needsExternalAnimationCompilation) {
+    const bool unresolvedDynamic =
+        consumption.needsAnimationCompilation &&
+        (!consumption.discreteDynamic || consumption.samples.empty() ||
+         consumption.dynamicPeriodUs <= 0);
+    if (unresolvedDynamic || consumption.needsExternalAnimationCompilation) {
       reportClosedCompositeFailure(
           "animated content in the closed composite range cannot be baked without freezing "
           "the animation.",
@@ -3222,22 +3515,13 @@ bool SVGWriter::prepareClosedCompositeBakes() {
   std::unordered_map<std::string, CompositeLayerUse> uses = {};
   for (size_t index = 0; index < plan.consumptions.size(); index++) {
     const auto& consumption = plan.consumptions[index];
-    auto raster =
-        RenderSVGDocumentComposite(_context->sceneRuntime.get(), &_gpu, plan, index, _rasterScale);
-    auto state = raster.resource.state;
-    if (state != ResourceState::Ready && state != ResourceState::ValidEmpty) {
-      const std::string reason =
-          budget->failed() && !budget->failureReason().empty()
-              ? budget->failureReason()
-              : (raster.resource.reason.empty() ? "the closed raster produced no replacement patch."
-                                                : raster.resource.reason);
-      reportClosedCompositeFailure(reason,
-                                   budget->failed() ? "budget-exceeded" : "backdrop-composite");
-      return false;
-    }
+    const bool dynamic = consumption.discreteDynamic && !consumption.samples.empty();
+    const size_t frameCount = dynamic ? consumption.samples.size() : 1;
     CompositePatch patch = {};
-    patch.region = raster.replacementRegion;
     patch.coordinateSpace = plan.scopes[consumption.coordinateScope].runtimeLayer.get();
+    patch.periodUs = consumption.dynamicPeriodUs;
+    patch.repeat = consumption.dynamicRepeats;
+    patch.dynamic = dynamic;
     if (consumption.externalBlend) {
       const auto* closedLayer = plan.scopes[consumption.closedScope].runtimeLayer.get();
       auto blend = closedLayer == nullptr ? BlendMode::Normal : FromTGFX(closedLayer->blendMode());
@@ -3248,10 +3532,48 @@ bool SVGWriter::prepareClosedCompositeBakes() {
       }
       patch.blendStyle = std::string("mix-blend-mode:") + blendName;
     }
-    if (state == ResourceState::Ready && raster.resource.encodedData != nullptr &&
-        raster.resource.encodedData->size() > 0) {
-      patch.href = "data:image/png;base64," + Base64Encode(raster.resource.encodedData->bytes(),
-                                                           raster.resource.encodedData->size());
+    for (size_t sampleIndex = 0; sampleIndex < frameCount; sampleIndex++) {
+      if (sampleIndex > 0 && !budget->consume(SVGBudgetKind::GeneratedElements, 1)) {
+        reportClosedCompositeFailure(budget->failureReason(), "budget-exceeded");
+        return false;
+      }
+      auto raster = RenderSVGDocumentComposite(_context->sceneRuntime.get(), &_gpu, plan, index,
+                                               _rasterScale, sampleIndex);
+      auto state = raster.resource.state;
+      if (state != ResourceState::Ready && state != ResourceState::ValidEmpty) {
+        const std::string reason =
+            budget->failed() && !budget->failureReason().empty()
+                ? budget->failureReason()
+                : (raster.resource.reason.empty()
+                       ? "the closed raster produced no replacement patch."
+                       : raster.resource.reason);
+        reportClosedCompositeFailure(reason,
+                                     budget->failed() ? "budget-exceeded" : "backdrop-composite");
+        return false;
+      }
+      if (sampleIndex == 0) {
+        patch.region = raster.replacementRegion;
+      } else if (!(raster.replacementRegion == patch.region)) {
+        reportClosedCompositeFailure(
+            "a discrete dynamic composite frame changed the replacement region.",
+            "backdrop-composite");
+        return false;
+      }
+      CompositePatchFrame frame = {};
+      if (dynamic) {
+        frame.startUs = consumption.samples[sampleIndex].startUs;
+        frame.endUs = consumption.samples[sampleIndex].endUs;
+      }
+      if (state == ResourceState::Ready && raster.resource.encodedData != nullptr &&
+          raster.resource.encodedData->size() > 0) {
+        frame.href = "data:image/png;base64," +
+                     Base64Encode(raster.resource.encodedData->bytes(),
+                                  raster.resource.encodedData->size());
+      }
+      patch.frames.push_back(std::move(frame));
+    }
+    if (patch.frames.empty() && !dynamic) {
+      patch.frames.push_back(CompositePatchFrame{});
     }
     patches.push_back(std::move(patch));
     for (size_t scopeIndex = 0; scopeIndex < plan.scopes.size(); scopeIndex++) {
@@ -3270,12 +3592,36 @@ bool SVGWriter::prepareClosedCompositeBakes() {
     reportClosedCompositeFailure(_context->budget->failureReason(), "budget-exceeded");
     return false;
   }
+  // Only scopes whose own write is fully replaced and suppressed from the body consume their
+  // candidate diagnostics. Masks, sampled backdrop layers and other dependency scopes are not
+  // marked; each composition instance is attributed through its own scope instancePath.
+  for (const auto& consumption : plan.consumptions) {
+    for (size_t scopeIndex = 0; scopeIndex < plan.scopes.size(); scopeIndex++) {
+      const auto& scope = plan.scopes[scopeIndex];
+      if (scope.source == nullptr || scope.inputOnly ||
+          scope.frameLayer == std::numeric_limits<size_t>::max() ||
+          scope.firstEvent < consumption.firstEvent ||
+          scope.firstEvent >= consumption.endEvent || scope.endEvent > consumption.endEvent) {
+        continue;
+      }
+      collectCompositeConsumedNodes(scope.source, &_compositeConsumedNodes[scope.instancePath]);
+    }
+  }
   _compositePatches = std::move(patches);
   _compositeLayerUses = std::move(uses);
   addWarning("backdrop-dependent layers were replaced by " +
                  std::to_string(_compositePatches.size()) +
                  " closed composite patch(es); consumed source content is not emitted twice.",
              "backdrop-composite", SVGDiagnosticAction::Approximated);
+  for (const auto& patch : _compositePatches) {
+    if (patch.dynamic) {
+      addWarning("closed composite replacement uses " + std::to_string(patch.frames.size()) +
+                     " discrete window(s) over " + FormatMicroseconds(patch.periodUs) +
+                     " at a fixed replacement region.",
+                 "backdrop-composite", SVGDiagnosticAction::Approximated);
+      break;
+    }
+  }
   return true;
 }
 
@@ -3774,21 +4120,20 @@ static bool DecodeUnicodeMappingCodePoint(const std::string& text, size_t* index
 }
 
 static bool IsUnicodeMappedCodePoint(uint32_t codePoint) {
-  if (codePoint == 0 || codePoint < 0x20 || codePoint == 0x7F || codePoint > 0xFFFF ||
-      codePoint == 0xFFFF) {
+  if (codePoint == 0 || codePoint < 0x20 || codePoint == 0x7F || codePoint > 0x10FFFF ||
+      (codePoint >= 0xD800 && codePoint <= 0xDFFF) || (codePoint & 0xFFFFu) >= 0xFFFEu) {
     return false;
   }
-  if (codePoint >= 0xD800 && codePoint <= 0xDFFF) {
-    return false;
-  }
-  return codePoint < 0xE000 || codePoint > 0xF8FF;
+  return (codePoint < 0xE000u || codePoint > 0xF8FFu) &&
+         (codePoint < 0xF0000u || codePoint > 0xFFFFDu) &&
+         (codePoint < 0x100000u || codePoint > 0x10FFFDu);
 }
 
 // Builds one consistent Unicode -> glyph map for a Font from every reachable authored Text that
 // uses it. Multi-run texts align every GlyphRun in order with the authored codepoints, including
 // space-only runs; a shaped run may also omit space glyphs and align with non-space codepoints.
-// Any conflicting pair, or a codepoint/glyph the BMP cmap cannot encode, discards the whole map
-// so callers bake glyph outlines instead of emitting placeholder text.
+// Any conflicting pair, or a codepoint/glyph the shared format 4/format 12 cmap cannot encode,
+// discards the whole map so callers bake glyph outlines instead of emitting placeholder text.
 static bool CollectFontUnicodeMapping(const Font* font, const std::vector<const Text*>& texts,
                                       Woff2UnicodeMap* mapping) {
   if (mapping == nullptr) {
@@ -4005,6 +4350,150 @@ static bool LayerHasExcludeChildEffectsStyle(const Layer* layer) {
   return false;
 }
 
+static bool LayerHasShadowBlendStyle(const Layer* layer) {
+  if (layer == nullptr) {
+    return false;
+  }
+  for (const auto* style : layer->styles) {
+    if (style == nullptr) {
+      continue;
+    }
+    if ((style->nodeType() == NodeType::DropShadowStyle ||
+         style->nodeType() == NodeType::InnerShadowStyle) &&
+        style->blendMode != BlendMode::Normal) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool EffectContourNodeAnimated(const SVGAnimationWriter& writer, const Node* node,
+                                      size_t depth) {
+  if (node == nullptr) {
+    return false;
+  }
+  if (depth > 64 || writer.BindingsFor(node) != nullptr) {
+    return true;
+  }
+  switch (node->nodeType()) {
+    case NodeType::Group:
+    case NodeType::TextBox: {
+      for (const auto* element : static_cast<const Group*>(node)->elements) {
+        if (EffectContourNodeAnimated(writer, element, depth + 1)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case NodeType::Fill:
+      return EffectContourNodeAnimated(writer, static_cast<const Fill*>(node)->color, depth + 1);
+    case NodeType::Stroke:
+      return EffectContourNodeAnimated(writer, static_cast<const Stroke*>(node)->color, depth + 1);
+    case NodeType::ImagePattern:
+      return EffectContourNodeAnimated(writer, static_cast<const ImagePattern*>(node)->image,
+                                       depth + 1);
+    case NodeType::LinearGradient:
+    case NodeType::RadialGradient:
+    case NodeType::ConicGradient:
+    case NodeType::DiamondGradient: {
+      for (const auto* stop : static_cast<const Gradient*>(node)->colorStops) {
+        if (EffectContourNodeAnimated(writer, stop, depth + 1)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case NodeType::Text: {
+      for (const auto* run : static_cast<const Text*>(node)->glyphRuns) {
+        if (EffectContourNodeAnimated(writer, run, depth + 1)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case NodeType::TextModifier: {
+      for (const auto* selector : static_cast<const TextModifier*>(node)->selectors) {
+        if (EffectContourNodeAnimated(writer, selector, depth + 1)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case NodeType::TextPath:
+      return EffectContourNodeAnimated(writer, static_cast<const TextPath*>(node)->path, depth + 1);
+    default:
+      return false;
+  }
+}
+
+static bool EffectContourSubtreeAnimated(const SVGAnimationWriter& writer, const Layer* layer,
+                                         size_t depth) {
+  if (layer == nullptr) {
+    return false;
+  }
+  if (depth > 64) {
+    return true;
+  }
+  for (const auto* element : layer->contents) {
+    if (EffectContourNodeAnimated(writer, element, depth + 1)) {
+      return true;
+    }
+  }
+  for (const auto* child : layer->children) {
+    if (child == nullptr) {
+      continue;
+    }
+    if (writer.BindingsFor(child) != nullptr ||
+        EffectContourSubtreeAnimated(writer, child, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool LayerEffectNodesAnimated(const SVGAnimationWriter& writer, const Layer* layer) {
+  if (layer == nullptr) {
+    return false;
+  }
+  for (const auto* filter : layer->filters) {
+    if (filter != nullptr && writer.BindingsFor(filter) != nullptr) {
+      return true;
+    }
+  }
+  for (const auto* style : layer->styles) {
+    if (style != nullptr && writer.BindingsFor(style) != nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool LayerSubtreeSafeForEffectContour(const Layer* layer, size_t depth) {
+  if (layer == nullptr) {
+    return true;
+  }
+  if (depth > 64 || layer->composition != nullptr || layer->externalDoc != nullptr ||
+      !layer->compositionFilePath.empty() || layer->mask != nullptr || layer->hasScrollRect ||
+      layer->clipToBounds || layer->preserve3D || !layer->matrix3D.isIdentity() ||
+      layer->rotationX != 0.0f || layer->rotationY != 0.0f || layer->perspective != 0.0f ||
+      layer->scaleZ != 1.0f || layer->anchorZ != 0.0f || layer->z != 0.0f ||
+      !std::isfinite(layer->alpha) || layer->alpha < 0.0f ||
+      (depth > 0 && layer->alpha != 1.0f) || !IsFiniteMatrix(BuildLayerMatrix(layer))) {
+    return false;
+  }
+  for (const auto* filter : layer->filters) {
+    if (IsTextureFilterNode(filter)) {
+      return false;
+    }
+  }
+  for (const auto* child : layer->children) {
+    if (!LayerSubtreeSafeForEffectContour(child, depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool LayerHasBackdropStyle(const Layer* layer) {
   if (layer == nullptr) {
     return false;
@@ -4054,7 +4543,7 @@ bool SVGWriter::isSoftLightInnerShadowLayer(const Layer* layer) const {
       layer->rotationY != 0.0f || layer->perspective != 0.0f || layer->scaleZ != 1.0f ||
       layer->anchorZ != 0.0f || !layer->filters.empty() || layer->styles.empty() ||
       layer->alpha != 1.0f || layer->blendMode != BlendMode::Normal ||
-      !layer->passThroughBackground || !layer->antiAlias || !layer->timelines.empty()) {
+      !layer->passThroughBackground || !layer->antiAlias) {
     return false;
   }
   if (!IsFiniteMatrix(BuildLayerMatrix(layer))) {
@@ -4067,8 +4556,18 @@ bool SVGWriter::isSoftLightInnerShadowLayer(const Layer* layer) const {
     if (style == nullptr || style->nodeType() != NodeType::InnerShadowStyle) {
       return false;
     }
-    if (_animWriter.BindingsFor(style) != nullptr) {
-      return false;
+    const auto* bindings = _animWriter.BindingsFor(style);
+    if (bindings != nullptr) {
+      for (const auto& binding : *bindings) {
+        if (binding.channel == nullptr) {
+          return false;
+        }
+        const auto& name = binding.channel->name;
+        if (name != "offsetX" && name != "offsetY" && name != "blurX" && name != "blurY" &&
+            name != "color") {
+          return false;
+        }
+      }
     }
     const auto* shadow = static_cast<const InnerShadowStyle*>(style);
     if (shadow->blendMode == BlendMode::Normal ||
@@ -4085,7 +4584,6 @@ bool SVGWriter::isSoftLightInnerShadowLayer(const Layer* layer) const {
 }
 
 void SVGWriter::writeSoftLightInnerShadowLayer(SVGBuilder& out, const Layer* layer) {
-  std::string layerId = layer->id.empty() ? std::string() : _context->uniqueId(layer->id);
   std::string sourceId = generateId("softLightSource");
   std::vector<std::string> filterIds = {};
   int shadowIndex = 0;
@@ -4106,9 +4604,7 @@ void SVGWriter::writeSoftLightInnerShadowLayer(SVGBuilder& out, const Layer* lay
     filterIds.push_back(std::move(filterId));
   }
   openLayerContainer(out, layer);
-  if (!layerId.empty()) {
-    out.addAttribute("id", layerId);
-  }
+  writeLayerOutputId(out, layer);
   std::string transform = BuildLayerTransform(layer);
   if (!transform.empty()) {
     out.addAttribute("transform", transform);
@@ -4129,6 +4625,107 @@ void SVGWriter::writeSoftLightInnerShadowLayer(SVGBuilder& out, const Layer* lay
     out.closeElementSelfClosing();
   }
   out.closeElement();
+}
+
+bool SVGWriter::canPrepareEffectContourInput(const Layer* layer) const {
+  if (layer == nullptr || !LayerHasExcludeChildEffectsStyle(layer) ||
+      !LayerContentsHaveEffects(layer) || layer->composition != nullptr ||
+      layer->externalDoc != nullptr || !layer->compositionFilePath.empty() ||
+      LayerHasBackdropStyle(layer) || !LayerSubtreeSafeForEffectContour(layer, 0) ||
+      EffectContourSubtreeAnimated(_animWriter, layer, 0) ||
+      _animWriter.BindingsFor(layer) != nullptr || hasStructuralFilterAnimation(layer) ||
+      std::any_of(layer->filters.begin(), layer->filters.end(), IsTextureFilterNode)) {
+    return false;
+  }
+  Rect bounds = {};
+  bool complete = false;
+  return ResolveSVGDocumentContourBounds(*layer, &bounds, &complete) && complete;
+}
+
+void SVGWriter::writeEffectContourLayer(SVGBuilder& out, SVGDocumentEmitter& emitter,
+                                        const Layer* layer, const Matrix& transform,
+                                        bool rootLayer) {
+  if (layer == nullptr || !layer->visible) {
+    return;
+  }
+  const std::string transformText = MatrixToSVGTransform(transform);
+  const bool hasOpacity = !rootLayer && layer->alpha < 1.0f;
+  const bool wrapped = !transformText.empty() || hasOpacity;
+  if (wrapped) {
+    out.openElement("g");
+    if (!transformText.empty()) {
+      out.addAttribute("transform", transformText);
+    }
+    if (hasOpacity) {
+      out.addAttribute("opacity", CssFloatToString(layer->alpha));
+    }
+    out.closeElementStart();
+  }
+  if (!layer->contents.empty()) {
+    emitter.setInstancePath(currentScopePath());
+    emitter.setLayerPath(_currentLayerPath);
+    emitter.setClipPathContent(false);
+    emitter.setDefinitionBody(false);
+    emitter.setBaseTransform(Matrix{});
+    emitter.setFoldedLayerId({});
+    emitter.writeLayerContents(out, layer, Matrix{}, 1.0f, LayerPlacement::Background, true);
+    if (emitter.failed()) {
+      _rejected = true;
+    }
+  }
+  for (const auto* child : layer->children) {
+    if (child == nullptr || isMaskOwner(child)) {
+      continue;
+    }
+    writeEffectContourLayer(out, emitter, child, BuildLayerMatrix(child), false);
+  }
+  if (wrapped) {
+    out.closeElement();
+  }
+}
+
+std::string SVGWriter::prepareEffectContourInput(SVGDocumentEmitter& emitter, const Layer* layer) {
+  if (!canPrepareEffectContourInput(layer)) {
+    return {};
+  }
+  Rect bounds = {};
+  bool complete = false;
+  if (!ResolveSVGDocumentContourBounds(*layer, &bounds, &complete) || !complete) {
+    return {};
+  }
+  const std::string contourId = generateId("effectContour");
+  SVGBuilder raw(true, _indentSpaces, 0, 4096, _context->xmlBudget);
+  raw.openElement("g");
+  raw.addAttribute("id", contourId);
+  raw.closeElementStart();
+  // Pins the referenced group's bounding box to the contour bounds so feImage maps it 1:1.
+  raw.openElement("rect");
+  raw.addRequiredAttribute("x", bounds.x);
+  raw.addRequiredAttribute("y", bounds.y);
+  raw.addRequiredAttribute("width", bounds.width);
+  raw.addRequiredAttribute("height", bounds.height);
+  raw.addAttribute("fill", "#000000");
+  raw.addAttribute("fill-opacity", "0");
+  raw.closeElementSelfClosing();
+  writeEffectContourLayer(raw, emitter, layer, Matrix{}, true);
+  raw.closeElement();
+  const bool rawFailed = raw.failed();
+  const std::string rawContent = raw.release();
+  if (rawFailed || _rejected) {
+    _rejected = true;
+    return {};
+  }
+  _defs->addRawContent(rawContent);
+  SVGDocumentEffectSourceInputs inputs = {};
+  inputs.contentId = "SourceGraphic";
+  inputs.contourId = "SourceAlpha";
+  inputs.contentWithoutChildEffectsId = contourId;
+  inputs.contourWithoutChildEffectsId = contourId;
+  inputs.contourWithoutChildEffectsBounds = bounds;
+  inputs.viewportImages = true;
+  inputs.channelResidual = 0;
+  emitter.setEffectSourceInputs(inputs);
+  return contourId;
 }
 
 bool SVGWriter::layerUsesViewport(const Layer* layer) const {
@@ -4255,9 +4852,12 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   if (!layer->visible && !animated) {
     return;
   }
+  const bool excludeChildEffectsInputs =
+      LayerHasExcludeChildEffectsStyle(layer) && LayerContentsHaveEffects(layer);
   _filterVariants.clear();
   _filterVariantSegments.clear();
-  if (hasStructuralFilterAnimation(layer) && !buildFilterVariants(layer)) {
+  if (!excludeChildEffectsInputs && !LayerHasShadowBlendStyle(layer) &&
+      hasStructuralFilterAnimation(layer) && !buildFilterVariants(layer)) {
     addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                    "' has an animated shadow structure that cannot be represented.",
                "shadow-structure", SVGDiagnosticAction::Rejected, layer);
@@ -4293,13 +4893,17 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   if (features.hasTextPath && CanBakeTextPaths(_animWriter, layer->contents)) {
     features.hasTextPath = false;
   }
-  // excludeChildEffects selects a style input that excludes the children's own effects. Building
-  // that independent input in SVG would require re-recording a partial subtree, so the layer is
-  // baked with the renderer tree, which already applies the flag exactly.
+  // excludeChildEffects selects a style input that excludes the children's own effects. When the
+  // child subtree can be mirrored as an independent vector contour, the style reads that raw input
+  // while the real child composite is emitted once; otherwise the layer keeps the closed raster
+  // fallback under PreserveAppearance instead of misreading SourceAlpha with child effects.
+  const bool contourInputCapable =
+      !compositePartial && excludeChildEffectsInputs && canPrepareEffectContourInput(layer);
   bool exactStyleBake = !compositePartial && LayerHasExcludeChildEffectsStyle(layer) &&
-                        (LayerHasBackdropStyle(layer) || LayerContentsHaveEffects(layer));
+                        (LayerHasBackdropStyle(layer) || LayerContentsHaveEffects(layer)) &&
+                        !contourInputCapable;
   if (exactStyleBake) {
-    if (_rejectUnsupported || animated) {
+    if (_rejectUnsupported || animated || LayerEffectNodesAnimated(_animWriter, layer)) {
       addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                      "' uses excludeChildEffects and cannot be represented as vector or frozen.",
                  "style-exclude-child-effects", SVGDiagnosticAction::Rejected);
@@ -4307,7 +4911,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
       return;
     }
     if (_bakeUnsupported) {
-      if (subtreeAnimated) {
+      if (subtreeAnimated || LayerEffectNodesAnimated(_animWriter, layer)) {
         addWarning("layer '" + (layer->id.empty() ? std::string("(unnamed)") : layer->id) +
                        "' is animated and uses excludeChildEffects; PreserveAppearance cannot "
                        "bake without freezing the animation.",
@@ -4387,6 +4991,48 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     return;
   }
 
+  // A shadow style composited with a non-normal blend mode cannot be expressed inside one filter
+  // graph: SVG has no primitive-level blend mode. Only the strictly recognised soft-light inner
+  // shadow structure above is emitted as independent filtered layers; every other shape is
+  // rejected or baked by PreserveAppearance and dropped explicitly by BestEffort instead of being
+  // flattened into a normal feMerge.
+  const bool shadowBlendUnhandled = !compositePartial && LayerHasShadowBlendStyle(layer);
+  if (shadowBlendUnhandled) {
+    const std::string blendLayerName =
+        layer->id.empty() ? std::string("(unnamed)") : layer->id;
+    if (_rejectUnsupported) {
+      addWarning("layer '" + blendLayerName +
+                     "' uses a shadow style blend mode that is not a recognised soft-light inner "
+                     "shadow structure.",
+                 "style-blend-mode", SVGDiagnosticAction::Rejected, layer);
+      _rejected = true;
+      return;
+    }
+    if (_bakeUnsupported) {
+      if (subtreeAnimated || LayerEffectNodesAnimated(_animWriter, layer)) {
+        addWarning("layer '" + blendLayerName +
+                       "' animates a shadow style blend mode that cannot be represented as "
+                       "independent vector layers; PreserveAppearance cannot bake without "
+                       "freezing the animation.",
+                   "style-blend-mode", SVGDiagnosticAction::Rejected, layer);
+        _rejected = true;
+        return;
+      }
+      auto result = rasterizeLayerAsImage(out, layer);
+      if (result == RasterizeResult::Failed) {
+        addWarning("layer '" + blendLayerName +
+                       "' failed its closed bake for a shadow style blend mode.",
+                   "style-blend-mode", SVGDiagnosticAction::Rejected, layer);
+        _rejected = true;
+      }
+      return;
+    }
+    addWarning("layer '" + blendLayerName +
+                   "' shadow styles with a non-normal blend mode cannot be separated into "
+                   "independent SVG layers; the styles are dropped and the layer content is kept.",
+               "style-blend-mode", SVGDiagnosticAction::Dropped, layer);
+  }
+
   const bool scrollRectClip = scrollRectNeedsClip(layer);
   const bool hasScrollOffset =
       layer->hasScrollRect && (layer->scrollRect.x != 0.0f || layer->scrollRect.y != 0.0f);
@@ -4430,7 +5076,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   if (!needsContainer) {
     if (foldLayerTransform || singleElementBody) {
       beginFoldedBodyTransform(foldLayerTransform ? layerMatrix : Matrix{},
-                               layer->id.empty() ? std::string() : _context->uniqueId(layer->id));
+                               _context->layerOutputId(layer->id));
       writeLayerBody(out, layer, layerPath, perChildAlpha, compositePartial);
       endFoldedBodyTransform();
       return;
@@ -4466,8 +5112,12 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   }
 
   std::string filterId;
-  if (!_filterVariants.empty()) {
+  if (!shadowBlendUnhandled && !_filterVariants.empty()) {
     filterId = _filterVariants.front().id;
+  } else if (shadowBlendUnhandled) {
+    if (!layer->filters.empty()) {
+      filterId = writeFilterAndStyleDefs(layer->filters, {}, layer);
+    }
   } else if (!layer->filters.empty() || !layer->styles.empty()) {
     const bool hasTextureFilter =
         std::any_of(layer->filters.begin(), layer->filters.end(), IsTextureFilterNode);
@@ -4496,9 +5146,37 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
       filterId = writeFilterAndStyleDefs(layer->filters, layer->styles, layer);
     } else {
       auto& emitter = documentEmitterForScope();
-      filterId = emitter.writeLayerEffectDefs(layer, false);
-      if (emitter.failed()) {
-        _rejected = true;
+      const std::string layerName = layer->id.empty() ? std::string("(unnamed)") : layer->id;
+      std::string contourId = {};
+      if (contourInputCapable) {
+        contourId = prepareEffectContourInput(emitter, layer);
+      }
+      const bool unresolvedContour =
+          excludeChildEffectsInputs && (!contourInputCapable || contourId.empty());
+      if (unresolvedContour) {
+        emitter.setEffectSourceInputs(SVGDocumentEffectSourceInputs{});
+        if (_rejectUnsupported || _bakeUnsupported) {
+          addWarning("layer '" + layerName +
+                         "' uses excludeChildEffects with child effects that cannot be "
+                         "separated into an independent vector contour input.",
+                     "style-exclude-child-effects", SVGDiagnosticAction::Rejected, layer);
+          _rejected = true;
+          return;
+        }
+        addWarning("layer '" + layerName +
+                       "' uses excludeChildEffects with child effects that cannot be separated "
+                       "into an independent vector contour input; the style is dropped and the "
+                       "composited child content is kept.",
+                   "style-exclude-child-effects", SVGDiagnosticAction::Dropped, layer);
+        if (!layer->filters.empty()) {
+          filterId = writeFilterAndStyleDefs(layer->filters, {}, layer);
+        }
+      } else {
+        filterId = emitter.writeLayerEffectDefs(layer, false);
+        emitter.setEffectSourceInputs(SVGDocumentEffectSourceInputs{});
+        if (emitter.failed()) {
+          _rejected = true;
+        }
       }
     }
   }
@@ -4655,11 +5333,7 @@ void SVGWriter::writeLayerBody(SVGBuilder& out, const Layer* layer, const std::s
 }
 
 void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
-  if (!layer->id.empty()) {
-    // A composition inlined twice repeats the same layer id; uniquify so the DOM stays valid and a
-    // mask / filter reference cannot bind to the wrong instance.
-    out.addAttribute("id", _context->uniqueId(layer->id));
-  }
+  writeLayerOutputId(out, layer);
 
   if (layer->alpha < 1.0f && (layer->groupOpacity || needsLayerIsolation(layer))) {
     out.addAttribute("opacity", CssFloatToString(layer->alpha));
@@ -4704,6 +5378,16 @@ void SVGWriter::writeLayerOuterAttributes(SVGBuilder& out, const Layer* layer) {
         out.addAttribute("mask", "url(#" + maskId + ")");
       }
     }
+  }
+}
+
+void SVGWriter::writeLayerOutputId(SVGBuilder& out, const Layer* layer) {
+  if (_context == nullptr || layer == nullptr) {
+    return;
+  }
+  const std::string id = _context->layerOutputId(layer->id);
+  if (!id.empty()) {
+    out.addAttribute("id", id);
   }
 }
 
@@ -5007,6 +5691,28 @@ static std::string FinishSVGOutput(SVGBuilder& svg,
   return result;
 }
 
+// Reserves every authored id before emission so generated ids cannot shadow a legal author anchor,
+// including nodes owned by nested external documents.
+static void ReserveDocumentIds(PAGXDocument* document, std::unordered_set<std::string>* reservedIds,
+                               std::unordered_set<const PAGXDocument*>* visited) {
+  if (document == nullptr || reservedIds == nullptr || visited == nullptr ||
+      !visited->insert(document).second) {
+    return;
+  }
+  for (const auto& node : document->nodes) {
+    if (node == nullptr) {
+      continue;
+    }
+    if (!node->id.empty()) {
+      reservedIds->insert(node->id);
+    }
+    if (node->nodeType() == NodeType::Layer) {
+      const auto* layer = static_cast<const Layer*>(node.get());
+      ReserveDocumentIds(layer->externalDoc.get(), reservedIds, visited);
+    }
+  }
+}
+
 std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
                                std::vector<std::string>* warnings) {
   const auto normalized = NormalizeSVGExportOptions(options);
@@ -5107,12 +5813,9 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   context.budget = sharedBudget;
   context.xmlBudget = xmlBudget;
   // Reserve every authored id before anything is emitted, so a generated def id (grad0, mask0...)
-  // can never shadow a name the document already uses.
-  for (const auto& node : doc.nodes) {
-    if (node != nullptr && !node->id.empty()) {
-      context.reservedIds.insert(node->id);
-    }
-  }
+  // can never shadow a name the document already uses, including nested external documents.
+  std::unordered_set<const PAGXDocument*> visitedDocuments = {};
+  ReserveDocumentIds(&doc, &context.reservedIds, &visitedDocuments);
   auto layoutContext = std::make_unique<LayoutContext>(effectiveFontConfig);
 
   // Pre-pass: resolve every active AnimationTimeline into per-node channel bindings. The writer
@@ -5232,6 +5935,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
   // layer in the emitted document.
   if (normalized.staticPolicy == SVGStaticExportPolicy::PreserveAppearance &&
       !writer.prepareClosedCompositeBakes() && writer.rejected()) {
+    writer.reportUnconsumedDeferredCandidates();
     return {};
   }
 
@@ -5256,6 +5960,7 @@ std::string SVGExporter::ToSVG(PAGXDocument& doc, const Options& options,
       writer.writeLayer(bodyContent, layer, layerPath);
     }
   }
+  writer.reportUnconsumedDeferredCandidates();
   if (writer.rejected()) {
     // A rejected track or budget must name its cause; an empty document without a reason leaves
     // the caller unable to distinguish invalid input from an unsupported output.

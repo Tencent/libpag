@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
@@ -98,6 +99,13 @@ struct SVGDocumentCompositeAppliedState {
   bool blend = true;
 };
 
+/** One provable discrete visibility window rendered at its fixed replacement region. */
+struct SVGDocumentCompositeSample {
+  int64_t elapsedUs = 0;
+  int64_t startUs = 0;
+  int64_t endUs = 0;
+};
+
 /** One complete nonoverlapping replacement of a closed source event interval. */
 struct SVGDocumentCompositeConsumption {
   size_t firstEvent = 0;
@@ -119,6 +127,10 @@ struct SVGDocumentCompositeConsumption {
   bool appliedAlphaMaskScrollEffects = true;
   bool needsAnimationCompilation = false;
   bool needsExternalAnimationCompilation = false;
+  bool discreteDynamic = false;
+  bool dynamicRepeats = false;
+  int64_t dynamicPeriodUs = 0;
+  std::vector<SVGDocumentCompositeSample> samples = {};
 };
 
 /** Document-level composite ledger over one read-only runtime scene frame. */
@@ -155,6 +167,7 @@ bool BuildSVGDocumentCompositePlan(std::shared_ptr<const SVGDocumentSceneFrame> 
 SVGDocumentCompositeRaster RenderSVGDocumentComposite(SVGDocumentSceneRuntime* runtime,
                                                       GPUContext* gpu,
                                                       const SVGDocumentCompositePlan& plan,
-                                                      size_t consumptionIndex, float pixelScale);
+                                                      size_t consumptionIndex, float pixelScale,
+                                                      size_t sampleIndex = 0);
 
 }  // namespace pagx

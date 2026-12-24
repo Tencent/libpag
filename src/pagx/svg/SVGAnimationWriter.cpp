@@ -38,6 +38,7 @@
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
+#include "pagx/nodes/Gradient.h"
 #include "pagx/nodes/Group.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/ImagePattern.h"
@@ -51,6 +52,7 @@
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
+#include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/runtime/AnimationEvaluator.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
@@ -71,6 +73,7 @@
 #include "pagx/xml/XMLBuilder.h"
 #include "tgfx/core/PathGeometry.h"
 #include "vector/PathAlgorithms.h"
+#include "vector/PolystarGeometry.h"
 #include "vector/RepeaterGeometry.h"
 
 namespace pagx {
@@ -186,7 +189,8 @@ void AppendSmilEvent(SmilSequence* sequence, double frame, const SVGTrackClock& 
 
 bool BuildProductSequence(const std::vector<ProductFactor>& factors, double scale,
                           const SVGTrackClock& clock, SVGTrackBudget* budget,
-                          SmilSequence* sequence, SVGClockIdPool* clockIds);
+                          SmilSequence* sequence, SVGClockIdPool* clockIds,
+                          SVGCompiledNumericTrack* compiledOut = nullptr);
 
 bool EmitTransformPart(XMLBuilder& out, const SVGCompiledNumericTrack& compiled,
                        const SVGCompiledTransformPart& part, bool additiveReplace,
@@ -209,13 +213,11 @@ bool ClockCandidateReserved(const std::string& candidate, const SVGClockIdPool* 
          clockIds->reserved->count(candidate + "_tail") != 0;
 }
 
-// Reserved id namespaces shared with SMILAnimationParser: source-key clock hosts are
-// self-targeted no-op animations, and the track and prelude roles are recovered from their ids
-// instead of custom attributes.
+// Ordinary gated clocks keep their reserved namespace shared with SMILAnimationParser. Source-key
+// clocks use a short generated id: their role is recovered from the exact self-targeted visibility
+// shape, and the referencing track and prelude are recognized by structure instead of ids.
 constexpr char ClockIdPrefix[] = "pagx_clock_";
-constexpr char SourceKeyClockIdPrefix[] = "pagx_key_clock_";
-constexpr char SourceKeyTrackIdPrefix[] = "pagx_key_track_";
-constexpr char SourceKeyPreludeIdPrefix[] = "pagx_key_prelude_";
+constexpr char ShortSourceKeyClockIdPrefix[] = "k";
 
 // Timing syncbase parsers treat '-' as an offset separator, even inside an otherwise valid SVG id.
 std::string ReserveGeneratedIdentity(const char* prefix, const std::string& targetId,
@@ -243,6 +245,36 @@ std::string ReserveGeneratedIdentity(const char* prefix, const std::string& targ
 std::string ClockIdentity(const std::string& targetId, SVGTrackBudget* budget,
                           SVGClockIdPool* clockIds) {
   return ReserveGeneratedIdentity(ClockIdPrefix, targetId, budget, clockIds);
+}
+
+bool SourceKeyClockValueCollides(const std::string& value, const SVGClockIdPool* clockIds) {
+  if (clockIds == nullptr) {
+    return false;
+  }
+  if (clockIds->reserved != nullptr && clockIds->reserved->count(value) != 0) {
+    return true;
+  }
+  return clockIds->used != nullptr && clockIds->used->count(value) != 0;
+}
+
+std::string ReserveSourceKeyClockIdentity(SVGTrackBudget* budget, SVGClockIdPool* clockIds) {
+  for (;;) {
+    auto candidate =
+        std::string(ShortSourceKeyClockIdPrefix) + std::to_string(budget->nextSourceKeyClockId++);
+    if (ClockCandidateReserved(candidate, clockIds)) {
+      continue;
+    }
+    if (SourceKeyClockValueCollides(candidate + ".begin", clockIds) ||
+        SourceKeyClockValueCollides(candidate + ".end", clockIds) ||
+        SourceKeyClockValueCollides(candidate + "_prefix", clockIds) ||
+        SourceKeyClockValueCollides(candidate + "_tail", clockIds)) {
+      continue;
+    }
+    if (clockIds != nullptr && clockIds->used != nullptr) {
+      clockIds->used->insert(candidate);
+    }
+    return candidate;
+  }
 }
 
 std::string FormatNumber(double value) {
@@ -1605,20 +1637,18 @@ bool WriteSourceKeyClockHost(XMLBuilder& out, const SmilTiming& timing,
 }
 
 bool WriteSourceKeyPrelude(XMLBuilder& out, const char* attributeName, const char* transformType,
-                           const std::string& targetId, const std::string& preludeId,
-                           const std::string& initialValue, const std::string& begin,
-                           int64_t durationUs) {
+                           const std::string& targetId, const std::string& initialValue,
+                           const std::string& begin, int64_t durationUs, bool additiveReplace) {
   out.openElement(transformType == nullptr ? "set" : "animateTransform");
   if (!targetId.empty()) {
     out.addAttribute("href", "#" + targetId);
   }
-  out.addAttribute("id", preludeId);
   out.addAttribute("attributeName", attributeName);
   if (transformType == nullptr) {
     out.addAttribute("to", initialValue);
   } else {
     out.addAttribute("type", transformType);
-    out.addAttribute("additive", "replace");
+    out.addAttribute("additive", additiveReplace ? "replace" : "sum");
     out.addAttribute("from", initialValue);
     out.addAttribute("to", initialValue);
   }
@@ -1646,26 +1676,17 @@ bool WriteSourceKeySequence(XMLBuilder& out, SVGTrackBudget* budget, const char*
     return false;
   }
   int64_t spanUs = endUs - startUs;
-  const std::string clockId =
-      ReserveGeneratedIdentity(SourceKeyClockIdPrefix, sequence->targetId, budget, clockIds);
-  const std::string trackId =
-      ReserveGeneratedIdentity(SourceKeyTrackIdPrefix, sequence->targetId, budget, clockIds);
+  const std::string clockId = ReserveSourceKeyClockIdentity(budget, clockIds);
   if (!WriteSourceKeyClockHost(out, timing, clockId)) {
     return false;
   }
   const std::string& firstValue = sequence->sourceKeyValues.front();
-  std::string beginAttribute = {};
-  if (timing.repeatIndefinite) {
-    beginAttribute =
-        startUs > 0 ? clockId + ".begin+" + FormatMicroseconds(startUs) : clockId + ".begin";
-  } else if (startUs > 0) {
-    beginAttribute = FormatMicroseconds(startUs);
-  }
+  const std::string beginAttribute =
+      startUs > 0 ? clockId + ".begin+" + FormatMicroseconds(startUs) : clockId + ".begin";
   out.openElement(transformType == nullptr ? "animate" : "animateTransform");
   if (!sequence->targetId.empty()) {
     out.addAttribute("href", "#" + sequence->targetId);
   }
-  out.addAttribute("id", trackId);
   out.addAttribute("attributeName", attributeName);
   if (transformType != nullptr) {
     out.addAttribute("type", transformType);
@@ -1700,11 +1721,8 @@ bool WriteSourceKeySequence(XMLBuilder& out, SVGTrackBudget* budget, const char*
   if (startUs <= 0) {
     return true;
   }
-  const std::string preludeId =
-      ReserveGeneratedIdentity(SourceKeyPreludeIdPrefix, sequence->targetId, budget, clockIds);
-  std::string preludeBegin = timing.repeatIndefinite ? clockId + ".begin" : "0s";
-  return WriteSourceKeyPrelude(out, attributeName, transformType, sequence->targetId, preludeId,
-                               firstValue, preludeBegin, startUs);
+  return WriteSourceKeyPrelude(out, attributeName, transformType, sequence->targetId, firstValue,
+                               clockId + ".begin", startUs, additiveReplace);
 }
 
 bool WriteCompactKeyedAnimation(XMLBuilder& out, const char* attributeName,
@@ -1787,6 +1805,46 @@ bool BuildCompactHoldKeys(const SmilSequence& sequence, std::vector<std::string>
     }
   }
   return hasJump;
+}
+
+bool CanEmitAdditiveSumTransform(const SmilSequence& sequence, const SmilTiming& timing) {
+  if (timing.durationUs <= 0 || timing.paused || timing.phase != 0 ||
+      timing.repeatStartSeconds != 0 || timing.beginUs != 0 || !timing.begin.empty()) {
+    return false;
+  }
+  if (sequence.sourceKeyTrimmed) {
+    return !timing.mirror && sequence.sourceKeyValues.size() >= 2 &&
+           sequence.sourceKeyValues.size() == sequence.sourceKeyTimes.size() &&
+           sequence.sourceKeySplines.size() + 1 == sequence.sourceKeyValues.size();
+  }
+  if (sequence.preferGated || sequence.discrete || SequenceIsConstant(sequence) ||
+      HasIsolatedEvents(sequence) || sequence.gates.empty() || sequence.gates.front().start != 0 ||
+      sequence.gates.back().end != 1) {
+    return false;
+  }
+  for (size_t i = 0; i < sequence.gates.size(); ++i) {
+    const auto& gate = sequence.gates[i];
+    double previousEnd = i == 0 ? 0.0 : sequence.gates[i - 1].end;
+    if (gate.start != previousEnd || !(gate.start < gate.end)) {
+      return false;
+    }
+    if (i > 0 && !GateValuesAreContinuous(gate.startValue, sequence.gates[i - 1].endValue)) {
+      return false;
+    }
+    if (gate.kind == SVGCompiledSegmentKind::Hold && gate.startValue != gate.endValue) {
+      return false;
+    }
+  }
+  if (sequence.gates.front().kind == SVGCompiledSegmentKind::Hold &&
+      !sequence.initialValue.empty() &&
+      sequence.initialValue != sequence.gates.front().startValue) {
+    return false;
+  }
+  if (sequence.gates.back().kind == SVGCompiledSegmentKind::Hold &&
+      sequence.gates.back().endValue != sequence.finalValue) {
+    return false;
+  }
+  return true;
 }
 
 bool WriteAnimateElement(XMLBuilder& out, SVGTrackBudget* budget, const char* attributeName,
@@ -2059,20 +2117,122 @@ SmilSpline CompiledSpline(const SVGCompiledSegment& segment) {
   return {segment.spline[0], segment.spline[1], segment.spline[2], segment.spline[3]};
 }
 
+bool CompiledTrackHoldsExactPose(const SVGTrackClock& clock, const SVGCompiledTrack& compiled) {
+  if (compiled.segments.size() != 1 || compiled.certificates.size() != 1 ||
+      compiled.events.size() != 2 || compiled.certificates.front().depth != 0) {
+    return false;
+  }
+  double endFrame = clock.endFrame();
+  const auto& segment = compiled.segments.front();
+  const auto* start = std::get_if<float>(&segment.startValue);
+  const auto* end = std::get_if<float>(&segment.endValue);
+  return std::isfinite(endFrame) && endFrame > 0 && segment.kind == SVGCompiledSegmentKind::Hold &&
+         segment.startFrame == 0 && segment.endFrame == endFrame && start != nullptr &&
+         end != nullptr && *start == *end && compiled.events.front().frame == 0 &&
+         compiled.events.back().frame == endFrame;
+}
+
+bool CompiledFloatTrackIsExact(const Channel* channel, const SVGTrackClock& clock,
+                               const SVGCompiledTrack& compiled) {
+  // Each authored interval must map to one depth-zero segment; Bezier intervals accept native
+  // splines or a linear segment when both handles lie on the diagonal.
+  if (channel == nullptr || channel->valueType() != ChannelValueType::Float ||
+      compiled.segments.empty() || compiled.events.empty() ||
+      compiled.certificates.size() != compiled.segments.size() ||
+      compiled.events.size() != compiled.segments.size() + 1) {
+    return false;
+  }
+  bool held =
+      !clock.playing || (clock.loop == LoopMode::Once && clock.contentFrame(0) == clock.endFrame());
+  if (held) {
+    return CompiledTrackHoldsExactPose(clock, compiled);
+  }
+  const auto* typed = static_cast<const TypedChannel<float>*>(channel);
+  const auto& keys = typed->keyframes;
+  if (keys.empty()) {
+    return false;
+  }
+  for (size_t i = 1; i < keys.size(); ++i) {
+    if (keys[i].time <= keys[i - 1].time) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < compiled.segments.size(); ++i) {
+    const auto& segment = compiled.segments[i];
+    if (compiled.certificates[i].depth != 0 || segment.startFrame != compiled.events[i].frame ||
+        segment.endFrame != compiled.events[i + 1].frame) {
+      return false;
+    }
+    const Keyframe<float>* left = nullptr;
+    if (segment.startFrame >= static_cast<double>(keys.front().time) &&
+        segment.startFrame < static_cast<double>(keys.back().time)) {
+      for (const auto& key : keys) {
+        if (static_cast<double>(key.time) <= segment.startFrame) {
+          left = &key;
+        } else {
+          break;
+        }
+      }
+    }
+    if (left == nullptr || IsHold(left->interpolation)) {
+      if (segment.kind != SVGCompiledSegmentKind::Hold) {
+        return false;
+      }
+      continue;
+    }
+    if (left->interpolation == KeyframeInterpolationType::Bezier) {
+      if (segment.kind == SVGCompiledSegmentKind::Bezier) {
+        continue;
+      }
+      const auto* right = left + 1;
+      bool diagonal =
+          left->bezierOut.x == left->bezierOut.y && right->bezierIn.x == right->bezierIn.y;
+      if (segment.kind == SVGCompiledSegmentKind::Linear && diagonal) {
+        continue;
+      }
+      return false;
+    }
+    if (segment.kind != SVGCompiledSegmentKind::Linear) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool BuildFloatSequence(const Channel* channel, const SVGTrackClock& clock, float scale,
                         float minValue, float maxValue, SmilSequence* sequence,
                         SVGTrackBudget* budget, double initialFrame, SVGClockIdPool* clockIds,
-                        float offset = 0.0f) {
-  TrackTolerance tolerance(budget,
-                           channel->name == "alpha" ? budget->alphaTolerance : budget->tolerance);
+                        float offset = 0.0f, bool requireExact = false,
+                        SVGCompiledTrack* compiledOut = nullptr) {
+  if (channel == nullptr || sequence == nullptr || budget == nullptr) {
+    return false;
+  }
+  SVGTrackBudget probe = {};
+  SVGTrackBudget* compileBudget = budget;
+  if (requireExact) {
+    probe = *budget;
+    probe.shared = nullptr;
+    probe.failed = false;
+    probe.failureReason.clear();
+    probe.totalSamples = 0;
+    compileBudget = &probe;
+  }
+  TrackTolerance tolerance(compileBudget, channel->name == "alpha" ? compileBudget->alphaTolerance
+                                                                   : compileBudget->tolerance);
   SVGCompiledTrack compiled = {};
-  if (!SVGTrackCompiler::Compile(channel, clock, budget, &compiled, scale, minValue, maxValue,
-                                 offset)) {
+  if (!SVGTrackCompiler::Compile(channel, clock, compileBudget, &compiled, scale, minValue,
+                                 maxValue, offset)) {
+    return false;
+  }
+  if (requireExact && (probe.failed || !CompiledFloatTrackIsExact(channel, clock, compiled))) {
     return false;
   }
   auto initial = SVGTrackCompiler::Evaluate(channel, initialFrame);
   const auto* initialValue = std::get_if<float>(&initial);
   if (initialValue == nullptr) {
+    return false;
+  }
+  if (requireExact && !budget->reserve(compiled.segments.size() + 1, 0)) {
     return false;
   }
   sequence->initialValue =
@@ -2100,10 +2260,13 @@ bool BuildFloatSequence(const Channel* channel, const SVGTrackClock& clock, floa
   sequence->values.push_back(sequence->finalValue);
   sequence->keyTimes.push_back(1);
   MarkSourceKeySpanFromChannel(channel, compiled.clock, sequence);
+  if (compiledOut != nullptr) {
+    *compiledOut = std::move(compiled);
+  }
   return true;
 }
 
-// A Float channel whose finite keys all agree is a constant offset instead of an animated axis.
+// Only exactly equal validated keys collapse to a constant axis; near values keep their animation.
 bool TryGetConstantFloatChannelValue(const Channel* channel, double* value) {
   if (channel == nullptr || value == nullptr || channel->valueType() != ChannelValueType::Float) {
     return false;
@@ -2112,22 +2275,17 @@ bool TryGetConstantFloatChannelValue(const Channel* channel, double* value) {
   if (typed->keyframes.empty()) {
     return false;
   }
-  double constant = static_cast<double>(typed->keyframes.front().value);
-  if (!std::isfinite(constant)) {
+  std::string reason;
+  if (!ValidateAnimationChannel(nullptr, channel, &reason)) {
     return false;
   }
-  for (size_t i = 0; i < typed->keyframes.size(); ++i) {
-    const auto& key = typed->keyframes[i];
-    double current = static_cast<double>(key.value);
-    if (!std::isfinite(current) || (i > 0 && key.time < typed->keyframes[i - 1].time)) {
-      return false;
-    }
-    double scale = std::max({1.0, std::fabs(constant), std::fabs(current)});
-    if (std::fabs(current - constant) > scale * 4 * std::numeric_limits<float>::epsilon()) {
+  float constant = typed->keyframes.front().value;
+  for (const auto& key : typed->keyframes) {
+    if (key.value != constant) {
       return false;
     }
   }
-  *value = constant;
+  *value = static_cast<double>(constant);
   return true;
 }
 
@@ -2158,36 +2316,54 @@ bool HasNativeSourceEasing(const Channel* channel) {
 }
 
 std::string FormatTranslatedValue(double channelValue, bool xAxis, double staticX, double staticY,
-                                  double layoutX, double layoutY) {
-  double x = staticX + layoutX;
-  double y = staticY + layoutY;
+                                  double layoutX, double layoutY, double anchorX, double anchorY) {
+  double x = staticX + anchorX + layoutX;
+  double y = staticY + anchorY + layoutY;
   if (xAxis) {
-    x = channelValue + layoutX;
+    x = channelValue + anchorX + layoutX;
   } else {
-    y = channelValue + layoutY;
+    y = channelValue + anchorY + layoutY;
   }
   return FormatNumber(x) + " " + FormatNumber(y);
 }
 
 bool BuildTranslateSequence(const SVGAnimationBinding& binding, bool xAxis, double staticX,
-                            double staticY, double layoutX, double layoutY, double initialFrame,
-                            SmilSequence* sequence, SVGTrackBudget* budget,
-                            SVGClockIdPool* clockIds) {
+                            double staticY, double layoutX, double layoutY, double anchorX,
+                            double anchorY, double initialFrame, SmilSequence* sequence,
+                            SVGTrackBudget* budget, SVGClockIdPool* clockIds,
+                            bool requireExact = false) {
   if (binding.channel == nullptr || sequence == nullptr || budget == nullptr) {
     return false;
   }
   const auto* channel = binding.channel;
+  SVGTrackBudget probe = {};
+  SVGTrackBudget* compileBudget = budget;
+  if (requireExact) {
+    probe = *budget;
+    probe.shared = nullptr;
+    probe.failed = false;
+    probe.failureReason.clear();
+    probe.totalSamples = 0;
+    compileBudget = &probe;
+  }
+  const auto clock = SVGTrackCompiler::Clock(binding);
   SVGCompiledTrack compiled = {};
-  if (!SVGTrackCompiler::Compile(channel, SVGTrackCompiler::Clock(binding), budget, &compiled)) {
+  if (!SVGTrackCompiler::Compile(channel, clock, compileBudget, &compiled)) {
     return false;
   }
   if (compiled.segments.empty() || compiled.events.empty() ||
       compiled.certificates.size() != compiled.segments.size()) {
     return false;
   }
-  for (const auto& certificate : compiled.certificates) {
-    if (certificate.depth != 0) {
+  if (requireExact) {
+    if (probe.failed || !CompiledFloatTrackIsExact(channel, clock, compiled)) {
       return false;
+    }
+  } else {
+    for (const auto& certificate : compiled.certificates) {
+      if (certificate.depth != 0) {
+        return false;
+      }
     }
   }
   double endFrame = compiled.clock.endFrame();
@@ -2200,10 +2376,13 @@ bool BuildTranslateSequence(const SVGAnimationBinding& binding, bool xAxis, doub
   if (initialValue == nullptr || finalValue == nullptr) {
     return false;
   }
-  sequence->initialValue =
-      FormatTranslatedValue(*initialValue, xAxis, staticX, staticY, layoutX, layoutY);
-  sequence->finalValue =
-      FormatTranslatedValue(*finalValue, xAxis, staticX, staticY, layoutX, layoutY);
+  if (requireExact && !budget->reserve(compiled.segments.size() + 1, 0)) {
+    return false;
+  }
+  sequence->initialValue = FormatTranslatedValue(*initialValue, xAxis, staticX, staticY, layoutX,
+                                                 layoutY, anchorX, anchorY);
+  sequence->finalValue = FormatTranslatedValue(*finalValue, xAxis, staticX, staticY, layoutX,
+                                               layoutY, anchorX, anchorY);
   sequence->clockId = ClockIdentity({}, budget, clockIds);
   for (const auto& event : compiled.events) {
     const auto* number = std::get_if<float>(&event.value);
@@ -2211,7 +2390,8 @@ bool BuildTranslateSequence(const SVGAnimationBinding& binding, bool xAxis, doub
       return false;
     }
     AppendSmilEvent(sequence, event.frame, compiled.clock,
-                    FormatTranslatedValue(*number, xAxis, staticX, staticY, layoutX, layoutY));
+                    FormatTranslatedValue(*number, xAxis, staticX, staticY, layoutX, layoutY,
+                                          anchorX, anchorY));
   }
   for (const auto& segment : compiled.segments) {
     const auto* start = std::get_if<float>(&segment.startValue);
@@ -2222,8 +2402,10 @@ bool BuildTranslateSequence(const SVGAnimationBinding& binding, bool xAxis, doub
     SmilGate gate = {};
     gate.start = segment.startFrame / endFrame;
     gate.end = segment.endFrame / endFrame;
-    gate.startValue = FormatTranslatedValue(*start, xAxis, staticX, staticY, layoutX, layoutY);
-    gate.endValue = FormatTranslatedValue(*end, xAxis, staticX, staticY, layoutX, layoutY);
+    gate.startValue =
+        FormatTranslatedValue(*start, xAxis, staticX, staticY, layoutX, layoutY, anchorX, anchorY);
+    gate.endValue =
+        FormatTranslatedValue(*end, xAxis, staticX, staticY, layoutX, layoutY, anchorX, anchorY);
     gate.kind = segment.kind;
     gate.spline = CompiledSpline(segment);
     gate.tickAligned = ReachableContentFrame(segment.startFrame, compiled.clock) &&
@@ -2267,7 +2449,7 @@ std::string FormatAnimatedColor(const Color& value, bool percentColors = false) 
 bool BuildColorSequences(const Channel* channel, const SVGTrackClock& clock, float alphaScale,
                          SmilSequence* colorSequence, SmilSequence* alphaSequence,
                          SVGTrackBudget* budget, double initialFrame, SVGClockIdPool* clockIds,
-                         bool percentColors = false) {
+                         bool percentColors = false, SVGCompiledTrack* compiledOut = nullptr) {
   TrackTolerance tolerance(
       budget, std::min(budget->colorTolerance, std::fabs(alphaScale) > 0
                                                    ? budget->alphaTolerance / std::fabs(alphaScale)
@@ -2325,6 +2507,9 @@ bool BuildColorSequences(const Channel* channel, const SVGTrackClock& clock, flo
   alphaSequence->keyTimes.push_back(1);
   MarkSourceKeySpanFromChannel(channel, compiled.clock, colorSequence);
   MarkSourceKeySpanFromChannel(channel, compiled.clock, alphaSequence);
+  if (compiledOut != nullptr) {
+    *compiledOut = std::move(compiled);
+  }
   return true;
 }
 
@@ -2479,13 +2664,34 @@ const char* const EllipseGeometryChannelNames[EllipseGeometryChannelCount] = {
 
 }  // namespace
 
+struct ExactTransformHost {
+  std::string type = {};
+  std::string initialValue = {};
+  std::vector<double> initialNumbers = {};
+  SmilSequence sequence = {};
+  SmilTiming timing = {};
+  bool animated = false;
+};
+
+struct ExactChannelState {
+  const SVGAnimationBinding* binding = nullptr;
+  bool animated = false;
+  double value = 0;
+  SmilTiming timing = {};
+};
+
 struct SVGAnimationWriter::LayerTransformPlan {
   const Layer* layer = nullptr;
   bool valid = false;
   bool exactTranslate = false;
   SmilSequence exactSequence = {};
   SmilTiming exactTiming = {};
+  bool exactHosted = false;
+  std::vector<ExactTransformHost> exactHosts = {};
+  Matrix exactBaseMatrix = {};
+  bool hasExactBaseMatrix = false;
   SVGTransformTrackPlan numeric = {};
+  std::string sampledReason = {};
 };
 
 SVGAnimationWriter::~SVGAnimationWriter() = default;
@@ -2501,6 +2707,746 @@ SVGAnimationWriter::SVGAnimationWriter(const SVGAnimationPlan* plan,
 }
 
 namespace {
+
+bool HasExactFloatChannel(const Channel* channel) {
+  if (channel == nullptr || channel->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  const auto& keys = static_cast<const TypedChannel<float>*>(channel)->keyframes;
+  if (keys.empty()) {
+    return false;
+  }
+  std::string reason;
+  if (!ValidateAnimationChannel(nullptr, channel, &reason) || !HasNativeSourceEasing(channel)) {
+    return false;
+  }
+  for (size_t i = 1; i < keys.size(); ++i) {
+    if (keys[i].time <= keys[i - 1].time) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool SameExactSmilTiming(const SmilTiming& left, const SmilTiming& right) {
+  return left.durationSeconds == right.durationSeconds && left.durationUs == right.durationUs &&
+         left.begin == right.begin && left.repeatIndefinite == right.repeatIndefinite &&
+         left.mirror == right.mirror && left.paused == right.paused &&
+         left.initialFrame == right.initialFrame && left.beginUs == right.beginUs &&
+         left.phase == right.phase && left.repeatStartSeconds == right.repeatStartSeconds &&
+         left.repeatStartUs == right.repeatStartUs && left.freezeFinal == right.freezeFinal;
+}
+
+bool SameExactTrackClock(const SVGAnimationBinding& left, const SVGAnimationBinding& right) {
+  if (!SameSourceClock(&left, &right)) {
+    return false;
+  }
+  const auto leftClock = SVGTrackCompiler::Clock(left);
+  const auto rightClock = SVGTrackCompiler::Clock(right);
+  return leftClock.duration == rightClock.duration && leftClock.frameRate == rightClock.frameRate &&
+         leftClock.loop == rightClock.loop &&
+         leftClock.evaluationOffset == rightClock.evaluationOffset &&
+         leftClock.resolvedOffsetUs == rightClock.resolvedOffsetUs &&
+         leftClock.hasResolvedOffset == rightClock.hasResolvedOffset &&
+         leftClock.playing == rightClock.playing &&
+         leftClock.repeatStartUs == rightClock.repeatStartUs;
+}
+
+bool SameExactFloatSchedule(const Channel* left, const Channel* right) {
+  if (left == nullptr || right == nullptr || left->valueType() != ChannelValueType::Float ||
+      right->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  const auto& leftKeys = static_cast<const TypedChannel<float>*>(left)->keyframes;
+  const auto& rightKeys = static_cast<const TypedChannel<float>*>(right)->keyframes;
+  if (leftKeys.empty() || leftKeys.size() != rightKeys.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < leftKeys.size(); ++i) {
+    if (leftKeys[i].time != rightKeys[i].time) {
+      return false;
+    }
+    if (i + 1 == leftKeys.size()) {
+      continue;
+    }
+    const auto leftInterpolation = leftKeys[i].interpolation;
+    const auto rightInterpolation = rightKeys[i].interpolation;
+    const bool leftHold = IsHold(leftInterpolation);
+    const bool rightHold = IsHold(rightInterpolation);
+    if (leftHold || rightHold) {
+      if (!leftHold || !rightHold) {
+        return false;
+      }
+      continue;
+    }
+    if (leftInterpolation != rightInterpolation) {
+      return false;
+    }
+    if (leftInterpolation != KeyframeInterpolationType::Bezier) {
+      continue;
+    }
+    if (leftKeys[i].bezierOut.x != rightKeys[i].bezierOut.x ||
+        leftKeys[i].bezierOut.y != rightKeys[i].bezierOut.y ||
+        leftKeys[i + 1].bezierIn.x != rightKeys[i + 1].bezierIn.x ||
+        leftKeys[i + 1].bezierIn.y != rightKeys[i + 1].bezierIn.y) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CanMergeExactChannels(const ExactChannelState& left, const ExactChannelState& right) {
+  return left.animated && right.animated && left.binding != nullptr && right.binding != nullptr &&
+         SameExactTrackClock(*left.binding, *right.binding) &&
+         SameExactSmilTiming(left.timing, right.timing) &&
+         SameExactFloatSchedule(left.binding->channel, right.binding->channel);
+}
+
+bool InitExactChannelState(const SVGAnimationBinding* binding, double fallback,
+                           ExactChannelState* state) {
+  if (state == nullptr) {
+    return false;
+  }
+  *state = {};
+  state->binding = binding;
+  state->value = fallback;
+  if (binding == nullptr) {
+    return true;
+  }
+  if (binding->channel == nullptr || binding->channel->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  double constant = 0;
+  if (TryGetConstantFloatChannelValue(binding->channel, &constant)) {
+    if (!std::isfinite(constant)) {
+      return false;
+    }
+    state->value = constant;
+    return true;
+  }
+  if (!HasExactFloatChannel(binding->channel) || !ResolveTiming(*binding, &state->timing)) {
+    return false;
+  }
+  const auto clock = SVGTrackCompiler::Clock(*binding);
+  if (!std::isfinite(clock.frameRate) || clock.frameRate <= 0 || !std::isfinite(clock.endFrame()) ||
+      clock.endFrame() <= 0) {
+    return false;
+  }
+  state->animated = true;
+  return true;
+}
+
+void FinalizeExactTiming(SmilTiming* timing, SmilSequence* sequence) {
+  if (timing != nullptr && sequence != nullptr && timing->mirror) {
+    ApplyPingPong(sequence);
+    timing->durationSeconds *= 2.0;
+  }
+}
+
+void AppendExactAnimatedHost(std::vector<ExactTransformHost>* hosts, const char* type,
+                             std::vector<double> initialNumbers, SmilSequence sequence,
+                             SmilTiming timing) {
+  ExactTransformHost host = {};
+  host.type = type;
+  host.sequence = std::move(sequence);
+  host.initialValue = host.sequence.initialValue;
+  host.initialNumbers = std::move(initialNumbers);
+  host.timing = timing;
+  host.animated = true;
+  hosts->push_back(std::move(host));
+}
+
+void AppendExactStaticHost(std::vector<ExactTransformHost>* hosts, const char* type,
+                           std::vector<double> initialNumbers, const std::string& initialValue) {
+  ExactTransformHost host = {};
+  host.type = type;
+  host.initialValue = initialValue;
+  host.initialNumbers = std::move(initialNumbers);
+  hosts->push_back(std::move(host));
+}
+
+SVGTrackBudget MakeLocalExactBudget(const SVGTrackBudget& source) {
+  SVGTrackBudget local = source;
+  local.shared = nullptr;
+  local.failed = false;
+  local.failureReason.clear();
+  local.totalSamples = 0;
+  return local;
+}
+
+size_t ExactSequenceSampleCount(const SmilSequence& sequence) {
+  if (!sequence.gates.empty()) {
+    return sequence.gates.size() + 1;
+  }
+  return sequence.values.empty() ? 0 : sequence.values.size();
+}
+
+bool CommitExactSequences(SVGTrackBudget* budget, SVGClockIdPool* clockIds,
+                          const std::vector<SmilSequence*>& sequences) {
+  if (budget == nullptr || clockIds == nullptr) {
+    return false;
+  }
+  if (budget->failed || (budget->shared != nullptr && budget->shared->failed())) {
+    return false;
+  }
+  size_t remaining = budget->maxTotalSamples;
+  remaining = budget->totalSamples >= remaining ? 0 : remaining - budget->totalSamples;
+  if (budget->shared != nullptr) {
+    remaining = std::min(remaining, budget->shared->remaining(SVGBudgetKind::Samples));
+  }
+  size_t total = 0;
+  for (auto* sequence : sequences) {
+    if (sequence == nullptr) {
+      continue;
+    }
+    size_t samples = ExactSequenceSampleCount(*sequence);
+    if (samples == 0) {
+      continue;
+    }
+    if (samples > budget->maxSamplesPerTrack || total > remaining || samples > remaining - total) {
+      return false;
+    }
+    total += samples;
+  }
+  for (auto* sequence : sequences) {
+    if (sequence == nullptr || ExactSequenceSampleCount(*sequence) == 0) {
+      continue;
+    }
+    if (!budget->reserve(ExactSequenceSampleCount(*sequence), 0)) {
+      return false;
+    }
+  }
+  for (auto* sequence : sequences) {
+    if (sequence == nullptr || ExactSequenceSampleCount(*sequence) == 0) {
+      continue;
+    }
+    sequence->clockId = ClockIdentity({}, budget, clockIds);
+  }
+  return true;
+}
+
+enum class ExactSequenceCombine {
+  ScalarPair,
+  TranslatePair,
+  ScalarFirst,
+  ScalarSecond,
+  NumericSum
+};
+
+bool CombineExactValues(const std::string& left, const std::string& right,
+                        ExactSequenceCombine mode, std::string* result) {
+  if (result == nullptr || left.empty() || right.empty()) {
+    return false;
+  }
+  if (mode == ExactSequenceCombine::NumericSum) {
+    char* leftEnd = nullptr;
+    char* rightEnd = nullptr;
+    double leftNumber = std::strtod(left.c_str(), &leftEnd);
+    double rightNumber = std::strtod(right.c_str(), &rightEnd);
+    if (leftEnd == left.c_str() || rightEnd == right.c_str() || *leftEnd != 0 || *rightEnd != 0 ||
+        !std::isfinite(leftNumber) || !std::isfinite(rightNumber)) {
+      return false;
+    }
+    double sum = leftNumber + rightNumber;
+    if (!std::isfinite(sum)) {
+      return false;
+    }
+    *result = FormatNumber(sum);
+    return true;
+  }
+  if (mode == ExactSequenceCombine::TranslatePair) {
+    auto leftSpace = left.find(' ');
+    auto rightSpace = right.find(' ');
+    if (leftSpace == std::string::npos || rightSpace == std::string::npos ||
+        left.find(' ', leftSpace + 1) != std::string::npos ||
+        right.find(' ', rightSpace + 1) != std::string::npos) {
+      return false;
+    }
+    *result = left.substr(0, leftSpace) + " " + right.substr(rightSpace + 1);
+    return true;
+  }
+  if (mode == ExactSequenceCombine::ScalarSecond) {
+    *result = right + " " + left;
+    return true;
+  }
+  *result = left + " " + right;
+  return true;
+}
+
+bool SameSmilSpline(const SmilSpline& left, const SmilSpline& right) {
+  return left.x1 == right.x1 && left.y1 == right.y1 && left.x2 == right.x2 && left.y2 == right.y2;
+}
+
+bool SameExactSequenceStructure(const SmilSequence& left, const SmilSequence& right) {
+  if (left.gates.size() != right.gates.size() || left.events.size() != right.events.size() ||
+      left.values.size() != right.values.size() || left.keyTimes.size() != right.keyTimes.size() ||
+      left.discrete != right.discrete || left.sourceKeyTrimmed != right.sourceKeyTrimmed ||
+      left.sourceKeysUseSpline != right.sourceKeysUseSpline) {
+    return false;
+  }
+  for (size_t i = 0; i < left.gates.size(); ++i) {
+    const auto& first = left.gates[i];
+    const auto& second = right.gates[i];
+    if (first.start != second.start || first.end != second.end || first.kind != second.kind ||
+        first.tickAligned != second.tickAligned || !SameSmilSpline(first.spline, second.spline)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < left.events.size(); ++i) {
+    if (left.events[i].time != right.events[i].time ||
+        left.events[i].isolated != right.events[i].isolated ||
+        left.events[i].tickAligned != right.events[i].tickAligned) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < left.keyTimes.size(); ++i) {
+    if (left.keyTimes[i] != right.keyTimes[i]) {
+      return false;
+    }
+  }
+  if (!left.sourceKeyTrimmed) {
+    return true;
+  }
+  if (left.sourceKeyStart != right.sourceKeyStart || left.sourceKeyEnd != right.sourceKeyEnd ||
+      left.sourceKeyValues.size() != right.sourceKeyValues.size() ||
+      left.sourceKeyTimes != right.sourceKeyTimes ||
+      left.sourceKeySplines.size() != right.sourceKeySplines.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < left.sourceKeySplines.size(); ++i) {
+    if (!SameSmilSpline(left.sourceKeySplines[i], right.sourceKeySplines[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CombineAlignedExactSequences(const SmilSequence& left, const SmilSequence& right,
+                                  ExactSequenceCombine mode, SmilSequence* result) {
+  if (result == nullptr || !SameExactSequenceStructure(left, right)) {
+    return false;
+  }
+  SmilSequence merged = left;
+  if (!CombineExactValues(left.initialValue, right.initialValue, mode, &merged.initialValue) ||
+      !CombineExactValues(left.finalValue, right.finalValue, mode, &merged.finalValue)) {
+    return false;
+  }
+  for (size_t i = 0; i < left.gates.size(); ++i) {
+    if (!CombineExactValues(left.gates[i].startValue, right.gates[i].startValue, mode,
+                            &merged.gates[i].startValue) ||
+        !CombineExactValues(left.gates[i].endValue, right.gates[i].endValue, mode,
+                            &merged.gates[i].endValue)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < left.events.size(); ++i) {
+    if (!CombineExactValues(left.events[i].value, right.events[i].value, mode,
+                            &merged.events[i].value)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < left.values.size(); ++i) {
+    if (!CombineExactValues(left.values[i], right.values[i], mode, &merged.values[i])) {
+      return false;
+    }
+  }
+  if (left.sourceKeyTrimmed) {
+    for (size_t i = 0; i < left.sourceKeyValues.size(); ++i) {
+      if (!CombineExactValues(left.sourceKeyValues[i], right.sourceKeyValues[i], mode,
+                              &merged.sourceKeyValues[i])) {
+        return false;
+      }
+    }
+  }
+  *result = std::move(merged);
+  return true;
+}
+
+bool ExpandExactSequenceWithConstant(const SmilSequence& scalar, bool firstAxis,
+                                     const std::string& constant, SmilSequence* result) {
+  if (result == nullptr || constant.empty()) {
+    return false;
+  }
+  const auto mode =
+      firstAxis ? ExactSequenceCombine::ScalarFirst : ExactSequenceCombine::ScalarSecond;
+  SmilSequence expanded = scalar;
+  if (!CombineExactValues(scalar.initialValue, constant, mode, &expanded.initialValue) ||
+      !CombineExactValues(scalar.finalValue, constant, mode, &expanded.finalValue)) {
+    return false;
+  }
+  for (size_t i = 0; i < scalar.gates.size(); ++i) {
+    if (!CombineExactValues(scalar.gates[i].startValue, constant, mode,
+                            &expanded.gates[i].startValue) ||
+        !CombineExactValues(scalar.gates[i].endValue, constant, mode,
+                            &expanded.gates[i].endValue)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < scalar.events.size(); ++i) {
+    if (!CombineExactValues(scalar.events[i].value, constant, mode, &expanded.events[i].value)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < scalar.values.size(); ++i) {
+    if (!CombineExactValues(scalar.values[i], constant, mode, &expanded.values[i])) {
+      return false;
+    }
+  }
+  if (scalar.sourceKeyTrimmed) {
+    for (size_t i = 0; i < scalar.sourceKeyValues.size(); ++i) {
+      if (!CombineExactValues(scalar.sourceKeyValues[i], constant, mode,
+                              &expanded.sourceKeyValues[i])) {
+        return false;
+      }
+    }
+  }
+  *result = std::move(expanded);
+  return true;
+}
+
+bool EvaluateExactInitialValue(const ExactChannelState& state, double* value) {
+  if (value == nullptr) {
+    return false;
+  }
+  if (!state.animated) {
+    *value = state.value;
+    return std::isfinite(*value);
+  }
+  const auto initial =
+      SVGTrackCompiler::Evaluate(state.binding->channel, state.timing.initialFrame);
+  const auto* number = std::get_if<float>(&initial);
+  if (number == nullptr || !std::isfinite(*number)) {
+    return false;
+  }
+  *value = static_cast<double>(*number);
+  return true;
+}
+
+bool TryConvertMatrixFloat(double value, float* result) {
+  if (result == nullptr || !std::isfinite(value)) {
+    return false;
+  }
+  float narrowed = static_cast<float>(value);
+  if (!std::isfinite(narrowed) || (value != 0 && narrowed == 0)) {
+    return false;
+  }
+  *result = narrowed;
+  return true;
+}
+
+bool ComposeExactHostMatrix(const std::vector<ExactTransformHost>& hosts, Matrix* result) {
+  if (result == nullptr) {
+    return false;
+  }
+  Matrix matrix = Matrix::Identity();
+  for (const auto& host : hosts) {
+    Matrix part = Matrix::Identity();
+    float first = 0;
+    float second = 0;
+    if (host.type == "translate") {
+      if (host.initialNumbers.size() != 2 ||
+          !TryConvertMatrixFloat(host.initialNumbers[0], &first) ||
+          !TryConvertMatrixFloat(host.initialNumbers[1], &second)) {
+        return false;
+      }
+      part = Matrix::Translate(first, second);
+    } else if (host.type == "rotate") {
+      if (host.initialNumbers.size() != 1 ||
+          !TryConvertMatrixFloat(host.initialNumbers[0], &first)) {
+        return false;
+      }
+      part = Matrix::Rotate(first);
+    } else if (host.type == "scale") {
+      if (host.initialNumbers.size() != 2 ||
+          !TryConvertMatrixFloat(host.initialNumbers[0], &first) ||
+          !TryConvertMatrixFloat(host.initialNumbers[1], &second)) {
+        return false;
+      }
+      part = Matrix::Scale(first, second);
+    } else {
+      return false;
+    }
+    matrix = matrix * part;
+  }
+  *result = matrix;
+  return std::isfinite(matrix.a) && std::isfinite(matrix.b) && std::isfinite(matrix.c) &&
+         std::isfinite(matrix.d) && std::isfinite(matrix.tx) && std::isfinite(matrix.ty);
+}
+
+bool AppendExactAnchorHosts(const ExactChannelState& anchorXState,
+                            const ExactChannelState& anchorYState, double sign,
+                            SVGTrackBudget* local, SVGClockIdPool* localIds,
+                            std::vector<ExactTransformHost>* hosts) {
+  if (local == nullptr || localIds == nullptr || hosts == nullptr ||
+      (!anchorXState.animated && !anchorYState.animated)) {
+    return false;
+  }
+  double initialX = 0;
+  double initialY = 0;
+  if (!EvaluateExactInitialValue(anchorXState, &initialX) ||
+      !EvaluateExactInitialValue(anchorYState, &initialY) || !std::isfinite(initialX) ||
+      !std::isfinite(initialY)) {
+    return false;
+  }
+  const double signedX = sign * initialX;
+  const double signedY = sign * initialY;
+  const float scale = sign < 0 ? -1.0f : 1.0f;
+  const float lowest = std::numeric_limits<float>::lowest();
+  const float highest = std::numeric_limits<float>::max();
+  if (anchorXState.animated && anchorYState.animated) {
+    SmilSequence xSequence = {};
+    SmilSequence ySequence = {};
+    if (!BuildFloatSequence(anchorXState.binding->channel,
+                            SVGTrackCompiler::Clock(*anchorXState.binding), scale, lowest, highest,
+                            &xSequence, local, anchorXState.timing.initialFrame, localIds, 0.0f,
+                            true) ||
+        !BuildFloatSequence(anchorYState.binding->channel,
+                            SVGTrackCompiler::Clock(*anchorYState.binding), scale, lowest, highest,
+                            &ySequence, local, anchorYState.timing.initialFrame, localIds, 0.0f,
+                            true)) {
+      return false;
+    }
+    if (CanMergeExactChannels(anchorXState, anchorYState)) {
+      SmilSequence merged = {};
+      if (!CombineAlignedExactSequences(xSequence, ySequence, ExactSequenceCombine::ScalarPair,
+                                        &merged)) {
+        return false;
+      }
+      SmilTiming timing = anchorXState.timing;
+      FinalizeExactTiming(&timing, &merged);
+      AppendExactAnimatedHost(hosts, "translate", {signedX, signedY}, std::move(merged), timing);
+      return true;
+    }
+    SmilSequence xExpanded = {};
+    SmilSequence yExpanded = {};
+    if (!ExpandExactSequenceWithConstant(xSequence, true, "0", &xExpanded) ||
+        !ExpandExactSequenceWithConstant(ySequence, false, "0", &yExpanded)) {
+      return false;
+    }
+    SmilTiming xTiming = anchorXState.timing;
+    SmilTiming yTiming = anchorYState.timing;
+    FinalizeExactTiming(&xTiming, &xExpanded);
+    FinalizeExactTiming(&yTiming, &yExpanded);
+    AppendExactAnimatedHost(hosts, "translate", {signedX, 0.0}, std::move(xExpanded), xTiming);
+    AppendExactAnimatedHost(hosts, "translate", {0.0, signedY}, std::move(yExpanded), yTiming);
+    return true;
+  }
+  const ExactChannelState& active = anchorXState.animated ? anchorXState : anchorYState;
+  const bool xAxis = anchorXState.animated;
+  SmilSequence scalar = {};
+  if (!BuildFloatSequence(active.binding->channel, SVGTrackCompiler::Clock(*active.binding), scale,
+                          lowest, highest, &scalar, local, active.timing.initialFrame, localIds,
+                          0.0f, true)) {
+    return false;
+  }
+  const double staticOther = sign * (xAxis ? initialY : initialX);
+  if (!std::isfinite(staticOther)) {
+    return false;
+  }
+  SmilSequence expanded = {};
+  if (!ExpandExactSequenceWithConstant(scalar, xAxis, FormatNumber(staticOther), &expanded)) {
+    return false;
+  }
+  SmilTiming timing = active.timing;
+  FinalizeExactTiming(&timing, &expanded);
+  AppendExactAnimatedHost(hosts, "translate", {signedX, signedY}, std::move(expanded), timing);
+  return true;
+}
+
+bool BuildExactLayerComponentHosts(const ExactChannelState& xState, const ExactChannelState& yState,
+                                   const ExactChannelState& rotationState,
+                                   const ExactChannelState& scaleXState,
+                                   const ExactChannelState& scaleYState,
+                                   const ExactChannelState& anchorXState,
+                                   const ExactChannelState& anchorYState, double layoutX,
+                                   double layoutY, SVGTrackBudget* budget, SVGClockIdPool* clockIds,
+                                   std::vector<ExactTransformHost>* hosts, Matrix* baseMatrix) {
+  if (budget == nullptr || clockIds == nullptr || hosts == nullptr) {
+    return false;
+  }
+  hosts->clear();
+  SVGTrackBudget local = MakeLocalExactBudget(*budget);
+  SVGClockIdPool localIds = {};
+  double initialX = 0;
+  double initialY = 0;
+  double initialRotation = 0;
+  double initialScaleX = 0;
+  double initialScaleY = 0;
+  double initialAnchorX = 0;
+  double initialAnchorY = 0;
+  if (!EvaluateExactInitialValue(xState, &initialX) ||
+      !EvaluateExactInitialValue(yState, &initialY) ||
+      !EvaluateExactInitialValue(rotationState, &initialRotation) ||
+      !EvaluateExactInitialValue(scaleXState, &initialScaleX) ||
+      !EvaluateExactInitialValue(scaleYState, &initialScaleY) ||
+      !EvaluateExactInitialValue(anchorXState, &initialAnchorX) ||
+      !EvaluateExactInitialValue(anchorYState, &initialAnchorY)) {
+    return false;
+  }
+  const bool dynamicAnchor = anchorXState.animated || anchorYState.animated;
+  const double anchorX = dynamicAnchor ? 0.0 : initialAnchorX;
+  const double anchorY = dynamicAnchor ? 0.0 : initialAnchorY;
+  const double initialTranslateX = initialX + anchorX + layoutX;
+  const double initialTranslateY = initialY + anchorY + layoutY;
+  if (!std::isfinite(initialTranslateX) || !std::isfinite(initialTranslateY)) {
+    return false;
+  }
+  if (xState.animated && yState.animated) {
+    SmilSequence xSequence = {};
+    SmilSequence ySequence = {};
+    if (!BuildTranslateSequence(*xState.binding, true, 0, 0, layoutX, 0, anchorX, 0,
+                                xState.timing.initialFrame, &xSequence, &local, &localIds, true) ||
+        !BuildTranslateSequence(*yState.binding, false, 0, 0, 0, layoutY, 0, anchorY,
+                                yState.timing.initialFrame, &ySequence, &local, &localIds, true)) {
+      return false;
+    }
+    if (CanMergeExactChannels(xState, yState)) {
+      SmilSequence merged = {};
+      if (!CombineAlignedExactSequences(xSequence, ySequence, ExactSequenceCombine::TranslatePair,
+                                        &merged)) {
+        return false;
+      }
+      SmilTiming timing = xState.timing;
+      FinalizeExactTiming(&timing, &merged);
+      AppendExactAnimatedHost(hosts, "translate", {initialTranslateX, initialTranslateY},
+                              std::move(merged), timing);
+    } else {
+      SmilTiming xTiming = xState.timing;
+      SmilTiming yTiming = yState.timing;
+      FinalizeExactTiming(&xTiming, &xSequence);
+      FinalizeExactTiming(&yTiming, &ySequence);
+      AppendExactAnimatedHost(hosts, "translate", {initialTranslateX, 0.0}, std::move(xSequence),
+                              xTiming);
+      AppendExactAnimatedHost(hosts, "translate", {0.0, initialTranslateY}, std::move(ySequence),
+                              yTiming);
+    }
+  } else if (xState.animated || yState.animated) {
+    const ExactChannelState& active = xState.animated ? xState : yState;
+    bool xAxis = xState.animated;
+    SmilSequence sequence = {};
+    if (!BuildTranslateSequence(*active.binding, xAxis, xState.value, yState.value, layoutX,
+                                layoutY, anchorX, anchorY, active.timing.initialFrame, &sequence,
+                                &local, &localIds, true)) {
+      return false;
+    }
+    SmilTiming timing = active.timing;
+    FinalizeExactTiming(&timing, &sequence);
+    AppendExactAnimatedHost(hosts, "translate", {initialTranslateX, initialTranslateY},
+                            std::move(sequence), timing);
+  } else if (initialTranslateX != 0 || initialTranslateY != 0) {
+    AppendExactStaticHost(hosts, "translate", {initialTranslateX, initialTranslateY},
+                          FormatNumber(initialTranslateX) + " " + FormatNumber(initialTranslateY));
+  }
+  if (dynamicAnchor &&
+      !AppendExactAnchorHosts(anchorXState, anchorYState, 1.0, &local, &localIds, hosts)) {
+    return false;
+  }
+  if (rotationState.animated) {
+    SmilSequence sequence = {};
+    if (!BuildFloatSequence(
+            rotationState.binding->channel, SVGTrackCompiler::Clock(*rotationState.binding), 1.0f,
+            std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), &sequence,
+            &local, rotationState.timing.initialFrame, &localIds, 0.0f, true)) {
+      return false;
+    }
+    SmilTiming timing = rotationState.timing;
+    FinalizeExactTiming(&timing, &sequence);
+    AppendExactAnimatedHost(hosts, "rotate", {initialRotation}, std::move(sequence), timing);
+  } else if (initialRotation != 0) {
+    AppendExactStaticHost(hosts, "rotate", {initialRotation}, FormatNumber(initialRotation));
+  }
+  if (scaleXState.animated && scaleYState.animated) {
+    SmilSequence xSequence = {};
+    SmilSequence ySequence = {};
+    if (!BuildFloatSequence(
+            scaleXState.binding->channel, SVGTrackCompiler::Clock(*scaleXState.binding), 1.0f,
+            std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), &xSequence,
+            &local, scaleXState.timing.initialFrame, &localIds, 0.0f, true) ||
+        !BuildFloatSequence(
+            scaleYState.binding->channel, SVGTrackCompiler::Clock(*scaleYState.binding), 1.0f,
+            std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), &ySequence,
+            &local, scaleYState.timing.initialFrame, &localIds, 0.0f, true)) {
+      return false;
+    }
+    if (CanMergeExactChannels(scaleXState, scaleYState)) {
+      SmilSequence merged = {};
+      if (!CombineAlignedExactSequences(xSequence, ySequence, ExactSequenceCombine::ScalarPair,
+                                        &merged)) {
+        return false;
+      }
+      SmilTiming timing = scaleXState.timing;
+      FinalizeExactTiming(&timing, &merged);
+      AppendExactAnimatedHost(hosts, "scale", {initialScaleX, initialScaleY}, std::move(merged),
+                              timing);
+    } else {
+      SmilSequence first = {};
+      SmilSequence second = {};
+      if (!ExpandExactSequenceWithConstant(xSequence, true, "1", &first) ||
+          !ExpandExactSequenceWithConstant(ySequence, false, "1", &second)) {
+        return false;
+      }
+      SmilTiming xTiming = scaleXState.timing;
+      SmilTiming yTiming = scaleYState.timing;
+      FinalizeExactTiming(&xTiming, &first);
+      FinalizeExactTiming(&yTiming, &second);
+      AppendExactAnimatedHost(hosts, "scale", {initialScaleX, 1.0}, std::move(first), xTiming);
+      AppendExactAnimatedHost(hosts, "scale", {1.0, initialScaleY}, std::move(second), yTiming);
+    }
+  } else if (scaleXState.animated || scaleYState.animated) {
+    const ExactChannelState& active = scaleXState.animated ? scaleXState : scaleYState;
+    bool xAxis = scaleXState.animated;
+    SmilSequence sequence = {};
+    if (!BuildFloatSequence(active.binding->channel, SVGTrackCompiler::Clock(*active.binding), 1.0f,
+                            std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(),
+                            &sequence, &local, active.timing.initialFrame, &localIds, 0.0f, true)) {
+      return false;
+    }
+    double staticValue = xAxis ? scaleYState.value : scaleXState.value;
+    if (!std::isfinite(staticValue)) {
+      return false;
+    }
+    SmilSequence expanded = {};
+    if (!ExpandExactSequenceWithConstant(sequence, xAxis, FormatNumber(staticValue), &expanded)) {
+      return false;
+    }
+    SmilTiming timing = active.timing;
+    FinalizeExactTiming(&timing, &expanded);
+    std::vector<double> initialNumbers = xAxis ? std::vector<double>{initialScaleX, staticValue}
+                                               : std::vector<double>{staticValue, initialScaleY};
+    AppendExactAnimatedHost(hosts, "scale", std::move(initialNumbers), std::move(expanded), timing);
+  } else if (initialScaleX != 1 || initialScaleY != 1) {
+    AppendExactStaticHost(hosts, "scale", {initialScaleX, initialScaleY},
+                          FormatNumber(initialScaleX) + " " + FormatNumber(initialScaleY));
+  }
+  if (dynamicAnchor) {
+    if (!AppendExactAnchorHosts(anchorXState, anchorYState, -1.0, &local, &localIds, hosts)) {
+      return false;
+    }
+  } else if (anchorX != 0 || anchorY != 0) {
+    AppendExactStaticHost(hosts, "translate", {-anchorX, -anchorY},
+                          FormatNumber(-anchorX) + " " + FormatNumber(-anchorY));
+  }
+  if (hosts->empty()) {
+    return false;
+  }
+  Matrix composed = {};
+  if (!ComposeExactHostMatrix(*hosts, &composed)) {
+    return false;
+  }
+  std::vector<SmilSequence*> sequences = {};
+  for (auto& host : *hosts) {
+    if (host.animated) {
+      sequences.push_back(&host.sequence);
+    }
+  }
+  if (!CommitExactSequences(budget, clockIds, sequences)) {
+    return false;
+  }
+  if (baseMatrix != nullptr) {
+    *baseMatrix = composed;
+  }
+  return true;
+}
 
 bool SerializeCompiledValue(const KeyValue& value, const char* attributeName, std::string* result) {
   if (const auto* number = std::get_if<float>(&value)) {
@@ -2941,6 +3887,120 @@ void SVGAnimationWriter::RejectFatalTrack(const std::string& message, const char
   _budget.reject(message);
 }
 
+namespace {
+
+template <typename Track>
+void AppendTrackSubdivisionDiagnostic(std::vector<SVGDiagnostic>* diagnostics,
+                                      const std::string& instancePath, const Node* source,
+                                      const char* output, const Track& track, const char* reason) {
+  if (diagnostics == nullptr || track.segments.size() < 2) {
+    return;
+  }
+  std::vector<double> addedFrames = {};
+  double affectedStart = 0;
+  double affectedEnd = 0;
+  bool hasRange = false;
+  size_t eventIndex = 0;
+  for (size_t i = 1; i < track.segments.size(); ++i) {
+    double frame = track.segments[i].startFrame;
+    if (!std::isfinite(frame)) {
+      continue;
+    }
+    while (eventIndex < track.events.size() && track.events[eventIndex].frame < frame) {
+      ++eventIndex;
+    }
+    if (eventIndex < track.events.size() && track.events[eventIndex].frame == frame) {
+      continue;
+    }
+    if (!addedFrames.empty() && addedFrames.back() == frame) {
+      continue;
+    }
+    addedFrames.push_back(frame);
+    double intervalStart = track.segments[i - 1].startFrame;
+    double intervalEnd = track.segments[i].endFrame;
+    if (eventIndex > 0 && eventIndex < track.events.size()) {
+      intervalStart = track.events[eventIndex - 1].frame;
+      intervalEnd = track.events[eventIndex].frame;
+    }
+    if (!hasRange) {
+      affectedStart = intervalStart;
+      affectedEnd = intervalEnd;
+      hasRange = true;
+    } else {
+      affectedStart = std::min(affectedStart, intervalStart);
+      affectedEnd = std::max(affectedEnd, intervalEnd);
+    }
+  }
+  if (addedFrames.empty()) {
+    return;
+  }
+  double startFrame = affectedStart;
+  double endFrame = affectedEnd;
+  double frameRate = track.clock.frameRate;
+  std::string range = {};
+  if (std::isfinite(frameRate) && frameRate > 0) {
+    range = FormatSeconds(startFrame / frameRate) + ".." + FormatSeconds(endFrame / frameRate);
+  } else {
+    range = FormatNumber(startFrame) + ".." + FormatNumber(endFrame);
+  }
+  const std::string outputName = output == nullptr ? std::string() : output;
+  const std::string reasonText = reason == nullptr ? std::string() : reason;
+  SVGDiagnostic diagnostic = {};
+  diagnostic.reasonCode = "animation-sampled";
+  diagnostic.instancePath = instancePath;
+  diagnostic.nodeId = source == nullptr ? "" : source->id;
+  diagnostic.sourceLine = source == nullptr ? -1 : source->sourceLine;
+  diagnostic.channelOrOutput = outputName;
+  diagnostic.outputClass = "native";
+  diagnostic.stateSource = "animation";
+  diagnostic.consumedRangeOrFreezeTime = range;
+  diagnostic.message = "Derived '" + outputName + "' track over " + range + " added " +
+                       std::to_string(addedFrames.size()) +
+                       " interior sample point(s): " + reasonText;
+  diagnostic.action = SVGDiagnosticAction::Approximated;
+  diagnostics->push_back(std::move(diagnostic));
+}
+
+}  // namespace
+
+void SVGAnimationWriter::ReportTrackSubdivision(const Node* source, const char* output,
+                                                const SVGCompiledNumericTrack& track,
+                                                const char* reason) {
+  AppendTrackSubdivisionDiagnostic(_diagnostics, ActiveInstancePath(), source, output, track,
+                                   reason);
+}
+
+void SVGAnimationWriter::ReportTrackSubdivision(const Node* source, const char* output,
+                                                const SVGCompiledTrack& track, const char* reason) {
+  AppendTrackSubdivisionDiagnostic(_diagnostics, ActiveInstancePath(), source, output, track,
+                                   reason);
+}
+
+void SVGAnimationWriter::ReportSampledRange(const Node* source, const char* output,
+                                            double startSeconds, double endSeconds,
+                                            size_t addedSamples, const char* reason) {
+  if (_diagnostics == nullptr || addedSamples == 0 || !std::isfinite(startSeconds) ||
+      !std::isfinite(endSeconds)) {
+    return;
+  }
+  const std::string range = FormatSeconds(startSeconds) + ".." + FormatSeconds(endSeconds);
+  const std::string outputName = output == nullptr ? std::string() : output;
+  const std::string reasonText = reason == nullptr ? std::string() : reason;
+  SVGDiagnostic diagnostic = {};
+  diagnostic.reasonCode = "animation-sampled";
+  diagnostic.instancePath = ActiveInstancePath();
+  diagnostic.nodeId = source == nullptr ? "" : source->id;
+  diagnostic.sourceLine = source == nullptr ? -1 : source->sourceLine;
+  diagnostic.channelOrOutput = outputName;
+  diagnostic.outputClass = "native";
+  diagnostic.stateSource = "animation";
+  diagnostic.consumedRangeOrFreezeTime = range;
+  diagnostic.message = "Derived '" + outputName + "' track over " + range + " added " +
+                       std::to_string(addedSamples) + " interior sample point(s): " + reasonText;
+  diagnostic.action = SVGDiagnosticAction::Approximated;
+  _diagnostics->push_back(std::move(diagnostic));
+}
+
 bool SVGAnimationWriter::HasLayerAnimates(const Layer* layer) const {
   return _plan != nullptr && BindingsFor(layer) != nullptr;
 }
@@ -3279,16 +4339,22 @@ bool SVGAnimationWriter::WriteElementOpacityAnimates(XMLBuilder& out,
     factors.push_back({perStep[i], 0, steps[i].group->alpha});
   }
   SmilSequence sequence;
+  SVGCompiledNumericTrack compiled = {};
   if (!BuildProductSequence(factors, nonGroupAlphaMultiplier, SVGTrackCompiler::Clock(*primary),
-                            &_budget, &sequence, &_clockIdPool)) {
+                            &_budget, &sequence, &_clockIdPool, &compiled)) {
     return false;
   }
   if (timing.mirror) {
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2.0;
   }
-  return WriteAnimateElement(out, &_budget, attributeName, nullptr, false, sequence, timing,
-                             nullptr, nullptr, &_clockIdPool);
+  const bool wrote = WriteAnimateElement(out, &_budget, attributeName, nullptr, false, sequence,
+                                         timing, nullptr, nullptr, &_clockIdPool);
+  if (wrote) {
+    ReportTrackSubdivision(steps[0].group, attributeName, compiled,
+                           "group alpha product requires derived sampling");
+  }
+  return wrote;
 }
 
 namespace {
@@ -3345,8 +4411,8 @@ bool BuildCompiledNumericSequence(const SVGCompiledNumericTrack& compiled, SVGTr
 
 bool BuildNumericSequence(const SVGNumericTrackEvaluator& evaluator,
                           const std::vector<const Channel*>& channels, const SVGTrackClock& clock,
-                          SVGTrackBudget* budget, SmilSequence* sequence,
-                          SVGClockIdPool* clockIds) {
+                          SVGTrackBudget* budget, SmilSequence* sequence, SVGClockIdPool* clockIds,
+                          SVGCompiledNumericTrack* compiledOut = nullptr) {
   SVGCompiledNumericTrack compiled = {};
   if (!SVGTrackCompiler::CompileLinear(evaluator, channels, clock, budget, &compiled) ||
       !BuildCompiledNumericSequence(compiled, budget, sequence, clockIds)) {
@@ -3355,13 +4421,17 @@ bool BuildNumericSequence(const SVGNumericTrackEvaluator& evaluator,
   if (channels.size() == 1) {
     MarkSourceKeySpanFromChannel(channels.front(), clock, sequence);
   }
+  if (compiledOut != nullptr) {
+    *compiledOut = std::move(compiled);
+  }
   return true;
 }
 
 bool WriteExpressionAttribute(XMLBuilder& out, const SVGExpressionEvaluator& evaluator,
                               SVGTrackBudget* budget, const char* attributeName,
                               const char* transformType = nullptr, bool replace = false,
-                              SVGClockIdPool* clockIds = nullptr, bool preferGated = false) {
+                              SVGClockIdPool* clockIds = nullptr, bool preferGated = false,
+                              SVGCompiledNumericTrack* compiledOut = nullptr) {
   SVGCompiledNumericTrack compiled = {};
   SmilSequence sequence = {};
   SmilTiming timing = {};
@@ -3370,6 +4440,9 @@ bool WriteExpressionAttribute(XMLBuilder& out, const SVGExpressionEvaluator& eva
       !ResolveTiming(compiled.clock, &timing)) {
     budget->reject("derived attribute could not resolve its complete source clocks");
     return false;
+  }
+  if (compiledOut != nullptr) {
+    *compiledOut = compiled;
   }
   sequence.preferGated = preferGated;
   return WriteAnimateElement(out, budget, attributeName, transformType, replace, sequence, timing,
@@ -3649,7 +4722,8 @@ class ProductTrackEvaluator : public SVGNumericTrackEvaluator {
 
 bool BuildProductSequence(const std::vector<ProductFactor>& factors, double scale,
                           const SVGTrackClock& clock, SVGTrackBudget* budget,
-                          SmilSequence* sequence, SVGClockIdPool* clockIds) {
+                          SmilSequence* sequence, SVGClockIdPool* clockIds,
+                          SVGCompiledNumericTrack* compiledOut) {
   TrackTolerance tolerance(budget, budget->alphaTolerance);
   ProductTrackEvaluator evaluator = {};
   evaluator.factors = factors;
@@ -3658,13 +4732,14 @@ bool BuildProductSequence(const std::vector<ProductFactor>& factors, double scal
   for (const auto& factor : factors) {
     channels.push_back(factor.channel);
   }
-  return BuildNumericSequence(evaluator, channels, clock, budget, sequence, clockIds);
+  return BuildNumericSequence(evaluator, channels, clock, budget, sequence, clockIds, compiledOut);
 }
 
 // Emits one scalar attribute track from a channel that may be null (static value only).
 bool WriteScalarTrack(XMLBuilder& out, const Channel* channel, float staticValue,
                       const SVGTrackClock& clock, SmilTiming timing, const char* attributeName,
-                      SVGTrackBudget* budget, SVGClockIdPool* clockIds) {
+                      SVGTrackBudget* budget, SVGClockIdPool* clockIds,
+                      SVGCompiledTrack* compiledOut = nullptr) {
   if (channel == nullptr) {
     WriteGateSet(out, attributeName, FormatNumber(staticValue), "0s", "", true);
     return true;
@@ -3672,7 +4747,7 @@ bool WriteScalarTrack(XMLBuilder& out, const Channel* channel, float staticValue
   SmilSequence sequence;
   if (!BuildFloatSequence(channel, clock, 1, std::numeric_limits<float>::lowest(),
                           std::numeric_limits<float>::max(), &sequence, budget, timing.initialFrame,
-                          clockIds)) {
+                          clockIds, 0.0f, false, compiledOut)) {
     return false;
   }
   if (timing.mirror) {
@@ -3823,6 +4898,242 @@ float SVGAnimationWriter::MaxChannelMagnitude(const Node* node, const char* chan
   return static_cast<float>(result);
 }
 
+namespace {
+
+// A bounded scalar source such as a blur sigma or radial radius can keep authored keys only when
+// every key and Bezier value control stays within the requested lower bound.
+bool FloatChannelCurveAtLeast(const Channel* channel, double minimum) {
+  if (channel == nullptr || channel->valueType() != ChannelValueType::Float ||
+      !std::isfinite(minimum)) {
+    return false;
+  }
+  const auto* typed = static_cast<const TypedChannel<float>*>(channel);
+  const auto& keys = typed->keyframes;
+  if (keys.empty()) {
+    return false;
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (!std::isfinite(keys[i].value) || static_cast<double>(keys[i].value) < minimum) {
+      return false;
+    }
+    if (i + 1 == keys.size()) {
+      continue;
+    }
+    if (keys[i + 1].time <= keys[i].time) {
+      return false;
+    }
+    const auto interpolation = keys[i].interpolation;
+    if (IsHold(interpolation) || interpolation == KeyframeInterpolationType::Linear) {
+      continue;
+    }
+    if (interpolation != KeyframeInterpolationType::Bezier) {
+      return false;
+    }
+    const auto& out = keys[i].bezierOut;
+    const auto& in = keys[i + 1].bezierIn;
+    if (!std::isfinite(out.x) || !std::isfinite(out.y) || !std::isfinite(in.x) ||
+        !std::isfinite(in.y)) {
+      return false;
+    }
+    double delta = static_cast<double>(keys[i + 1].value) - static_cast<double>(keys[i].value);
+    double first = static_cast<double>(keys[i].value) + delta * static_cast<double>(out.y);
+    double second = static_cast<double>(keys[i].value) + delta * static_cast<double>(in.y);
+    if (!std::isfinite(first) || !std::isfinite(second) || first < minimum || second < minimum) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool InitExactBlurAxis(const SVGAnimationBinding* binding, double fallback,
+                       ExactChannelState* state) {
+  if (state == nullptr || !std::isfinite(fallback)) {
+    return false;
+  }
+  *state = {};
+  if (binding == nullptr) {
+    state->value = std::max(0.0, fallback);
+    return true;
+  }
+  if (binding->channel == nullptr || binding->channel->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  ExactChannelState initialized = {};
+  if (!InitExactChannelState(binding, std::max(0.0, fallback), &initialized)) {
+    return false;
+  }
+  if (!initialized.animated) {
+    if (!std::isfinite(initialized.value)) {
+      return false;
+    }
+    initialized.value = std::max(0.0, initialized.value);
+  } else if (!FloatChannelCurveAtLeast(binding->channel, 0.0)) {
+    return false;
+  }
+  *state = std::move(initialized);
+  return true;
+}
+
+std::string FormatBlurPair(double x, double y) {
+  return FormatNumber(x) + " " + FormatNumber(y);
+}
+
+bool BuildConstantBlurSequence(double x, double y, SmilSequence* sequence) {
+  if (sequence == nullptr || !std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0) {
+    return false;
+  }
+  *sequence = {};
+  const std::string value = FormatBlurPair(x, y);
+  sequence->initialValue = value;
+  sequence->finalValue = value;
+  sequence->values.push_back(value);
+  return true;
+}
+
+bool BuildExactBlurAxisSequence(const ExactChannelState& state, bool xAxis, double otherValue,
+                                const SVGTrackBudget& parentBudget, SmilSequence* sequence,
+                                SmilTiming* timing) {
+  if (!state.animated || state.binding == nullptr || state.binding->animation == nullptr ||
+      sequence == nullptr || timing == nullptr || !std::isfinite(otherValue)) {
+    return false;
+  }
+  SVGTrackBudget local = MakeLocalExactBudget(parentBudget);
+  SVGClockIdPool localIds = {};
+  SmilSequence scalar = {};
+  if (!BuildFloatSequence(state.binding->channel, SVGTrackCompiler::Clock(*state.binding), 1.0f,
+                          std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(),
+                          &scalar, &local, state.timing.initialFrame, &localIds, 0.0f, true) ||
+      local.failed) {
+    return false;
+  }
+  SmilSequence expanded = {};
+  if (!ExpandExactSequenceWithConstant(scalar, xAxis, FormatNumber(std::max(0.0, otherValue)),
+                                       &expanded)) {
+    return false;
+  }
+  *sequence = std::move(expanded);
+  *timing = state.timing;
+  return true;
+}
+
+bool BuildMergedBlurSequence(const ExactChannelState& xState, const ExactChannelState& yState,
+                             const SVGTrackBudget& parentBudget, SmilSequence* sequence,
+                             SmilTiming* timing) {
+  if (xState.binding == nullptr || yState.binding == nullptr || sequence == nullptr ||
+      timing == nullptr) {
+    return false;
+  }
+  const auto clock = SVGTrackCompiler::Clock(*xState.binding);
+  SVGTrackBudget local = MakeLocalExactBudget(parentBudget);
+  SVGClockIdPool localIds = {};
+  SmilSequence xSequence = {};
+  SmilSequence ySequence = {};
+  const float lowest = std::numeric_limits<float>::lowest();
+  const float highest = std::numeric_limits<float>::max();
+  if (!BuildFloatSequence(xState.binding->channel, clock, 1.0f, lowest, highest, &xSequence, &local,
+                          xState.timing.initialFrame, &localIds, 0.0f, true) ||
+      local.failed) {
+    return false;
+  }
+  local.failed = false;
+  local.failureReason.clear();
+  local.totalSamples = 0;
+  if (!BuildFloatSequence(yState.binding->channel, clock, 1.0f, lowest, highest, &ySequence, &local,
+                          yState.timing.initialFrame, &localIds, 0.0f, true) ||
+      local.failed) {
+    return false;
+  }
+  SmilSequence merged = {};
+  if (!CombineAlignedExactSequences(xSequence, ySequence, ExactSequenceCombine::ScalarPair,
+                                    &merged)) {
+    return false;
+  }
+  *sequence = std::move(merged);
+  *timing = xState.timing;
+  return true;
+}
+
+}  // namespace
+
+bool SVGAnimationWriter::HasFilterBlurAxisAnimates(const Node* node, bool yAxis) const {
+  if (_plan == nullptr || node == nullptr) {
+    return false;
+  }
+  return FindBinding(node, yAxis ? "blurY" : "blurX") != nullptr;
+}
+
+bool SVGAnimationWriter::WriteFilterBlurAxisAnimates(XMLBuilder& out, const Node* node,
+                                                     bool yAxis) {
+  if (_plan == nullptr || node == nullptr) {
+    return false;
+  }
+  const char* channelName = yAxis ? "blurY" : "blurX";
+  auto* binding = FindBinding(node, channelName);
+  if (binding == nullptr) {
+    return false;
+  }
+  if (!ValidateOutput(node, channelName, SVGChannelConsumer::Filter,
+                      SVGChannelRepresentation::Attribute)) {
+    return false;
+  }
+  SmilTiming timing = {};
+  if (!ResolveTiming(*binding, &timing)) {
+    RejectTrack("filter blur axis animation has an invalid source clock.", node);
+    return false;
+  }
+  ExactChannelState state = {};
+  if (InitExactBlurAxis(binding, 0.0, &state)) {
+    SmilSequence sequence = {};
+    SmilTiming exactTiming = {};
+    bool built = false;
+    if (!state.animated) {
+      built = BuildConstantBlurSequence(yAxis ? 0.0 : state.value, yAxis ? state.value : 0.0,
+                                        &sequence);
+    } else {
+      built = BuildExactBlurAxisSequence(state, !yAxis, 0.0, _budget, &sequence, &exactTiming);
+    }
+    if (built) {
+      if (!state.animated) {
+        if (_budget.reserve(1, 0) &&
+            WriteAnimateElement(out, &_budget, "stdDeviation", nullptr, false, sequence, timing,
+                                nullptr, nullptr, &_clockIdPool)) {
+          return true;
+        }
+        if (failed() || out.failed()) {
+          return false;
+        }
+      } else {
+        FinalizeExactTiming(&exactTiming, &sequence);
+        std::vector<SmilSequence*> sequences = {&sequence};
+        if (CommitExactSequences(&_budget, &_clockIdPool, sequences) &&
+            WriteAnimateElement(out, &_budget, "stdDeviation", nullptr, false, sequence,
+                                exactTiming, nullptr, nullptr, &_clockIdPool)) {
+          return true;
+        }
+        if (failed() || out.failed()) {
+          return false;
+        }
+      }
+    }
+  }
+  if (failed()) {
+    return false;
+  }
+  SVGExpressionEvaluator expression;
+  size_t value = expression.Keyframe(*binding);
+  value = expression.Binary(SVGExpressionOperator::Max, value, expression.Constant(0));
+  size_t zero = expression.Constant(0);
+  expression.Outputs(yAxis ? std::vector<size_t>{zero, value} : std::vector<size_t>{value, zero});
+  SVGCompiledNumericTrack compiled = {};
+  if (!WriteExpressionAttribute(out, expression, &_budget, "stdDeviation", nullptr, false,
+                                &_clockIdPool, false, &compiled)) {
+    return false;
+  }
+  ReportTrackSubdivision(node, "stdDeviation", compiled,
+                         "blur axis easing or zero clamp requires derived sampling");
+  return true;
+}
+
 bool SVGAnimationWriter::WriteFilterBlurAnimates(XMLBuilder& out, const Node* node) {
   if (_plan == nullptr || node == nullptr) {
     return false;
@@ -3838,16 +5149,93 @@ bool SVGAnimationWriter::WriteFilterBlurAnimates(XMLBuilder& out, const Node* no
                       SVGChannelRepresentation::Attribute)) {
     return false;
   }
+  const double staticX = static_cast<double>(StaticNodeFloat(node, "blurX"));
+  const double staticY = static_cast<double>(StaticNodeFloat(node, "blurY"));
+  SmilTiming timing = {};
+  if (xBinding != nullptr && !ResolveTiming(*xBinding, &timing)) {
+    RejectTrack("filter blur animation has an invalid source clock.", node);
+    return false;
+  }
+  if (yBinding != nullptr && !ResolveTiming(*yBinding, &timing)) {
+    RejectTrack("filter blur animation has an invalid source clock.", node);
+    return false;
+  }
+  ExactChannelState xState = {};
+  ExactChannelState yState = {};
+  const bool exactAxes = InitExactBlurAxis(xBinding, staticX, &xState) &&
+                         InitExactBlurAxis(yBinding, staticY, &yState);
+  if (exactAxes) {
+    if (!xState.animated && !yState.animated) {
+      SmilSequence constant = {};
+      if (BuildConstantBlurSequence(xState.value, yState.value, &constant) &&
+          _budget.reserve(1, 0) &&
+          WriteAnimateElement(out, &_budget, "stdDeviation", nullptr, false, constant, timing,
+                              nullptr, nullptr, &_clockIdPool)) {
+        return true;
+      }
+      if (failed() || out.failed()) {
+        return false;
+      }
+    } else if (xState.animated && yState.animated) {
+      if (CanMergeExactChannels(xState, yState)) {
+        SmilSequence merged = {};
+        SmilTiming exactTiming = {};
+        if (BuildMergedBlurSequence(xState, yState, _budget, &merged, &exactTiming)) {
+          FinalizeExactTiming(&exactTiming, &merged);
+          std::vector<SmilSequence*> sequences = {&merged};
+          if (CommitExactSequences(&_budget, &_clockIdPool, sequences) &&
+              WriteAnimateElement(out, &_budget, "stdDeviation", nullptr, false, merged,
+                                  exactTiming, nullptr, nullptr, &_clockIdPool)) {
+            return true;
+          }
+          if (failed() || out.failed()) {
+            return false;
+          }
+        }
+      }
+    } else {
+      const ExactChannelState& active = xState.animated ? xState : yState;
+      const bool xAxis = xState.animated;
+      const double otherValue = xAxis ? yState.value : xState.value;
+      SmilSequence sequence = {};
+      SmilTiming exactTiming = {};
+      if (BuildExactBlurAxisSequence(active, xAxis, otherValue, _budget, &sequence, &exactTiming)) {
+        FinalizeExactTiming(&exactTiming, &sequence);
+        std::vector<SmilSequence*> sequences = {&sequence};
+        if (CommitExactSequences(&_budget, &_clockIdPool, sequences) &&
+            WriteAnimateElement(out, &_budget, "stdDeviation", nullptr, false, sequence,
+                                exactTiming, nullptr, nullptr, &_clockIdPool)) {
+          return true;
+        }
+        if (failed() || out.failed()) {
+          return false;
+        }
+      }
+    }
+  }
+  if (failed()) {
+    return false;
+  }
   SVGExpressionEvaluator expression;
-  size_t x = xBinding != nullptr ? expression.Keyframe(*xBinding)
-                                 : expression.Constant(StaticNodeFloat(node, "blurX"));
-  size_t y = yBinding != nullptr ? expression.Keyframe(*yBinding)
-                                 : expression.Constant(StaticNodeFloat(node, "blurY"));
+  size_t x = xBinding != nullptr ? expression.Keyframe(*xBinding) : expression.Constant(staticX);
+  size_t y = yBinding != nullptr ? expression.Keyframe(*yBinding) : expression.Constant(staticY);
   x = expression.Binary(SVGExpressionOperator::Max, x, expression.Constant(0));
   y = expression.Binary(SVGExpressionOperator::Max, y, expression.Constant(0));
   expression.Outputs({x, y});
-  return WriteExpressionAttribute(out, expression, &_budget, "stdDeviation", nullptr, false,
-                                  &_clockIdPool);
+  SVGCompiledNumericTrack compiled = {};
+  if (!WriteExpressionAttribute(out, expression, &_budget, "stdDeviation", nullptr, false,
+                                &_clockIdPool, false, &compiled)) {
+    return false;
+  }
+  const bool differentAxes = xBinding != nullptr && yBinding != nullptr &&
+                             xBinding->animation != nullptr && yBinding->animation != nullptr &&
+                             !SameExactFloatSchedule(xBinding->channel, yBinding->channel);
+  ReportTrackSubdivision(
+      node, "stdDeviation", compiled,
+      differentAxes
+          ? "blur axes have different key times or easing; coupled stdDeviation is derived"
+          : "blur source easing or zero clamp requires derived sampling");
+  return true;
 }
 
 bool SVGAnimationWriter::WriteFilterOffsetAnimates(XMLBuilder& out, const Node* node) {
@@ -3879,12 +5267,15 @@ bool SVGAnimationWriter::WriteFilterOffsetAnimates(XMLBuilder& out, const Node* 
       RejectTrack("filter offset animation has an invalid source clock.", node);
       return false;
     }
+    SVGCompiledTrack compiled = {};
     if (!WriteScalarTrack(out, binding->channel, StaticNodeFloat(node, names[i]),
                           SVGTrackCompiler::Clock(*binding), timing, attributes[i], &_budget,
-                          &_clockIdPool)) {
+                          &_clockIdPool, &compiled)) {
       RejectTrack("filter offset track emission failed.", node);
       return false;
     }
+    ReportTrackSubdivision(node, attributes[i], compiled,
+                           "filter offset easing cannot be represented by one native spline");
     wrote = true;
   }
   return wrote && !failed();
@@ -3921,9 +5312,10 @@ bool SVGAnimationWriter::WriteFloodColorAnimates(XMLBuilder& out, const Node* no
   }
   SmilSequence colorSequence;
   SmilSequence alphaSequence;
+  SVGCompiledTrack compiled = {};
   if (!BuildColorSequences(binding->channel, SVGTrackCompiler::Clock(*binding), 1.0f,
                            &colorSequence, &alphaSequence, &_budget, timing.initialFrame,
-                           &_clockIdPool)) {
+                           &_clockIdPool, false, &compiled)) {
     return false;
   }
   if (timing.mirror) {
@@ -3931,10 +5323,15 @@ bool SVGAnimationWriter::WriteFloodColorAnimates(XMLBuilder& out, const Node* no
     ApplyPingPong(&alphaSequence);
     timing.durationSeconds *= 2.0;
   }
-  return WriteAnimateElement(out, &_budget, "flood-color", nullptr, false, colorSequence, timing,
-                             nullptr, nullptr, &_clockIdPool) &&
-         WriteAnimateElement(out, &_budget, "flood-opacity", nullptr, false, alphaSequence, timing,
-                             nullptr, nullptr, &_clockIdPool);
+  const bool wrote = WriteAnimateElement(out, &_budget, "flood-color", nullptr, false,
+                                         colorSequence, timing, nullptr, nullptr, &_clockIdPool) &&
+                     WriteAnimateElement(out, &_budget, "flood-opacity", nullptr, false,
+                                         alphaSequence, timing, nullptr, nullptr, &_clockIdPool);
+  if (wrote) {
+    ReportTrackSubdivision(node, "flood-color", compiled,
+                           "flood colour easing requires derived sampling");
+  }
+  return wrote;
 }
 
 bool SVGAnimationWriter::HasShapeGeometryAnimates(const Node* element) const {
@@ -4409,129 +5806,103 @@ bool EmitNumericComponent(XMLBuilder& out, const char* attributeName,
                              nullptr, clockIds);
 }
 
-struct GeometryAttributeBinding {
-  const char* attributeName = nullptr;
-  float scale = 1.0f;
-  float offset = 0.0f;
-  float minValue = std::numeric_limits<float>::lowest();
-  float maxValue = std::numeric_limits<float>::max();
-};
-
-struct ShapeGeometryFastPath {
-  const SVGAnimationBinding* binding = nullptr;
-  std::vector<GeometryAttributeBinding> attributes = {};
-};
-
-bool AppendGeometryAttribute(ShapeGeometryFastPath* path, const char* attributeName, float scale,
-                             float offset, float minValue = std::numeric_limits<float>::lowest(),
-                             float maxValue = std::numeric_limits<float>::max()) {
-  if (path == nullptr || attributeName == nullptr || !std::isfinite(scale) ||
-      !std::isfinite(offset) || !std::isfinite(minValue) || !std::isfinite(maxValue) ||
-      minValue > maxValue) {
+bool CompiledNumericComponentIsConstant(const SVGCompiledNumericTrack& compiled, size_t index) {
+  if (index >= compiled.initialValue.size() || index >= compiled.finalValue.size()) {
     return false;
   }
-  path->attributes.push_back({attributeName, scale, offset, minValue, maxValue});
-  return true;
-}
-
-bool MapShapeGeometryAttributes(bool isRectangle, const char* channelName, const Point& position,
-                                const Size& size, ShapeGeometryFastPath* path) {
-  if (path == nullptr || channelName == nullptr) {
+  double value = compiled.initialValue[index];
+  if (!std::isfinite(value) || compiled.finalValue[index] != value) {
     return false;
   }
-  float halfWidth = size.width * 0.5f;
-  float halfHeight = size.height * 0.5f;
-  if (isRectangle) {
-    if (std::strcmp(channelName, "position.x") == 0) {
-      return AppendGeometryAttribute(path, "x", 1.0f, -halfWidth);
-    }
-    if (std::strcmp(channelName, "position.y") == 0) {
-      return AppendGeometryAttribute(path, "y", 1.0f, -halfHeight);
-    }
-    // A size change keeps the authored center, so the top-left x/y follow the half-size shift.
-    if (std::strcmp(channelName, "size.width") == 0) {
-      return AppendGeometryAttribute(path, "width", 1.0f, 0.0f) &&
-             AppendGeometryAttribute(path, "x", -0.5f, position.x);
-    }
-    if (std::strcmp(channelName, "size.height") == 0) {
-      return AppendGeometryAttribute(path, "height", 1.0f, 0.0f) &&
-             AppendGeometryAttribute(path, "y", -0.5f, position.y);
-    }
-    if (std::strcmp(channelName, "roundness") == 0) {
-      return AppendGeometryAttribute(path, "rx", 1.0f, 0.0f, 0.0f) &&
-             AppendGeometryAttribute(path, "ry", 1.0f, 0.0f, 0.0f);
-    }
-    return false;
-  }
-  if (std::strcmp(channelName, "position.x") == 0) {
-    return AppendGeometryAttribute(path, "cx", 1.0f, 0.0f);
-  }
-  if (std::strcmp(channelName, "position.y") == 0) {
-    return AppendGeometryAttribute(path, "cy", 1.0f, 0.0f);
-  }
-  tgfx::Size minimum = {};
-  if (!tgfx::ResolveEllipseExtent(tgfx::Size::Make(0.0f, 0.0f), &minimum)) {
-    return false;
-  }
-  const float minRadius = minimum.width * 0.5f;
-  if (std::strcmp(channelName, "size.width") == 0) {
-    return AppendGeometryAttribute(path, "rx", 0.5f, 0.0f, minRadius);
-  }
-  if (std::strcmp(channelName, "size.height") == 0) {
-    return AppendGeometryAttribute(path, "ry", 0.5f, 0.0f, minRadius);
-  }
-  return false;
-}
-
-bool BuildShapeGeometryFastPath(bool isRectangle, const Stroke* stroke, const Point& position,
-                                const Size& size, const SVGAnimationBinding* binding,
-                                const char* channelName, size_t bindingCount,
-                                ShapeGeometryFastPath* path) {
-  if (path == nullptr || binding == nullptr || binding->channel == nullptr ||
-      binding->animation == nullptr || channelName == nullptr || bindingCount != 1) {
-    return false;
-  }
-  if (stroke != nullptr) {
-    tgfx::StrokeAlignmentPlan plan = {};
-    if (!ResolveStrokeAlignmentPlan(stroke, &plan) ||
-        plan.coverage != tgfx::StrokeCoverageOp::None) {
+  for (const auto& event : compiled.events) {
+    if (index >= event.value.size() || event.value[index] != value) {
       return false;
     }
   }
-  if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(size.width) ||
-      !std::isfinite(size.height)) {
-    return false;
+  for (const auto& segment : compiled.segments) {
+    if (index >= segment.startValue.size() || index >= segment.endValue.size() ||
+        segment.startValue[index] != value || segment.endValue[index] != value) {
+      return false;
+    }
   }
-  if (!isRectangle && size.width == size.height) {
-    return false;
-  }
-  path->binding = binding;
-  path->attributes.clear();
-  return MapShapeGeometryAttributes(isRectangle, channelName, position, size, path);
+  return true;
 }
 
-bool ResolveNativeShapeGeometryFastPath(const SVGAnimationWriter& writer, const Node* element,
-                                        const Stroke* stroke, ShapeGeometryFastPath* path) {
-  if (path == nullptr || element == nullptr) {
+// The static writer and the runtime rectangle outline both clamp axes to this minimum extent.
+constexpr float RectangleGeometryMinimumExtent = 5e-3f;
+
+struct ShapeGeometryDependency {
+  const char* channelName = nullptr;
+  double weight = 0;
+  double staticValue = 0;
+};
+
+struct ShapeGeometrySource {
+  const SVGAnimationBinding* binding = nullptr;
+  double weight = 0;
+};
+
+struct ShapeGeometryOutput {
+  const char* attributeName = nullptr;
+  std::vector<ShapeGeometrySource> sources = {};
+  double constantOffset = 0;
+  float minValue = std::numeric_limits<float>::lowest();
+  float maxValue = std::numeric_limits<float>::max();
+  bool clamped = false;
+  bool usesRoundnessClamp = false;
+  const SVGAnimationBinding* widthBinding = nullptr;
+  const SVGAnimationBinding* heightBinding = nullptr;
+  double widthStatic = 0;
+  double heightStatic = 0;
+  bool exact = false;
+  std::string sampledReason = {};
+};
+
+struct ShapeGeometryPlan {
+  std::vector<ShapeGeometryOutput> outputs = {};
+};
+
+bool InitShapeExactChannelState(const SVGAnimationBinding* binding, ExactChannelState* state) {
+  if (binding == nullptr || binding->channel == nullptr || binding->animation == nullptr ||
+      binding->channel->valueType() != ChannelValueType::Float || state == nullptr) {
     return false;
   }
+  if (!HasExactFloatChannel(binding->channel)) {
+    return false;
+  }
+  SmilTiming timing = {};
+  if (!ResolveTiming(*binding, &timing)) {
+    return false;
+  }
+  const auto clock = SVGTrackCompiler::Clock(*binding);
+  if (!std::isfinite(clock.frameRate) || clock.frameRate <= 0 || !std::isfinite(clock.endFrame()) ||
+      clock.endFrame() <= 0) {
+    return false;
+  }
+  *state = {};
+  state->binding = binding;
+  state->animated = true;
+  state->timing = timing;
+  return true;
+}
+
+bool ValidateShapeGeometryBindings(const SVGAnimationWriter& writer, const Node* element,
+                                   bool* hasAny) {
+  if (element == nullptr || hasAny == nullptr) {
+    return false;
+  }
+  *hasAny = false;
   auto type = element->nodeType();
-  if (type != NodeType::Rectangle && type != NodeType::Ellipse) {
-    return false;
-  }
   bool isRectangle = type == NodeType::Rectangle;
   const char* const* names =
       isRectangle ? RectangleGeometryChannelNames : EllipseGeometryChannelNames;
   int count = isRectangle ? RectangleGeometryChannelCount : EllipseGeometryChannelCount;
-  const SVGAnimationBinding* primary = nullptr;
-  const char* primaryChannelName = nullptr;
-  const Animation* animation = nullptr;
-  size_t bindingCount = 0;
   for (int i = 0; i < count; ++i) {
     auto* binding = writer.FindBinding(element, names[i]);
     if (binding == nullptr) {
       continue;
     }
+    *hasAny = true;
     if (binding->channel == nullptr || binding->animation == nullptr ||
         binding->channel->valueType() != ChannelValueType::Float) {
       return false;
@@ -4544,67 +5915,480 @@ bool ResolveNativeShapeGeometryFastPath(const SVGAnimationWriter& writer, const 
                                   binding->channel->valueType(), &reason)) {
       return false;
     }
-    if (animation != nullptr && animation != binding->animation) {
-      return false;
-    }
-    animation = binding->animation;
-    primary = binding;
-    primaryChannelName = names[i];
-    ++bindingCount;
-  }
-  if (primary == nullptr) {
-    return false;
-  }
-  const auto* rectangle = isRectangle ? static_cast<const Rectangle*>(element) : nullptr;
-  const auto* ellipse = isRectangle ? nullptr : static_cast<const Ellipse*>(element);
-  Point position = isRectangle ? rectangle->renderPosition() : ellipse->renderPosition();
-  Size size = isRectangle ? rectangle->renderSize() : ellipse->renderSize();
-  return BuildShapeGeometryFastPath(isRectangle, stroke, position, size, primary,
-                                    primaryChannelName, bindingCount, path);
-}
-
-bool WriteShapeGeometryFastPath(XMLBuilder& out, SVGTrackBudget* budget, SVGClockIdPool* clockIds,
-                                const ShapeGeometryFastPath& path) {
-  if (budget == nullptr || clockIds == nullptr || path.binding == nullptr ||
-      path.binding->channel == nullptr || path.binding->animation == nullptr ||
-      path.attributes.empty()) {
-    return false;
-  }
-  SmilTiming baseTiming = {};
-  if (!ResolveTiming(*path.binding, &baseTiming)) {
-    return false;
-  }
-  const SVGTrackClock clock = SVGTrackCompiler::Clock(*path.binding);
-  for (size_t i = 0; i < path.attributes.size(); ++i) {
-    const auto& attribute = path.attributes[i];
-    SmilSequence sequence = {};
-    if (!BuildFloatSequence(path.binding->channel, clock, attribute.scale, attribute.minValue,
-                            attribute.maxValue, &sequence, budget, baseTiming.initialFrame,
-                            clockIds, attribute.offset)) {
-      return false;
-    }
-    if (i > 0 && !budget->reserve(sequence.gates.size() + 1, 0)) {
-      return false;
-    }
-    SmilTiming timing = baseTiming;
-    if (timing.mirror) {
-      ApplyPingPong(&sequence);
-      timing.durationSeconds *= 2.0;
-    }
-    if (!WriteAnimateElement(out, budget, attribute.attributeName, nullptr, false, sequence, timing,
-                             nullptr, nullptr, clockIds)) {
-      return false;
-    }
   }
   return true;
 }
 
-}  // namespace
-
-bool SVGAnimationWriter::HasNativeShapeGeometryFastPath(const Node* element) const {
-  ShapeGeometryFastPath path = {};
-  return ResolveNativeShapeGeometryFastPath(*this, element, nullptr, &path);
+bool AppendShapeGeometryOutput(const SVGAnimationWriter& writer, const Node* element,
+                               const char* attributeName, const ShapeGeometryDependency* deps,
+                               size_t depCount, bool clamped, float minValue, float maxValue,
+                               ShapeGeometryPlan* plan) {
+  if (plan == nullptr || attributeName == nullptr || deps == nullptr || depCount == 0) {
+    return false;
+  }
+  ShapeGeometryOutput output = {};
+  output.attributeName = attributeName;
+  output.clamped = clamped;
+  output.minValue = minValue;
+  output.maxValue = maxValue;
+  for (size_t i = 0; i < depCount; ++i) {
+    if (deps[i].channelName == nullptr || !std::isfinite(deps[i].weight) ||
+        !std::isfinite(deps[i].staticValue)) {
+      return false;
+    }
+    const auto* binding = writer.FindBinding(element, deps[i].channelName);
+    if (binding == nullptr) {
+      output.constantOffset += deps[i].weight * deps[i].staticValue;
+      continue;
+    }
+    output.sources.push_back({binding, deps[i].weight});
+  }
+  if (output.sources.empty()) {
+    return true;
+  }
+  if (!std::isfinite(output.constantOffset)) {
+    return false;
+  }
+  plan->outputs.push_back(std::move(output));
+  return true;
 }
+
+bool ShapeGeometryBindingRange(const SVGAnimationBinding* binding, double staticValue, double* low,
+                               double* high) {
+  if (low == nullptr || high == nullptr || !std::isfinite(staticValue)) {
+    return false;
+  }
+  if (binding == nullptr) {
+    *low = staticValue;
+    *high = staticValue;
+    return true;
+  }
+  if (binding->channel == nullptr || binding->animation == nullptr ||
+      binding->channel->valueType() != ChannelValueType::Float) {
+    return false;
+  }
+  SVGInterval range = {};
+  if (!SVGAnimationWriter::ChannelValueRange(
+          binding->channel, static_cast<double>(binding->animation->duration), &range) ||
+      !std::isfinite(range.low) || !std::isfinite(range.high)) {
+    return false;
+  }
+  const auto* typed = static_cast<const TypedChannel<float>*>(binding->channel);
+  if (typed->keyframes.empty()) {
+    return false;
+  }
+  double lowValue = range.low;
+  double highValue = range.high;
+  for (const auto& key : typed->keyframes) {
+    if (!std::isfinite(key.value)) {
+      return false;
+    }
+    // Hold jumps can reach a key value that the interval hull alone does not include.
+    lowValue = std::min(lowValue, static_cast<double>(key.value));
+    highValue = std::max(highValue, static_cast<double>(key.value));
+  }
+  *low = lowValue;
+  *high = highValue;
+  return true;
+}
+
+bool ShapeGeometryOutputWithinClamp(const ShapeGeometryOutput& output) {
+  if (!std::isfinite(output.constantOffset)) {
+    return false;
+  }
+  double low = output.constantOffset;
+  double high = output.constantOffset;
+  for (const auto& source : output.sources) {
+    double rangeLow = 0;
+    double rangeHigh = 0;
+    if (!ShapeGeometryBindingRange(source.binding, 0, &rangeLow, &rangeHigh)) {
+      return false;
+    }
+    double first = source.weight * rangeLow;
+    double second = source.weight * rangeHigh;
+    low += std::min(first, second);
+    high += std::max(first, second);
+  }
+  if (!std::isfinite(low) || !std::isfinite(high)) {
+    return false;
+  }
+  if (output.usesRoundnessClamp) {
+    if (low < 0) {
+      return false;
+    }
+    double widthLow = 0;
+    double widthHigh = 0;
+    double heightLow = 0;
+    double heightHigh = 0;
+    if (!ShapeGeometryBindingRange(output.widthBinding, output.widthStatic, &widthLow,
+                                   &widthHigh) ||
+        !ShapeGeometryBindingRange(output.heightBinding, output.heightStatic, &heightLow,
+                                   &heightHigh)) {
+      return false;
+    }
+    double limit = std::min(widthLow, heightLow) * 0.5;
+    return std::isfinite(limit) && high <= limit;
+  }
+  if (output.clamped) {
+    return low >= static_cast<double>(output.minValue) &&
+           high <= static_cast<double>(output.maxValue);
+  }
+  return true;
+}
+
+void EvaluateShapeGeometryOutputExactness(ShapeGeometryOutput* output) {
+  if (output == nullptr) {
+    return;
+  }
+  output->exact = false;
+  output->sampledReason.clear();
+  if (output->sources.empty()) {
+    return;
+  }
+  if (output->sources.size() == 2) {
+    double firstValue = 0;
+    double secondValue = 0;
+    bool firstConstant =
+        TryGetConstantFloatChannelValue(output->sources[0].binding->channel, &firstValue);
+    bool secondConstant =
+        TryGetConstantFloatChannelValue(output->sources[1].binding->channel, &secondValue);
+    if (firstConstant != secondConstant) {
+      size_t constantIndex = firstConstant ? 0 : 1;
+      size_t activeIndex = firstConstant ? 1 : 0;
+      double constantValue = firstConstant ? firstValue : secondValue;
+      if (!std::isfinite(constantValue)) {
+        output->sampledReason =
+            std::string(output->attributeName) + " has a non-finite constant geometry input";
+        return;
+      }
+      output->constantOffset += output->sources[constantIndex].weight * constantValue;
+      ShapeGeometrySource kept = output->sources[activeIndex];
+      output->sources.clear();
+      output->sources.push_back(kept);
+    }
+  }
+  if (output->sources.size() > 2) {
+    output->sampledReason = std::string(output->attributeName) + " has too many geometry inputs";
+    return;
+  }
+  std::vector<ExactChannelState> states(output->sources.size());
+  bool allExact = true;
+  for (size_t i = 0; i < output->sources.size(); ++i) {
+    if (!InitShapeExactChannelState(output->sources[i].binding, &states[i])) {
+      allExact = false;
+    }
+  }
+  if (!allExact) {
+    if (output->sources.size() > 1) {
+      output->sampledReason = std::string(output->attributeName) + " combines " +
+                              output->sources[0].binding->channel->name + " and " +
+                              output->sources[1].binding->channel->name +
+                              " with different key times or easing";
+    } else {
+      output->sampledReason =
+          std::string(output->attributeName) + " channel easing requires derived sampling";
+    }
+    return;
+  }
+  if (output->sources.size() == 2 && !CanMergeExactChannels(states[0], states[1])) {
+    output->sampledReason = std::string(output->attributeName) + " combines " +
+                            output->sources[0].binding->channel->name + " and " +
+                            output->sources[1].binding->channel->name +
+                            " with different key times or easing";
+    return;
+  }
+  if ((output->usesRoundnessClamp || output->clamped) && !ShapeGeometryOutputWithinClamp(*output)) {
+    output->sampledReason = std::string(output->attributeName) + " clamp requires derived sampling";
+    return;
+  }
+  output->exact = true;
+}
+
+bool BuildShapeGeometryPlan(const SVGAnimationWriter& writer, const Node* element,
+                            const Stroke* stroke, ShapeGeometryPlan* plan) {
+  if (plan == nullptr || element == nullptr) {
+    return false;
+  }
+  auto type = element->nodeType();
+  if (type != NodeType::Rectangle && type != NodeType::Ellipse) {
+    return false;
+  }
+  if (stroke != nullptr) {
+    tgfx::StrokeAlignmentPlan strokePlan = {};
+    if (!ResolveStrokeAlignmentPlan(stroke, &strokePlan) ||
+        strokePlan.coverage != tgfx::StrokeCoverageOp::None) {
+      return false;
+    }
+  }
+  bool hasAnyBinding = false;
+  if (!ValidateShapeGeometryBindings(writer, element, &hasAnyBinding) || !hasAnyBinding) {
+    return false;
+  }
+  plan->outputs.clear();
+  bool isRectangle = type == NodeType::Rectangle;
+  const auto* rectangle = isRectangle ? static_cast<const Rectangle*>(element) : nullptr;
+  const auto* ellipse = isRectangle ? nullptr : static_cast<const Ellipse*>(element);
+  Point position = isRectangle ? rectangle->renderPosition() : ellipse->renderPosition();
+  Size size = isRectangle ? rectangle->renderSize() : ellipse->renderSize();
+  if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(size.width) ||
+      !std::isfinite(size.height)) {
+    return false;
+  }
+  if (isRectangle) {
+    if (size.width < RectangleGeometryMinimumExtent ||
+        size.height < RectangleGeometryMinimumExtent) {
+      return false;
+    }
+    const auto* widthBinding = writer.FindBinding(element, "size.width");
+    const auto* heightBinding = writer.FindBinding(element, "size.height");
+    double widthLow = 0;
+    double widthHigh = 0;
+    double heightLow = 0;
+    double heightHigh = 0;
+    if (!ShapeGeometryBindingRange(widthBinding, size.width, &widthLow, &widthHigh) ||
+        !ShapeGeometryBindingRange(heightBinding, size.height, &heightLow, &heightHigh) ||
+        widthLow < RectangleGeometryMinimumExtent || heightLow < RectangleGeometryMinimumExtent) {
+      return false;
+    }
+  }
+  const float lowest = std::numeric_limits<float>::lowest();
+  const float highest = std::numeric_limits<float>::max();
+  if (isRectangle) {
+    ShapeGeometryDependency xDependencies[] = {{"position.x", 1.0, position.x},
+                                               {"size.width", -0.5, size.width}};
+    ShapeGeometryDependency yDependencies[] = {{"position.y", 1.0, position.y},
+                                               {"size.height", -0.5, size.height}};
+    ShapeGeometryDependency widthDependencies[] = {{"size.width", 1.0, size.width}};
+    ShapeGeometryDependency heightDependencies[] = {{"size.height", 1.0, size.height}};
+    ShapeGeometryDependency roundnessDependencies[] = {{"roundness", 1.0, rectangle->roundness}};
+    if (!AppendShapeGeometryOutput(writer, element, "x", xDependencies, 2, false, lowest, highest,
+                                   plan) ||
+        !AppendShapeGeometryOutput(writer, element, "y", yDependencies, 2, false, lowest, highest,
+                                   plan) ||
+        !AppendShapeGeometryOutput(writer, element, "width", widthDependencies, 1, false, lowest,
+                                   highest, plan) ||
+        !AppendShapeGeometryOutput(writer, element, "height", heightDependencies, 1, false, lowest,
+                                   highest, plan)) {
+      return false;
+    }
+    size_t roundnessStart = plan->outputs.size();
+    if (!AppendShapeGeometryOutput(writer, element, "rx", roundnessDependencies, 1, false, lowest,
+                                   highest, plan) ||
+        !AppendShapeGeometryOutput(writer, element, "ry", roundnessDependencies, 1, false, lowest,
+                                   highest, plan)) {
+      return false;
+    }
+    const auto* widthBinding = writer.FindBinding(element, "size.width");
+    const auto* heightBinding = writer.FindBinding(element, "size.height");
+    for (size_t i = roundnessStart; i < plan->outputs.size(); ++i) {
+      plan->outputs[i].usesRoundnessClamp = true;
+      plan->outputs[i].widthBinding = widthBinding;
+      plan->outputs[i].heightBinding = heightBinding;
+      plan->outputs[i].widthStatic = size.width;
+      plan->outputs[i].heightStatic = size.height;
+    }
+  } else {
+    tgfx::Size minimum = {};
+    if (!tgfx::ResolveEllipseExtent(tgfx::Size::Make(0.0f, 0.0f), &minimum)) {
+      return false;
+    }
+    float minRadius = minimum.width * 0.5f;
+    ShapeGeometryDependency cxDependencies[] = {{"position.x", 1.0, position.x}};
+    ShapeGeometryDependency cyDependencies[] = {{"position.y", 1.0, position.y}};
+    ShapeGeometryDependency rxDependencies[] = {{"size.width", 0.5, size.width}};
+    ShapeGeometryDependency ryDependencies[] = {{"size.height", 0.5, size.height}};
+    if (!AppendShapeGeometryOutput(writer, element, "cx", cxDependencies, 1, false, lowest, highest,
+                                   plan) ||
+        !AppendShapeGeometryOutput(writer, element, "cy", cyDependencies, 1, false, lowest, highest,
+                                   plan) ||
+        !AppendShapeGeometryOutput(writer, element, "rx", rxDependencies, 1, true, minRadius,
+                                   highest, plan) ||
+        !AppendShapeGeometryOutput(writer, element, "ry", ryDependencies, 1, true, minRadius,
+                                   highest, plan)) {
+      return false;
+    }
+  }
+  for (auto& output : plan->outputs) {
+    EvaluateShapeGeometryOutputExactness(&output);
+  }
+  return !plan->outputs.empty();
+}
+
+bool WriteExactShapeGeometryAttribute(XMLBuilder& out, const ShapeGeometryOutput& output,
+                                      SVGTrackBudget* budget, SVGClockIdPool* clockIds) {
+  if (budget == nullptr || clockIds == nullptr || output.attributeName == nullptr ||
+      output.sources.empty() || output.sources.size() > 2) {
+    return false;
+  }
+  if (output.sources.size() == 1) {
+    const auto& source = output.sources[0];
+    ExactChannelState state = {};
+    if (!InitShapeExactChannelState(source.binding, &state) || !std::isfinite(source.weight) ||
+        !std::isfinite(output.constantOffset)) {
+      return false;
+    }
+    SmilSequence sequence = {};
+    if (!BuildFloatSequence(source.binding->channel, SVGTrackCompiler::Clock(*source.binding),
+                            static_cast<float>(source.weight), output.minValue, output.maxValue,
+                            &sequence, budget, state.timing.initialFrame, clockIds,
+                            static_cast<float>(output.constantOffset), true)) {
+      return false;
+    }
+    SmilTiming timing = state.timing;
+    FinalizeExactTiming(&timing, &sequence);
+    return WriteAnimateElement(out, budget, output.attributeName, nullptr, false, sequence, timing,
+                               nullptr, nullptr, clockIds);
+  }
+  ExactChannelState first = {};
+  ExactChannelState second = {};
+  const auto& firstSource = output.sources[0];
+  const auto& secondSource = output.sources[1];
+  if (!InitShapeExactChannelState(firstSource.binding, &first) ||
+      !InitShapeExactChannelState(secondSource.binding, &second) ||
+      !CanMergeExactChannels(first, second) || !std::isfinite(firstSource.weight) ||
+      !std::isfinite(secondSource.weight) || !std::isfinite(output.constantOffset)) {
+    return false;
+  }
+  const float lowest = std::numeric_limits<float>::lowest();
+  const float highest = std::numeric_limits<float>::max();
+  SmilSequence firstSequence = {};
+  SmilSequence secondSequence = {};
+  const auto clock = SVGTrackCompiler::Clock(*firstSource.binding);
+  SVGTrackBudget local = *budget;
+  local.shared = nullptr;
+  local.failed = false;
+  local.failureReason.clear();
+  local.totalSamples = 0;
+  SVGClockIdPool localIds = {};
+  if (!BuildFloatSequence(firstSource.binding->channel, clock,
+                          static_cast<float>(firstSource.weight), lowest, highest, &firstSequence,
+                          &local, first.timing.initialFrame, &localIds,
+                          static_cast<float>(output.constantOffset), true) ||
+      local.failed) {
+    return false;
+  }
+  local.failed = false;
+  local.failureReason.clear();
+  local.totalSamples = 0;
+  if (!BuildFloatSequence(secondSource.binding->channel, clock,
+                          static_cast<float>(secondSource.weight), lowest, highest, &secondSequence,
+                          &local, second.timing.initialFrame, &localIds, 0.0f, true) ||
+      local.failed) {
+    return false;
+  }
+  SmilSequence merged = {};
+  if (!CombineAlignedExactSequences(firstSequence, secondSequence, ExactSequenceCombine::NumericSum,
+                                    &merged)) {
+    return false;
+  }
+  if (!budget->reserve(merged.gates.size() + 1, 0)) {
+    return false;
+  }
+  merged.clockId = ClockIdentity({}, budget, clockIds);
+  SmilTiming timing = first.timing;
+  FinalizeExactTiming(&timing, &merged);
+  return WriteAnimateElement(out, budget, output.attributeName, nullptr, false, merged, timing,
+                             nullptr, nullptr, clockIds);
+}
+
+size_t ShapeGeometryExpressionKeyframe(bool documentClock, SVGExpressionEvaluator* expression,
+                                       const SVGAnimationBinding& binding) {
+  return documentClock ? expression->Keyframe(binding) : expression->Keyframe(binding.channel);
+}
+
+bool BuildSampledShapeGeometryExpression(const ShapeGeometryOutput& output, bool documentClock,
+                                         SVGExpressionEvaluator* expression) {
+  if (expression == nullptr || output.attributeName == nullptr || output.sources.empty()) {
+    return false;
+  }
+  size_t value = expression->Constant(output.constantOffset);
+  for (const auto& source : output.sources) {
+    if (source.binding == nullptr) {
+      return false;
+    }
+    size_t term = ShapeGeometryExpressionKeyframe(documentClock, expression, *source.binding);
+    if (source.weight != 1.0) {
+      term = expression->Binary(SVGExpressionOperator::Multiply, term,
+                                expression->Constant(source.weight));
+    }
+    value = expression->Binary(SVGExpressionOperator::Add, value, term);
+  }
+  if (output.usesRoundnessClamp) {
+    value = expression->Binary(SVGExpressionOperator::Max, value, expression->Constant(0.0));
+    size_t width =
+        output.widthBinding == nullptr
+            ? expression->Constant(output.widthStatic)
+            : ShapeGeometryExpressionKeyframe(documentClock, expression, *output.widthBinding);
+    size_t height =
+        output.heightBinding == nullptr
+            ? expression->Constant(output.heightStatic)
+            : ShapeGeometryExpressionKeyframe(documentClock, expression, *output.heightBinding);
+    size_t limit = expression->Binary(SVGExpressionOperator::Multiply,
+                                      expression->Binary(SVGExpressionOperator::Min, width, height),
+                                      expression->Constant(0.5));
+    value = expression->Binary(SVGExpressionOperator::Min, value, limit);
+  } else if (output.clamped) {
+    value =
+        expression->Unary(SVGExpressionOperator::Clamp, value, output.minValue, output.maxValue);
+  }
+  expression->Outputs({value});
+  return true;
+}
+
+bool ResolveShapeOutputSharedClock(const ShapeGeometryOutput& output,
+                                   const SVGAnimationBinding** firstBinding) {
+  if (firstBinding == nullptr) {
+    return false;
+  }
+  *firstBinding = nullptr;
+  for (const auto& source : output.sources) {
+    if (source.binding == nullptr) {
+      return false;
+    }
+    if (*firstBinding == nullptr) {
+      *firstBinding = source.binding;
+    } else if (!SameExactTrackClock(**firstBinding, *source.binding)) {
+      return false;
+    }
+  }
+  const SVGAnimationBinding* clampBindings[] = {output.widthBinding, output.heightBinding};
+  for (const auto* binding : clampBindings) {
+    if (binding == nullptr) {
+      continue;
+    }
+    if (*firstBinding == nullptr) {
+      *firstBinding = binding;
+    } else if (!SameExactTrackClock(**firstBinding, *binding)) {
+      return false;
+    }
+  }
+  return *firstBinding != nullptr;
+}
+
+bool CollectShapeOutputChannels(const ShapeGeometryOutput& output,
+                                std::vector<const Channel*>* channels) {
+  if (channels == nullptr) {
+    return false;
+  }
+  channels->clear();
+  const SVGAnimationBinding* bindings[4] = {nullptr, nullptr, output.widthBinding,
+                                            output.heightBinding};
+  size_t sourceCount = std::min<size_t>(output.sources.size(), 2);
+  for (size_t i = 0; i < sourceCount; ++i) {
+    bindings[i] = output.sources[i].binding;
+  }
+  for (const auto* binding : bindings) {
+    if (binding == nullptr || binding->channel == nullptr) {
+      continue;
+    }
+    if (std::find(channels->begin(), channels->end(), binding->channel) == channels->end()) {
+      channels->push_back(binding->channel);
+    }
+  }
+  return !channels->empty();
+}
+
+}  // namespace
 
 bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node* element,
                                                     const Stroke* stroke) {
@@ -4618,9 +6402,63 @@ bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node*
       return false;
     }
   }
-  ShapeGeometryFastPath fastPath = {};
-  if (ResolveNativeShapeGeometryFastPath(*this, element, stroke, &fastPath)) {
-    return WriteShapeGeometryFastPath(out, &_budget, &_clockIdPool, fastPath);
+  ShapeGeometryPlan geometryPlan = {};
+  if (BuildShapeGeometryPlan(*this, element, stroke, &geometryPlan)) {
+    for (const auto& output : geometryPlan.outputs) {
+      if (output.exact) {
+        bool wrote = WriteExactShapeGeometryAttribute(out, output, &_budget, &_clockIdPool);
+        if (wrote) {
+          continue;
+        }
+        if (failed() || out.failed()) {
+          return false;
+        }
+      }
+      const SVGAnimationBinding* sharedClockBinding = nullptr;
+      bool sharedClock = ResolveShapeOutputSharedClock(output, &sharedClockBinding);
+      SVGExpressionEvaluator expression = {};
+      if (!BuildSampledShapeGeometryExpression(output, !sharedClock, &expression)) {
+        return false;
+      }
+      std::string reason = output.sampledReason;
+      if (reason.empty()) {
+        reason = std::string(output.attributeName) + " geometry requires derived sampling";
+      }
+      SVGCompiledNumericTrack compiled = {};
+      if (sharedClock) {
+        std::vector<const Channel*> channels = {};
+        if (!CollectShapeOutputChannels(output, &channels)) {
+          return false;
+        }
+        const auto clock = SVGTrackCompiler::Clock(*sharedClockBinding);
+        if (!SVGTrackCompiler::CompileLinear(expression, channels, clock, &_budget, &compiled)) {
+          return false;
+        }
+        SmilSequence sequence = {};
+        if (!BuildCompiledNumericSequence(compiled, &_budget, &sequence, &_clockIdPool)) {
+          return false;
+        }
+        SmilTiming timing = {};
+        if (!ResolveTiming(clock, &timing)) {
+          return false;
+        }
+        if (timing.mirror) {
+          ApplyPingPong(&sequence);
+          timing.durationSeconds *= 2.0;
+        }
+        if (!WriteAnimateElement(out, &_budget, output.attributeName, nullptr, false, sequence,
+                                 timing, nullptr, nullptr, &_clockIdPool)) {
+          return false;
+        }
+      } else {
+        if (!WriteExpressionAttribute(out, expression, &_budget, output.attributeName, nullptr,
+                                      false, &_clockIdPool, false, &compiled)) {
+          return false;
+        }
+      }
+      ReportTrackSubdivision(element, output.attributeName, compiled, reason.c_str());
+    }
+    return true;
   }
   bool isRectangle = element->nodeType() == NodeType::Rectangle;
   const char* const* names =
@@ -4677,26 +6515,49 @@ bool SVGAnimationWriter::WriteShapeGeometryAnimates(XMLBuilder& out, const Node*
       if (i > 0 && !_budget.reserve(compiled.segments.size() + 1, 0)) {
         return false;
       }
-      EmitNumericComponent(out, attributes[i], compiled, indexes[i], &_budget, timing,
-                           &_clockIdPool);
+      if (!EmitNumericComponent(out, attributes[i], compiled, indexes[i], &_budget, timing,
+                                &_clockIdPool)) {
+        return false;
+      }
+      if (!CompiledNumericComponentIsConstant(compiled, indexes[i])) {
+        ReportTrackSubdivision(element, attributes[i], compiled,
+                               "shape geometry requires derived sampling");
+      }
     }
     return true;
   }
-  bool circular = false;
-  EmitNumericComponent(out, "cx", compiled, 5, &_budget, timing, &_clockIdPool);
+  if (!EmitNumericComponent(out, "cx", compiled, 5, &_budget, timing, &_clockIdPool)) {
+    return false;
+  }
+  if (!CompiledNumericComponentIsConstant(compiled, 5)) {
+    ReportTrackSubdivision(element, "cx", compiled, "shape geometry requires derived sampling");
+  }
   if (!_budget.reserve(compiled.segments.size() + 1, 0)) {
     return false;
   }
-  EmitNumericComponent(out, "cy", compiled, 6, &_budget, timing, &_clockIdPool);
+  if (!EmitNumericComponent(out, "cy", compiled, 6, &_budget, timing, &_clockIdPool)) {
+    return false;
+  }
+  if (!CompiledNumericComponentIsConstant(compiled, 6)) {
+    ReportTrackSubdivision(element, "cy", compiled, "shape geometry requires derived sampling");
+  }
   if (!_budget.reserve(compiled.segments.size() + 1, 0)) {
     return false;
   }
-  EmitNumericComponent(out, circular ? "r" : "rx", compiled, 7, &_budget, timing, &_clockIdPool);
-  if (!circular) {
-    if (!_budget.reserve(compiled.segments.size() + 1, 0)) {
-      return false;
-    }
-    EmitNumericComponent(out, "ry", compiled, 8, &_budget, timing, &_clockIdPool);
+  if (!EmitNumericComponent(out, "rx", compiled, 7, &_budget, timing, &_clockIdPool)) {
+    return false;
+  }
+  if (!CompiledNumericComponentIsConstant(compiled, 7)) {
+    ReportTrackSubdivision(element, "rx", compiled, "shape geometry requires derived sampling");
+  }
+  if (!_budget.reserve(compiled.segments.size() + 1, 0)) {
+    return false;
+  }
+  if (!EmitNumericComponent(out, "ry", compiled, 8, &_budget, timing, &_clockIdPool)) {
+    return false;
+  }
+  if (!CompiledNumericComponentIsConstant(compiled, 8)) {
+    ReportTrackSubdivision(element, "ry", compiled, "shape geometry requires derived sampling");
   }
   return true;
 }
@@ -6129,6 +7990,11 @@ bool SVGAnimationWriter::BuildLayerComponentTransformPlan(const Layer* layer,
   if (layer != nullptr) {
     const auto* xBinding = FindBinding(layer, "x");
     const auto* yBinding = FindBinding(layer, "y");
+    const auto* rotationBinding = FindBinding(layer, "rotation.z");
+    const auto* scaleXBinding = FindBinding(layer, "scale.x");
+    const auto* scaleYBinding = FindBinding(layer, "scale.y");
+    const auto* skewXBinding = FindBinding(layer, "skew.x");
+    const auto* skewYBinding = FindBinding(layer, "skew.y");
     auto layout = layer->layoutPosition();
     double layoutX = std::isnan(layout.x) ? 0 : layout.x;
     double layoutY = std::isnan(layout.y) ? 0 : layout.y;
@@ -6147,43 +8013,152 @@ bool SVGAnimationWriter::BuildLayerComponentTransformPlan(const Layer* layer,
     }
     bool xAnimates = xBinding != nullptr && !xConstant;
     bool yAnimates = yBinding != nullptr && !yConstant;
+    const auto* bindings = BindingsFor(layer);
+    bool exactBindings = bindings != nullptr;
+    if (bindings != nullptr) {
+      const char* exactNames[] = {"x",      "y",      "rotation.z", "scale.x", "scale.y",
+                                  "skew.x", "skew.y", "anchor.x",   "anchor.y"};
+      size_t counts[9] = {};
+      for (const auto& binding : *bindings) {
+        if (binding.channel == nullptr) {
+          continue;
+        }
+        const auto& name = binding.channel->name;
+        bool matched = false;
+        for (size_t i = 0; i < 9; ++i) {
+          if (name == exactNames[i]) {
+            ++counts[i];
+            matched = true;
+            break;
+          }
+        }
+        if (!matched &&
+            DescribeSVGChannel(layer->nodeType(), name).consumer == SVGChannelConsumer::LayerPose) {
+          exactBindings = false;
+        }
+      }
+      for (auto count : counts) {
+        if (count > 1) {
+          exactBindings = false;
+        }
+      }
+    }
     // With an identity linear part the anchor and its inverse cancel, so the local transform is
     // exactly one layout-offset translate of the single animated axis.
     bool unitLinear = layer->rotationZ == 0 && layer->skewX == 0 && layer->skewY == 0 &&
                       layer->scaleX == 1 && layer->scaleY == 1;
-    bool staticLinear =
-        FindBinding(layer, "rotation.z") == nullptr && FindBinding(layer, "scale.x") == nullptr &&
-        FindBinding(layer, "scale.y") == nullptr && FindBinding(layer, "skew.x") == nullptr &&
-        FindBinding(layer, "skew.y") == nullptr;
+    bool staticLinear = rotationBinding == nullptr && scaleXBinding == nullptr &&
+                        scaleYBinding == nullptr && skewXBinding == nullptr &&
+                        skewYBinding == nullptr;
     bool singleAxis = xAnimates != yAnimates;
     bool fixedAnchor =
         FindBinding(layer, "anchor.x") == nullptr && FindBinding(layer, "anchor.y") == nullptr;
     bool finiteGeometry = std::isfinite(staticX) && std::isfinite(staticY) &&
                           std::isfinite(layer->anchor.x) && std::isfinite(layer->anchor.y) &&
                           std::isfinite(layoutX) && std::isfinite(layoutY);
-    if (unitLinear && staticLinear && singleAxis && fixedAnchor && finiteGeometry) {
+    if (exactBindings && unitLinear && staticLinear && singleAxis && fixedAnchor &&
+        finiteGeometry) {
       const auto* binding = xAnimates ? xBinding : yBinding;
-      if (binding != nullptr && HasNativeSourceEasing(binding->channel)) {
+      if (binding != nullptr && HasExactFloatChannel(binding->channel)) {
         SmilTiming timing = {};
         if (ResolveTiming(*binding, &timing)) {
+          SVGTrackBudget local = MakeLocalExactBudget(_budget);
+          SVGClockIdPool localIds = {};
           SmilSequence sequence = {};
-          if (BuildTranslateSequence(*binding, xAnimates, staticX, staticY, layoutX, layoutY,
-                                     timing.initialFrame, &sequence, &_budget, &_clockIdPool)) {
-            if (timing.mirror) {
-              ApplyPingPong(&sequence);
-              timing.durationSeconds *= 2;
+          if (BuildTranslateSequence(*binding, xAnimates, staticX, staticY, layoutX, layoutY, 0, 0,
+                                     timing.initialFrame, &sequence, &local, &localIds, true)) {
+            FinalizeExactTiming(&timing, &sequence);
+            const auto initialKey =
+                SVGTrackCompiler::Evaluate(binding->channel, timing.initialFrame);
+            const auto* initialNumber = std::get_if<float>(&initialKey);
+            double initialX =
+                (xAnimates && initialNumber != nullptr && std::isfinite(*initialNumber)
+                     ? static_cast<double>(*initialNumber)
+                     : staticX) +
+                layoutX;
+            double initialY =
+                (yAnimates && initialNumber != nullptr && std::isfinite(*initialNumber)
+                     ? static_cast<double>(*initialNumber)
+                     : staticY) +
+                layoutY;
+            float translateX = 0;
+            float translateY = 0;
+            if (TryConvertMatrixFloat(initialX, &translateX) &&
+                TryConvertMatrixFloat(initialY, &translateY)) {
+              std::vector<SmilSequence*> sequences = {&sequence};
+              if (CommitExactSequences(&_budget, &_clockIdPool, sequences)) {
+                plan->exactTranslate = true;
+                plan->exactBaseMatrix = Matrix::Translate(translateX, translateY);
+                plan->hasExactBaseMatrix = true;
+                plan->exactSequence = std::move(sequence);
+                plan->exactTiming = timing;
+                plan->valid = true;
+                return true;
+              }
             }
-            plan->exactTranslate = true;
-            plan->exactSequence = std::move(sequence);
-            plan->exactTiming = timing;
-            plan->valid = true;
-            return true;
           }
           if (failed()) {
             return false;
           }
         }
       }
+    }
+    bool zeroSkew = skewXBinding == nullptr && skewYBinding == nullptr && layer->skewX == 0 &&
+                    layer->skewY == 0;
+    ExactChannelState anchorXState = {};
+    ExactChannelState anchorYState = {};
+    const bool exactAnchor =
+        InitExactChannelState(FindBinding(layer, "anchor.x"), layer->anchor.x, &anchorXState) &&
+        InitExactChannelState(FindBinding(layer, "anchor.y"), layer->anchor.y, &anchorYState);
+    // Hosted transform omission moves effect userSpace regions to the parent space, so effect
+    // layers keep the existing inline or legacy host path.
+    bool componentEligible = exactBindings && exactAnchor && zeroSkew && finiteGeometry &&
+                             layer->filters.empty() && layer->styles.empty() &&
+                             layer->matrix.isIdentity() && layer->matrix3D.isIdentity() &&
+                             layer->rotationX == 0 && layer->rotationY == 0 &&
+                             layer->perspective == 0 && std::isfinite(layer->rotationZ) &&
+                             std::isfinite(layer->scaleX) && std::isfinite(layer->scaleY);
+    if (componentEligible) {
+      ExactChannelState xState = {};
+      ExactChannelState yState = {};
+      ExactChannelState rotationState = {};
+      ExactChannelState scaleXState = {};
+      ExactChannelState scaleYState = {};
+      if (InitExactChannelState(xBinding, staticX, &xState) &&
+          InitExactChannelState(yBinding, staticY, &yState) &&
+          InitExactChannelState(rotationBinding, layer->rotationZ, &rotationState) &&
+          InitExactChannelState(scaleXBinding, layer->scaleX, &scaleXState) &&
+          InitExactChannelState(scaleYBinding, layer->scaleY, &scaleYState) &&
+          (xState.animated || yState.animated || rotationState.animated || scaleXState.animated ||
+           scaleYState.animated || anchorXState.animated || anchorYState.animated)) {
+        std::vector<ExactTransformHost> hosts = {};
+        Matrix baseMatrix = {};
+        if (BuildExactLayerComponentHosts(xState, yState, rotationState, scaleXState, scaleYState,
+                                          anchorXState, anchorYState, layoutX, layoutY, &_budget,
+                                          &_clockIdPool, &hosts, &baseMatrix)) {
+          plan->exactHosts = std::move(hosts);
+          plan->exactHosted = true;
+          plan->exactBaseMatrix = baseMatrix;
+          plan->hasExactBaseMatrix = true;
+          plan->valid = true;
+          return true;
+        }
+        if (failed()) {
+          return false;
+        }
+      }
+    }
+    if (!exactBindings) {
+      plan->sampledReason =
+          "overlapping or unsupported transform channels require derived sampling";
+    } else if (!fixedAnchor) {
+      plan->sampledReason = "animated anchor requires derived sampling";
+    } else if (!zeroSkew) {
+      plan->sampledReason = "skew correction requires derived sampling";
+    } else if (!layer->filters.empty() || !layer->styles.empty()) {
+      plan->sampledReason = "layer effects require derived transform sampling";
+    } else {
+      plan->sampledReason = "composite transform expression requires derived sampling";
     }
   }
   const char* names[] = {"x",      "y",      "rotation.z", "scale.x", "scale.y",
@@ -6331,6 +8306,7 @@ bool SVGAnimationWriter::BuildLayerMatrixTransformPlan(const Layer* layer,
   if (!documentClock && anchorX == nullptr && anchorY == nullptr) {
     MarkTransformPlanSourceKeySpan(binding->channel, clock, &plan->numeric);
   }
+  plan->sampledReason = "matrix channel decomposition requires derived sampling";
   plan->valid = true;
   return true;
 }
@@ -6539,6 +8515,14 @@ bool SVGAnimationWriter::BuildLayerOrderedTransformPlan(const Layer* layer,
     RejectTrack("ordered pose has no valid SVG transform decomposition.", layer);
     return false;
   }
+  bool perspective = layer->rotationX != 0 || layer->rotationY != 0 || layer->perspective != 0 ||
+                     !layer->matrix3D.isIdentity() || FindBinding(layer, "rotation.x") != nullptr ||
+                     FindBinding(layer, "rotation.y") != nullptr ||
+                     FindBinding(layer, "perspective") != nullptr ||
+                     FindBinding(layer, "matrix3D") != nullptr;
+  plan->sampledReason = perspective
+                            ? "perspective or 3D transform projection requires derived sampling"
+                            : "ordered transform composition requires derived sampling";
   plan->valid = true;
   return true;
 }
@@ -6594,7 +8578,7 @@ bool SVGAnimationWriter::PrepareLayerTransform(const Layer* layer, bool* hosted)
     return false;
   }
   if (hosted != nullptr) {
-    *hosted = !plan->exactTranslate && plan->numeric.parts.size() > 1;
+    *hosted = plan->exactHosted || (!plan->exactTranslate && plan->numeric.parts.size() > 1);
   }
   _pendingLayerTransform = std::move(plan);
   return true;
@@ -6653,12 +8637,35 @@ bool SVGAnimationWriter::EmitLayerTransformHosts(XMLBuilder& out, const LayerTra
   if (!plan.valid) {
     return false;
   }
+  if (plan.exactHosted) {
+    size_t opened = 0;
+    for (const auto& host : plan.exactHosts) {
+      out.openElement("g");
+      if (!host.initialValue.empty()) {
+        out.addAttribute("transform", host.type + "(" + host.initialValue + ")");
+      }
+      out.closeElementStart();
+      if (host.animated &&
+          !WriteAnimateElement(out, &_budget, "transform", host.type.c_str(), true, host.sequence,
+                               host.timing, nullptr, nullptr, &_clockIdPool)) {
+        return false;
+      }
+      ++opened;
+    }
+    *hostCount = opened;
+    return !out.failed();
+  }
   if (plan.exactTranslate) {
     return WriteAnimateElement(out, &_budget, "transform", "translate", true, plan.exactSequence,
                                plan.exactTiming, nullptr, nullptr, &_clockIdPool);
   }
   if (plan.numeric.parts.size() <= 1) {
-    return EmitTransformPlanInline(out, plan.numeric, &_budget, &_clockIdPool);
+    bool wrote = EmitTransformPlanInline(out, plan.numeric, &_budget, &_clockIdPool);
+    if (wrote && !plan.numeric.parts.empty()) {
+      ReportTrackSubdivision(plan.layer, "transform", plan.numeric.track,
+                             plan.sampledReason.c_str());
+    }
+    return wrote;
   }
   Matrix baseMatrix = BuildLayerMatrix(plan.layer);
   if (!TransformTrackInitialMatrix(plan.numeric, &baseMatrix)) {
@@ -6669,6 +8676,7 @@ bool SVGAnimationWriter::EmitLayerTransformHosts(XMLBuilder& out, const LayerTra
   if (!OpenTransformHosts(out, plan.numeric, baseTransform, &opened)) {
     return false;
   }
+  ReportTrackSubdivision(plan.layer, "transform", plan.numeric.track, plan.sampledReason.c_str());
   *hostCount = opened;
   return true;
 }
@@ -6731,7 +8739,10 @@ Matrix SVGAnimationWriter::LayerTransformBaseMatrix(const Layer* layer) {
   if (plan == nullptr || !plan->valid) {
     return BuildLayerMatrix(layer);
   }
-  if (plan->exactTranslate || plan->numeric.parts.empty()) {
+  if (plan->exactTranslate || plan->exactHosted) {
+    return plan->hasExactBaseMatrix ? plan->exactBaseMatrix : BuildLayerMatrix(layer);
+  }
+  if (plan->numeric.parts.empty()) {
     return BuildLayerMatrix(layer);
   }
   Matrix result = BuildLayerMatrix(layer);
@@ -6840,12 +8851,16 @@ bool SVGAnimationWriter::WriteChannelAnimateClamped(XMLBuilder& out, const Node*
     }
   }
   SmilSequence sequence;
-  bool built = integer
-                   ? BuildIntSequence(target, binding->channel, SVGTrackCompiler::Clock(*binding),
-                                      &_budget, &sequence, &_clockIdPool)
-                   : BuildFloatSequence(binding->channel, SVGTrackCompiler::Clock(*binding),
-                                        sequenceScale, minValue, maxValue, &sequence, &_budget,
-                                        timing.initialFrame, &_clockIdPool);
+  SVGCompiledTrack compiled = {};
+  bool built = false;
+  if (integer) {
+    built = BuildIntSequence(target, binding->channel, SVGTrackCompiler::Clock(*binding), &_budget,
+                             &sequence, &_clockIdPool);
+  } else {
+    built = BuildFloatSequence(binding->channel, SVGTrackCompiler::Clock(*binding), sequenceScale,
+                               minValue, maxValue, &sequence, &_budget, timing.initialFrame,
+                               &_clockIdPool, 0.0f, false, &compiled);
+  }
   if (!built) {
     return false;
   }
@@ -6853,8 +8868,14 @@ bool SVGAnimationWriter::WriteChannelAnimateClamped(XMLBuilder& out, const Node*
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2.0;
   }
-  return WriteAnimateElement(out, &_budget, attributeName, nullptr, false, sequence, timing,
-                             nullptr, nullptr, &_clockIdPool);
+  const bool wrote = WriteAnimateElement(out, &_budget, attributeName, nullptr, false, sequence,
+                                         timing, nullptr, nullptr, &_clockIdPool);
+  if (wrote && !integer) {
+    const std::string reason =
+        std::string(channelName) + " source easing requires derived sampling";
+    ReportTrackSubdivision(target, attributeName, compiled, reason.c_str());
+  }
+  return wrote;
 }
 
 bool SVGAnimationWriter::WritePainterAnimates(XMLBuilder& out, const Fill* fill,
@@ -6948,8 +8969,10 @@ bool SVGAnimationWriter::WriteStopAnimates(XMLBuilder& out, const ColorStop* sto
   const auto* channel = static_cast<const TypedChannel<Color>*>(colorBinding->channel);
   SmilSequence colorSequence;
   SmilSequence alphaSequence;
+  SVGCompiledTrack compiled = {};
   if (!BuildColorSequences(channel, SVGTrackCompiler::Clock(*colorBinding), 1.0f, &colorSequence,
-                           &alphaSequence, &_budget, timing.initialFrame, &_clockIdPool)) {
+                           &alphaSequence, &_budget, timing.initialFrame, &_clockIdPool, false,
+                           &compiled)) {
     return false;
   }
   if (timing.mirror) {
@@ -6957,10 +8980,15 @@ bool SVGAnimationWriter::WriteStopAnimates(XMLBuilder& out, const ColorStop* sto
     ApplyPingPong(&alphaSequence);
     timing.durationSeconds *= 2.0;
   }
-  return WriteAnimateElement(out, &_budget, "stop-color", nullptr, false, colorSequence, timing,
-                             nullptr, nullptr, &_clockIdPool) &&
-         WriteAnimateElement(out, &_budget, "stop-opacity", nullptr, false, alphaSequence, timing,
-                             nullptr, nullptr, &_clockIdPool);
+  const bool wrote = WriteAnimateElement(out, &_budget, "stop-color", nullptr, false, colorSequence,
+                                         timing, nullptr, nullptr, &_clockIdPool) &&
+                     WriteAnimateElement(out, &_budget, "stop-opacity", nullptr, false,
+                                         alphaSequence, timing, nullptr, nullptr, &_clockIdPool);
+  if (wrote) {
+    ReportTrackSubdivision(stop, "stop-color", compiled,
+                           "gradient stop colour easing requires derived sampling");
+  }
+  return wrote;
 }
 
 bool SVGAnimationWriter::HasGradientGeometryAnimates(const Node* gradient) const {
@@ -7000,14 +9028,10 @@ bool SVGAnimationWriter::WriteGradientGeometryAnimates(XMLBuilder& out, const No
   const auto* radius = FindBinding(gradient, "radius");
   if (radius != nullptr) {
     // A negative radius is invalid in SVG and cannot be baked either; rejecting the track is the
-    // only representation that does not invent a different gradient.
-    std::vector<SVGInterval> ranges = {};
-    if (!SVGTrackCompiler::Range(radius->channel, 0, radius->animation->duration, &ranges) ||
-        ranges.empty()) {
-      _budget.reject("radial gradient radius has no finite source range");
-      return false;
-    }
-    if (ranges.front().low < 0) {
+    // only representation that does not invent a different gradient. The authored curve hull is
+    // checked directly so a radius that touches zero is not rejected by outward rounding.
+    if (radius->channel == nullptr || radius->channel->valueType() != ChannelValueType::Float ||
+        !FloatChannelCurveAtLeast(radius->channel, 0.0)) {
       _budget.reject("radial gradient radius reaches a negative value");
       return false;
     }
@@ -7101,7 +9125,243 @@ std::string NumericPathData(const PathData& source, const std::vector<double>& v
   return result;
 }
 
+enum class PathSequenceSlot {
+  Initial,
+  Final,
+  GateStart,
+  GateEnd,
+  EventValue,
+  Value,
+  SourceKeyValue
+};
+
+const std::string* PathSequenceSlotValue(const SmilSequence& sequence, PathSequenceSlot slot,
+                                         size_t index) {
+  switch (slot) {
+    case PathSequenceSlot::Initial:
+      return index == 0 ? &sequence.initialValue : nullptr;
+    case PathSequenceSlot::Final:
+      return index == 0 ? &sequence.finalValue : nullptr;
+    case PathSequenceSlot::GateStart:
+      return index < sequence.gates.size() ? &sequence.gates[index].startValue : nullptr;
+    case PathSequenceSlot::GateEnd:
+      return index < sequence.gates.size() ? &sequence.gates[index].endValue : nullptr;
+    case PathSequenceSlot::EventValue:
+      return index < sequence.events.size() ? &sequence.events[index].value : nullptr;
+    case PathSequenceSlot::Value:
+      return index < sequence.values.size() ? &sequence.values[index] : nullptr;
+    case PathSequenceSlot::SourceKeyValue:
+      return index < sequence.sourceKeyValues.size() ? &sequence.sourceKeyValues[index] : nullptr;
+  }
+  return nullptr;
+}
+
+bool FormatPathDataSlot(const PathData& source, const std::vector<PathPointBinding>& bindings,
+                        const std::vector<const std::string*>& coordinates, const Point& position,
+                        double scale, std::string* result) {
+  if (result == nullptr || coordinates.size() != bindings.size() || !std::isfinite(position.x) ||
+      !std::isfinite(position.y) || !std::isfinite(scale)) {
+    return false;
+  }
+  const auto& points = source.points();
+  std::vector<double> values;
+  values.reserve(points.size() * 2);
+  for (const auto& point : points) {
+    if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+      return false;
+    }
+    values.push_back(point.x * scale + position.x);
+    values.push_back(point.y * scale + position.y);
+  }
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    if (coordinates[i] == nullptr || bindings[i].index >= points.size()) {
+      return false;
+    }
+    char* end = nullptr;
+    double number = std::strtod(coordinates[i]->c_str(), &end);
+    if (end == coordinates[i]->c_str() || *end != 0 || !std::isfinite(number)) {
+      return false;
+    }
+    size_t index = bindings[i].index * 2 + (bindings[i].isX ? 0 : 1);
+    if (index >= values.size()) {
+      return false;
+    }
+    double offset = bindings[i].isX ? position.x : position.y;
+    values[index] = number * scale + offset;
+  }
+  *result = NumericPathData(source, values);
+  return !result->empty();
+}
+
+bool MapPathSequenceSlot(const PathData& source, const std::vector<PathPointBinding>& bindings,
+                         const std::vector<const SmilSequence*>& sequences, PathSequenceSlot slot,
+                         size_t index, const Point& position, double scale, std::string* result) {
+  std::vector<const std::string*> coordinates;
+  coordinates.reserve(sequences.size());
+  for (const auto* sequence : sequences) {
+    if (sequence == nullptr) {
+      return false;
+    }
+    const std::string* value = PathSequenceSlotValue(*sequence, slot, index);
+    if (value == nullptr) {
+      return false;
+    }
+    coordinates.push_back(value);
+  }
+  return FormatPathDataSlot(source, bindings, coordinates, position, scale, result);
+}
+
+bool MapPathSequenceValues(const PathData& source, const std::vector<PathPointBinding>& bindings,
+                           const std::vector<const SmilSequence*>& sequences, const Point& position,
+                           double scale, SmilSequence* result) {
+  if (result == nullptr || sequences.empty() || sequences.size() != bindings.size() ||
+      sequences[0] == nullptr) {
+    return false;
+  }
+  SmilSequence mapped = *sequences[0];
+  if (!MapPathSequenceSlot(source, bindings, sequences, PathSequenceSlot::Initial, 0, position,
+                           scale, &mapped.initialValue) ||
+      !MapPathSequenceSlot(source, bindings, sequences, PathSequenceSlot::Final, 0, position, scale,
+                           &mapped.finalValue)) {
+    return false;
+  }
+  for (size_t i = 0; i < mapped.gates.size(); ++i) {
+    if (!MapPathSequenceSlot(source, bindings, sequences, PathSequenceSlot::GateStart, i, position,
+                             scale, &mapped.gates[i].startValue) ||
+        !MapPathSequenceSlot(source, bindings, sequences, PathSequenceSlot::GateEnd, i, position,
+                             scale, &mapped.gates[i].endValue)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < mapped.events.size(); ++i) {
+    if (!MapPathSequenceSlot(source, bindings, sequences, PathSequenceSlot::EventValue, i, position,
+                             scale, &mapped.events[i].value)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < mapped.values.size(); ++i) {
+    if (!MapPathSequenceSlot(source, bindings, sequences, PathSequenceSlot::Value, i, position,
+                             scale, &mapped.values[i])) {
+      return false;
+    }
+  }
+  if (mapped.sourceKeyTrimmed) {
+    for (size_t i = 0; i < mapped.sourceKeyValues.size(); ++i) {
+      if (!MapPathSequenceSlot(source, bindings, sequences, PathSequenceSlot::SourceKeyValue, i,
+                               position, scale, &mapped.sourceKeyValues[i])) {
+        return false;
+      }
+    }
+  }
+  *result = std::move(mapped);
+  return true;
+}
+
+bool ValidateExactPathTargets(const PathData& data, const std::vector<PathPointBinding>& bindings) {
+  const auto& points = data.points();
+  if (points.empty()) {
+    return false;
+  }
+  for (const auto& point : points) {
+    if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    if (bindings[i].index >= points.size()) {
+      return false;
+    }
+    for (size_t j = 0; j < i; ++j) {
+      if (bindings[j].index == bindings[i].index && bindings[j].isX == bindings[i].isX) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool BuildExactPathDataSequence(const PathData* data, const std::vector<PathPointBinding>& bindings,
+                                const Point& renderPosition, float renderScale,
+                                SVGTrackBudget* budget, SmilSequence* sequence, SmilTiming* timing,
+                                std::string* reason) {
+  if (data == nullptr || budget == nullptr || sequence == nullptr || timing == nullptr ||
+      reason == nullptr || bindings.empty()) {
+    return false;
+  }
+  reason->clear();
+  std::vector<ExactChannelState> states(bindings.size());
+  bool allExact = true;
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    if (!InitShapeExactChannelState(bindings[i].binding, &states[i])) {
+      allExact = false;
+    }
+  }
+  if (!allExact) {
+    *reason = bindings.size() > 1 ? "d combines point channels with different key times or easing"
+                                  : "d point channel easing requires derived sampling";
+    return false;
+  }
+  for (size_t i = 1; i < bindings.size(); ++i) {
+    if (!CanMergeExactChannels(states[0], states[i])) {
+      *reason = "d combines point channels with different key times or easing";
+      return false;
+    }
+  }
+  if (!std::isfinite(renderPosition.x) || !std::isfinite(renderPosition.y) ||
+      !std::isfinite(renderScale)) {
+    *reason = "d placement is not finite";
+    return false;
+  }
+  if (!ValidateExactPathTargets(*data, bindings)) {
+    *reason = "d point targets cannot be represented exactly";
+    return false;
+  }
+  SVGTrackBudget local = *budget;
+  local.shared = nullptr;
+  local.failed = false;
+  local.failureReason.clear();
+  local.totalSamples = 0;
+  SVGClockIdPool localIds = {};
+  const float lowest = std::numeric_limits<float>::lowest();
+  const float highest = std::numeric_limits<float>::max();
+  std::vector<SmilSequence> scalarSequences(bindings.size());
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    local.failed = false;
+    local.failureReason.clear();
+    local.totalSamples = 0;
+    if (!BuildFloatSequence(bindings[i].binding->channel,
+                            SVGTrackCompiler::Clock(*bindings[i].binding), 1.0f, lowest, highest,
+                            &scalarSequences[i], &local, states[i].timing.initialFrame, &localIds,
+                            0.0f, true) ||
+        local.failed) {
+      *reason = bindings.size() > 1 ? "d combines point channels with different key times or easing"
+                                    : "d point channel easing requires derived sampling";
+      return false;
+    }
+    if (i > 0 && !SameExactSequenceStructure(scalarSequences[0], scalarSequences[i])) {
+      *reason = bindings.size() > 1 ? "d combines point channels with different key times or easing"
+                                    : "d point sequence structure cannot be mapped exactly";
+      return false;
+    }
+  }
+  std::vector<const SmilSequence*> scalarPointers;
+  scalarPointers.reserve(scalarSequences.size());
+  for (const auto& scalar : scalarSequences) {
+    scalarPointers.push_back(&scalar);
+  }
+  if (!MapPathSequenceValues(*data, bindings, scalarPointers, renderPosition,
+                             static_cast<double>(renderScale), sequence)) {
+    *reason = "d path values are not finite";
+    return false;
+  }
+  *timing = states[0].timing;
+  return true;
+}
+
 }  // namespace
+
+static bool BuildPathDataWithPoints(const PathData& source, const std::vector<Point>& points,
+                                    PathData* result);
 
 bool SVGAnimationWriter::WritePathDataAnimates(XMLBuilder& out, const Node* node,
                                                const Point& renderPosition, float renderScale) {
@@ -7125,30 +9385,125 @@ bool SVGAnimationWriter::WritePathDataAnimates(XMLBuilder& out, const Node* node
       return false;
     }
   }
+  std::vector<PathPointBinding> effectiveBindings = {};
+  for (const auto& binding : bindings) {
+    bool replaced = false;
+    for (auto& existing : effectiveBindings) {
+      if (existing.index == binding.index && existing.isX == binding.isX) {
+        existing = binding;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      effectiveBindings.push_back(binding);
+    }
+  }
+  const auto& sourcePoints = path->data->points();
+  std::vector<Point> effectivePoints = sourcePoints;
+  bool foldedConstant = false;
+  std::vector<PathPointBinding> animatedBindings = {};
+  for (const auto& binding : effectiveBindings) {
+    double constant = 0;
+    if (binding.index >= effectivePoints.size() ||
+        !TryGetConstantFloatChannelValue(binding.binding->channel, &constant)) {
+      animatedBindings.push_back(binding);
+      continue;
+    }
+    if (!std::isfinite(constant)) {
+      RejectTrack("path point channel constant is not finite.", node);
+      return false;
+    }
+    if (binding.isX) {
+      effectivePoints[binding.index].x = static_cast<float>(constant);
+    } else {
+      effectivePoints[binding.index].y = static_cast<float>(constant);
+    }
+    foldedConstant = true;
+  }
+  PathData effectiveData = {};
+  const PathData* exactData = path->data;
+  if (foldedConstant) {
+    if (!BuildPathDataWithPoints(*path->data, effectivePoints, &effectiveData)) {
+      RejectTrack("path point constants cannot be folded into the authored contour.", node);
+      return false;
+    }
+    exactData = &effectiveData;
+  }
+  if (foldedConstant && animatedBindings.empty() && std::isfinite(renderPosition.x) &&
+      std::isfinite(renderPosition.y) && std::isfinite(renderScale)) {
+    std::vector<double> values;
+    values.reserve(effectiveData.points().size() * 2);
+    for (const auto& point : effectiveData.points()) {
+      if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+        return false;
+      }
+      values.push_back(point.x * static_cast<double>(renderScale) +
+                       static_cast<double>(renderPosition.x));
+      values.push_back(point.y * static_cast<double>(renderScale) +
+                       static_cast<double>(renderPosition.y));
+    }
+    const std::string data = NumericPathData(effectiveData, values);
+    if (data.empty()) {
+      return false;
+    }
+    SmilSequence constant = {};
+    constant.initialValue = data;
+    constant.finalValue = data;
+    constant.values.push_back(data);
+    SmilTiming constantTiming = {};
+    if (!_budget.reserve(1, 0)) {
+      return false;
+    }
+    return WriteAnimateElement(out, &_budget, "d", nullptr, false, constant, constantTiming,
+                               nullptr, nullptr, &_clockIdPool);
+  }
+  SmilSequence exactSequence = {};
+  SmilTiming exactTiming = {};
+  std::string exactFailureReason;
+  if (!animatedBindings.empty() &&
+      BuildExactPathDataSequence(exactData, animatedBindings, renderPosition, renderScale, &_budget,
+                                 &exactSequence, &exactTiming, &exactFailureReason)) {
+    if (!_budget.reserve(exactSequence.gates.size() + 1, 0)) {
+      return false;
+    }
+    exactSequence.clockId = ClockIdentity({}, &_budget, &_clockIdPool);
+    FinalizeExactTiming(&exactTiming, &exactSequence);
+    return WriteAnimateElement(out, &_budget, "d", nullptr, false, exactSequence, exactTiming,
+                               nullptr, nullptr, &_clockIdPool);
+  }
   SmilTiming timing;
-  if (!ResolveTiming(*bindings.front().binding, &timing)) {
+  if (!ResolveTiming(*effectiveBindings.front().binding, &timing)) {
     return false;
   }
 
   PathPointTrackEvaluator evaluator = {};
   evaluator.points = path->data->points();
-  evaluator.bindings = bindings;
+  evaluator.bindings = effectiveBindings;
   evaluator.position = renderPosition;
   evaluator.scale = renderScale;
   std::vector<const Channel*> channels;
-  for (const auto& binding : bindings) {
+  for (const auto& binding : effectiveBindings) {
     channels.push_back(binding.binding->channel);
   }
   SVGCompiledNumericTrack compiled = {};
   if (!SVGTrackCompiler::CompileLinear(evaluator, channels,
-                                       SVGTrackCompiler::Clock(*bindings.front().binding), &_budget,
-                                       &compiled)) {
+                                       SVGTrackCompiler::Clock(*effectiveBindings.front().binding),
+                                       &_budget, &compiled)) {
     return false;
   }
   SmilSequence sequence;
   sequence.initialValue = NumericPathData(*path->data, compiled.initialValue);
   sequence.finalValue = NumericPathData(*path->data, compiled.finalValue);
   sequence.clockId = ClockIdentity({}, &_budget, &_clockIdPool);
+  for (const auto& event : compiled.events) {
+    std::string data = NumericPathData(*path->data, event.value);
+    if (data.empty()) {
+      return false;
+    }
+    // Source key events keep isolated jumps visible to the gate writer.
+    AppendSmilEvent(&sequence, event.frame, compiled.clock, data);
+  }
   for (const auto& segment : compiled.segments) {
     SmilGate gate = {};
     gate.start = segment.startFrame / compiled.clock.endFrame();
@@ -7163,8 +9518,16 @@ bool SVGAnimationWriter::WritePathDataAnimates(XMLBuilder& out, const Node* node
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2.0;
   }
-  return WriteAnimateElement(out, &_budget, "d", nullptr, false, sequence, timing, nullptr, nullptr,
-                             &_clockIdPool);
+  bool wrote = WriteAnimateElement(out, &_budget, "d", nullptr, false, sequence, timing, nullptr,
+                                   nullptr, &_clockIdPool);
+  if (wrote) {
+    std::string reason = exactFailureReason;
+    if (reason.empty()) {
+      reason = "d point channels require derived sampling";
+    }
+    ReportTrackSubdivision(node, "d", compiled, reason.c_str());
+  }
+  return wrote;
 }
 
 namespace {
@@ -7585,6 +9948,350 @@ bool SVGAnimationWriter::HasTextPositionAnimates(const Node* text) const {
   return FindBinding(text, "x") != nullptr || FindBinding(text, "y") != nullptr;
 }
 
+namespace {
+
+bool NodeHasAnimationBindings(const SVGAnimationWriter& writer, const Node* node) {
+  if (node == nullptr) {
+    return false;
+  }
+  const auto* bindings = writer.BindingsFor(node);
+  return bindings != nullptr && !bindings->empty();
+}
+
+bool ColorSourceHasAnimationBindings(const SVGAnimationWriter& writer, const ColorSource* source) {
+  if (source == nullptr) {
+    return false;
+  }
+  if (NodeHasAnimationBindings(writer, source)) {
+    return true;
+  }
+  switch (source->nodeType()) {
+    case NodeType::LinearGradient:
+    case NodeType::RadialGradient:
+    case NodeType::ConicGradient:
+    case NodeType::DiamondGradient: {
+      const auto* gradient = static_cast<const Gradient*>(source);
+      for (const auto* stop : gradient->colorStops) {
+        if (NodeHasAnimationBindings(writer, stop)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+bool PainterHasAnimationBindings(const SVGAnimationWriter& writer, const Fill* fill,
+                                 const Stroke* stroke) {
+  if (fill != nullptr && (NodeHasAnimationBindings(writer, fill) ||
+                          ColorSourceHasAnimationBindings(writer, fill->color))) {
+    return true;
+  }
+  return stroke != nullptr && (NodeHasAnimationBindings(writer, stroke) ||
+                               ColorSourceHasAnimationBindings(writer, stroke->color));
+}
+
+bool TextModifierHasAnyBinding(const SVGAnimationWriter& writer, const TextModifier* modifier) {
+  if (modifier == nullptr) {
+    return false;
+  }
+  if (NodeHasAnimationBindings(writer, modifier)) {
+    return true;
+  }
+  for (const auto* selector : modifier->selectors) {
+    if (selector != nullptr && NodeHasAnimationBindings(writer, selector)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool TextModifierGeometryIsDefault(const TextModifier* modifier) {
+  return modifier != nullptr && modifier->anchor.x == 0.0f && modifier->anchor.y == 0.0f &&
+         modifier->position.x == 0.0f && modifier->position.y == 0.0f &&
+         modifier->rotation == 0.0f && modifier->scale.x == 1.0f && modifier->scale.y == 1.0f &&
+         modifier->skew == 0.0f && modifier->skewAxis == 0.0f;
+}
+
+struct TextModifierTranslationInput {
+  ExactChannelState xState = {};
+  ExactChannelState yState = {};
+  double templateX = 0;
+  double templateY = 0;
+};
+
+bool ResolveTextModifierTranslation(const SVGAnimationWriter& writer,
+                                    const std::vector<const TextModifier*>& modifiers,
+                                    const TextModifier* modifier, float factor, const Fill* fill,
+                                    const Stroke* stroke, TextModifierTranslationInput* input) {
+  if (input == nullptr || writer.plan() == nullptr || modifier == nullptr ||
+      !std::isfinite(factor) || factor == 0.0f) {
+    return false;
+  }
+  const double templateX = static_cast<double>(modifier->position.x);
+  const double templateY = static_cast<double>(modifier->position.y);
+  if (!std::isfinite(templateX) || !std::isfinite(templateY)) {
+    return false;
+  }
+  if (modifier->anchor.x != 0.0f || modifier->anchor.y != 0.0f || modifier->rotation != 0.0f ||
+      modifier->scale.x != 1.0f || modifier->scale.y != 1.0f || modifier->skew != 0.0f ||
+      modifier->skewAxis != 0.0f) {
+    return false;
+  }
+  size_t activeMatches = 0;
+  for (const auto* candidate : modifiers) {
+    if (candidate == nullptr) {
+      continue;
+    }
+    if (candidate == modifier) {
+      ++activeMatches;
+      continue;
+    }
+    if (TextModifierHasAnyBinding(writer, candidate) || !TextModifierGeometryIsDefault(candidate)) {
+      return false;
+    }
+  }
+  if (activeMatches != 1) {
+    return false;
+  }
+  for (const auto* selector : modifier->selectors) {
+    if (selector != nullptr && NodeHasAnimationBindings(writer, selector)) {
+      return false;
+    }
+  }
+  if (PainterHasAnimationBindings(writer, fill, stroke)) {
+    return false;
+  }
+  const auto* bindings = writer.BindingsFor(modifier);
+  if (bindings == nullptr || bindings->empty()) {
+    return false;
+  }
+  bool hasX = false;
+  bool hasY = false;
+  for (const auto& binding : *bindings) {
+    if (binding.channel == nullptr || binding.channel->valueType() != ChannelValueType::Float) {
+      return false;
+    }
+    if (binding.channel->name == "position.x") {
+      if (hasX) {
+        return false;
+      }
+      hasX = true;
+    } else if (binding.channel->name == "position.y") {
+      if (hasY) {
+        return false;
+      }
+      hasY = true;
+    } else {
+      return false;
+    }
+  }
+  if (!hasX && !hasY) {
+    return false;
+  }
+  auto* xBinding = writer.FindBinding(modifier, "position.x");
+  auto* yBinding = writer.FindBinding(modifier, "position.y");
+  ExactChannelState xState = {};
+  ExactChannelState yState = {};
+  if (!InitExactChannelState(xBinding, templateX, &xState) ||
+      !InitExactChannelState(yBinding, templateY, &yState)) {
+    return false;
+  }
+  if (xState.animated && yState.animated && !CanMergeExactChannels(xState, yState)) {
+    return false;
+  }
+  if (!xState.animated && !yState.animated) {
+    const double deltaX = (xState.value - templateX) * static_cast<double>(factor);
+    const double deltaY = (yState.value - templateY) * static_cast<double>(factor);
+    if (!std::isfinite(deltaX) || !std::isfinite(deltaY) || (deltaX == 0.0 && deltaY == 0.0)) {
+      return false;
+    }
+  }
+  input->xState = std::move(xState);
+  input->yState = std::move(yState);
+  input->templateX = templateX;
+  input->templateY = templateY;
+  return true;
+}
+
+bool BuildTextModifierAnimatedAxisSequence(const ExactChannelState& state, double templateValue,
+                                           float factor, SVGTrackBudget* localBudget,
+                                           SVGClockIdPool* localIds, SmilSequence* sequence) {
+  if (!state.animated || state.binding == nullptr || state.binding->channel == nullptr ||
+      localBudget == nullptr || localIds == nullptr || sequence == nullptr) {
+    return false;
+  }
+  const double offset = -templateValue * static_cast<double>(factor);
+  if (!std::isfinite(offset)) {
+    return false;
+  }
+  if (!BuildFloatSequence(state.binding->channel, SVGTrackCompiler::Clock(*state.binding), factor,
+                          std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(),
+                          sequence, localBudget, state.timing.initialFrame, localIds,
+                          static_cast<float>(offset), true) ||
+      localBudget->failed) {
+    return false;
+  }
+  return true;
+}
+
+bool BuildTextModifierDeltaSequence(const TextModifierTranslationInput& input, float factor,
+                                    SVGTrackBudget* localBudget, SVGClockIdPool* localIds,
+                                    SmilSequence* sequence, SmilTiming* timing) {
+  if (localBudget == nullptr || localIds == nullptr || sequence == nullptr || timing == nullptr) {
+    return false;
+  }
+  const bool xAnimated = input.xState.animated;
+  const bool yAnimated = input.yState.animated;
+  if (!xAnimated && !yAnimated) {
+    const double deltaX = (input.xState.value - input.templateX) * static_cast<double>(factor);
+    const double deltaY = (input.yState.value - input.templateY) * static_cast<double>(factor);
+    if (!std::isfinite(deltaX) || !std::isfinite(deltaY) || (deltaX == 0.0 && deltaY == 0.0)) {
+      return false;
+    }
+    *sequence = {};
+    const std::string value = FormatNumber(deltaX) + " " + FormatNumber(deltaY);
+    sequence->initialValue = value;
+    sequence->finalValue = value;
+    sequence->values.push_back(value);
+    *timing = {};
+    return true;
+  }
+  if (xAnimated && yAnimated) {
+    SmilSequence xSequence = {};
+    SmilSequence ySequence = {};
+    if (!BuildTextModifierAnimatedAxisSequence(input.xState, input.templateX, factor, localBudget,
+                                               localIds, &xSequence) ||
+        !BuildTextModifierAnimatedAxisSequence(input.yState, input.templateY, factor, localBudget,
+                                               localIds, &ySequence)) {
+      return false;
+    }
+    SmilSequence merged = {};
+    if (!CombineAlignedExactSequences(xSequence, ySequence, ExactSequenceCombine::ScalarPair,
+                                      &merged)) {
+      return false;
+    }
+    *sequence = std::move(merged);
+    *timing = input.xState.timing;
+    return true;
+  }
+  const ExactChannelState& active = xAnimated ? input.xState : input.yState;
+  const double activeTemplate = xAnimated ? input.templateX : input.templateY;
+  const ExactChannelState& other = xAnimated ? input.yState : input.xState;
+  const double otherTemplate = xAnimated ? input.templateY : input.templateX;
+  const double otherDelta = (other.value - otherTemplate) * static_cast<double>(factor);
+  if (!std::isfinite(otherDelta)) {
+    return false;
+  }
+  SmilSequence scalar = {};
+  if (!BuildTextModifierAnimatedAxisSequence(active, activeTemplate, factor, localBudget, localIds,
+                                             &scalar)) {
+    return false;
+  }
+  SmilSequence expanded = {};
+  if (!ExpandExactSequenceWithConstant(scalar, xAnimated, FormatNumber(otherDelta), &expanded)) {
+    return false;
+  }
+  *sequence = std::move(expanded);
+  *timing = active.timing;
+  return true;
+}
+
+bool ParseNumericLiteral(const std::string& text, double* value) {
+  if (value == nullptr || text.empty()) {
+    return false;
+  }
+  const char* begin = text.c_str();
+  char* end = nullptr;
+  double parsed = std::strtod(begin, &end);
+  if (end == begin || !std::isfinite(parsed)) {
+    return false;
+  }
+  while (*end == ' ') {
+    ++end;
+  }
+  if (*end != '\0') {
+    return false;
+  }
+  *value = parsed;
+  return true;
+}
+
+bool ParseNumericPair(const std::string& pair, double* firstValue, double* secondValue) {
+  if (firstValue == nullptr || secondValue == nullptr || pair.empty()) {
+    return false;
+  }
+  const char* begin = pair.c_str();
+  char* end = nullptr;
+  double first = std::strtod(begin, &end);
+  if (end == begin || !std::isfinite(first)) {
+    return false;
+  }
+  const char* second = end;
+  while (*second == ' ') {
+    ++second;
+  }
+  if (*second == '\0') {
+    return false;
+  }
+  char* secondEnd = nullptr;
+  double parsedSecond = std::strtod(second, &secondEnd);
+  if (secondEnd == second || !std::isfinite(parsedSecond)) {
+    return false;
+  }
+  while (*secondEnd == ' ') {
+    ++secondEnd;
+  }
+  if (*secondEnd != '\0') {
+    return false;
+  }
+  *firstValue = first;
+  *secondValue = parsedSecond;
+  return true;
+}
+
+}  // namespace
+
+bool SVGAnimationWriter::HasTextModifierTranslationAnimates(
+    const std::vector<const TextModifier*>& modifiers, const TextModifier* modifier, float factor,
+    const Fill* fill, const Stroke* stroke) const {
+  TextModifierTranslationInput input = {};
+  return ResolveTextModifierTranslation(*this, modifiers, modifier, factor, fill, stroke, &input);
+}
+
+bool SVGAnimationWriter::WriteTextModifierTranslationAnimates(
+    XMLBuilder& out, const std::vector<const TextModifier*>& modifiers,
+    const TextModifier* modifier, float factor, const Fill* fill, const Stroke* stroke) {
+  TextModifierTranslationInput input = {};
+  if (!ResolveTextModifierTranslation(*this, modifiers, modifier, factor, fill, stroke, &input)) {
+    return false;
+  }
+  SVGTrackBudget local = MakeLocalExactBudget(_budget);
+  SVGClockIdPool localIds = {};
+  SmilSequence pairSequence = {};
+  SmilTiming timing = {};
+  if (!BuildTextModifierDeltaSequence(input, factor, &local, &localIds, &pairSequence, &timing) ||
+      local.failed) {
+    return false;
+  }
+  FinalizeExactTiming(&timing, &pairSequence);
+  if (pairSequence.gates.empty() && pairSequence.events.empty()) {
+    if (!_budget.reserve(1, 0)) {
+      return false;
+    }
+    return WriteAnimateElement(out, &_budget, "transform", "translate", true, pairSequence, timing,
+                               nullptr, nullptr, &_clockIdPool);
+  }
+  std::vector<SmilSequence*> sequences = {&pairSequence};
+  if (!CommitExactSequences(&_budget, &_clockIdPool, sequences)) {
+    return false;
+  }
+  return WriteAnimateElement(out, &_budget, "transform", "translate", true, pairSequence, timing,
+                             nullptr, nullptr, &_clockIdPool);
+}
+
 bool SVGAnimationWriter::WriteTextPositionAnimates(XMLBuilder& out, const Node* node) {
   if (!HasTextPositionAnimates(node)) {
     return false;
@@ -7599,14 +10306,121 @@ bool SVGAnimationWriter::WriteTextPositionAnimates(XMLBuilder& out, const Node* 
   }
   const auto* text = static_cast<const Text*>(node);
   auto position = text->renderPosition();
+  bool exactEligible = std::isfinite(position.x) && std::isfinite(position.y);
+  ExactChannelState xState = {};
+  ExactChannelState yState = {};
+  if (exactEligible) {
+    exactEligible = InitExactChannelState(xBinding, position.x, &xState) &&
+                    InitExactChannelState(yBinding, position.y, &yState);
+  }
+  if (exactEligible) {
+    double layoutX = -static_cast<double>(position.x);
+    double layoutY = -static_cast<double>(position.y);
+    SVGTrackBudget local = MakeLocalExactBudget(_budget);
+    SVGClockIdPool localIds = {};
+    if (!xState.animated && !yState.animated) {
+      const double deltaX = xState.value - static_cast<double>(position.x);
+      const double deltaY = yState.value - static_cast<double>(position.y);
+      if (std::isfinite(deltaX) && std::isfinite(deltaY)) {
+        SmilSequence constant = {};
+        const std::string value = FormatNumber(deltaX) + " " + FormatNumber(deltaY);
+        constant.initialValue = value;
+        constant.finalValue = value;
+        constant.values.push_back(value);
+        SmilTiming constantTiming = {};
+        if (_budget.reserve(1, 0) &&
+            WriteAnimateElement(out, &_budget, "transform", "translate", true, constant,
+                                constantTiming, nullptr, nullptr, &_clockIdPool)) {
+          return true;
+        }
+        if (failed() || out.failed()) {
+          return false;
+        }
+      }
+    } else if (xState.animated && yState.animated) {
+      if (CanMergeExactChannels(xState, yState)) {
+        SmilSequence xSequence = {};
+        SmilSequence ySequence = {};
+        SmilSequence merged = {};
+        if (BuildTranslateSequence(*xState.binding, true, xState.value, yState.value, layoutX,
+                                   layoutY, 0, 0, xState.timing.initialFrame, &xSequence, &local,
+                                   &localIds, true) &&
+            BuildTranslateSequence(*yState.binding, false, xState.value, yState.value, layoutX,
+                                   layoutY, 0, 0, yState.timing.initialFrame, &ySequence, &local,
+                                   &localIds, true) &&
+            CombineAlignedExactSequences(xSequence, ySequence, ExactSequenceCombine::TranslatePair,
+                                         &merged)) {
+          SmilTiming timing = xState.timing;
+          FinalizeExactTiming(&timing, &merged);
+          std::vector<SmilSequence*> sequences = {&merged};
+          if (CommitExactSequences(&_budget, &_clockIdPool, sequences)) {
+            return WriteAnimateElement(out, &_budget, "transform", "translate", true, merged,
+                                       timing, nullptr, nullptr, &_clockIdPool);
+          }
+        }
+      } else {
+        SmilSequence xSequence = {};
+        SmilSequence ySequence = {};
+        if (BuildTranslateSequence(*xState.binding, true, 0, 0, layoutX, 0, 0, 0,
+                                   xState.timing.initialFrame, &xSequence, &local, &localIds,
+                                   true) &&
+            BuildTranslateSequence(*yState.binding, false, 0, 0, 0, layoutY, 0, 0,
+                                   yState.timing.initialFrame, &ySequence, &local, &localIds,
+                                   true)) {
+          SmilTiming xTiming = xState.timing;
+          SmilTiming yTiming = yState.timing;
+          FinalizeExactTiming(&xTiming, &xSequence);
+          FinalizeExactTiming(&yTiming, &ySequence);
+          // Same-target sum stays on direct compact or source-key writes so no gated or constant
+          // replace path can override the other axis.
+          if (CanEmitAdditiveSumTransform(xSequence, xTiming) &&
+              CanEmitAdditiveSumTransform(ySequence, yTiming)) {
+            std::vector<SmilSequence*> sequences = {&xSequence, &ySequence};
+            if (CommitExactSequences(&_budget, &_clockIdPool, sequences)) {
+              if (!WriteAnimateElement(out, &_budget, "transform", "translate", false, xSequence,
+                                       xTiming, nullptr, nullptr, &_clockIdPool)) {
+                return false;
+              }
+              return WriteAnimateElement(out, &_budget, "transform", "translate", false, ySequence,
+                                         yTiming, nullptr, nullptr, &_clockIdPool);
+            }
+          }
+        }
+      }
+    } else {
+      const ExactChannelState& active = xState.animated ? xState : yState;
+      bool xAxis = xState.animated;
+      SmilSequence sequence = {};
+      if (BuildTranslateSequence(*active.binding, xAxis, xState.value, yState.value, layoutX,
+                                 layoutY, 0, 0, active.timing.initialFrame, &sequence, &local,
+                                 &localIds, true)) {
+        SmilTiming timing = active.timing;
+        FinalizeExactTiming(&timing, &sequence);
+        std::vector<SmilSequence*> sequences = {&sequence};
+        if (CommitExactSequences(&_budget, &_clockIdPool, sequences)) {
+          return WriteAnimateElement(out, &_budget, "transform", "translate", true, sequence,
+                                     timing, nullptr, nullptr, &_clockIdPool);
+        }
+      }
+    }
+    if (failed()) {
+      return false;
+    }
+  }
   SVGExpressionEvaluator expression;
   auto x = xBinding == nullptr ? expression.Constant(position.x) : expression.Keyframe(*xBinding);
   auto y = yBinding == nullptr ? expression.Constant(position.y) : expression.Keyframe(*yBinding);
   x = expression.Binary(SVGExpressionOperator::Subtract, x, expression.Constant(position.x));
   y = expression.Binary(SVGExpressionOperator::Subtract, y, expression.Constant(position.y));
   expression.Outputs({x, y});
-  return WriteExpressionAttribute(out, expression, &_budget, "transform", "translate", true,
-                                  &_clockIdPool);
+  SVGCompiledNumericTrack compiled = {};
+  bool wrote = WriteExpressionAttribute(out, expression, &_budget, "transform", "translate", true,
+                                        &_clockIdPool, false, &compiled);
+  if (wrote) {
+    ReportTrackSubdivision(node, "transform", compiled,
+                           "text position expression requires derived sampling");
+  }
+  return wrote;
 }
 
 bool SVGAnimationWriter::HasPolystarDataAnimates(const Node* polystar) const {
@@ -7700,9 +10514,342 @@ class PolystarRoundnessTrackEvaluator : public SVGNumericTrackEvaluator {
   }
 };
 
+struct PolystarRecordedPoint {
+  float x = 0;
+  float y = 0;
+};
+
+class PolystarOutlineRecorder : public tgfx::evaluation::PolystarPathWriter {
+ public:
+  std::vector<PolystarRecordedPoint> points = {};
+  bool unsupportedCurve = false;
+
+  void moveTo(float x, float y) override {
+    points.push_back({x, y});
+  }
+  void lineTo(float x, float y) override {
+    points.push_back({x, y});
+  }
+  void cubicTo(float, float, float, float, float, float) override {
+    unsupportedCurve = true;
+  }
+  void close() override {
+  }
+};
+
+bool RecordPolystarStraightOutline(const Polystar* star, float outerRadius, float innerRadius,
+                                   PolystarOutlineRecorder* recorder) {
+  if (star == nullptr || recorder == nullptr) {
+    return false;
+  }
+  tgfx::evaluation::PolystarGeometry geometry = {};
+  geometry.polygon = star->type == PolystarType::Polygon;
+  geometry.pointCount = star->pointCount;
+  geometry.rotation = star->rotation;
+  geometry.outerRadius = outerRadius;
+  geometry.outerRoundness = 0.0f;
+  geometry.innerRadius = innerRadius;
+  geometry.innerRoundness = 0.0f;
+  geometry.reversed = star->reversed;
+  geometry.center = {0.0f, 0.0f};
+  geometry.scale = 1.0f;
+  geometry.forceCurves = false;
+  return tgfx::evaluation::BuildPolystarOutline(geometry, recorder) && !recorder->unsupportedCurve;
+}
+
+struct PolystarLinearPoint {
+  double xConstant = 0;
+  double xOuter = 0;
+  double xInner = 0;
+  double yConstant = 0;
+  double yOuter = 0;
+  double yInner = 0;
+};
+
+struct PolystarExactGeometry {
+  std::vector<PolystarLinearPoint> points = {};
+};
+
+// Roundness zero makes every vertex coordinate an affine function of the two authored radii;
+// three shared-outline samples recover that exact form without duplicating its angle math.
+bool BuildPolystarExactGeometry(const Polystar* star, const Point& center,
+                                PolystarExactGeometry* result) {
+  if (star == nullptr || result == nullptr || !std::isfinite(center.x) ||
+      !std::isfinite(center.y)) {
+    return false;
+  }
+  constexpr float BaseRadius = 100.0f;
+  constexpr float RadiusStep = 1.0f;
+  PolystarOutlineRecorder base = {};
+  PolystarOutlineRecorder outerProbe = {};
+  PolystarOutlineRecorder innerProbe = {};
+  if (!RecordPolystarStraightOutline(star, BaseRadius, BaseRadius, &base) ||
+      !RecordPolystarStraightOutline(star, BaseRadius + RadiusStep, BaseRadius, &outerProbe) ||
+      !RecordPolystarStraightOutline(star, BaseRadius, BaseRadius + RadiusStep, &innerProbe)) {
+    return false;
+  }
+  if (base.points.empty() || base.points.size() != outerProbe.points.size() ||
+      base.points.size() != innerProbe.points.size()) {
+    return false;
+  }
+  result->points.clear();
+  result->points.reserve(base.points.size());
+  for (size_t i = 0; i < base.points.size(); ++i) {
+    const double baseX = base.points[i].x;
+    const double baseY = base.points[i].y;
+    const double outerX = outerProbe.points[i].x;
+    const double outerY = outerProbe.points[i].y;
+    const double innerX = innerProbe.points[i].x;
+    const double innerY = innerProbe.points[i].y;
+    PolystarLinearPoint point = {};
+    point.xOuter = outerX - baseX;
+    point.yOuter = outerY - baseY;
+    point.xInner = innerX - baseX;
+    point.yInner = innerY - baseY;
+    point.xConstant = static_cast<double>(center.x) + baseX - point.xOuter * BaseRadius -
+                      point.xInner * BaseRadius;
+    point.yConstant = static_cast<double>(center.y) + baseY - point.yOuter * BaseRadius -
+                      point.yInner * BaseRadius;
+    if (!std::isfinite(point.xConstant) || !std::isfinite(point.yConstant) ||
+        !std::isfinite(point.xOuter) || !std::isfinite(point.xInner) ||
+        !std::isfinite(point.yOuter) || !std::isfinite(point.yInner)) {
+      return false;
+    }
+    result->points.push_back(point);
+  }
+  return true;
+}
+
+bool FormatPolystarDataValue(const PolystarExactGeometry& geometry, double outerRadius,
+                             double innerRadius, std::string* result) {
+  if (result == nullptr || geometry.points.empty() || !std::isfinite(outerRadius) ||
+      !std::isfinite(innerRadius)) {
+    return false;
+  }
+  std::string data = {};
+  for (size_t i = 0; i < geometry.points.size(); ++i) {
+    const auto& point = geometry.points[i];
+    const double x = point.xConstant + point.xOuter * outerRadius + point.xInner * innerRadius;
+    const double y = point.yConstant + point.yOuter * outerRadius + point.yInner * innerRadius;
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+      return false;
+    }
+    data += i == 0 ? 'M' : 'L';
+    data += FormatNumber(x);
+    data += ' ';
+    data += FormatNumber(y);
+  }
+  data += 'Z';
+  *result = std::move(data);
+  return true;
+}
+
+bool FormatPolystarDataSlot(const PolystarExactGeometry& geometry, const std::string& slot,
+                            bool outerAnimated, bool innerAnimated, double staticOuter,
+                            double staticInner, std::string* result) {
+  double outerRadius = staticOuter;
+  double innerRadius = staticInner;
+  if (outerAnimated && innerAnimated) {
+    if (!ParseNumericPair(slot, &outerRadius, &innerRadius)) {
+      return false;
+    }
+  } else if (outerAnimated) {
+    if (!ParseNumericLiteral(slot, &outerRadius)) {
+      return false;
+    }
+  } else if (innerAnimated) {
+    if (!ParseNumericLiteral(slot, &innerRadius)) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  return FormatPolystarDataValue(geometry, outerRadius, innerRadius, result);
+}
+
+bool MapPolystarDataSequence(const PolystarExactGeometry& geometry, const SmilSequence& source,
+                             bool outerAnimated, bool innerAnimated, double staticOuter,
+                             double staticInner, SmilSequence* mapped) {
+  if (mapped == nullptr) {
+    return false;
+  }
+  SmilSequence result = source;
+  if (!FormatPolystarDataSlot(geometry, source.initialValue, outerAnimated, innerAnimated,
+                              staticOuter, staticInner, &result.initialValue) ||
+      !FormatPolystarDataSlot(geometry, source.finalValue, outerAnimated, innerAnimated,
+                              staticOuter, staticInner, &result.finalValue)) {
+    return false;
+  }
+  for (size_t i = 0; i < source.gates.size(); ++i) {
+    if (!FormatPolystarDataSlot(geometry, source.gates[i].startValue, outerAnimated, innerAnimated,
+                                staticOuter, staticInner, &result.gates[i].startValue) ||
+        !FormatPolystarDataSlot(geometry, source.gates[i].endValue, outerAnimated, innerAnimated,
+                                staticOuter, staticInner, &result.gates[i].endValue)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < source.events.size(); ++i) {
+    if (!FormatPolystarDataSlot(geometry, source.events[i].value, outerAnimated, innerAnimated,
+                                staticOuter, staticInner, &result.events[i].value)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < source.values.size(); ++i) {
+    if (!FormatPolystarDataSlot(geometry, source.values[i], outerAnimated, innerAnimated,
+                                staticOuter, staticInner, &result.values[i])) {
+      return false;
+    }
+  }
+  if (source.sourceKeyTrimmed) {
+    for (size_t i = 0; i < source.sourceKeyValues.size(); ++i) {
+      if (!FormatPolystarDataSlot(geometry, source.sourceKeyValues[i], outerAnimated, innerAnimated,
+                                  staticOuter, staticInner, &result.sourceKeyValues[i])) {
+        return false;
+      }
+    }
+  }
+  *mapped = std::move(result);
+  return true;
+}
+
+bool BuildExactPolystarRadiusSequence(const Polystar* star,
+                                      const std::vector<SVGAnimationBinding>& bindings,
+                                      SVGTrackBudget* localBudget, SVGClockIdPool* localIds,
+                                      SmilSequence* sequence, SmilTiming* timing,
+                                      bool* constantOut) {
+  if (star == nullptr || localBudget == nullptr || localIds == nullptr || sequence == nullptr ||
+      timing == nullptr || constantOut == nullptr || bindings.empty()) {
+    return false;
+  }
+  if (star->outerRoundness != 0.0f || star->innerRoundness != 0.0f ||
+      !std::isfinite(star->pointCount) || star->pointCount <= 0.0f ||
+      !std::isfinite(star->rotation) || !CheckPolystarPointBudget(star, localBudget, false)) {
+    return false;
+  }
+  const SVGAnimationBinding* outerBinding = nullptr;
+  const SVGAnimationBinding* innerBinding = nullptr;
+  for (const auto& binding : bindings) {
+    if (binding.channel == nullptr || binding.channel->valueType() != ChannelValueType::Float) {
+      return false;
+    }
+    if (binding.channel->name == "outerRadius") {
+      if (outerBinding != nullptr) {
+        return false;
+      }
+      outerBinding = &binding;
+    } else if (binding.channel->name == "innerRadius") {
+      if (innerBinding != nullptr) {
+        return false;
+      }
+      innerBinding = &binding;
+    } else {
+      return false;
+    }
+  }
+  if (outerBinding == nullptr && innerBinding == nullptr) {
+    return false;
+  }
+  const PolystarSample sample = SamplePolystar(star);
+  PolystarExactGeometry geometry = {};
+  if (!BuildPolystarExactGeometry(star, sample.center, &geometry)) {
+    return false;
+  }
+  ExactChannelState outerState = {};
+  ExactChannelState innerState = {};
+  if (!InitExactChannelState(outerBinding, star->outerRadius, &outerState) ||
+      !InitExactChannelState(innerBinding, star->innerRadius, &innerState)) {
+    return false;
+  }
+  const double minExtent = static_cast<double>(tgfx::evaluation::ResolvePolystarRadius(0.0f, 1.0f));
+  if (!std::isfinite(minExtent) || minExtent <= 0.0) {
+    return false;
+  }
+  const ExactChannelState* states[] = {&outerState, &innerState};
+  for (const auto* state : states) {
+    if (state->animated) {
+      if (state->binding == nullptr || state->binding->channel == nullptr ||
+          !FloatChannelCurveAtLeast(state->binding->channel, minExtent)) {
+        return false;
+      }
+    } else if (!std::isfinite(state->value) || state->value < minExtent) {
+      return false;
+    }
+  }
+  const bool outerAnimated = outerState.animated;
+  const bool innerAnimated = innerState.animated;
+  if (!outerAnimated && !innerAnimated) {
+    std::string data = {};
+    if (!FormatPolystarDataValue(geometry, outerState.value, innerState.value, &data)) {
+      return false;
+    }
+    *sequence = {};
+    sequence->initialValue = data;
+    sequence->finalValue = data;
+    sequence->values.push_back(data);
+    *timing = {};
+    *constantOut = true;
+    return true;
+  }
+  *constantOut = false;
+  const float lowest = std::numeric_limits<float>::lowest();
+  const float highest = std::numeric_limits<float>::max();
+  if (outerAnimated && innerAnimated) {
+    if (!CanMergeExactChannels(outerState, innerState)) {
+      return false;
+    }
+    SmilSequence outerSequence = {};
+    SmilSequence innerSequence = {};
+    if (!BuildFloatSequence(outerState.binding->channel,
+                            SVGTrackCompiler::Clock(*outerState.binding), 1.0f, lowest, highest,
+                            &outerSequence, localBudget, outerState.timing.initialFrame, localIds,
+                            0.0f, true) ||
+        localBudget->failed) {
+      return false;
+    }
+    if (!BuildFloatSequence(innerState.binding->channel,
+                            SVGTrackCompiler::Clock(*innerState.binding), 1.0f, lowest, highest,
+                            &innerSequence, localBudget, innerState.timing.initialFrame, localIds,
+                            0.0f, true) ||
+        localBudget->failed) {
+      return false;
+    }
+    SmilSequence paired = {};
+    if (!CombineAlignedExactSequences(outerSequence, innerSequence,
+                                      ExactSequenceCombine::ScalarPair, &paired)) {
+      return false;
+    }
+    SmilSequence mapped = {};
+    if (!MapPolystarDataSequence(geometry, paired, true, true, outerState.value, innerState.value,
+                                 &mapped)) {
+      return false;
+    }
+    *sequence = std::move(mapped);
+    *timing = outerState.timing;
+    return true;
+  }
+  const ExactChannelState& active = outerAnimated ? outerState : innerState;
+  SmilSequence scalar = {};
+  if (!BuildFloatSequence(active.binding->channel, SVGTrackCompiler::Clock(*active.binding), 1.0f,
+                          lowest, highest, &scalar, localBudget, active.timing.initialFrame,
+                          localIds, 0.0f, true) ||
+      localBudget->failed) {
+    return false;
+  }
+  SmilSequence mapped = {};
+  if (!MapPolystarDataSequence(geometry, scalar, outerAnimated, innerAnimated, outerState.value,
+                               innerState.value, &mapped)) {
+    return false;
+  }
+  *sequence = std::move(mapped);
+  *timing = active.timing;
+  return true;
+}
+
 bool WritePolystarRoundnessTrack(XMLBuilder& out, const Polystar* star,
                                  const std::vector<SVGAnimationBinding>& bindings,
-                                 SVGTrackBudget* budget, SVGClockIdPool* clockIds) {
+                                 SVGTrackBudget* budget, SVGClockIdPool* clockIds,
+                                 std::vector<SVGDiagnostic>* diagnostics,
+                                 const std::string& instancePath) {
   PolystarRoundnessTrackEvaluator evaluator = {};
   evaluator.star = star;
   evaluator.budget = budget;
@@ -7759,8 +10906,14 @@ bool WritePolystarRoundnessTrack(XMLBuilder& out, const Polystar* star,
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2;
   }
-  return WriteAnimateElement(out, budget, "d", nullptr, false, sequence, timing, nullptr, nullptr,
-                             clockIds);
+  const bool wrote = WriteAnimateElement(out, budget, "d", nullptr, false, sequence, timing,
+                                         nullptr, nullptr, clockIds);
+  if (wrote) {
+    AppendTrackSubdivisionDiagnostic(
+        diagnostics, instancePath, star, "d", compiled,
+        "polystar roundness is a nonlinear function of its derived d channels");
+  }
+  return wrote;
 }
 
 }  // namespace
@@ -7771,13 +10924,40 @@ bool SVGAnimationWriter::WritePolystarDataAnimates(XMLBuilder& out, const Node* 
   }
   const auto* polystar = static_cast<const Polystar*>(node);
   auto* list = BindingsFor(node);
+  SVGTrackBudget local = MakeLocalExactBudget(_budget);
+  SVGClockIdPool localIds = {};
+  SmilSequence exactSequence = {};
+  SmilTiming exactTiming = {};
+  bool exactConstant = false;
+  if (list != nullptr &&
+      BuildExactPolystarRadiusSequence(polystar, *list, &local, &localIds, &exactSequence,
+                                       &exactTiming, &exactConstant)) {
+    if (!CheckPolystarPointBudget(polystar, &_budget, true)) {
+      return false;
+    }
+    if (exactConstant) {
+      if (!_budget.reserve(1, 0)) {
+        return false;
+      }
+      return WriteAnimateElement(out, &_budget, "d", nullptr, false, exactSequence, exactTiming,
+                                 nullptr, nullptr, &_clockIdPool);
+    }
+    FinalizeExactTiming(&exactTiming, &exactSequence);
+    std::vector<SmilSequence*> sequences = {&exactSequence};
+    if (!CommitExactSequences(&_budget, &_clockIdPool, sequences)) {
+      return false;
+    }
+    return WriteAnimateElement(out, &_budget, "d", nullptr, false, exactSequence, exactTiming,
+                               nullptr, nullptr, &_clockIdPool);
+  }
   bool roundnessOnly = true;
   for (const auto& binding : *list) {
     roundnessOnly = roundnessOnly && (binding.channel->name == "innerRoundness" ||
                                       binding.channel->name == "outerRoundness");
   }
   if (roundnessOnly) {
-    return WritePolystarRoundnessTrack(out, polystar, *list, &_budget, &_clockIdPool);
+    return WritePolystarRoundnessTrack(out, polystar, *list, &_budget, &_clockIdPool, _diagnostics,
+                                       ActiveInstancePath());
   }
   const Animation* animation = list->front().animation;
   for (const auto& binding : *list) {
@@ -7920,12 +11100,46 @@ bool SVGAnimationWriter::WritePolystarDataAnimates(XMLBuilder& out, const Node* 
     sequence.discrete = true;
     sequence.compactDiscrete = topologySensitive;
   }
+  size_t addedSamples = 0;
+  for (double frame : frames) {
+    if (frame <= 0 || frame >= span) {
+      continue;
+    }
+    bool isSourceKey = false;
+    for (const auto& binding : *list) {
+      const auto* typed = static_cast<const TypedChannel<float>*>(binding.channel);
+      for (const auto& key : typed->keyframes) {
+        if (std::fabs(frame - static_cast<double>(key.time)) <= 1e-9) {
+          isSourceKey = true;
+          break;
+        }
+      }
+      if (isSourceKey) {
+        break;
+      }
+    }
+    if (!isSourceKey) {
+      ++addedSamples;
+    }
+  }
   if (timing.mirror) {
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2.0;
   }
-  return WriteAnimateElement(out, &_budget, "d", nullptr, false, sequence, timing, nullptr, nullptr,
-                             &_clockIdPool);
+  const bool wrote = WriteAnimateElement(out, &_budget, "d", nullptr, false, sequence, timing,
+                                         nullptr, nullptr, &_clockIdPool);
+  if (wrote) {
+    const double frameRate =
+        animation->frameRate > 0.0f ? static_cast<double>(animation->frameRate) : 60.0;
+    const double durationSeconds = span / frameRate;
+    const char* reason =
+        topologySensitive
+            ? "polystar pointCount changes vertex topology; d is sampled discretely"
+            : (hasCurve ? "polystar geometry with bezier easing is sampled as derived d"
+                        : "polystar geometry is sampled as derived d");
+    ReportSampledRange(node, "d", 0.0, durationSeconds, addedSamples, reason);
+  }
+  return wrote;
 }
 
 bool SVGAnimationWriter::HasNoiseSeedAnimates(const Node* noise) const {
@@ -8057,12 +11271,18 @@ bool SVGAnimationWriter::WriteSampledDataAnimates(XMLBuilder& out,
       sequence.gates.push_back(std::move(gate));
     }
   }
+  const double authoredDurationSeconds = timing.durationSeconds;
   if (timing.mirror) {
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2.0;
   }
-  return WriteAnimateElement(out, &_budget, "d", nullptr, false, sequence, timing, nullptr, nullptr,
-                             &_clockIdPool);
+  const bool wrote = WriteAnimateElement(out, &_budget, "d", nullptr, false, sequence, timing,
+                                         nullptr, nullptr, &_clockIdPool);
+  if (wrote && track.addedSamples > 0 && !track.sampledReason.empty()) {
+    ReportSampledRange(track.source, "d", 0.0, authoredDurationSeconds, track.addedSamples,
+                       track.sampledReason.c_str());
+  }
+  return wrote;
 }
 
 static bool SameSourceSet(const std::vector<const Element*>& left,
@@ -8594,6 +11814,7 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
                 "> '" + sources.front()->id +
                 "' use bezier easing; the d track is sampled linearly.");
   }
+  std::vector<double> sourceKeyFrames = frames;
   bool topologySensitive = !animatedTrims.empty() || !animatedCorners.empty();
   // A static TrimPath/RoundCorner still makes the emitted `d` a non-linear function of an animated
   // source geometry: the modifier re-parameterizes the path, so the linear blend of the source keys
@@ -8743,6 +11964,19 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
     keyShapes = std::move(refinedShapes);
   }
 
+  size_t addedSamples = 0;
+  for (double frame : keyFrames) {
+    bool isSourceKey = false;
+    for (double sourceFrame : sourceKeyFrames) {
+      if (std::fabs(frame - sourceFrame) <= 1e-9) {
+        isSourceKey = true;
+        break;
+      }
+    }
+    if (!isSourceKey) {
+      ++addedSamples;
+    }
+  }
   track->values.clear();
   track->keyTimes.clear();
   for (size_t index = 0; index < keyShapes.size(); index++) {
@@ -8751,6 +11985,16 @@ bool SVGAnimationWriter::BuildSampledShapeDataTrack(
   }
   if (track->values.size() < 2) {
     return false;
+  }
+  track->addedSamples = addedSamples;
+  if (topologySensitive || (needsShapeRefinement && !topologyStable)) {
+    track->sampledReason = "modifier or topology events require discrete derived d samples";
+  } else if (staticOutlineModifier) {
+    track->sampledReason = "static modifier re-parameterizes derived d between source keys";
+  } else if (hasCurve) {
+    track->sampledReason = "bezier geometry easing is linearized into derived d";
+  } else if (addedSamples > 0) {
+    track->sampledReason = "shape re-baking adds interior derived d samples";
   }
   track->baked = baked;
   track->source = sources.front();
@@ -8983,8 +12227,13 @@ bool SVGAnimationWriter::WriteShadowColorAnimates(XMLBuilder& out, const Node* o
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2.0;
   }
-  return WriteAnimateElement(out, &_budget, "values", nullptr, false, sequence, timing, nullptr,
-                             nullptr, &_clockIdPool);
+  const bool wrote = WriteAnimateElement(out, &_budget, "values", nullptr, false, sequence, timing,
+                                         nullptr, nullptr, &_clockIdPool);
+  if (wrote) {
+    ReportTrackSubdivision(owner, "values", compiled,
+                           "shadow colour easing requires derived sampling");
+  }
+  return wrote;
 }
 
 bool SVGAnimationWriter::HasSpreadAnimates(const Node* owner) const {
@@ -9031,16 +12280,22 @@ bool SVGAnimationWriter::WriteSpreadRadiusAnimates(XMLBuilder& out, const Node* 
   UnaryTrackEvaluator evaluator = {};
   evaluator.channel = binding->channel;
   SmilSequence sequence;
+  SVGCompiledNumericTrack compiled = {};
   if (!BuildNumericSequence(evaluator, {binding->channel}, SVGTrackCompiler::Clock(*binding),
-                            &_budget, &sequence, &_clockIdPool)) {
+                            &_budget, &sequence, &_clockIdPool, &compiled)) {
     return false;
   }
   if (timing.mirror) {
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2.0;
   }
-  return WriteAnimateElement(out, &_budget, "radius", nullptr, false, sequence, timing, nullptr,
-                             nullptr, &_clockIdPool);
+  const bool wrote = WriteAnimateElement(out, &_budget, "radius", nullptr, false, sequence, timing,
+                                         nullptr, nullptr, &_clockIdPool);
+  if (wrote) {
+    ReportTrackSubdivision(owner, "radius", compiled,
+                           "shadow spread easing requires derived sampling");
+  }
+  return wrote;
 }
 
 bool SVGAnimationWriter::HasNoiseSizeAnimates(const Node* noise) const {
@@ -9070,16 +12325,22 @@ bool SVGAnimationWriter::WriteNoiseSizeAnimates(XMLBuilder& out, const Node* noi
   evaluator.channel = binding->channel;
   evaluator.reciprocal = true;
   SmilSequence sequence;
+  SVGCompiledNumericTrack compiled = {};
   if (!BuildNumericSequence(evaluator, {binding->channel}, SVGTrackCompiler::Clock(*binding),
-                            &_budget, &sequence, &_clockIdPool)) {
+                            &_budget, &sequence, &_clockIdPool, &compiled)) {
     return false;
   }
   if (timing.mirror) {
     ApplyPingPong(&sequence);
     timing.durationSeconds *= 2.0;
   }
-  return WriteAnimateElement(out, &_budget, "baseFrequency", nullptr, false, sequence, timing,
-                             nullptr, nullptr, &_clockIdPool);
+  const bool wrote = WriteAnimateElement(out, &_budget, "baseFrequency", nullptr, false, sequence,
+                                         timing, nullptr, nullptr, &_clockIdPool);
+  if (wrote) {
+    ReportTrackSubdivision(noise, "baseFrequency", compiled,
+                           "noise frequency reciprocal requires derived sampling");
+  }
+  return wrote;
 }
 
 bool SVGAnimationWriter::WritePaintAnimates(XMLBuilder& out, const Node* painter,
@@ -9112,9 +12373,10 @@ bool SVGAnimationWriter::WritePaintAnimates(XMLBuilder& out, const Node* painter
       const auto* channel = static_cast<const TypedChannel<Color>*>(colorBinding->channel);
       SmilSequence colorSequence;
       SmilSequence alphaSequence;
+      SVGCompiledTrack compiled = {};
       if (BuildColorSequences(channel, SVGTrackCompiler::Clock(*colorBinding),
                               painterAlpha * alphaMultiplier, &colorSequence, &alphaSequence,
-                              &_budget, timing.initialFrame, &_clockIdPool, true)) {
+                              &_budget, timing.initialFrame, &_clockIdPool, true, &compiled)) {
         if (timing.mirror) {
           ApplyPingPong(&colorSequence);
           ApplyPingPong(&alphaSequence);
@@ -9123,6 +12385,8 @@ bool SVGAnimationWriter::WritePaintAnimates(XMLBuilder& out, const Node* painter
         WriteAnimateElement(out, &_budget, paintAttribute, nullptr, false, colorSequence, timing,
                             nullptr, nullptr, &_clockIdPool);
         wrote = true;
+        ReportTrackSubdivision(painter, paintAttribute, compiled,
+                               "paint colour easing requires derived sampling");
         // Fill.alpha owns fill-opacity when both are animated; the color's own alpha then only
         // survives through the Fill.alpha baseline.
         if (alphaBinding == nullptr) {
@@ -9145,6 +12409,8 @@ bool SVGAnimationWriter::WritePaintAnimates(XMLBuilder& out, const Node* painter
       bool built = false;
       bool colorAlphaAnimated =
           colorBinding != nullptr && colorBinding->channel->valueType() == ChannelValueType::Color;
+      SVGCompiledTrack compiledAlpha = {};
+      SVGCompiledNumericTrack compiledProduct = {};
       if (colorAlphaAnimated) {
         if (alphaBinding->animation != colorBinding->animation) {
           _budget.reject("painter opacity requires compatible source animation clocks");
@@ -9154,13 +12420,13 @@ bool SVGAnimationWriter::WritePaintAnimates(XMLBuilder& out, const Node* painter
                                               {colorBinding->channel, 3, 1}};
         built =
             BuildProductSequence(factors, alphaMultiplier, SVGTrackCompiler::Clock(*alphaBinding),
-                                 &_budget, &sequence, &_clockIdPool);
+                                 &_budget, &sequence, &_clockIdPool, &compiledProduct);
       } else {
         const auto* channel = static_cast<const TypedChannel<float>*>(alphaBinding->channel);
         built = BuildFloatSequence(
             channel, SVGTrackCompiler::Clock(*alphaBinding), colorAlpha * alphaMultiplier,
             std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), &sequence,
-            &_budget, timing.initialFrame, &_clockIdPool);
+            &_budget, timing.initialFrame, &_clockIdPool, 0.0f, false, &compiledAlpha);
       }
       if (built) {
         if (timing.mirror) {
@@ -9171,6 +12437,13 @@ bool SVGAnimationWriter::WritePaintAnimates(XMLBuilder& out, const Node* painter
         WriteAnimateElement(out, &_budget, opacityAttribute.c_str(), nullptr, false, sequence,
                             timing, nullptr, nullptr, &_clockIdPool);
         wrote = true;
+        if (colorAlphaAnimated) {
+          ReportTrackSubdivision(painter, opacityAttribute.c_str(), compiledProduct,
+                                 "paint opacity product requires derived sampling");
+        } else {
+          ReportTrackSubdivision(painter, opacityAttribute.c_str(), compiledAlpha,
+                                 "paint opacity easing requires derived sampling");
+        }
       }
     }
   }

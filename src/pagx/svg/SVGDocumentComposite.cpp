@@ -19,12 +19,16 @@
 #include "pagx/svg/SVGDocumentComposite.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include "pagx/PAGXDocument.h"
+#include "pagx/nodes/Animation.h"
+#include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/nodes/Channel.h"
+#include "pagx/types/Color.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Gradient.h"
@@ -39,6 +43,7 @@
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
 #include "pagx/svg/SVGAnimationPlan.h"
+#include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/svg/SVGDocumentSceneRuntime.h"
 #include "pagx/utils/RasterUtils.h"
 #include "tgfx/layers/Layer.h"
@@ -533,7 +538,8 @@ bool ScopeBoundsInSpace(const std::shared_ptr<tgfx::Layer>& layer, const tgfx::L
 }
 
 bool ComputeConsumptionRegions(const SVGDocumentCompositePlan& plan,
-                               SVGDocumentCompositeConsumption* range) {
+                               SVGDocumentCompositeConsumption* range,
+                               bool includeHidden = false) {
   if (range->coordinateScope >= plan.scopes.size()) {
     return false;
   }
@@ -555,7 +561,7 @@ bool ComputeConsumptionRegions(const SVGDocumentCompositePlan& plan,
       }
       continue;
     }
-    if (!ScopeRendered(plan, index)) {
+    if (!includeHidden && !ScopeRendered(plan, index)) {
       continue;
     }
     tgfx::Rect bounds = tgfx::Rect::MakeEmpty();
@@ -808,13 +814,328 @@ void CollectDependencyNodes(const Layer* layer, std::unordered_set<const Node*>*
   CollectDependencyNodes(layer->mask, nodes, visitedLayers);
 }
 
+void CollectDynamicBindings(
+    const std::unordered_map<std::string, SVGAnimationPlan::NodeBindings>& instances,
+    const std::string& instancePath, const std::unordered_set<const Node*>& nodes,
+    std::vector<std::pair<const Node*, const SVGAnimationBinding*>>* writes,
+    std::unordered_set<const SVGAnimationBinding*>* seen) {
+  auto instance = instances.find(instancePath);
+  if (instance == instances.end() || writes == nullptr || seen == nullptr) {
+    return;
+  }
+  for (const auto& entry : instance->second) {
+    if (entry.first == nullptr || nodes.count(entry.first) == 0) {
+      continue;
+    }
+    for (const auto& binding : entry.second) {
+      if (!binding.playing || ChannelConstant(binding.channel)) {
+        continue;
+      }
+      if (!seen->insert(&binding).second) {
+        continue;
+      }
+      writes->push_back({entry.first, &binding});
+    }
+  }
+}
+
+template <typename T>
+bool TypedKeyframesDiscrete(const Channel* channel) {
+  const auto* typed = static_cast<const TypedChannel<T>*>(channel);
+  if (typed->keyframes.empty()) {
+    return false;
+  }
+  // Interpolation describes the segment leading to the next key, so the terminal key's
+  // interpolation never affects evaluation.
+  for (size_t index = 0; index + 1 < typed->keyframes.size(); index++) {
+    const auto& key = typed->keyframes[index];
+    if (key.interpolation == KeyframeInterpolationType::Linear ||
+        key.interpolation == KeyframeInterpolationType::Bezier) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ChannelKeyframesDiscrete(const Channel* channel) {
+  if (channel == nullptr) {
+    return false;
+  }
+  switch (channel->valueType()) {
+    case ChannelValueType::Bool:
+      return TypedKeyframesDiscrete<bool>(channel);
+    case ChannelValueType::Float:
+      return TypedKeyframesDiscrete<float>(channel);
+    case ChannelValueType::Int:
+      return TypedKeyframesDiscrete<int>(channel);
+    case ChannelValueType::String:
+      return TypedKeyframesDiscrete<std::string>(channel);
+    case ChannelValueType::Color:
+      return TypedKeyframesDiscrete<Color>(channel);
+    default:
+      return false;
+  }
+}
+
+bool IsProvableDiscreteWrite(const Node* target, const SVGAnimationBinding& binding) {
+  if (target == nullptr || binding.channel == nullptr || binding.animation == nullptr ||
+      !binding.playing || !ChannelKeyframesDiscrete(binding.channel)) {
+    return false;
+  }
+  const NodeType type = target->nodeType();
+  const auto& name = binding.channel->name;
+  if (type == NodeType::Layer && name == "visible") {
+    return binding.channel->valueType() == ChannelValueType::Bool;
+  }
+  // The runtime actor binding writes Layer.alpha directly, and the Hold schedule's fixed
+  // replacement region already includes fully transparent scopes.
+  if (type == NodeType::Layer && name == "alpha") {
+    return binding.channel->valueType() == ChannelValueType::Float;
+  }
+  if (type == NodeType::DropShadowStyle && name == "showBehindLayer") {
+    return binding.channel->valueType() == ChannelValueType::Bool;
+  }
+  if ((type == NodeType::DropShadowFilter || type == NodeType::InnerShadowFilter) &&
+      name == "shadowOnly") {
+    return binding.channel->valueType() == ChannelValueType::Bool;
+  }
+  if ((type == NodeType::NoiseStyle || type == NodeType::NoiseFilter) && name == "seed") {
+    return binding.channel->valueType() == ChannelValueType::Float;
+  }
+  return false;
+}
+
+bool AppendDiscreteValueSignature(const KeyValue& value, std::string* signature) {
+  if (signature == nullptr) {
+    return false;
+  }
+  if (const auto* boolean = std::get_if<bool>(&value)) {
+    signature->push_back(*boolean ? '1' : '0');
+    signature->push_back(';');
+    return true;
+  }
+  if (const auto* number = std::get_if<float>(&value)) {
+    char buffer[32] = {};
+    snprintf(buffer, sizeof(buffer), "%.9g", static_cast<double>(*number));
+    *signature += buffer;
+    signature->push_back(';');
+    return true;
+  }
+  if (const auto* integer = std::get_if<int>(&value)) {
+    *signature += std::to_string(*integer);
+    signature->push_back(';');
+    return true;
+  }
+  if (const auto* text = std::get_if<std::string>(&value)) {
+    *signature += std::to_string(text->size()) + ":" + *text;
+    signature->push_back(';');
+    return true;
+  }
+  if (const auto* color = std::get_if<Color>(&value)) {
+    char buffer[160] = {};
+    snprintf(buffer, sizeof(buffer), "%.9g,%.9g,%.9g,%.9g", static_cast<double>(color->red),
+             static_cast<double>(color->green), static_cast<double>(color->blue),
+             static_cast<double>(color->alpha));
+    *signature += buffer;
+    signature->push_back(';');
+    return true;
+  }
+  return false;
+}
+
+bool EvaluateDiscreteSignature(
+    const std::vector<std::pair<const Node*, const SVGAnimationBinding*>>& writes,
+    const SVGTrackClock& clock, int64_t elapsedUs, std::string* signature) {
+  double frame = 0.0;
+  if (!clock.contentFrameAtUs(elapsedUs, &frame) || signature == nullptr) {
+    return false;
+  }
+  signature->clear();
+  for (const auto& write : writes) {
+    const auto value = SVGTrackCompiler::Evaluate(write.second->channel, frame);
+    if (!AppendDiscreteValueSignature(value, signature)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct DiscreteCompositeWindow {
+  int64_t startUs = 0;
+  int64_t endUs = 0;
+  int64_t sampleUs = 0;
+  std::string signature = {};
+};
+
+template <typename T>
+bool AddDiscreteKeyframeTicks(const TypedChannel<T>& channel, const SVGTrackClock& clock,
+                              int64_t durationUs, size_t perTrackLimit,
+                              std::unordered_set<int64_t>* distinctTicks,
+                              std::vector<int64_t>* boundaries,
+                              const std::shared_ptr<SVGExportBudget>& budget) {
+  for (const auto& key : channel.keyframes) {
+    const double keyFrame = static_cast<double>(key.time);
+    if (!std::isfinite(keyFrame) || keyFrame < 0.0) {
+      return false;
+    }
+    int64_t tick = 0;
+    if (!clock.firstUsAtFrame(keyFrame, &tick)) {
+      return false;
+    }
+    if (tick <= 0 || tick >= durationUs || !distinctTicks->insert(tick).second) {
+      continue;
+    }
+    if (boundaries->size() >= perTrackLimit) {
+      if (budget != nullptr) {
+        budget->reject("budget exceeded: Samples");
+      }
+      return false;
+    }
+    boundaries->push_back(tick);
+  }
+  return true;
+}
+
+bool BuildDiscreteVisibilitySchedule(
+    const SVGDocumentCompositePlan& plan,
+    const std::vector<std::pair<const Node*, const SVGAnimationBinding*>>& writes,
+    SVGDocumentCompositeConsumption* range) {
+  if (writes.empty() || range == nullptr || writes.front().second == nullptr ||
+      writes.front().second->animation == nullptr || plan.budget == nullptr) {
+    return false;
+  }
+  const SVGTrackClock referenceClock = SVGTrackCompiler::Clock(*writes.front().second);
+  int64_t durationUs = 0;
+  int64_t offsetUs = 0;
+  if (!referenceClock.playing || referenceClock.evaluationOffset != 0 ||
+      !referenceClock.resolve(&durationUs, &offsetUs) || offsetUs != 0 || durationUs <= 0 ||
+      (referenceClock.loop != LoopMode::Once && referenceClock.loop != LoopMode::Loop)) {
+    return false;
+  }
+  if (referenceClock.repeatStartUs != 0) {
+    return false;
+  }
+  const size_t perTrackLimit = plan.budget->limits.maxSamplesPerTrack;
+  if (perTrackLimit == 0) {
+    plan.budget->reject("budget exceeded: Samples");
+    return false;
+  }
+  // Shared source key ticks collapse before the per-track limit is charged, and the distinct tick
+  // set bounds stored boundaries by maxSamplesPerTrack.
+  std::vector<int64_t> boundaries = {0, durationUs};
+  std::unordered_set<int64_t> distinctTicks = {0, durationUs};
+  for (const auto& write : writes) {
+    const auto& binding = *write.second;
+    if (!IsProvableDiscreteWrite(write.first, binding)) {
+      return false;
+    }
+    const SVGTrackClock clock = SVGTrackCompiler::Clock(binding);
+    if (clock.duration != referenceClock.duration || clock.frameRate != referenceClock.frameRate ||
+        clock.loop != referenceClock.loop ||
+        clock.evaluationOffset != referenceClock.evaluationOffset ||
+        clock.resolvedOffsetUs != referenceClock.resolvedOffsetUs ||
+        clock.hasResolvedOffset != referenceClock.hasResolvedOffset ||
+        clock.playing != referenceClock.playing ||
+        clock.repeatStartUs != referenceClock.repeatStartUs) {
+      return false;
+    }
+    if (binding.channel->valueType() == ChannelValueType::Bool) {
+      const auto* typed = static_cast<const TypedChannel<bool>*>(binding.channel);
+      if (!AddDiscreteKeyframeTicks(*typed, clock, durationUs, perTrackLimit, &distinctTicks,
+                                    &boundaries, plan.budget)) {
+        return false;
+      }
+    } else if (binding.channel->valueType() == ChannelValueType::Float) {
+      const auto* typed = static_cast<const TypedChannel<float>*>(binding.channel);
+      if (!AddDiscreteKeyframeTicks(*typed, clock, durationUs, perTrackLimit, &distinctTicks,
+                                    &boundaries, plan.budget)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  std::sort(boundaries.begin(), boundaries.end());
+  if (boundaries.size() < 2) {
+    return false;
+  }
+  std::vector<DiscreteCompositeWindow> windows = {};
+  for (size_t index = 0; index + 1 < boundaries.size(); index++) {
+    const int64_t startUs = boundaries[index];
+    const int64_t endUs = boundaries[index + 1];
+    if (endUs <= startUs) {
+      continue;
+    }
+    DiscreteCompositeWindow window = {};
+    window.startUs = startUs;
+    window.endUs = endUs;
+    window.sampleUs = startUs;
+    if (!EvaluateDiscreteSignature(writes, referenceClock, window.sampleUs, &window.signature)) {
+      return false;
+    }
+    if (!windows.empty() && windows.back().endUs == window.startUs &&
+        windows.back().signature == window.signature) {
+      windows.back().endUs = window.endUs;
+      continue;
+    }
+    windows.push_back(std::move(window));
+  }
+  if (windows.empty()) {
+    return false;
+  }
+  if (referenceClock.loop == LoopMode::Once) {
+    DiscreteCompositeWindow terminal = {};
+    terminal.startUs = durationUs;
+    terminal.endUs = durationUs;
+    terminal.sampleUs = durationUs;
+    if (!EvaluateDiscreteSignature(writes, referenceClock, terminal.sampleUs,
+                                   &terminal.signature)) {
+      return false;
+    }
+    if (terminal.signature != windows.back().signature) {
+      windows.push_back(std::move(terminal));
+    }
+  }
+  if (windows.size() > perTrackLimit) {
+    plan.budget->reject("budget exceeded: Samples");
+    return false;
+  }
+  if (!plan.budget->consume(SVGBudgetKind::Samples, windows.size())) {
+    return false;
+  }
+  range->samples.clear();
+  range->samples.reserve(windows.size());
+  for (const auto& window : windows) {
+    SVGDocumentCompositeSample sample = {};
+    sample.elapsedUs = window.sampleUs;
+    sample.startUs = window.startUs;
+    sample.endUs = window.endUs;
+    range->samples.push_back(sample);
+  }
+  range->dynamicPeriodUs = durationUs;
+  range->dynamicRepeats = referenceClock.loop == LoopMode::Loop;
+  range->discreteDynamic = true;
+  if (!ComputeConsumptionRegions(plan, range, true)) {
+    plan.budget->release(SVGBudgetKind::Samples, windows.size());
+    range->samples.clear();
+    range->discreteDynamic = false;
+    range->dynamicPeriodUs = 0;
+    range->dynamicRepeats = false;
+    return false;
+  }
+  return true;
+}
+
 void FindConsumptionDynamics(const SVGDocumentCompositePlan& plan,
                              const SVGAnimationPlan* animation,
                              SVGDocumentCompositeConsumption* range) {
-  if (animation == nullptr) {
+  if (animation == nullptr || range == nullptr) {
     return;
   }
-  const auto& instances = animation->InstanceBindings();
+  const auto& bindings = animation->InstanceBindings();
+  const auto& candidates = animation->InstanceCandidates();
+  std::vector<std::pair<const Node*, const SVGAnimationBinding*>> writes = {};
+  std::unordered_set<const SVGAnimationBinding*> seen = {};
   for (auto scopeIndex : range->dependencyScopes) {
     if (scopeIndex >= plan.scopes.size()) {
       continue;
@@ -823,26 +1144,17 @@ void FindConsumptionDynamics(const SVGDocumentCompositePlan& plan,
     if (scope.frameLayer == NoCompositeIndex || scope.source == nullptr) {
       continue;
     }
-    auto instance = instances.find(scope.instancePath);
-    if (instance == instances.end()) {
-      continue;
-    }
     std::unordered_set<const Node*> nodes = {};
     std::unordered_set<const Layer*> visitedLayers = {};
     CollectDependencyNodes(scope.source, &nodes, &visitedLayers);
-    for (const auto& entry : instance->second) {
-      if (entry.first == nullptr || nodes.count(entry.first) == 0) {
-        continue;
-      }
-      for (const auto& binding : entry.second) {
-        if (!binding.playing || ChannelConstant(binding.channel)) {
-          continue;
-        }
-        range->needsAnimationCompilation = true;
-        return;
-      }
-    }
+    CollectDynamicBindings(bindings, scope.instancePath, nodes, &writes, &seen);
+    CollectDynamicBindings(candidates, scope.instancePath, nodes, &writes, &seen);
   }
+  if (writes.empty()) {
+    return;
+  }
+  range->needsAnimationCompilation = true;
+  BuildDiscreteVisibilitySchedule(plan, writes, range);
 }
 
 bool CompositeFailure(SVGDocumentCompositePlan* plan, std::vector<std::string>* warnings,
@@ -1039,7 +1351,8 @@ bool BuildSVGDocumentCompositePlan(std::shared_ptr<const SVGDocumentSceneFrame> 
 SVGDocumentCompositeRaster RenderSVGDocumentComposite(SVGDocumentSceneRuntime* runtime,
                                                       GPUContext* gpu,
                                                       const SVGDocumentCompositePlan& plan,
-                                                      size_t consumptionIndex, float pixelScale) {
+                                                      size_t consumptionIndex, float pixelScale,
+                                                      size_t sampleIndex) {
   SVGDocumentCompositeRaster result = {};
   if (runtime == nullptr || gpu == nullptr || plan.ownedFrame == nullptr ||
       plan.budget == nullptr || plan.budget->failed() || plan.scopes.empty() ||
@@ -1050,12 +1363,17 @@ SVGDocumentCompositeRaster RenderSVGDocumentComposite(SVGDocumentSceneRuntime* r
   result.replacementRegion = consumption.replacementRegion;
   result.samplingRegion = consumption.samplingRegion;
   result.coordinateSpace = consumption.coordinateSpace;
-  if (consumption.needsAnimationCompilation) {
+  if (consumption.needsAnimationCompilation &&
+      (!consumption.discreteDynamic || sampleIndex >= consumption.samples.size())) {
     return CompositeRasterFailure(
         plan.budget,
         "Animated content in the closed composite range cannot be baked without freezing.");
   }
-  auto freshFrame = runtime->PrepareFrame(0);
+  int64_t elapsedUs = 0;
+  if (consumption.discreteDynamic && sampleIndex < consumption.samples.size()) {
+    elapsedUs = consumption.samples[sampleIndex].elapsedUs;
+  }
+  auto freshFrame = runtime->PrepareFrame(elapsedUs);
   if (freshFrame == nullptr || freshFrame->root == nullptr) {
     return CompositeRasterFailure(plan.budget,
                                   "Fresh source composite actors could not be prepared.");

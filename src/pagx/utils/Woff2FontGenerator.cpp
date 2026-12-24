@@ -918,8 +918,27 @@ static std::vector<uint8_t> BuildOS2(const FontExportMetrics& metrics, uint16_t 
   return table;
 }
 
-// Adds the PUA fallback for every glyph plus any verified BMP Unicode mappings. Invalid entries
-// are skipped so a malformed map cannot break the PUA cmap.
+// Reports whether a caller-supplied Unicode mapping may be written into the generated cmap. The
+// BMP rules keep the original format 4 acceptance set unchanged; supplementary planes must be
+// scalar values that avoid plane-end noncharacters and private-use ranges.
+static bool IsMappableCmapCodePoint(uint32_t code) {
+  if (code == 0 || code == 0xFFFFu) {
+    return false;
+  }
+  if (code >= 0xD800u && code <= 0xDFFFu) {
+    return false;
+  }
+  if (code <= 0xFFFFu) {
+    return code < 0xE000u || code > 0xF8FFu;
+  }
+  if (code > 0x10FFFFu || (code & 0xFFFFu) >= 0xFFFEu) {
+    return false;
+  }
+  return (code < 0xF0000u || code > 0xFFFFDu) && (code < 0x100000u || code > 0x10FFFDu);
+}
+
+// Adds the PUA fallback for every glyph plus any verified Unicode mappings, BMP and supplementary
+// alike. Invalid entries are skipped so a malformed map cannot break the PUA cmap.
 static void BuildFontCmapMappings(const Font* font, const Woff2UnicodeMap* unicodeToGlyph,
                                   std::map<uint32_t, uint16_t>* mappings) {
   if (mappings == nullptr) {
@@ -939,25 +958,35 @@ static void BuildFontCmapMappings(const Font* font, const Woff2UnicodeMap* unico
   for (const auto& entry : *unicodeToGlyph) {
     auto code = entry.first;
     auto glyph = entry.second;
-    if (code == 0 || code > 0xFFFFu || code == 0xFFFFu || (code >= 0xD800u && code <= 0xDFFFu) ||
-        (code >= 0xE000u && code <= 0xF8FFu)) {
-      continue;
-    }
-    if (glyph == 0 || glyph > mappedCount) {
+    if (!IsMappableCmapCodePoint(code) || glyph == 0 || glyph > mappedCount) {
       continue;
     }
     (*mappings)[code] = glyph;
   }
 }
 
+struct CmapSegment {
+  uint16_t start = 0;
+  uint16_t end = 0;
+  uint16_t delta = 0;
+};
+
+struct CmapFormat12Group {
+  uint32_t startCode = 0;
+  uint32_t endCode = 0;
+  uint32_t startGlyph = 0;
+};
+
+// Reports whether a final cmap entry can be encoded by the subtables built here. The PUA fallback
+// range is accepted on purpose because BuildFontCmapMappings writes it, not caller input.
+static bool IsEncodableCmapCodePoint(uint32_t code) {
+  return code <= 0x10FFFFu && code != 0xFFFFu && (code < 0xD800u || code > 0xDFFFu);
+}
+
 // Encodes the sorted BMP mappings as format 4 segments, merging adjacent codepoints whose glyph
 // delta is constant so the PUA fallback stays a single segment.
-static std::vector<uint8_t> BuildCmap(const std::map<uint32_t, uint16_t>& mappings) {
-  struct CmapSegment {
-    uint16_t start = 0;
-    uint16_t end = 0;
-    uint16_t delta = 0;
-  };
+static std::vector<CmapSegment> BuildCmapFormat4Segments(
+    const std::map<uint32_t, uint16_t>& mappings) {
   std::vector<CmapSegment> segments = {};
   for (const auto& entry : mappings) {
     if (entry.first > 0xFFFFu || entry.first == 0xFFFFu) {
@@ -979,15 +1008,73 @@ static std::vector<uint8_t> BuildCmap(const std::map<uint32_t, uint16_t>& mappin
     segment.delta = delta;
     segments.push_back(segment);
   }
-  if (segments.empty()) {
-    return {};
+  return segments;
+}
+
+// Groups the complete mapping into format 12 sequential-map runs. The source map is ordered by
+// code point, so groups are emitted in ascending, deterministic order.
+static std::vector<CmapFormat12Group> BuildCmapFormat12Groups(
+    const std::map<uint32_t, uint16_t>& mappings) {
+  std::vector<CmapFormat12Group> groups = {};
+  for (const auto& entry : mappings) {
+    auto code = entry.first;
+    auto glyph = static_cast<uint32_t>(entry.second);
+    if (!IsEncodableCmapCodePoint(code)) {
+      continue;
+    }
+    if (!groups.empty()) {
+      auto& previous = groups.back();
+      // endCode never exceeds 0x10FFFF, so the adjacency increment cannot overflow.
+      if (code == previous.endCode + 1u &&
+          glyph == previous.startGlyph + (code - previous.startCode)) {
+        previous.endCode = code;
+        continue;
+      }
+    }
+    CmapFormat12Group group = {};
+    group.startCode = code;
+    group.endCode = code;
+    group.startGlyph = glyph;
+    groups.push_back(group);
   }
+  return groups;
+}
+
+static bool HasSupplementaryCmapMapping(const std::map<uint32_t, uint16_t>& mappings) {
+  for (const auto& entry : mappings) {
+    if (entry.first > 0xFFFFu && IsEncodableCmapCodePoint(entry.first)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool ComputeCmapFormat4Length(size_t segmentCount, uint32_t* subtableLength) {
+  if (subtableLength == nullptr || segmentCount >= 0xFFFFu) {
+    return false;
+  }
+  uint32_t countWithSentinel = static_cast<uint32_t>(segmentCount) + 1u;
+  uint32_t length = 16u + countWithSentinel * 8u;
+  if (countWithSentinel > 0xFFFFu || length > 0xFFFFu) {
+    return false;
+  }
+  *subtableLength = length;
+  return true;
+}
+
+static bool ComputeCmapFormat12Length(size_t groupCount, uint32_t* subtableLength) {
+  if (subtableLength == nullptr ||
+      groupCount > (std::numeric_limits<uint32_t>::max() - 16u) / 12u) {
+    return false;
+  }
+  *subtableLength = 16u + static_cast<uint32_t>(groupCount) * 12u;
+  return true;
+}
+
+static void WriteCmapFormat4(std::vector<uint8_t>& table, const std::vector<CmapSegment>& segments,
+                             uint32_t subtableLength) {
   uint32_t segmentCount = static_cast<uint32_t>(segments.size()) + 1u;
   uint32_t segmentCountX2 = segmentCount * 2u;
-  uint32_t subtableLength = 16u + segmentCount * 8u;
-  if (segmentCount > 0xFFFFu || subtableLength > 0xFFFFu) {
-    return {};
-  }
   uint16_t power = 1;
   uint16_t entrySelector = 0;
   while (static_cast<uint32_t>(power) * 2u <= segmentCount) {
@@ -996,15 +1083,6 @@ static std::vector<uint8_t> BuildCmap(const std::map<uint32_t, uint16_t>& mappin
   }
   auto searchRange = static_cast<uint16_t>(power * 2u);
   auto rangeShift = static_cast<uint16_t>(segmentCountX2 - searchRange);
-
-  std::vector<uint8_t> table;
-  // cmap header
-  WriteU16(table, 0);  // version
-  WriteU16(table, 1);  // numTables (1 encoding record)
-  // Encoding record: platform 3 (Windows), encoding 1 (BMP)
-  WriteU16(table, 3);   // platformID
-  WriteU16(table, 1);   // encodingID
-  WriteU32(table, 12);  // offset to subtable (after header: 4 + 8 = 12)
 
   WriteU16(table, 4);  // format
   WriteU16(table, static_cast<uint16_t>(subtableLength));
@@ -1034,10 +1112,106 @@ static std::vector<uint8_t> BuildCmap(const std::map<uint32_t, uint16_t>& mappin
     WriteU16(table, 0);
   }
   WriteU16(table, 0);
+}
+
+static void WriteCmapFormat12(std::vector<uint8_t>& table,
+                              const std::vector<CmapFormat12Group>& groups,
+                              uint32_t subtableLength) {
+  WriteU16(table, 12);  // format
+  WriteU16(table, 0);   // reserved
+  WriteU32(table, subtableLength);
+  WriteU32(table, 0);  // language
+  WriteU32(table, static_cast<uint32_t>(groups.size()));
+  for (const auto& group : groups) {
+    WriteU32(table, group.startCode);
+    WriteU32(table, group.endCode);
+    WriteU32(table, group.startGlyph);
+  }
+}
+
+// Emits the Windows BMP format 4 subtable for BMP mappings and, when a valid supplementary-plane
+// mapping exists, an additional Windows Unicode full repertoire format 12 subtable covering the
+// complete mapping. BMP-only fonts keep emitting the single format 4 record.
+static std::vector<uint8_t> BuildCmap(const std::map<uint32_t, uint16_t>& mappings) {
+  auto segments = BuildCmapFormat4Segments(mappings);
+  uint32_t format4Length = 0;
+  bool hasFormat4 = !segments.empty() && ComputeCmapFormat4Length(segments.size(), &format4Length);
+
+  std::vector<CmapFormat12Group> groups = {};
+  uint32_t format12Length = 0;
+  bool hasFormat12 = false;
+  if (HasSupplementaryCmapMapping(mappings)) {
+    groups = BuildCmapFormat12Groups(mappings);
+    hasFormat12 = !groups.empty() && ComputeCmapFormat12Length(groups.size(), &format12Length);
+    if (!hasFormat12) {
+      return {};
+    }
+  }
+  if (!hasFormat4 && !hasFormat12) {
+    return {};
+  }
+
+  uint32_t numTables = (hasFormat4 ? 1u : 0u) + (hasFormat12 ? 1u : 0u);
+  uint32_t recordsEnd = 4u + 8u * numTables;
+  uint32_t format4Offset = recordsEnd;
+  uint32_t format12Offset = recordsEnd + (hasFormat4 ? format4Length : 0u);
+
+  std::vector<uint8_t> table;
+  // cmap header
+  WriteU16(table, 0);  // version
+  WriteU16(table, static_cast<uint16_t>(numTables));
+  if (hasFormat4) {
+    // Encoding record: platform 3 (Windows), encoding 1 (Unicode BMP)
+    WriteU16(table, 3);  // platformID
+    WriteU16(table, 1);  // encodingID
+    WriteU32(table, format4Offset);
+  }
+  if (hasFormat12) {
+    // Encoding record: platform 3 (Windows), encoding 10 (Unicode full repertoire)
+    WriteU16(table, 3);   // platformID
+    WriteU16(table, 10);  // encodingID
+    WriteU32(table, format12Offset);
+  }
+  if (hasFormat4) {
+    WriteCmapFormat4(table, segments, format4Length);
+  }
+  if (hasFormat12) {
+    WriteCmapFormat12(table, groups, format12Length);
+  }
   if (GetAllocationBudget()->failed()) {
     return {};
   }
   return table;
+}
+
+// OS/2 usFirstCharIndex and usLastCharIndex only hold 16-bit values. The smallest BMP mapping is
+// always reported first; a font with any supplementary mapping reports 0xFFFF as its last index so
+// consumers know the character set extends beyond the BMP.
+static void ResolveOS2CharacterIndices(const std::map<uint32_t, uint16_t>& mappings,
+                                       uint16_t* firstChar, uint16_t* lastChar) {
+  if (firstChar == nullptr || lastChar == nullptr) {
+    return;
+  }
+  *firstChar = 0xFFFFu;
+  *lastChar = 0;
+  bool hasBmpMapping = false;
+  bool hasSupplementaryMapping = false;
+  for (const auto& entry : mappings) {
+    if (entry.first <= 0xFFFFu) {
+      if (!hasBmpMapping) {
+        *firstChar = static_cast<uint16_t>(entry.first);
+        hasBmpMapping = true;
+      }
+      *lastChar = static_cast<uint16_t>(entry.first);
+      continue;
+    }
+    if (IsEncodableCmapCodePoint(entry.first)) {
+      hasSupplementaryMapping = true;
+    }
+  }
+  if (hasSupplementaryMapping) {
+    *lastChar = 0xFFFFu;
+  }
 }
 
 static std::vector<uint8_t> BuildHead(const FontExportMetrics& metrics, int16_t xMin, int16_t yMin,
@@ -1530,8 +1704,9 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId,
   if (cmapMappings.empty()) {
     return result;
   }
-  auto firstChar = static_cast<uint16_t>(cmapMappings.begin()->first);
-  auto lastChar = static_cast<uint16_t>(cmapMappings.rbegin()->first);
+  uint16_t firstChar = 0;
+  uint16_t lastChar = 0;
+  ResolveOS2CharacterIndices(cmapMappings, &firstChar, &lastChar);
 
   std::vector<TableEntry> tables;
   if (!ReserveFontStorage(12, sizeof(TableEntry))) {
@@ -1737,8 +1912,7 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId,
     for (const auto& entry : *unicodeToGlyph) {
       auto code = entry.first;
       auto glyph = entry.second;
-      if (code == 0 || code > 0xFFFFu || code == 0xFFFFu || (code >= 0xD800u && code <= 0xDFFFu) ||
-          (code >= 0xE000u && code <= 0xF8FFu) || glyph == 0 || glyph > maxGlyph) {
+      if (!IsMappableCmapCodePoint(code) || glyph == 0 || glyph > maxGlyph) {
         continue;
       }
       result.unicodeToGlyph[code] = glyph;

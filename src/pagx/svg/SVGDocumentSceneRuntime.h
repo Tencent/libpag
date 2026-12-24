@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "pagx/svg/SVGAnimationPlan.h"
 #include "pagx/svg/SVGExportBudget.h"
@@ -167,6 +168,8 @@ class SVGDocumentSceneRuntime {
   size_t templateGlyphs = 0;
   std::unique_ptr<SVGAnimationPlan> plan = nullptr;
   std::shared_ptr<SVGDocumentSceneFrame> latest = nullptr;
+  std::unordered_set<std::string> reportedResourceDiagnostics = {};
+  bool reportedBudgetDiagnostic = false;
 };
 
 }  // namespace pagx

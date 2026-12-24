@@ -77,9 +77,6 @@ std::string FormatSVGDocumentDrawIdentity(const SVGDocumentDrawIdentityParts& pa
 /** True when `value` is a legal XML Name that can be emitted as an SVG id. */
 bool IsValidSVGId(const std::string& value);
 
-/** Maps an authored id to a legal XML Name; legal names pass through unchanged. */
-std::string NormalizeSVGId(const std::string& value);
-
 /** Real face weight and slant parsed from a PAGX `fontStyle` label. */
 struct CSSFontFaceStyle {
   int weight = 400;
