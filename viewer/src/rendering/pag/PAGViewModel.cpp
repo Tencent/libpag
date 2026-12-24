@@ -99,8 +99,8 @@ static void collectLayerMarkers(PAGLayer* layer, double frameRate, double totalF
       appendMarker(result, marker, frameRate, totalFrames, "layer", layerName, true, layer);
     }
   }
-  auto composition = dynamic_cast<PAGComposition*>(layer);
-  if (composition != nullptr) {
+  if (layer->layerType() == LayerType::PreCompose) {
+    auto composition = static_cast<PAGComposition*>(layer);
     for (int index = 0; index < composition->numChildren(); ++index) {
       collectLayerMarkers(composition->getLayerAt(index).get(), frameRate, totalFrames, result);
     }
