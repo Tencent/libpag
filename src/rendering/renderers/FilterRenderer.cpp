@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "FilterRenderer.h"
+#include <cmath>
 #include "base/utils/MatrixUtil.h"
 #include "rendering/caches/LayerCache.h"
 #include "rendering/caches/RenderCache.h"
@@ -379,6 +380,48 @@ tgfx::Matrix GetLayerMatrix(const FilterList* filterList, float contentScale) {
   return matrix;
 }
 
+static float GetScaledDimension(tgfx::Rect bounds, float scale) {
+  bounds.scale(scale, scale);
+  bounds.roundOut();
+  return std::max(bounds.width(), bounds.height());
+}
+
+// Intermediate textures are independent; their origins must not increase the required dimensions.
+static float GetMaxFilterDimension(const FilterList* filterList, const tgfx::Rect& contentBounds,
+                                   float sourceScale) {
+  auto has3DTransform = Has3DTransform(filterList->layer);
+  auto motionBlurEnabled =
+      filterList->layer->motionBlur && !has3DTransform &&
+      !MotionBlurFilter::ShouldSkipFilter(filterList->layer, filterList->layerFrame);
+  auto needOutputBounds = has3DTransform || motionBlurEnabled || !filterList->layerStyles.empty();
+  auto maxDimension = GetScaledDimension(contentBounds, sourceScale);
+  auto bounds = contentBounds;
+  for (size_t i = 0; i < filterList->effects.size(); i++) {
+    if (i + 1 == filterList->effects.size() && !needOutputBounds) {
+      break;
+    }
+    filterList->effects[i]->transformBounds(ToPAG(&bounds), ToPAG(filterList->effectScale),
+                                            filterList->layerFrame);
+    bounds.roundOut();
+    maxDimension = std::max(maxDimension, GetScaledDimension(bounds, sourceScale));
+  }
+  if (!needOutputBounds) {
+    return maxDimension;
+  }
+  if (motionBlurEnabled) {
+    MotionBlurFilter::TransformBounds(&bounds, filterList->layer, filterList->layerFrame);
+    bounds.roundOut();
+  }
+  for (auto layerStyle : filterList->layerStyles) {
+    auto styleBounds = bounds;
+    layerStyle->transformBounds(ToPAG(&styleBounds), ToPAG(filterList->layerStyleScale),
+                                filterList->layerFrame);
+    styleBounds.roundOut();
+    maxDimension = std::max(maxDimension, GetScaledDimension(styleBounds, sourceScale));
+  }
+  return maxDimension;
+}
+
 static std::shared_ptr<tgfx::Picture> CreateSource(RenderCache* cache, const tgfx::Matrix& matrix,
                                                    std::shared_ptr<Graphic> content) {
   tgfx::PictureRecorder recorder;
@@ -387,6 +430,91 @@ static std::shared_ptr<tgfx::Picture> CreateSource(RenderCache* cache, const tgf
   contentCanvas.concat(matrix);
   content->draw(&contentCanvas);
   return recorder.finishRecordingAsPicture();
+}
+
+// Image filters are lazy: inspecting their dimensions includes pixel rounding without allocating textures.
+static float GetRequiredFilterDimension(RenderCache* cache, const FilterList* filterList,
+                                        const std::shared_ptr<tgfx::Picture>& sourcePicture,
+                                        const tgfx::Rect& contentBounds, tgfx::Rect filterBounds,
+                                        float contentScale, int maxTextureSize) {
+  auto sourceScale = GetMaxScaleFactor(GetLayerMatrix(filterList, contentScale));
+  auto maxDimension = GetMaxFilterDimension(filterList, contentBounds, sourceScale);
+  if (!std::isfinite(maxDimension) || maxDimension > static_cast<float>(maxTextureSize)) {
+    return maxDimension;
+  }
+  auto inputBounds = contentBounds;
+  inputBounds.scale(sourceScale, sourceScale);
+  auto input = CreatePictureImage(sourcePicture, nullptr, &inputBounds);
+  if (input == nullptr) {
+    return FLT_MAX;
+  }
+  auto motionBlurEnabled =
+      filterList->layer->motionBlur && !Has3DTransform(filterList->layer) &&
+      !MotionBlurFilter::ShouldSkipFilter(filterList->layer, filterList->layerFrame);
+  auto needOutputBounds =
+      Has3DTransform(filterList->layer) || !filterList->layerStyles.empty() || motionBlurEnabled;
+  for (size_t i = 0; i < filterList->effects.size(); i++) {
+    if (i + 1 == filterList->effects.size() && !needOutputBounds) {
+      break;
+    }
+    auto effect = filterList->effects[i];
+    auto oldBounds = filterBounds;
+    effect->transformBounds(ToPAG(&filterBounds), ToPAG(filterList->effectScale),
+                            filterList->layerFrame);
+    filterBounds.roundOut();
+    auto offset = tgfx::Point::Zero();
+    input = ApplyFilter(std::move(input), effect, filterList->layer, cache, filterList->layerMatrix,
+                        filterList->layerFrame, oldBounds, filterList->effectScale,
+                        {sourceScale, sourceScale}, &offset);
+    if (input == nullptr) {
+      return FLT_MAX;
+    }
+    maxDimension =
+        std::max(maxDimension, static_cast<float>(std::max(input->width(), input->height())));
+    if (maxDimension > static_cast<float>(maxTextureSize)) {
+      return maxDimension;
+    }
+  }
+  if (motionBlurEnabled && !filterList->layerStyles.empty()) {
+    auto offset = tgfx::Point::Zero();
+    input = MotionBlurFilter::Apply(std::move(input), cache, filterList->layer,
+                                    filterList->layerFrame, filterBounds, &offset);
+    if (input == nullptr) {
+      return FLT_MAX;
+    }
+    maxDimension =
+        std::max(maxDimension, static_cast<float>(std::max(input->width(), input->height())));
+  }
+  return maxDimension;
+}
+
+static float GetFilterScaleLimit(RenderCache* cache, const FilterList* filterList,
+                                 const std::shared_ptr<tgfx::Picture>& sourcePicture,
+                                 const tgfx::Rect& contentBounds, const tgfx::Rect& filterBounds,
+                                 float contentScale) {
+  auto gpu = cache->getContext()->gpu();
+  if (gpu == nullptr || gpu->limits()->maxTextureDimension2D <= 0) {
+    return contentScale;
+  }
+  auto maxTextureSize = gpu->limits()->maxTextureDimension2D;
+  auto dimension = GetRequiredFilterDimension(cache, filterList, sourcePicture, contentBounds,
+                                              filterBounds, contentScale, maxTextureSize);
+  if (dimension <= static_cast<float>(maxTextureSize)) {
+    return contentScale;
+  }
+  float lower = 0.0f;
+  float upper = contentScale;
+  for (int i = 0; i < 24; i++) {
+    auto scale = (lower + upper) * 0.5f;
+    dimension = GetRequiredFilterDimension(cache, filterList, sourcePicture, contentBounds,
+                                           filterBounds, scale, maxTextureSize);
+    if (dimension <= static_cast<float>(maxTextureSize)) {
+      lower = scale;
+    } else {
+      upper = scale;
+    }
+  }
+  return lower;
 }
 
 void FilterRenderer::DrawWithFilter(Canvas* parentCanvas, const FilterModifier* modifier,
@@ -400,12 +528,13 @@ void FilterRenderer::DrawWithFilter(Canvas* parentCanvas, const FilterModifier* 
   auto contentScale = GetContentScale(parentCanvas, filterList->scaleFactorLimit,
                                       GetScaleFactor(filterList.get(), contentBounds));
 
+  auto gpu = cache->getContext()->gpu();
+
   if (Has3DTransform(filterList->layer)) {
     auto context = filterList->transform3DContext;
     if (context == nullptr) {
       return;
     }
-    auto gpu = cache->getContext()->gpu();
     // A single-layer 3D filter only holds a few full-size textures (input, output and depth), so
     // a conservative count is accounted in the memory budget.
     contentScale = Clamp3DScale(
@@ -437,6 +566,20 @@ void FilterRenderer::DrawWithFilter(Canvas* parentCanvas, const FilterModifier* 
   auto sourcePicture = CreateSource(cache, contentMatrix, content);
   if (sourcePicture == nullptr) {
     return;
+  }
+
+  auto scaleLimit = GetFilterScaleLimit(cache, filterList.get(), sourcePicture, contentBounds,
+                                        filterBounds, contentScale);
+  if (scaleLimit <= 0) {
+    return;
+  }
+  if (scaleLimit < contentScale) {
+    contentScale = scaleLimit;
+    contentMatrix = GetLayerMatrix(filterList.get(), contentScale);
+    sourcePicture = CreateSource(cache, contentMatrix, content);
+    if (sourcePicture == nullptr) {
+      return;
+    }
   }
 
   tgfx::Point sourceScale = {};
