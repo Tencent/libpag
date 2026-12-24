@@ -8631,7 +8631,7 @@
             "coverage_gaps": "d4a6fd2e9",
             "data_attributes": "d4a6fd2e9",
             "drop_shadow_show_behind": "d4a6fd2e9",
-            "edge_defaults": "60c1acfef",
+            "edge_defaults": "d4a6fd2e9",
             "fillrule_comparison": "d4a6fd2e9",
             "filter_all": "d4a6fd2e9",
             "filter_chain": "d4a6fd2e9",
@@ -8697,7 +8697,7 @@
             "text_path": "60a88e548",
             "text_path_advanced": "d4a6fd2e9",
             "text_path_circle": "c213df012",
-            "text_rich": "60c1acfef",
+            "text_rich": "60a88e548",
             "text_writing_mode": "507eab375"
         },
         "html_native_blend_modes_showcase": "d4a6fd2e9",
