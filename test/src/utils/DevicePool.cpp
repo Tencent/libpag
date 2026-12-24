@@ -23,7 +23,7 @@ namespace pag {
 thread_local std::shared_ptr<tgfx::Device> cachedDevice = nullptr;
 
 std::shared_ptr<tgfx::Device> DevicePool::Make() {
-#if PAG_TEST_HAS_SHARED_GLYPH_ATLAS
+#if PAG_TEST_HAS_SHARED_GLYPH_ATLAS && PAG_TEST_DEFAULT_DEVICE_IS_SHARED
   // Device-removal tests can replace the shared default. Keep reset and rendering on that device.
   cachedDevice = Devices::MakeDefault();
 #else
