@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include "UTF8Utils.h"
 #include "base/utils/Log.h"
 #include "base/utils/MathUtil.h"
 #include "pagx/TextLayout.h"
@@ -36,7 +37,6 @@
 #include "tgfx/core/Bitmap.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Path.h"
-#include "tgfx/core/UTF.h"
 
 namespace pagx {
 
@@ -300,6 +300,7 @@ static std::vector<Text*> CollectAllText(PAGXDocument* document) {
 
 struct RunSourceMetadata {
   const std::string* sourceText = nullptr;
+  LayoutGlyphSourceIndex sourceIndex = {};
   std::vector<TextLayoutSourceSpan> allGlyphSpans = {};
   std::unordered_map<uint64_t, uint32_t> spanGlyphCounts = {};
   std::unordered_set<uint64_t> ambiguousSpans = {};
@@ -332,6 +333,7 @@ static void BuildRunSourceMetadata(const std::string& sourceText,
       metadata->allGlyphSpans.push_back({run.clusterStarts[i], run.clusterEnds[i]});
     }
   }
+  metadata->sourceIndex.prepare(sourceText, metadata->allGlyphSpans);
   std::vector<TextLayoutSourceSpan> sortedSpans = {};
   for (const auto& span : metadata->allGlyphSpans) {
     if (span.start >= span.end) {
@@ -370,9 +372,12 @@ static bool IsValidStaticSequenceSpan(const std::string& sourceText, uint32_t st
   const char* ptr = sourceText.data() + start;
   const char* limit = sourceText.data() + end;
   while (ptr < limit) {
-    if (tgfx::UTF::NextStrictUTF8(&ptr, limit) < 0) {
+    int32_t codepoint = 0;
+    const size_t consumed = DecodeUTF8(ptr, static_cast<size_t>(limit - ptr), &codepoint);
+    if (consumed == 0 || (codepoint == 0xFFFD && consumed == 1)) {
       return false;
     }
+    ptr += consumed;
   }
   return ptr == limit;
 }
@@ -414,9 +419,9 @@ static GlyphRun* CreateGlyphRunFromLayoutRun(
   }
   bool hasRunClusterText = false;
   if (sourceMetadata.sourceText != nullptr) {
-    hasRunClusterText = BuildLayoutGlyphRunClusterText(
-        *sourceMetadata.sourceText, sourceMetadata.allGlyphSpans, tlRun, &indices,
-        &glyphRun->clusterText, &glyphRun->clusterOffsets);
+    hasRunClusterText =
+        BuildLayoutGlyphRunClusterText(sourceMetadata.sourceIndex, tlRun, &indices,
+                                       &glyphRun->clusterText, &glyphRun->clusterOffsets);
   }
   if (hasRunClusterText) {
     std::vector<std::string> unicodeSequences = {};

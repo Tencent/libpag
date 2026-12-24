@@ -1286,8 +1286,8 @@ class LayerBuilderContext {
   // For TextBox children, inverseMatrix cancels the cumulative Group transforms.
   void PrepareTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
     if (!text->glyphData->layoutRuns.empty()) {
-      text->glyphData->textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
-          text->glyphData->layoutRuns, inverseMatrix, text->emitPdfText);
+      text->glyphData->textBlob =
+          GlyphRunRenderer::BuildTextBlobFromLayoutRuns(text->glyphData->layoutRuns, inverseMatrix);
     } else if (!text->glyphRuns.empty()) {
       GlyphRunRenderer::BuildTextBlob(text, inverseMatrix, GetMappingTable());
     }
@@ -1347,7 +1347,7 @@ class LayerBuilderContext {
     size_t runCount = text->glyphRuns.size();
     FnvMix(&h, &runCount, sizeof(runCount));
     // 4. Per-run geometry and in-memory cluster/Unicode metadata. Fields not serialized to XML
-    // default to empty, so identical legacy runs still produce matching fingerprints.
+    // default to empty or false, so identical legacy runs still produce matching fingerprints.
     for (const auto* run : text->glyphRuns) {
       if (!run) {
         uint8_t nullMarker = 0;
@@ -1368,11 +1368,9 @@ class LayerBuilderContext {
       FnvMixVector(&h, run->anchors);
       FnvMixVector(&h, run->clusterText);
       FnvMixVector(&h, run->clusterOffsets);
+      FnvMix(&h, &run->emitClustersInSourceOrder, sizeof(run->emitClustersInSourceOrder));
       FnvMixStringVector(&h, run->glyphUnicodeSequences);
     }
-    // 5. PDF text emission policy.
-    bool emitPdfText = text->emitPdfText;
-    FnvMix(&h, &emitPdfText, sizeof(emitPdfText));
     return h;
   }
 
@@ -1403,18 +1401,16 @@ class LayerBuilderContext {
     }
     auto fingerprint = ComputeTextBlobFingerprint(text, inverseMatrix);
     size_t glyphSum = SumGlyphCount(text);
-    bool emitPdfText = text->emitPdfText;
     auto it = _textBlobCache.find(fingerprint);
-    if (it != _textBlobCache.end() && it->second.glyphSum == glyphSum &&
-        it->second.emitPdfText == emitPdfText) {
+    if (it != _textBlobCache.end() && it->second.glyphSum == glyphSum) {
       text->glyphData->textBlob = it->second.textBlob;
       text->glyphData->anchors = it->second.anchors;
       return;
     }
     PrepareTextBlob(text, inverseMatrix);
     if (text->glyphData->textBlob) {
-      _textBlobCache[fingerprint] = TextBlobCacheEntry{
-          glyphSum, emitPdfText, text->glyphData->textBlob, text->glyphData->anchors};
+      _textBlobCache[fingerprint] =
+          TextBlobCacheEntry{glyphSum, text->glyphData->textBlob, text->glyphData->anchors};
     }
   }
 
@@ -1796,6 +1792,8 @@ class LayerBuilderContext {
     }
     auto tgfxText = tgfx::Text::Make(textBlob, node->glyphData->anchors);
     if (tgfxText) {
+      tgfxText->setDrawMode(node->emitPdfText ? tgfx::TextDrawMode::Text
+                                              : tgfx::TextDrawMode::Decoration);
       auto pos = node->renderPosition();
       tgfxText->setPosition(tgfx::Point::Make(pos.x, pos.y));
       // Install a TextRuntimeTarget so ViewModel/Animation writes to the text-shaping channels are
@@ -3650,13 +3648,11 @@ class LayerBuilderContext {
   bool _mappingTableBuilt = false;
   std::unordered_map<const Image*, std::shared_ptr<tgfx::Image>> _imageCache = {};
   // TextBlob fingerprint cache. Keyed by FNV-1a 64-bit hash over every BuildTextBlob input.
-  // glyphSum and emitPdfText act as secondary checks guarding against the (vanishingly rare) hash
-  // collision. Sharing the same TextBlob shared_ptr across many Text nodes is what reclaims the
-  // bulk of the per-Text glyph-path memory cost we observed at 0% reuse before the cache was
-  // added.
+  // glyphSum acts as a secondary check guarding against the (vanishingly rare) hash collision.
+  // Sharing the same TextBlob shared_ptr across many Text nodes is what reclaims the bulk of the
+  // per-Text glyph-path memory cost we observed at 0% reuse before the cache was added.
   struct TextBlobCacheEntry {
     size_t glyphSum = 0;
-    bool emitPdfText = true;
     std::shared_ptr<tgfx::TextBlob> textBlob;
     std::vector<tgfx::Point> anchors;
   };
