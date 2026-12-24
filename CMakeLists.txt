@@ -1313,7 +1313,7 @@ if (PAG_BUILD_TESTS)
 
     file(GLOB_RECURSE SRC_FILES test/src/*.*)
     list(FILTER SRC_FILES EXCLUDE REGEX "/AtlasTestSupport\\.cpp$")
-    if (NOT PAG_USE_METAL AND NOT PAG_USE_D3D12)
+    if (NOT PAG_USE_METAL AND NOT PAG_USE_D3D12 AND NOT PAG_USE_OPENGL)
         list(FILTER SRC_FILES EXCLUDE REGEX "PAGAtlasTest\\.cpp$")
     endif ()
     if (NOT PAG_USE_D3D12)
@@ -1460,7 +1460,7 @@ if (PAG_BUILD_TESTS)
         target_sources(${C_API_TEST_TARGET} PRIVATE $<TARGET_OBJECTS:pag-c-api-check>)
     endforeach ()
 
-    if (PAG_USE_METAL OR PAG_USE_D3D12)
+    if (PAG_USE_METAL OR PAG_USE_D3D12 OR PAG_USE_OPENGL)
         # Only this object target sees tgfx's private atlas headers. Revalidate it on tgfx upgrades;
         # replace this private API when tgfx provides a supported test-reset hook.
         add_library(pag-atlas-test-support OBJECT test/src/utils/AtlasTestSupport.cpp)
