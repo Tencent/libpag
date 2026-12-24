@@ -1203,7 +1203,7 @@ size_t SVGFilterParser::parseStandardShadow(
       style->blurY = blurY;
       style->spread = spread;
       style->color = color;
-      styles->push_back(style);
+      styles.push_back(style);
     } else {
       auto* style = context_->_document->makeNode<DropShadowStyle>();
       style->offsetX = offsetX;
@@ -1214,7 +1214,7 @@ size_t SVGFilterParser::parseStandardShadow(
       style->color = color;
       style->showBehindLayer =
           !shadowKnocksOutSource(primitives, graph, cursor, coloredResult);
-      styles->push_back(style);
+      styles.push_back(style);
     }
     return consumed;
   }
@@ -1229,7 +1229,7 @@ size_t SVGFilterParser::parseStandardShadow(
                                  blurBindingCount > 1 ? blurBindings[1].node : nullptr,
                                  blurBindingCount > 1 ? blurBindings[1].axis : 0, offsetNode,
                                  floodNode);
-  filters->push_back(filter);
+  filters.push_back(filter);
   return consumed;
 }
 

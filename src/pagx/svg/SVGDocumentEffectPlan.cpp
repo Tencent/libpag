@@ -1365,6 +1365,10 @@ bool AddColorMatrixGraph(EffectPlanState* state, const SVGDocumentEffectSpec& sp
   return true;
 }
 
+bool CollectLayerContentLocalBounds(const Layer& layer, bool includeChildEffects,
+                                    const SVGAnimationWriter* animation, float scale,
+                                    Rect* bounds, bool* complete, size_t depth);
+
 bool StartEffectPlan(EffectPlanState* state, const std::string& suffix) {
   auto& context = state->context;
   auto& plan = state->plan;

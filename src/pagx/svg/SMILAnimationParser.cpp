@@ -2968,7 +2968,7 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
   // Fold a negative begin on a looping transform into the authored keyframes after baking so the
   // phase wrap keeps each key's interpolation and bezier handles instead of resampling linearly.
   if (phaseShift > 0.0) {
-    ShiftChannelPhase(ch, durFrames, phaseShift);
+    ShiftChannelPhase(static_cast<TypedChannel<Matrix>*>(ch), durFrames, phaseShift);
   }
 
   double repeatCount = ResolveRepeatCount(ctx.getAttribute(animElement, "repeatCount"),
@@ -3312,10 +3312,12 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateMotion(
   return channels;
 }
 
+namespace {
 static bool SmilNearlyEqual(float a, float b);
 static bool SmilNearlyEqual(const Color& a, const Color& b);
 static bool SmilNearlyEqual(bool a, bool b);
 static bool SmilNearlyEqual(const Matrix& a, const Matrix& b);
+}  // namespace
 
 template <typename T>
 static bool KeyframeTimeAscending(const Keyframe<T>& a, const Keyframe<T>& b) {
