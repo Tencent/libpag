@@ -27,8 +27,6 @@
 #include <string_view>
 #include <utility>
 #include "base/utils/MathUtil.h"
-#include "geometry_evaluation/PathAlgorithms.h"
-#include "geometry_evaluation/RepeaterGeometry.h"
 #include "pagx/LayoutContext.h"
 #include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDocument.h"
@@ -72,6 +70,8 @@
 #include "pagx/utils/TextUtils.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "tgfx/core/PathGeometry.h"
+#include "vector/PathAlgorithms.h"
+#include "vector/RepeaterGeometry.h"
 
 namespace pagx {
 

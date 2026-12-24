@@ -24856,4 +24856,120 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashLengthAndRoundnessKeepPolicy) {
   }
 }
 
+static std::string SvgDomAttribute(const pagx::DOMNode& node, const std::string& name) {
+  const auto* value = node.findAttribute(name);
+  return value == nullptr ? std::string() : *value;
+}
+
+static std::vector<const pagx::DOMNode*> FindSvgDomElements(
+    const std::vector<const pagx::DOMNode*>& elements, const std::string& name,
+    const std::string& attributeName, const std::string& attributeValue) {
+  std::vector<const pagx::DOMNode*> result = {};
+  for (const auto* element : elements) {
+    if (element->name != name) {
+      continue;
+    }
+    const auto* value = element->findAttribute(attributeName);
+    if (value != nullptr && *value == attributeValue) {
+      result.push_back(element);
+    }
+  }
+  return result;
+}
+
+struct ParsedSvgDom {
+  std::shared_ptr<pagx::XMLDOM> dom = nullptr;
+  std::vector<const pagx::DOMNode*> elements = {};
+};
+
+static ParsedSvgDom ParseSvgDom(const std::string& svg) {
+  ParsedSvgDom result = {};
+  result.dom = pagx::XMLDOM::Make(reinterpret_cast<const uint8_t*>(svg.data()), svg.size());
+  if (result.dom == nullptr) {
+    return result;
+  }
+  auto root = result.dom->getRootNode();
+  if (root != nullptr) {
+    CollectDomElements(*root, &result.elements);
+  }
+  return result;
+}
+
+// Flat static Polystar / Fill / TrimPath / Repeater scope consumes one shared vector result.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorFlatScopeSucceeds) {
+  auto doc = pagx::PAGXDocument::Make(300, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* star = doc->makeNode<pagx::Polystar>();
+  star->type = pagx::PolystarType::Star;
+  star->position = {60, 100};
+  star->pointCount = 5;
+  star->outerRadius = 30;
+  star->innerRadius = 15;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = solid;
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->type = pagx::TrimType::Separate;
+  trim->start = 0.0f;
+  trim->end = 0.75f;
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 2;
+  repeater->position = {80, 0};
+  layer->contents = {star, fill, trim, repeater};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto paths = FindSvgDomElements(parsed.elements, "path", "fill", "#FF0000");
+  ASSERT_EQ(paths.size(), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 2u) << svg;
+  const auto firstData = SvgDomAttribute(*paths[0], "d");
+  const auto secondData = SvgDomAttribute(*paths[1], "d");
+  ASSERT_FALSE(firstData.empty()) << svg;
+  EXPECT_EQ(firstData, secondData) << svg;
+  EXPECT_EQ(firstData.find('Z'), std::string::npos) << svg;
+  const auto firstMatrix = pagx::MatrixFromSVGTransform(SvgDomAttribute(*paths[0], "transform"));
+  const auto secondMatrix = pagx::MatrixFromSVGTransform(SvgDomAttribute(*paths[1], "transform"));
+  EXPECT_NEAR(std::fabs(firstMatrix.tx - secondMatrix.tx), 80.0f, 1e-3f) << svg;
+  EXPECT_NEAR(firstMatrix.ty, secondMatrix.ty, 1e-3f) << svg;
+}
+
+// A matched flat shared vector scope keeps the modifier-resolution budget error contract.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorFlatScopeRejectsBudget) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* star = doc->makeNode<pagx::Polystar>();
+  star->type = pagx::PolystarType::Star;
+  star->position = {100, 100};
+  star->pointCount = 5;
+  star->outerRadius = 40;
+  star->innerRadius = 20;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0.1f, 0.1f, 0.1f, 1.0f};
+  fill->color = solid;
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->type = pagx::TrimType::Separate;
+  trim->start = 0.0f;
+  trim->end = 0.5f;
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 1000000.0f;
+  repeater->position = {0, 0};
+  repeater->scale = {1, 1};
+  layer->contents = {star, fill, trim, repeater};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  EXPECT_TRUE(svg.empty());
+  ASSERT_FALSE(diagnostics.empty());
+  EXPECT_EQ(diagnostics.front().reasonCode, "budget-exceeded");
+  EXPECT_NE(diagnostics.front().message.find("maxGeneratedElements"), std::string::npos);
+}
+
 }  // namespace pag

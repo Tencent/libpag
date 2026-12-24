@@ -19,10 +19,10 @@
 #include "pagx/utils/TextPathUtils.h"
 #include <cmath>
 #include <vector>
-#include "geometry_evaluation/TextPathGeometry.h"
 #include "pagx/nodes/TextPath.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/PathMeasure.h"
+#include "vector/TextPathGeometry.h"
 
 namespace pagx {
 namespace {

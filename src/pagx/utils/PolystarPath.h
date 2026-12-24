@@ -53,7 +53,7 @@ struct PolystarSample {
 PolystarSample SamplePolystar(const Polystar* star);
 
 /**
- * Builds the star/polygon outline in parent space through the shared geometry_evaluation module,
+ * Builds the star/polygon outline in parent space through the shared vector module,
  * so the exporter, the resolver and the renderer agree on fractional point counts, roundness,
  * minimum radii and reversed direction.
  */

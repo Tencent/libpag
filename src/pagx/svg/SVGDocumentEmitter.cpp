@@ -31,8 +31,6 @@
 #include <utility>
 #include <variant>
 #include "base/utils/MathUtil.h"
-#include "geometry_evaluation/PathAlgorithms.h"
-#include "geometry_evaluation/VectorScope.h"
 #include "pagx/PAGXChannelTable.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/TextLayout.h"
@@ -63,6 +61,7 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
+#include "pagx/nodes/TrimPath.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGExportBudget.h"
@@ -84,6 +83,9 @@
 #include "tgfx/core/Path.h"
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/core/PathGeometry.h"
+#include "vector/PathAlgorithms.h"
+#include "vector/VectorContext.h"
+#include "vector/VectorScope.h"
 
 namespace pagx {
 
@@ -1540,7 +1542,8 @@ SVGDocumentEmitter::SVGDocumentEmitter(XMLBuilder* defs, SVGDocumentEmitterHost*
       _bakeUnsupported(bakeUnsupported), _embedFontsAsWoff2(options.embedFontsAsWoff2),
       _outlineTextAsLayer(options.outlineTextAsLayer),
       _includeProvenance(options.includeProvenance), _textMode(options.textMode),
-      _budget(std::move(budget)), _indentSpaces(indentSpaces), _document(document) {
+      _budget(std::move(budget)), _maxGeneratedElements(maxGeneratedElements),
+      _indentSpaces(indentSpaces), _document(document) {
   if (document != nullptr) {
     _resolver = std::make_unique<ModifierResolver>(document, maxGeneratedElements);
   }
@@ -1849,6 +1852,272 @@ std::string SVGDocumentEmitter::writeLayerEffectDefs(const Layer* layer, bool bo
   return plan.filterId;
 }
 
+namespace {
+
+bool SharedVectorIsFinitePAGXMatrix(const Matrix& matrix) {
+  return std::isfinite(matrix.a) && std::isfinite(matrix.b) && std::isfinite(matrix.c) &&
+         std::isfinite(matrix.d) && std::isfinite(matrix.tx) && std::isfinite(matrix.ty);
+}
+
+tgfx::vector::Matrix SharedVectorToVectorMatrix(const Matrix& matrix) {
+  tgfx::vector::Matrix result = {};
+  result.scaleX = matrix.a;
+  result.skewX = matrix.c;
+  result.translateX = matrix.tx;
+  result.skewY = matrix.b;
+  result.scaleY = matrix.d;
+  result.translateY = matrix.ty;
+  return result;
+}
+
+Matrix SharedVectorFromVectorMatrix(const tgfx::vector::Matrix& matrix) {
+  Matrix result = {};
+  result.a = matrix.scaleX;
+  result.b = matrix.skewY;
+  result.c = matrix.skewX;
+  result.d = matrix.scaleY;
+  result.tx = matrix.translateX;
+  result.ty = matrix.translateY;
+  return result;
+}
+
+bool SharedVectorCheckedAdd(size_t left, size_t right, size_t* out) {
+  if (out == nullptr || left > std::numeric_limits<size_t>::max() - right) {
+    return false;
+  }
+  *out = left + right;
+  return true;
+}
+
+bool SharedVectorCheckedMul(size_t left, size_t right, size_t* out) {
+  if (out == nullptr || (left != 0 && right > std::numeric_limits<size_t>::max() / left)) {
+    return false;
+  }
+  *out = left * right;
+  return true;
+}
+
+bool SharedVectorAddTo(size_t* target, size_t amount) {
+  if (target == nullptr) {
+    return false;
+  }
+  size_t next = 0;
+  if (!SharedVectorCheckedAdd(*target, amount, &next)) {
+    return false;
+  }
+  *target = next;
+  return true;
+}
+
+tgfx::evaluation::RepeaterCopyValues SharedVectorRepeaterValues(const Repeater* repeater) {
+  tgfx::evaluation::RepeaterCopyValues values = {};
+  if (repeater == nullptr) {
+    return values;
+  }
+  values.copies = repeater->copies;
+  values.offset = repeater->offset;
+  values.anchorX = repeater->anchor.x;
+  values.anchorY = repeater->anchor.y;
+  values.positionX = repeater->position.x;
+  values.positionY = repeater->position.y;
+  values.rotation = repeater->rotation;
+  values.scaleX = repeater->scale.x;
+  values.scaleY = repeater->scale.y;
+  values.startAlpha = repeater->startAlpha;
+  values.endAlpha = repeater->endAlpha;
+  return values;
+}
+
+tgfx::evaluation::FillRule SharedVectorFillRule(const Fill* fill) {
+  if (fill != nullptr && fill->fillRule == FillRule::EvenOdd) {
+    return tgfx::evaluation::FillRule::EvenOdd;
+  }
+  return tgfx::evaluation::FillRule::Winding;
+}
+
+tgfx::evaluation::PolystarGeometry SharedVectorPolystarGeometry(const Polystar* polystar) {
+  tgfx::evaluation::PolystarGeometry geometry = {};
+  PolystarSample sample = SamplePolystar(polystar);
+  geometry.polygon = sample.polygon;
+  geometry.pointCount = sample.pointCount;
+  geometry.rotation = sample.rotation;
+  geometry.outerRadius = sample.outerRadius;
+  geometry.outerRoundness = sample.outerRoundness;
+  geometry.innerRadius = sample.innerRadius;
+  geometry.innerRoundness = sample.innerRoundness;
+  geometry.reversed = sample.reversed;
+  geometry.center.x = sample.center.x;
+  geometry.center.y = sample.center.y;
+  geometry.scale = sample.scale;
+  geometry.forceCurves = sample.forceCurves;
+  return geometry;
+}
+
+bool SharedVectorScopeMatches(const std::vector<Element*>& elements,
+                              const SVGAnimationWriter* animator) {
+  if (elements.size() != 4) {
+    return false;
+  }
+  const NodeType expected[] = {NodeType::Polystar, NodeType::Fill, NodeType::TrimPath,
+                               NodeType::Repeater};
+  for (size_t index = 0; index < elements.size(); ++index) {
+    auto* element = elements[index];
+    if (element == nullptr || element->nodeType() != expected[index]) {
+      return false;
+    }
+    if (animator != nullptr) {
+      const auto* bindings = animator->BindingsFor(element);
+      if (bindings != nullptr && !bindings->empty()) {
+        return false;
+      }
+    }
+  }
+  return std::isfinite(static_cast<const Fill*>(elements[1])->alpha);
+}
+
+struct SharedVectorScopeBuilder {
+  tgfx::vector::VectorContext* context = nullptr;
+  LayerPlacement targetPlacement = LayerPlacement::Background;
+  uint64_t nextId = 1;
+  bool failed = false;
+  std::unordered_map<uint64_t, const Element*> elementsById = {};
+  std::unordered_map<uint64_t, const Element*> shapesById = {};
+
+  uint64_t NextId(const Element* element) {
+    if (nextId == std::numeric_limits<uint64_t>::max()) {
+      failed = true;
+      return 0;
+    }
+    const uint64_t id = nextId;
+    nextId += 1;
+    if (element != nullptr) {
+      elementsById[id] = element;
+    }
+    return id;
+  }
+
+  bool RecordStatus(tgfx::vector::VectorStatus status) {
+    if (status == tgfx::vector::VectorStatus::Ok) {
+      return true;
+    }
+    failed = true;
+    return false;
+  }
+
+  bool BuildFill(const Fill* fill) {
+    if (fill == nullptr) {
+      failed = true;
+      return false;
+    }
+    if (fill->placement != targetPlacement) {
+      return true;
+    }
+    tgfx::vector::PaintToken token = {};
+    token.sourceId = NextId(fill);
+    if (failed) {
+      return false;
+    }
+    token.kind = tgfx::vector::PaintKind::Fill;
+    token.alpha = 1.0f;
+    token.strokeWidth = 0.0f;
+    token.strokeAlign = tgfx::evaluation::StrokeAlignMode::Center;
+    token.fillRule = SharedVectorFillRule(fill);
+    return RecordStatus(context->addFill(token));
+  }
+
+  bool BuildElements(const std::vector<Element*>& elements) {
+    for (auto* element : elements) {
+      if (element == nullptr) {
+        continue;
+      }
+      switch (element->nodeType()) {
+        case NodeType::Polystar: {
+          const auto* polystar = static_cast<const Polystar*>(element);
+          const uint64_t id = NextId(polystar);
+          if (failed) {
+            return false;
+          }
+          const tgfx::evaluation::PolystarGeometry geometry =
+              SharedVectorPolystarGeometry(polystar);
+          const tgfx::vector::Matrix identity = {};
+          if (!RecordStatus(context->addPolystar(geometry, identity, id))) {
+            return false;
+          }
+          shapesById[id] = polystar;
+          break;
+        }
+        case NodeType::Fill:
+          if (!BuildFill(static_cast<const Fill*>(element))) {
+            return false;
+          }
+          break;
+        case NodeType::TrimPath: {
+          const auto* trim = static_cast<const TrimPath*>(element);
+          const uint64_t id = NextId(trim);
+          if (failed) {
+            return false;
+          }
+          const tgfx::vector::TrimKind kind = trim->type == TrimType::Continuous
+                                                  ? tgfx::vector::TrimKind::Continuous
+                                                  : tgfx::vector::TrimKind::Separate;
+          if (!RecordStatus(context->trimPath(trim->start, trim->end, trim->offset, kind, id))) {
+            return false;
+          }
+          break;
+        }
+        case NodeType::Repeater: {
+          const auto* repeater = static_cast<const Repeater*>(element);
+          const uint64_t id = NextId(repeater);
+          if (failed) {
+            return false;
+          }
+          const tgfx::evaluation::RepeaterCopyValues values = SharedVectorRepeaterValues(repeater);
+          const tgfx::evaluation::RepeaterOrder order =
+              repeater->order == RepeaterOrder::AboveOriginal
+                  ? tgfx::evaluation::RepeaterOrder::AboveOriginal
+                  : tgfx::evaluation::RepeaterOrder::BelowOriginal;
+          if (!RecordStatus(context->repeat(values, order, id))) {
+            return false;
+          }
+          break;
+        }
+        default:
+          failed = true;
+          return false;
+      }
+    }
+    return true;
+  }
+};
+
+bool SharedVectorBuildCopies(const SharedVectorScopeBuilder& builder,
+                             const std::vector<tgfx::vector::RepeaterCopyStep>& steps,
+                             std::vector<SVGDocumentRepeaterCopy>* outCopies) {
+  if (outCopies == nullptr) {
+    return false;
+  }
+  outCopies->clear();
+  for (const auto& step : steps) {
+    const auto found = builder.elementsById.find(step.repeaterId);
+    if (found == builder.elementsById.end() || found->second == nullptr ||
+        found->second->nodeType() != NodeType::Repeater) {
+      return false;
+    }
+    SVGDocumentRepeaterCopy copy = {};
+    copy.repeater = static_cast<const Repeater*>(found->second);
+    copy.copyIndex = step.copyIndex;
+    outCopies->push_back(copy);
+  }
+  return true;
+}
+
+struct SharedVectorPathCache {
+  bool converted = false;
+  const Path* path = nullptr;
+};
+
+}  // namespace
+
 std::vector<Element*> SVGDocumentEmitter::resolveElements(const std::vector<Element*>& elements) {
   if (_resolver == nullptr) {
     return elements;
@@ -1876,11 +2145,239 @@ std::vector<Element*> SVGDocumentEmitter::resolveElements(const std::vector<Elem
   return resolved;
 }
 
+void SVGDocumentEmitter::reportSharedVectorScopeFailure() {
+  report(
+      "modifier resolution exceeded maxGeneratedElements or its geometry quota; the layer "
+      "has no complete vector output.",
+      "budget-exceeded", SVGDiagnosticAction::Rejected);
+}
+
+bool SVGDocumentEmitter::writeSharedVectorScope(XMLBuilder& out,
+                                                const std::vector<Element*>& elements,
+                                                const Matrix& transform, float alpha,
+                                                float outerAlpha, LayerPlacement targetPlacement,
+                                                bool acceptAnyPlacement) {
+  if (_resolver == nullptr || _document == nullptr || _clipPathContent || _definitionBody ||
+      acceptAnyPlacement || elements.empty()) {
+    return false;
+  }
+  if (!SharedVectorIsFinitePAGXMatrix(transform) || !std::isfinite(alpha) ||
+      !std::isfinite(outerAlpha)) {
+    return false;
+  }
+  if (!SharedVectorScopeMatches(elements, _animator)) {
+    return false;
+  }
+  tgfx::vector::VectorBudget budget = {};
+  size_t sharedGenerated = budget.maxSlotCount;
+  size_t sharedPoints = budget.maxGeometryPointCount;
+  if (_budget != nullptr) {
+    sharedGenerated = _budget->remaining(SVGBudgetKind::GeneratedElements);
+    sharedPoints = _budget->remaining(SVGBudgetKind::GeometryPoints);
+  }
+  budget.maxSlotCount = std::min({budget.maxSlotCount, _maxGeneratedElements, sharedGenerated});
+  budget.maxPaintCount = std::min({budget.maxPaintCount, _maxGeneratedElements, sharedGenerated});
+  budget.maxBindingCount =
+      std::min({budget.maxBindingCount, _maxGeneratedElements, sharedGenerated});
+  budget.maxGeometryPointCount =
+      std::min({budget.maxGeometryPointCount, _maxGeneratedElements, sharedPoints});
+  tgfx::vector::VectorContext context(budget);
+  SharedVectorScopeBuilder builder = {};
+  builder.context = &context;
+  builder.targetPlacement = targetPlacement;
+  if (!builder.RecordStatus(context.beginGroup(SharedVectorToVectorMatrix(transform), alpha)) ||
+      !builder.BuildElements(elements) || !builder.RecordStatus(context.endGroup())) {
+    reportSharedVectorScopeFailure();
+    return true;
+  }
+  tgfx::vector::VectorResult result = context.finish();
+  if (!result.ok()) {
+    reportSharedVectorScopeFailure();
+    return true;
+  }
+  size_t generatedCount = 0;
+  if (!SharedVectorCheckedAdd(result.geometries.size(), result.paints.size(), &generatedCount) ||
+      generatedCount > _maxGeneratedElements) {
+    reportSharedVectorScopeFailure();
+    return true;
+  }
+  if (_budget != nullptr && !_budget->consume(SVGBudgetKind::GeneratedElements, generatedCount)) {
+    reportSharedVectorScopeFailure();
+    return true;
+  }
+  size_t totalBindings = 0;
+  for (const auto& paint : result.paints) {
+    if (!SharedVectorAddTo(&totalBindings, paint.bindings.size())) {
+      reportSharedVectorScopeFailure();
+      return true;
+    }
+  }
+  std::unique_ptr<AllocationReservation> workingReservation = nullptr;
+  if (_budget != nullptr) {
+    size_t accumulatorBytes = 0;
+    size_t pendingBytes = 0;
+    size_t workingBytes = 0;
+    if (!SharedVectorCheckedMul(totalBindings, sizeof(AccumulatedGeometry), &accumulatorBytes) ||
+        !SharedVectorCheckedMul(result.paints.size(), sizeof(PendingOutput), &pendingBytes) ||
+        !SharedVectorCheckedAdd(accumulatorBytes, pendingBytes, &workingBytes)) {
+      reportSharedVectorScopeFailure();
+      return true;
+    }
+    workingReservation =
+        std::make_unique<AllocationReservation>(_budget, AllocationKind::WorkingBytes);
+    if (!workingReservation->grow(workingBytes)) {
+      reportSharedVectorScopeFailure();
+      return true;
+    }
+  }
+  std::unordered_map<uint64_t, size_t> geometryIndex = {};
+  geometryIndex.reserve(result.geometries.size());
+  for (size_t index = 0; index < result.geometries.size(); ++index) {
+    geometryIndex[result.geometries[index].slotId] = index;
+  }
+  std::unordered_map<const tgfx::vector::Geometry*, SharedVectorPathCache> pathCache = {};
+  std::shared_ptr<PAGXDocument> storage = nullptr;
+  std::vector<AccumulatedGeometry> accumulator = {};
+  accumulator.reserve(totalBindings);
+  std::vector<PendingOutput> pendingOutputs = {};
+  pendingOutputs.reserve(result.paints.size());
+  bool emissionFailed = false;
+  for (const auto& paint : result.paints) {
+    if (paint.paint.kind != tgfx::vector::PaintKind::Fill) {
+      emissionFailed = true;
+      break;
+    }
+    const auto paintElementIt = builder.elementsById.find(paint.paint.sourceId);
+    if (paintElementIt == builder.elementsById.end() || paintElementIt->second == nullptr ||
+        paintElementIt->second->nodeType() != NodeType::Fill) {
+      emissionFailed = true;
+      break;
+    }
+    FillStrokeInfo fs = {};
+    fs.fill = static_cast<const Fill*>(paintElementIt->second);
+    const size_t begin = accumulator.size();
+    for (const auto& binding : paint.bindings) {
+      const auto geometryIt = geometryIndex.find(binding.slotId);
+      if (geometryIt == geometryIndex.end()) {
+        emissionFailed = true;
+        break;
+      }
+      const auto& geometryEntry = result.geometries[geometryIt->second];
+      const auto* geometry = geometryEntry.geometry.get();
+      if (geometry == nullptr) {
+        emissionFailed = true;
+        break;
+      }
+      const auto shapeIt = builder.shapesById.find(geometry->sourceId());
+      if (shapeIt == builder.shapesById.end() || shapeIt->second == nullptr) {
+        emissionFailed = true;
+        break;
+      }
+      AccumulatedGeometry entry = {};
+      entry.source = shapeIt->second;
+      entry.sources = {shapeIt->second};
+      if (!SharedVectorBuildCopies(builder, geometryEntry.copies, &entry.copies)) {
+        emissionFailed = true;
+        break;
+      }
+      // Binding::finalMatrix is the geometry matrix after group closes and copy poses; the
+      // capturedMatrix snapshot stays separate from this final geometry transform.
+      entry.transform = SharedVectorFromVectorMatrix(binding.finalMatrix);
+      entry.alpha = alpha;
+      entry.outerAlpha = outerAlpha;
+      const auto cacheIt = pathCache.find(geometry);
+      SharedVectorPathCache cache = {};
+      if (cacheIt != pathCache.end()) {
+        cache = cacheIt->second;
+      } else {
+        const auto pathGeometry = geometry->pathGeometry();
+        if (pathGeometry == nullptr) {
+          emissionFailed = true;
+          break;
+        }
+        if (!pathGeometry->empty()) {
+          if (_budget != nullptr &&
+              !_budget->consume(SVGBudgetKind::GeometryPoints, pathGeometry->points.size())) {
+            emissionFailed = true;
+            break;
+          }
+          tgfx::Path tgfxPath = {};
+          if (!tgfx::MakePathFromVectorGeometry(*pathGeometry, &tgfxPath)) {
+            emissionFailed = true;
+            break;
+          }
+          if (!tgfxPath.isEmpty()) {
+            if (storage == nullptr) {
+              storage = PAGXDocument::Make(_document->width, _document->height);
+            }
+            if (storage == nullptr) {
+              emissionFailed = true;
+              break;
+            }
+            const size_t maxSegments = _maxGeneratedElements > 0 ? _maxGeneratedElements : 1;
+            auto* data = storage->makeNode<PathData>();
+            if (data == nullptr || !TGFXPathToPathData(tgfxPath, data, maxSegments, 0.25f)) {
+              emissionFailed = true;
+              break;
+            }
+            auto* node = storage->makeNode<Path>();
+            if (node == nullptr) {
+              emissionFailed = true;
+              break;
+            }
+            node->data = data;
+            node->position = {0.0f, 0.0f};
+            node->updateSize(nullptr);
+            cache.path = node;
+          }
+        }
+        cache.converted = true;
+        pathCache[geometry] = cache;
+      }
+      if (!cache.converted || cache.path == nullptr) {
+        continue;
+      }
+      entry.element = cache.path;
+      accumulator.push_back(std::move(entry));
+    }
+    if (emissionFailed) {
+      break;
+    }
+    const size_t end = accumulator.size();
+    if (begin == end) {
+      continue;
+    }
+    PendingOutput pending = {};
+    pending.fs = fs;
+    pending.begin = begin;
+    pending.end = end;
+    pending.alpha = paint.alpha;
+    pending.paintGroupStepCount = 0;
+    pendingOutputs.push_back(pending);
+  }
+  if (emissionFailed) {
+    reportSharedVectorScopeFailure();
+    return true;
+  }
+  auto savedOutputs = std::move(_pendingOutputs);
+  _pendingOutputs = std::move(pendingOutputs);
+  auto savedGroupSteps = std::move(_groupSteps);
+  _groupSteps.clear();
+  flushPendingOutputs(out, accumulator);
+  _pendingOutputs = std::move(savedOutputs);
+  _groupSteps = std::move(savedGroupSteps);
+  return true;
+}
+
 void SVGDocumentEmitter::writeElements(XMLBuilder& out, const std::vector<Element*>& elements,
                                        const Matrix& transform, float alpha, float outerAlpha,
                                        const TextBox* parentTextBox, LayerPlacement targetPlacement,
                                        bool acceptAnyPlacement) {
   if (failed()) {
+    return;
+  }
+  if (writeSharedVectorScope(out, elements, transform, alpha, outerAlpha, targetPlacement,
+                             acceptAnyPlacement)) {
     return;
   }
   const std::vector<Element*> walked = resolveElements(elements);

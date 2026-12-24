@@ -22,9 +22,6 @@
 #include <limits>
 #include <unordered_map>
 #include <vector>
-#include "geometry_evaluation/PathAlgorithms.h"
-#include "geometry_evaluation/RepeaterGeometry.h"
-#include "geometry_evaluation/VectorScope.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/GlyphRun.h"
@@ -52,6 +49,9 @@
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/core/PathGeometry.h"
 #include "tgfx/core/PathTypes.h"
+#include "vector/PathAlgorithms.h"
+#include "vector/RepeaterGeometry.h"
+#include "vector/VectorScope.h"
 
 namespace pagx {
 

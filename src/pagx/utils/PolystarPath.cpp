@@ -17,8 +17,8 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/utils/PolystarPath.h"
-#include "geometry_evaluation/PolystarGeometry.h"
 #include "pagx/nodes/Polystar.h"
+#include "vector/PolystarGeometry.h"
 
 namespace pagx {
 

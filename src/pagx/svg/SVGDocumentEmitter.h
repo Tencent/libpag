@@ -22,7 +22,6 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
-#include "geometry_evaluation/VectorScope.h"
 #include "pagx/svg/SVGAnimationWriter.h"
 #include "pagx/svg/SVGDocumentEffectPlan.h"
 #include "pagx/svg/SVGDocumentTypes.h"
@@ -33,6 +32,7 @@
 #include "pagx/utils/TextPaintUtils.h"
 #include "pagx/utils/TextUtils.h"
 #include "tgfx/core/PathGeometry.h"
+#include "vector/VectorScope.h"
 
 namespace pagx {
 
@@ -221,6 +221,10 @@ class SVGDocumentEmitter {
                      const Matrix& transform, float alpha, float outerAlpha,
                      const TextBox* parentTextBox, LayerPlacement targetPlacement,
                      bool acceptAnyPlacement);
+  bool writeSharedVectorScope(XMLBuilder& out, const std::vector<Element*>& elements,
+                              const Matrix& transform, float alpha, float outerAlpha,
+                              LayerPlacement targetPlacement, bool acceptAnyPlacement);
+  void reportSharedVectorScopeFailure();
   void processVectorScope(XMLBuilder& out, const std::vector<Element*>& elements,
                           const ScopeFrame& frame, float outerAlpha, const TextBox* parentTextBox,
                           std::vector<AccumulatedGeometry>& accumulator,
@@ -382,6 +386,7 @@ class SVGDocumentEmitter {
   SVGTextExportMode _textMode = SVGTextExportMode::Native;
   std::shared_ptr<SVGExportBudget> _budget = nullptr;
   std::unique_ptr<ModifierResolver> _resolver = nullptr;
+  size_t _maxGeneratedElements = 200000;
   int _indentSpaces = 2;
 
   Matrix _baseTransform = {};
