@@ -54,7 +54,8 @@ void PAGAudioPlayer::setProgress(double percent) {
     return;
   }
   auto time = static_cast<int64_t>(percent * fileDuration);
-  Q_EMIT progressChanged(time);
+  ++seekGeneration;
+  Q_EMIT progressChanged(time, seekGeneration);
 }
 
 void PAGAudioPlayer::setIsPlaying(bool isPlaying) {
@@ -73,8 +74,8 @@ bool PAGAudioPlayer::isEmpty() const {
   return audioReader == nullptr || audioReader->isEmpty();
 }
 
-void PAGAudioPlayer::onAudioTimeChanged(int64_t audioTime) {
-  if (audioReader == nullptr) {
+void PAGAudioPlayer::onAudioTimeChanged(int64_t audioTime, quint64 generation) {
+  if (audioReader == nullptr || generation != seekGeneration) {
     return;
   }
   auto fileDuration = audioReader->getDuration();

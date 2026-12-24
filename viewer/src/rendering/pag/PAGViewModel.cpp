@@ -17,12 +17,114 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "rendering/pag/PAGViewModel.h"
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QQuickWindow>
 #include "pag/file.h"
 #include "tgfx/core/Clock.h"
 #include "version.h"
 
 namespace pag {
+
+static QString formatMarkerTime(double seconds) {
+  if (seconds < 0) {
+    seconds = 0;
+  }
+  auto totalMilliseconds = static_cast<int64_t>(std::llround(seconds * 1000.0));
+  auto minutes = totalMilliseconds / 60000;
+  auto remainingMs = totalMilliseconds % 60000;
+  auto secs = remainingMs / 1000;
+  auto millis = remainingMs % 1000;
+  return QString("%1:%2.%3")
+      .arg(minutes, 2, 10, QChar('0'))
+      .arg(secs, 2, 10, QChar('0'))
+      .arg(millis, 3, 10, QChar('0'));
+}
+
+static bool isInternalMarker(const std::string& comment) {
+  auto text = QString::fromStdString(comment).trimmed();
+  if (text.startsWith("#editable")) {
+    return true;
+  }
+  if (text.startsWith("{")) {
+    QJsonParseError error;
+    auto document = QJsonDocument::fromJson(text.toUtf8(), &error);
+    if (error.error == QJsonParseError::NoError && document.isObject()) {
+      auto object = document.object();
+      if (object.contains("videoTrack") || object.contains("CachePolicy")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static void appendMarker(QVariantList* markers, const Marker* marker, double frameRate,
+                         double totalFrames, const QString& source, const QString& layerName,
+                         bool useLocalToGlobal, PAGLayer* layer) {
+  if (marker == nullptr || frameRate <= 0 || totalFrames <= 0 ||
+      isInternalMarker(marker->comment)) {
+    return;
+  }
+  auto startTimeUs = static_cast<int64_t>(std::llround(marker->startTime * 1000000.0 / frameRate));
+  if (useLocalToGlobal && layer != nullptr) {
+    startTimeUs = layer->localTimeToGlobal(startTimeUs);
+  }
+  auto durationUs = static_cast<int64_t>(std::llround(marker->duration * 1000000.0 / frameRate));
+  auto startSeconds = static_cast<double>(startTimeUs) / 1000000.0;
+  auto durationSeconds = static_cast<double>(durationUs) / 1000000.0;
+  auto progress = startSeconds / (totalFrames / frameRate);
+  if (progress < 0.0 || progress > 1.0) {
+    return;
+  }
+  QVariantMap item;
+  item["source"] = source;
+  item["layerName"] = layerName;
+  item["startTime"] = startSeconds;
+  item["duration"] = durationSeconds;
+  item["startTimeText"] = formatMarkerTime(startSeconds);
+  item["progress"] = progress;
+  item["comment"] = QString::fromStdString(marker->comment);
+  markers->append(item);
+}
+
+static void collectLayerMarkers(PAGLayer* layer, double frameRate, double totalFrames,
+                                QVariantList* result) {
+  if (layer == nullptr) {
+    return;
+  }
+  if (!layer->markers().empty()) {
+    auto layerName = QString::fromStdString(layer->layerName());
+    for (const auto* marker : layer->markers()) {
+      appendMarker(result, marker, frameRate, totalFrames, "layer", layerName, true, layer);
+    }
+  }
+  auto composition = dynamic_cast<PAGComposition*>(layer);
+  if (composition != nullptr) {
+    for (int index = 0; index < composition->numChildren(); ++index) {
+      collectLayerMarkers(composition->getLayerAt(index).get(), frameRate, totalFrames, result);
+    }
+  }
+}
+
+static QVariantList collectMarkers(const std::shared_ptr<PAGFile>& pagFile) {
+  QVariantList result;
+  if (pagFile == nullptr) {
+    return result;
+  }
+  auto frameRate = static_cast<double>(pagFile->frameRate());
+  auto totalFrames = static_cast<double>(pagFile->getFile()->duration());
+  for (const auto* marker : pagFile->markers()) {
+    appendMarker(&result, marker, frameRate, totalFrames, "root", "", false, nullptr);
+  }
+  for (const auto* marker : pagFile->audioMarkers()) {
+    appendMarker(&result, marker, frameRate, totalFrames, "audio", "", false, nullptr);
+  }
+  for (int index = 0; index < pagFile->numChildren(); ++index) {
+    collectLayerMarkers(pagFile->getLayerAt(index).get(), frameRate, totalFrames, &result);
+  }
+  return result;
+}
 
 static void reportPAGFileInfo(const std::shared_ptr<PAGFile>& pagFile, size_t length) {
   QVariantMap map;
@@ -97,6 +199,10 @@ bool PAGViewModel::getShowVideoFrames() const {
 
 ContentViewModel::ContentType PAGViewModel::getContentType() const {
   return ContentType::PAG;
+}
+
+QVariantList PAGViewModel::getMarkers() const {
+  return markers;
 }
 
 QString PAGViewModel::getDuration() const {
@@ -200,6 +306,7 @@ void PAGViewModel::setShowVideoFrames(bool isShow) {
 }
 
 void PAGViewModel::setProgress(double progress) {
+  progress = std::clamp(progress, 0.0, 1.0);
   double currentProgress = 0.0;
   {
     std::lock_guard<std::mutex> lock(progressMutex);
@@ -208,7 +315,17 @@ void PAGViewModel::setProgress(double progress) {
   if (std::abs(currentProgress - progress) < 1e-9) {
     return;
   }
+  // Pause around the seek so the audio reader flushes its buffer and the playback clock restarts
+  // from the new position. This matches slider-drag behavior and avoids stale audio samples
+  // pulling playback back to the old position (or to 0).
+  auto wasPlaying = isPlaying_.load();
+  if (wasPlaying) {
+    setIsPlaying(false);
+  }
   setProgressInternal(progress, true);
+  if (wasPlaying) {
+    setIsPlaying(true);
+  }
 }
 
 bool PAGViewModel::loadFile(const QString& filePath) {
@@ -235,6 +352,8 @@ bool PAGViewModel::loadFile(const QString& filePath) {
   audioPlayer->setComposition(pagFile);
   auto denominator = pagFile->frameRate() * pagFile->duration() / 1000000;
   progressPerFrame = denominator > 0 ? 1.0 / denominator : 0.0;
+  markers = collectMarkers(pagFile);
+  Q_EMIT markersChanged();
   Q_EMIT fileChanged(pagFile->getFile());
   Q_EMIT filePathChanged(QString::fromLocal8Bit(strPath.data()));
   Q_EMIT pagFileChanged(pagFile);

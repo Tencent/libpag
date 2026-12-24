@@ -38,15 +38,16 @@ class PAGAudioPlayer : public QObject {
 
   Q_SIGNAL void audioTimeChanged(int64_t audioTime);
 
-  Q_SLOT void onAudioTimeChanged(int64_t audioTime);
+  Q_SLOT void onAudioTimeChanged(int64_t audioTime, quint64 generation);
 
  private:
-  Q_SIGNAL void progressChanged(int64_t time);
+  Q_SIGNAL void progressChanged(int64_t time, quint64 generation);
   Q_SIGNAL void isPlayingChanged(bool isPlaying);
   Q_SIGNAL void volumeChanged(float volume);
 
   std::shared_ptr<PAGAudioReader> audioReader = nullptr;
   std::shared_ptr<PAGAudioRender> audioRender = nullptr;
+  quint64 seekGeneration = 0;
 };
 
 }  // namespace pag
