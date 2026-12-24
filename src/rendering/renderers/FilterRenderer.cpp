@@ -380,15 +380,21 @@ tgfx::Matrix GetLayerMatrix(const FilterList* filterList, float contentScale) {
   return matrix;
 }
 
-// Intermediate images must fit in full when subsequent filters lock their input textures.
-static tgfx::Rect GetRequiredFilterBounds(const FilterList* filterList,
-                                          const tgfx::Rect& contentBounds) {
+static float GetScaledDimension(tgfx::Rect bounds, float scale) {
+  bounds.scale(scale, scale);
+  bounds.roundOut();
+  return std::max(bounds.width(), bounds.height());
+}
+
+// Intermediate textures are independent; their origins must not increase the required dimensions.
+static float GetMaxFilterDimension(const FilterList* filterList, const tgfx::Rect& contentBounds,
+                                   float sourceScale) {
   auto has3DTransform = Has3DTransform(filterList->layer);
   auto motionBlurEnabled =
       filterList->layer->motionBlur && !has3DTransform &&
       !MotionBlurFilter::ShouldSkipFilter(filterList->layer, filterList->layerFrame);
   auto needOutputBounds = has3DTransform || motionBlurEnabled || !filterList->layerStyles.empty();
-  auto requiredBounds = contentBounds;
+  auto maxDimension = GetScaledDimension(contentBounds, sourceScale);
   auto bounds = contentBounds;
   for (size_t i = 0; i < filterList->effects.size(); i++) {
     if (i + 1 == filterList->effects.size() && !needOutputBounds) {
@@ -397,10 +403,10 @@ static tgfx::Rect GetRequiredFilterBounds(const FilterList* filterList,
     filterList->effects[i]->transformBounds(ToPAG(&bounds), ToPAG(filterList->effectScale),
                                             filterList->layerFrame);
     bounds.roundOut();
-    requiredBounds.join(bounds);
+    maxDimension = std::max(maxDimension, GetScaledDimension(bounds, sourceScale));
   }
   if (!needOutputBounds) {
-    return requiredBounds;
+    return maxDimension;
   }
   if (motionBlurEnabled) {
     MotionBlurFilter::TransformBounds(&bounds, filterList->layer, filterList->layerFrame);
@@ -408,9 +414,9 @@ static tgfx::Rect GetRequiredFilterBounds(const FilterList* filterList,
   }
   if (!filterList->layerStyles.empty()) {
     LayerStylesFilter::TransformBounds(&bounds, filterList);
-    requiredBounds.join(bounds);
+    maxDimension = std::max(maxDimension, GetScaledDimension(bounds, sourceScale));
   }
-  return requiredBounds;
+  return maxDimension;
 }
 
 static std::shared_ptr<tgfx::Picture> CreateSource(RenderCache* cache, const tgfx::Matrix& matrix,
@@ -429,10 +435,7 @@ static float GetRequiredFilterDimension(RenderCache* cache, const FilterList* fi
                                         const tgfx::Rect& contentBounds, tgfx::Rect filterBounds,
                                         float contentScale, int maxTextureSize) {
   auto sourceScale = GetMaxScaleFactor(GetLayerMatrix(filterList, contentScale));
-  auto requiredBounds = GetRequiredFilterBounds(filterList, contentBounds);
-  requiredBounds.scale(sourceScale, sourceScale);
-  requiredBounds.roundOut();
-  auto maxDimension = std::max(requiredBounds.width(), requiredBounds.height());
+  auto maxDimension = GetMaxFilterDimension(filterList, contentBounds, sourceScale);
   if (!std::isfinite(maxDimension) || maxDimension > static_cast<float>(maxTextureSize)) {
     return maxDimension;
   }

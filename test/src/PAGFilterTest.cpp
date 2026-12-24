@@ -267,6 +267,76 @@ PAG_TEST(PAGFilterTest, VisibleAreaFilterPreservesDetail) {
   cache.detachFromContext();
 }
 
+/** Verifies distant intermediate origins do not reduce visible one-pixel detail. */
+PAG_TEST(PAGFilterTest, TranslatedFilterPreservesDetail) {
+  DeviceLockScope lock;
+  ASSERT_TRUE(static_cast<bool>(lock));
+  auto stage = PAGStage::Make(100, 100);
+  RenderCache cache(stage.get());
+  cache.attachToContext(lock.context(), false);
+  cache.setSnapshotEnabled(false);
+  VectorComposition composition;
+  composition.width = 100;
+  composition.height = 100;
+  composition.frameRate = 24;
+  composition.duration = 1;
+  auto distance = lock.context()->gpu()->limits()->maxTextureDimension2D * 4;
+  ASSERT_GT(distance, 0);
+  tgfx::Path path;
+  path.addRect(tgfx::Rect::MakeXYWH(48, 0, 1, 100));
+  path.addRect(tgfx::Rect::MakeXYWH(0, 48, 100, 1));
+  auto graphic = Shape::MakeFrom(UniqueID::Next(), path, tgfx::Color::Red());
+  ASSERT_NE(graphic, nullptr);
+  for (auto translation :
+       {Point::Make(0, 0), Point::Make(distance, 0), Point::Make(-distance, 0),
+        Point::Make(0, distance), Point::Make(0, -distance), Point::Make(distance, -distance)}) {
+    SCOPED_TRACE(testing::Message() << "x=" << translation.x << " y=" << translation.y);
+    SolidLayer layer;
+    layer.containingComposition = &composition;
+    layer.duration = 1;
+    layer.width = 100;
+    layer.height = 100;
+    layer.transform = Transform2D::MakeDefault().release();
+    auto cornerPin = new CornerPinEffect();
+    cornerPin->effectOpacity = new Property<Opacity>(255);
+    cornerPin->upperLeft = new Property<Point>(translation);
+    cornerPin->upperRight = new Property<Point>(Point::Make(translation.x + 100, translation.y));
+    cornerPin->lowerLeft = new Property<Point>(Point::Make(translation.x, translation.y + 100));
+    cornerPin->lowerRight =
+        new Property<Point>(Point::Make(translation.x + 100, translation.y + 100));
+    layer.effects.push_back(cornerPin);
+    auto brightness = new BrightnessContrastEffect();
+    brightness->effectOpacity = new Property<Opacity>(255);
+    brightness->brightness = new Property<float>(10);
+    brightness->contrast = new Property<float>(0);
+    brightness->useOldVersion = new Property<bool>(false);
+    layer.effects.push_back(brightness);
+    auto modifier = FilterModifier::Make(&layer, 0);
+    ASSERT_NE(modifier, nullptr);
+    auto surface = tgfx::Surface::Make(lock.context(), 100, 100);
+    ASSERT_NE(surface, nullptr);
+    Canvas canvas(surface.get(), &cache);
+    canvas.clipRect(tgfx::Rect::MakeWH(100, 100));
+    canvas.translate(-translation.x, -translation.y);
+    modifier->applyToGraphic(&canvas, graphic);
+    tgfx::Bitmap bitmap(100, 100, false, false);
+    tgfx::Pixmap pixels(bitmap);
+    ASSERT_TRUE(surface->readPixels(pixels.info(), pixels.writablePixels()));
+    auto bytes = static_cast<const uint8_t*>(pixels.pixels());
+    for (int coordinate : {47, 48, 49}) {
+      auto vertical = bytes + 50 * pixels.rowBytes() + coordinate * 4;
+      auto horizontal = bytes + coordinate * pixels.rowBytes() + 50 * 4;
+      EXPECT_EQ(vertical[3], coordinate == 48 ? 255 : 0) << "x=" << coordinate;
+      EXPECT_EQ(horizontal[3], coordinate == 48 ? 255 : 0) << "y=" << coordinate;
+      if (coordinate == 48) {
+        EXPECT_GT(vertical[1], 0);
+        EXPECT_GT(horizontal[1], 0);
+      }
+    }
+  }
+  cache.detachFromContext();
+}
+
 /**
  * 用例描述: GaussBlur效果测试
  */
