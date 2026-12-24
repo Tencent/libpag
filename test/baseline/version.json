@@ -8336,7 +8336,7 @@
         "DefaultFeatherMask": "60a88e548",
         "DisplacementMap": "60a88e548",
         "DisplacementMap_Scale": "a3f96ccd6",
-        "DropShadow": "0af8ac562",
+        "DropShadow": "60c1acfef",
         "FeatherMask": "0af8ac562",
         "GaussBlur_FastBlur": "0af8ac562",
         "GaussBlur_FastBlur_NoRepeat": "0af8ac562",
@@ -8355,15 +8355,15 @@
         "MotionTile": "60a88e548",
         "MultiFilter_CornerPin_Bulge": "60a88e548",
         "MultiFilter_Motiontile_Blur": "60a88e548",
-        "OuterGlow": "1049ed245",
+        "OuterGlow": "60c1acfef",
         "RadialBlur": "60a88e548",
         "Stroke": "1049ed245"
     },
     "PAGFontTest": {
-        "0000": "1049ed245",
-        "0024": "1049ed245",
-        "0048": "1049ed245",
-        "0070": "1049ed245",
+        "0000": "60c1acfef",
+        "0024": "60c1acfef",
+        "0048": "60c1acfef",
+        "0070": "60c1acfef",
         "0072": "29c898c7c",
         "0094": "60a88e548"
     },
@@ -8459,7 +8459,7 @@
     "PAGSurfaceTest": {
         "BottomLeftScissor": "60a88e548",
         "FromTexture": "60a88e548",
-        "Mask": "0af8ac562"
+        "Mask": "60c1acfef"
     },
     "PAGTextLayerTest": {
         "Emoji": "a3f96ccd6",
@@ -8631,7 +8631,7 @@
             "coverage_gaps": "d4a6fd2e9",
             "data_attributes": "d4a6fd2e9",
             "drop_shadow_show_behind": "d4a6fd2e9",
-            "edge_defaults": "d4a6fd2e9",
+            "edge_defaults": "60c1acfef",
             "fillrule_comparison": "d4a6fd2e9",
             "filter_all": "d4a6fd2e9",
             "filter_chain": "d4a6fd2e9",
@@ -8697,7 +8697,7 @@
             "text_path": "60a88e548",
             "text_path_advanced": "d4a6fd2e9",
             "text_path_circle": "c213df012",
-            "text_rich": "60a88e548",
+            "text_rich": "60c1acfef",
             "text_writing_mode": "507eab375"
         },
         "html_native_blend_modes_showcase": "d4a6fd2e9",
