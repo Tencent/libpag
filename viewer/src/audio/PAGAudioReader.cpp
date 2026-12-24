@@ -94,10 +94,11 @@ std::shared_ptr<PAGAudioSample> PAGAudioReader::readNextSample() {
   return sample;
 }
 
-void PAGAudioReader::onPAGProgressChanged(int64_t progress) {
+void PAGAudioReader::onPAGProgressChanged(int64_t progress, quint64 generation) {
   if (empty || composition == nullptr) {
     return;
   }
+  currentGeneration = generation;
   audioReader->seek(progress);
   audioReader->clearBuffer();
 
@@ -177,7 +178,7 @@ void PAGAudioReader::onRead() {
   if (sample != nullptr) {
     syncAudio(sample->time);
     currentProgress = sample->time;
-    Q_EMIT audioTimeChanged(sample->time);
+    Q_EMIT audioTimeChanged(sample->time, currentGeneration);
     sendData(std::move(sample));
   } else {
     qDebug() << "Data is empty";

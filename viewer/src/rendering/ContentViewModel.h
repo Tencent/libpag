@@ -22,6 +22,7 @@
 #include <QObject>
 #include <QSizeF>
 #include <QString>
+#include <QVariantList>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -94,6 +95,7 @@ class ContentViewModel : public QObject {
   Q_PROPERTY(bool showVideoFrames READ getShowVideoFrames WRITE setShowVideoFrames)
   Q_PROPERTY(ContentType contentType READ getContentType CONSTANT)
   Q_PROPERTY(double zoomScale READ zoomScale NOTIFY zoomScaleChanged)
+  Q_PROPERTY(QVariantList markers READ getMarkers NOTIFY markersChanged)
 
   explicit ContentViewModel(QObject* parent = nullptr) : QObject(parent) {
   }
@@ -118,6 +120,9 @@ class ContentViewModel : public QObject {
   virtual int getEditableImageLayerCount() const = 0;
   virtual bool getShowVideoFrames() const = 0;
   virtual ContentType getContentType() const = 0;
+  virtual QVariantList getMarkers() const {
+    return {};
+  }
 
   virtual void setIsPlaying(bool isPlaying) = 0;
   virtual void setProgress(double progress) = 0;
@@ -177,6 +182,7 @@ class ContentViewModel : public QObject {
   Q_SIGNAL void requestFlush();
   Q_SIGNAL void contentSizeChanged();
   Q_SIGNAL void zoomScaleChanged(double value);
+  Q_SIGNAL void markersChanged();
 
  protected:
   virtual void onViewTransformChanged() {

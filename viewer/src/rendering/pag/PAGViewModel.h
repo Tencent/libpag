@@ -54,6 +54,7 @@ class PAGViewModel : public ContentViewModel {
   int getEditableImageLayerCount() const override;
   bool getShowVideoFrames() const override;
   ContentType getContentType() const override;
+  QVariantList getMarkers() const override;
 
   void setIsPlaying(bool isPlaying) override;
   void setProgress(double progress) override;
@@ -80,6 +81,7 @@ class PAGViewModel : public ContentViewModel {
   mutable std::mutex progressMutex = {};
   int editableTextLayerCount = 0;
   int editableImageLayerCount = 0;
+  QVariantList markers = {};
   std::atomic<bool> isPlaying_ = false;
   double progress = 0.0;
   double progressPerFrame = 0.0;

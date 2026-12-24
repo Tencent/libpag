@@ -18,6 +18,17 @@ Item {
 
     property int controlFormHeight: 76
 
+    property int hoveredMarkerIndex: -1
+
+    property var progressMarkers: contentView && contentView.viewModel ? contentView.viewModel.markers : []
+
+    property var hoveredMarker: {
+        if (hoveredMarkerIndex < 0 || hoveredMarkerIndex >= progressMarkers.length) {
+            return null;
+        }
+        return progressMarkers[hoveredMarkerIndex];
+    }
+
     property alias progressSlider: progressSlider
 
     property alias updateButton: updateButton
@@ -79,6 +90,101 @@ Item {
             radius: 12
             color: progressSlider.pressed ? "#f0f0f0" : "#f6f6f6"
             border.color: "#bdbebf"
+        }
+    }
+    Item {
+        id: markerOverlay
+        z: 2
+        x: progressSlider.leftPadding
+        y: progressSlider.topPadding + progressSlider.availableHeight / 2 - height / 2
+        width: progressSlider.availableWidth
+        height: 12
+        visible: progressSlider.visible
+        enabled: progressSlider.enabled
+
+        Repeater {
+            model: form.progressMarkers
+            delegate: Item {
+                id: markerHitArea
+                required property var modelData
+                required property int index
+                width: 16
+                height: 18
+                x: Math.max(0, Math.min(markerOverlay.width, modelData.progress * markerOverlay.width)) - width / 2
+                y: -3
+
+                Rectangle {
+                    width: form.hoveredMarkerIndex === markerHitArea.index ? 3 : 2
+                    height: 10
+                    radius: 1
+                    anchors.centerIn: parent
+                    color: form.hoveredMarkerIndex === markerHitArea.index ? "#FFFFFF" : "#FFC857"
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton
+                    cursorShape: Qt.PointingHandCursor
+                    onEntered: {
+                        form.hoveredMarkerIndex = markerHitArea.index;
+                    }
+                    onExited: {
+                        if (form.hoveredMarkerIndex === markerHitArea.index) {
+                            form.hoveredMarkerIndex = -1;
+                        }
+                    }
+                    onClicked: {
+                        if (contentView && contentView.viewModel) {
+                            contentView.viewModel.progress = markerHitArea.modelData.progress;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Rectangle {
+        id: markerTooltip
+        z: 10
+        visible: form.hoveredMarker !== null
+        width: Math.min(320, markerTooltipComment.implicitWidth + 24)
+        height: markerTooltipContent.implicitHeight + 16
+        radius: 6
+        color: "#F020202A"
+        border.color: "#40FFFFFF"
+        border.width: 1
+        x: {
+            if (form.hoveredMarker === null) {
+                return 0;
+            }
+            var markerX = Math.max(0, Math.min(progressSlider.availableWidth,
+                                               form.hoveredMarker.progress * progressSlider.availableWidth));
+            return Math.max(4, Math.min(form.width - width - 4, markerX - width / 2));
+        }
+        y: -height - 8
+
+        Column {
+            id: markerTooltipContent
+            x: 12
+            y: 8
+            spacing: 2
+
+            Text {
+                id: markerTooltipComment
+                width: Math.min(296, implicitWidth)
+                text: form.hoveredMarker !== null
+                      ? (form.hoveredMarker.comment !== "" ? form.hoveredMarker.comment : qsTr("No comment"))
+                      : ""
+                color: "#FFFFFF"
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            Text {
+                visible: form.hoveredMarker !== null
+                text: form.hoveredMarker !== null ? form.hoveredMarker.startTimeText : ""
+                color: "#A8FFFFFF"
+                font.pixelSize: 10
+            }
         }
     }
     Row {
