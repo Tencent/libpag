@@ -75,23 +75,20 @@ static GlyphPositionMode PromoteMode(GlyphPositionMode a, GlyphPositionMode b) {
 // Submits only complete per-glyph source metadata; incomplete metadata is not treated as
 // run-only text, and the builder validates submitted metadata once.
 static void SetRunText(const tgfx::TextBlobBuilder::RunBuffer& runBuffer, size_t glyphCount,
-                       const std::string& clusterText, const std::vector<uint32_t>& clusterOffsets,
-                       bool emitClustersInSourceOrder) {
+                       const std::string& clusterText, const std::vector<uint32_t>& clusterOffsets) {
   if (runBuffer.runText == nullptr || glyphCount == 0 || clusterText.empty() ||
       clusterOffsets.size() != glyphCount) {
     return;
   }
   runBuffer.runText->text = clusterText;
   runBuffer.runText->clusters = clusterOffsets;
-  runBuffer.runText->emitClustersInSourceOrder = emitClustersInSourceOrder;
 }
 
 static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font& font,
                                 const tgfx::GlyphID* glyphs, size_t count,
                                 const std::vector<tgfx::Matrix>& glyphMatrices,
                                 GlyphPositionMode mode, const std::string& clusterText,
-                                const std::vector<uint32_t>& clusterOffsets,
-                                bool emitClustersInSourceOrder) {
+                                const std::vector<uint32_t>& clusterOffsets) {
   if (mode == GlyphPositionMode::Matrix) {
     auto& runBuffer = builder.allocRunMatrix(font, count);
     memcpy(runBuffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -105,7 +102,7 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       runBuffer.positions[offset + 4] = m.getScaleY();
       runBuffer.positions[offset + 5] = m.getTranslateY();
     }
-    SetRunText(runBuffer, count, clusterText, clusterOffsets, emitClustersInSourceOrder);
+    SetRunText(runBuffer, count, clusterText, clusterOffsets);
   } else if (mode == GlyphPositionMode::RSXform) {
     auto& runBuffer = builder.allocRunRSXform(font, count);
     memcpy(runBuffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -115,7 +112,7 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       xforms[i] =
           tgfx::RSXform::Make(m.getScaleX(), m.getSkewY(), m.getTranslateX(), m.getTranslateY());
     }
-    SetRunText(runBuffer, count, clusterText, clusterOffsets, emitClustersInSourceOrder);
+    SetRunText(runBuffer, count, clusterText, clusterOffsets);
   } else {
     auto& runBuffer = builder.allocRunPos(font, count);
     memcpy(runBuffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
@@ -124,7 +121,7 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
       positions[i] =
           tgfx::Point::Make(glyphMatrices[i].getTranslateX(), glyphMatrices[i].getTranslateY());
     }
-    SetRunText(runBuffer, count, clusterText, clusterOffsets, emitClustersInSourceOrder);
+    SetRunText(runBuffer, count, clusterText, clusterOffsets);
   }
 }
 
@@ -732,7 +729,7 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
 
     // Step 3: Write glyphs into the TextBlob with the determined mode.
     WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode,
-                        run->clusterText, run->clusterOffsets, run->emitClustersInSourceOrder);
+                        run->clusterText, run->clusterOffsets);
   }
 
   text->glyphData->textBlob = builder.build();
@@ -779,7 +776,7 @@ std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
 
     // Step 3: Write glyphs into the TextBlob with the determined mode.
     WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode,
-                        run.clusterText, run.clusterOffsets, false);
+                        run.clusterText, run.clusterOffsets);
   }
 
   return builder.build();

@@ -108,17 +108,10 @@ class GlyphRun : public Node {
    * serialized to XML. */
   std::string clusterText = {};
 
-  /** Per-glyph UTF-8 byte offsets into clusterText, parallel to glyphs. Offsets are monotonic
-   * non-decreasing or non-increasing in glyph order and repeat for shared clusters unless
-   * emitClustersInSourceOrder permits arbitrary source order; empty when unavailable. Not
-   * serialized to XML. */
+  /** Per-glyph UTF-8 byte offsets into clusterText, parallel to glyphs: one offset per glyph on a
+   * UTF-8 code point boundary, minimum 0, equal offsets forming contiguous groups, and the order
+   * of distinct groups unrestricted; empty when unavailable. Not serialized to XML. */
   std::vector<uint32_t> clusterOffsets = {};
-
-  /** In-memory flag allowing non-monotonic clusterOffsets in source order, used only for
-   * transparent text layers; glyph order and geometry stay unchanged. When true, requires
-   * complete clusterText/clusterOffsets with contiguous equal-offset glyph groups. Not serialized
-   * to XML. */
-  bool emitClustersInSourceOrder = false;
 
   /** Per-glyph static UTF-8 Unicode sequence confirmed by the producer, excluding attached
    * separators and ambiguous clusters. When non-empty, has one entry per glyph; an empty table or

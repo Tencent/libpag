@@ -90,6 +90,7 @@
 #include "tgfx/core/Image.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Path.h"
+#include "tgfx/core/Shape.h"
 #include "tgfx/core/TextBlob.h"
 #include "tgfx/core/TextBlobBuilder.h"
 #include "tgfx/layers/Layer.h"
@@ -1368,7 +1369,6 @@ class LayerBuilderContext {
       FnvMixVector(&h, run->anchors);
       FnvMixVector(&h, run->clusterText);
       FnvMixVector(&h, run->clusterOffsets);
-      FnvMix(&h, &run->emitClustersInSourceOrder, sizeof(run->emitClustersInSourceOrder));
       FnvMixStringVector(&h, run->glyphUnicodeSequences);
     }
     return h;
@@ -1784,16 +1784,28 @@ class LayerBuilderContext {
     return true;
   }
 
-  std::shared_ptr<tgfx::Text> convertText(Text* node) {
+  std::shared_ptr<tgfx::VectorElement> convertText(Text* node) {
     prepareTextBlobCached(node, tgfx::Matrix::I());
     auto textBlob = node->glyphData->textBlob;
     if (textBlob == nullptr) {
       return nullptr;
     }
+    if (!node->emitPdfText) {
+      auto shape = tgfx::Shape::MakeFrom(textBlob);
+      if (shape == nullptr) {
+        return nullptr;
+      }
+      auto path = shape->getPath();
+      if (path.isEmpty()) {
+        return nullptr;
+      }
+      auto shapePath = tgfx::ShapePath::Make();
+      shapePath->setPosition(ToTGFX(node->renderPosition()));
+      shapePath->setPath(std::move(path));
+      return shapePath;
+    }
     auto tgfxText = tgfx::Text::Make(textBlob, node->glyphData->anchors);
     if (tgfxText) {
-      tgfxText->setDrawMode(node->emitPdfText ? tgfx::TextDrawMode::Text
-                                              : tgfx::TextDrawMode::Decoration);
       auto pos = node->renderPosition();
       tgfxText->setPosition(tgfx::Point::Make(pos.x, pos.y));
       // Install a TextRuntimeTarget so ViewModel/Animation writes to the text-shaping channels are
