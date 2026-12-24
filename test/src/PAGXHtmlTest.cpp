@@ -90,6 +90,7 @@
 #include "utils/CliTestUtils.h"
 #include "utils/PAGXTextureTestUtils.h"
 #include "utils/ProjectPath.h"
+#include "utils/ZipTestUtils.h"
 #include "woff2/decode.h"
 
 namespace pag {
@@ -12050,6 +12051,328 @@ CLI_TEST(PAGXHtmlTest, MergedTextLayoutFailureKeepsTheOtherAnimationsSelector) {
   EXPECT_NE(warning.find("animation 'badLayout'"), std::string::npos) << warning;
   EXPECT_EQ(warning.find("goodAnim"), std::string::npos) << warning;
   EXPECT_EQ(warning.find("sharing this mount"), std::string::npos) << warning;
+}
+
+namespace {
+
+constexpr const char* kTilePatternPngDataUri =
+    R"(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAABCAYAAACYJC2PAAAABHNCSVQICAgIfAhkiAAAABBJREFUCJljiK7fxscwhAEANTsBnw+vCW0AAAAASUVORK5CYII=)";
+
+std::string TilePatternDocumentXml(const std::string& matrixAttr = {}) {
+  std::string pattern =
+      "<ImagePattern image=\"@tile\" tileModeX=\"repeat\" tileModeY=\"repeat\" "
+      "filterMode=\"nearest\" mipmapMode=\"none\" scaleMode=\"none\"";
+  if (!matrixAttr.empty()) {
+    pattern += " matrix=\"" + matrixAttr + "\"";
+  }
+  pattern += "/>";
+  return "<pagx width=\"1600\" height=\"1200\">"
+         "<Resources><Image id=\"tile\" source=\"" +
+         std::string(kTilePatternPngDataUri) +
+         "\"/></Resources>"
+         "<Layer width=\"1600\" height=\"1200\">"
+         "<Rectangle position=\"800,600\" size=\"1600,1200\"/>"
+         "<Fill>" +
+         pattern +
+         "</Fill>"
+         "</Layer></pagx>";
+}
+
+std::string FindTileImageAsset(const std::unordered_map<std::string, std::string>& entries) {
+  for (const auto& entry : entries) {
+    const auto& name = entry.first;
+    if (name.rfind("assets/img", 0) == 0 && name.size() > 4 &&
+        name.compare(name.size() - 4, 4, ".png") == 0) {
+      return name;
+    }
+  }
+  return {};
+}
+
+std::string LinearGradientMatrixXml(const std::string& matrix, int left, int top, int width,
+                                    int height) {
+  return "<pagx width=\"400\" height=\"260\">"
+         "<Layer width=\"400\" height=\"260\">"
+         "<Rectangle position=\"" +
+         std::to_string(left + width / 2) + "," + std::to_string(top + height / 2) + "\" size=\"" +
+         std::to_string(width) + "," + std::to_string(height) +
+         "\"/>"
+         "<Fill><LinearGradient startPoint=\"0,0\" endPoint=\"1,0\" fitsToGeometry=\"false\" "
+         "matrix=\"" +
+         matrix +
+         "\"><ColorStop offset=\"0\" color=\"#FF0000\"/><ColorStop offset=\"1\" "
+         "color=\"#0000FF\"/></LinearGradient></Fill></Layer></pagx>";
+}
+
+}  // namespace
+
+CLI_TEST(PAGXHtmlTest, ImagePatternTileZipExportWritesBackgroundAsset) {
+  auto doc = pagx::PAGXImporter::FromXML(TilePatternDocumentXml());
+  ASSERT_NE(doc, nullptr);
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = true;
+  std::string error;
+  auto data = pagx::HTMLExporter::ToData(*doc, options, true, &error);
+  ASSERT_NE(data, nullptr) << error;
+  std::unordered_map<std::string, std::string> entries;
+  ASSERT_TRUE(pag::ExtractZipEntries(data.get(), &entries, &error)) << error;
+  ASSERT_EQ(entries.count("index.html"), 1u);
+  const auto& html = entries["index.html"];
+  EXPECT_EQ(html.find("url()"), std::string::npos) << html;
+  EXPECT_NE(html.find("background-image"), std::string::npos) << html;
+  EXPECT_NE(html.find("background-repeat"), std::string::npos) << html;
+  EXPECT_NE(html.find("repeat"), std::string::npos) << html;
+  EXPECT_NE(html.find("48px 1px"), std::string::npos) << html;
+  auto asset = FindTileImageAsset(entries);
+  ASSERT_FALSE(asset.empty());
+  const auto& bytes = entries[asset];
+  ASSERT_GE(bytes.size(), 8u);
+  EXPECT_EQ(static_cast<uint8_t>(bytes[0]), 0x89);
+  EXPECT_EQ(static_cast<uint8_t>(bytes[1]), 'P');
+  EXPECT_EQ(static_cast<uint8_t>(bytes[2]), 'N');
+  EXPECT_EQ(static_cast<uint8_t>(bytes[3]), 'G');
+  EXPECT_NE(html.find(asset), std::string::npos) << html;
+}
+
+CLI_TEST(PAGXHtmlTest, ImagePatternTileRoundTripPreservesTiledBackground) {
+  auto doc = pagx::PAGXImporter::FromXML(TilePatternDocumentXml());
+  ASSERT_NE(doc, nullptr);
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  std::string error;
+  auto data = pagx::HTMLExporter::ToData(*doc, options, false, &error);
+  ASSERT_NE(data, nullptr) << error;
+  std::unordered_map<std::string, std::string> entries;
+  ASSERT_TRUE(pag::ExtractZipEntries(data.get(), &entries, &error)) << error;
+
+  auto dir = ProjectPath::Absolute("test/out/PAGXHtmlTest/image-pattern-tile-roundtrip");
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+  ASSERT_FALSE(ec);
+  for (const auto& entry : entries) {
+    auto outPath = dir + "/" + entry.first;
+    std::filesystem::create_directories(std::filesystem::path(outPath).parent_path(), ec);
+    ASSERT_FALSE(ec);
+    std::ofstream out(outPath, std::ios::binary);
+    ASSERT_TRUE(out.good()) << outPath;
+    out.write(entry.second.data(), static_cast<std::streamsize>(entry.second.size()));
+  }
+
+  const auto& exportedHtml = entries["index.html"];
+  auto bodyStart = exportedHtml.find("<body>");
+  auto bodyEnd = exportedHtml.rfind("</body>");
+  ASSERT_NE(bodyStart, std::string::npos);
+  ASSERT_NE(bodyEnd, std::string::npos);
+  ASSERT_LT(bodyStart, bodyEnd);
+  auto inner = exportedHtml.substr(bodyStart + 6, bodyEnd - bodyStart - 6);
+  // The standalone document wrapper marks the viewport with a boolean attribute; give it an
+  // explicit value so the XML-based HTML parser accepts the wrapper as well.
+  auto viewportPos = inner.find("data-pagx-viewport");
+  ASSERT_NE(viewportPos, std::string::npos);
+  inner.replace(viewportPos, 18, "data-pagx-viewport=\"\"");
+  auto wrapped = "<html><body style=\"width:1600px;height:1200px\">" + inner + "</body></html>";
+  pagx::HTMLImporter::Options importOptions;
+  importOptions.basePath = dir + "/";
+  auto reimported = pagx::HTMLImporter::ParseString(wrapped, importOptions);
+  ASSERT_NE(reimported, nullptr);
+  bool foundTilePattern = false;
+  for (const auto& node : reimported->nodes) {
+    if (!node || node->nodeType() != pagx::NodeType::ImagePattern) {
+      continue;
+    }
+    auto* pattern = static_cast<pagx::ImagePattern*>(node.get());
+    if (!pattern->image || pattern->tileModeX != pagx::TileMode::Repeat ||
+        pattern->tileModeY != pagx::TileMode::Repeat) {
+      continue;
+    }
+    foundTilePattern = true;
+    EXPECT_EQ(pattern->scaleMode, pagx::ScaleMode::None);
+    EXPECT_NEAR(pattern->matrix.a, 1.0f, 1e-3f);
+    EXPECT_NEAR(pattern->matrix.d, 1.0f, 1e-3f);
+    EXPECT_NEAR(pattern->matrix.tx, 0.0f, 1e-3f);
+    EXPECT_NEAR(pattern->matrix.ty, 0.0f, 1e-3f);
+  }
+  EXPECT_TRUE(foundTilePattern);
+
+  auto reexported = pagx::HTMLExporter::ToData(*reimported, options, false, &error);
+  ASSERT_NE(reexported, nullptr) << error;
+  std::unordered_map<std::string, std::string> reexportedEntries;
+  ASSERT_TRUE(pag::ExtractZipEntries(reexported.get(), &reexportedEntries, &error)) << error;
+  ASSERT_EQ(reexportedEntries.count("index.html"), 1u);
+  const auto& html = reexportedEntries["index.html"];
+  EXPECT_EQ(html.find("url()"), std::string::npos) << html;
+  EXPECT_NE(html.find("repeat"), std::string::npos) << html;
+  EXPECT_NE(html.find("48px 1px"), std::string::npos) << html;
+  auto asset = FindTileImageAsset(reexportedEntries);
+  ASSERT_FALSE(asset.empty());
+  EXPECT_NE(html.find(asset), std::string::npos) << html;
+}
+
+CLI_TEST(PAGXHtmlTest, ImagePatternTileDataUriRoundTripKeepsScaledTileSize) {
+  const std::string html =
+      "<html><body style=\"width:200px;height:120px\">"
+      "<div style=\"position:absolute;left:0;top:0;width:200px;height:120px;"
+      "background-image:url(" +
+      std::string(kTilePatternPngDataUri) +
+      ");background-repeat:repeat;background-size:96px 2px;image-rendering:pixelated\"></div>"
+      "</body></html>";
+  auto imported = pagx::HTMLImporter::ParseString(html);
+  ASSERT_NE(imported, nullptr);
+  bool foundTilePattern = false;
+  for (const auto& node : imported->nodes) {
+    if (!node || node->nodeType() != pagx::NodeType::ImagePattern) {
+      continue;
+    }
+    auto* pattern = static_cast<pagx::ImagePattern*>(node.get());
+    if (!pattern->image || pattern->tileModeX != pagx::TileMode::Repeat ||
+        pattern->tileModeY != pagx::TileMode::Repeat) {
+      continue;
+    }
+    foundTilePattern = true;
+    EXPECT_FALSE(pattern->image->filePath.empty());
+    EXPECT_EQ(pattern->image->data, nullptr);
+    EXPECT_NEAR(pattern->matrix.a, 2.0f, 1e-3f);
+    EXPECT_NEAR(pattern->matrix.d, 2.0f, 1e-3f);
+  }
+  EXPECT_TRUE(foundTilePattern);
+
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = true;
+  std::string error;
+  auto data = pagx::HTMLExporter::ToData(*imported, options, false, &error);
+  ASSERT_NE(data, nullptr) << error;
+  std::unordered_map<std::string, std::string> entries;
+  ASSERT_TRUE(pag::ExtractZipEntries(data.get(), &entries, &error)) << error;
+  ASSERT_EQ(entries.count("index.html"), 1u);
+  const auto& exported = entries["index.html"];
+  EXPECT_EQ(exported.find("url()"), std::string::npos) << exported;
+  EXPECT_NE(exported.find("repeat"), std::string::npos) << exported;
+  EXPECT_NE(exported.find("96px 2px"), std::string::npos) << exported;
+  auto asset = FindTileImageAsset(entries);
+  ASSERT_FALSE(asset.empty());
+  EXPECT_NE(exported.find(asset), std::string::npos) << exported;
+}
+
+CLI_TEST(PAGXHtmlTest, LinearGradientRotationScaleTranslationExportAsCSS) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+
+  auto rotated =
+      LoadXMLAndConvert(LinearGradientMatrixXml("38,38,-38,38,0,0", 0, 0, 38, 38), options);
+  ASSERT_FALSE(rotated.empty());
+  EXPECT_EQ(rotated.find("<linearGradient"), std::string::npos) << rotated;
+  EXPECT_NE(rotated.find("background:linear-gradient(135deg,#FF0000 0%,#0000FF 100%)"),
+            std::string::npos)
+      << rotated;
+
+  auto scaledTranslated =
+      LoadXMLAndConvert(LinearGradientMatrixXml("176,0,0,176,0,2.5", 0, 0, 176, 20), options);
+  ASSERT_FALSE(scaledTranslated.empty());
+  EXPECT_EQ(scaledTranslated.find("<linearGradient"), std::string::npos) << scaledTranslated;
+  EXPECT_NE(scaledTranslated.find("background:linear-gradient(90deg,#FF0000 0%,#0000FF 100%)"),
+            std::string::npos)
+      << scaledTranslated;
+
+  auto nonUniformOrthogonal =
+      LoadXMLAndConvert(LinearGradientMatrixXml("20,20,-10,10,0,0", 0, 0, 38, 38), options);
+  ASSERT_FALSE(nonUniformOrthogonal.empty());
+  EXPECT_EQ(nonUniformOrthogonal.find("<linearGradient"), std::string::npos)
+      << nonUniformOrthogonal;
+  EXPECT_NE(nonUniformOrthogonal.find("background:linear-gradient(135deg,"), std::string::npos)
+      << nonUniformOrthogonal;
+
+  const char* fitTranslatedXml = R"(<pagx width="200" height="200">
+    <Layer width="200" height="200">
+      <Rectangle position="50,50" size="100,100"/>
+      <Fill>
+        <LinearGradient startPoint="0,0" endPoint="1,0" matrix="1,0,0,1,0.25,0">
+          <ColorStop offset="0" color="#FF0000"/>
+          <ColorStop offset="1" color="#0000FF"/>
+        </LinearGradient>
+      </Fill>
+    </Layer>
+  </pagx>)";
+  auto fitTranslated = LoadXMLAndConvert(fitTranslatedXml, options);
+  ASSERT_FALSE(fitTranslated.empty());
+  EXPECT_EQ(fitTranslated.find("<linearGradient"), std::string::npos) << fitTranslated;
+  EXPECT_NE(
+      fitTranslated.find("background:linear-gradient(90deg,#FF0000 0%,#FF0000 25%,#0000FF 125%)"),
+      std::string::npos)
+      << fitTranslated;
+}
+
+CLI_TEST(PAGXHtmlTest, LinearGradientShearAndNonSquareFitKeepSVGFallback) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+
+  auto sheared = LoadXMLAndConvert(LinearGradientMatrixXml("1,0,0.5,1,0,0", 0, 0, 60, 60), options);
+  ASSERT_FALSE(sheared.empty());
+  EXPECT_EQ(sheared.find("background:linear-gradient("), std::string::npos) << sheared;
+  EXPECT_NE(sheared.find("<linearGradient"), std::string::npos) << sheared;
+  EXPECT_NE(sheared.find("fill=\"url(#grad"), std::string::npos) << sheared;
+
+  const char* nonSquareXml = R"(<pagx width="120" height="60">
+    <Layer width="120" height="60">
+      <Rectangle position="60,30" size="120,60"/>
+      <Fill>
+        <LinearGradient startPoint="0,0" endPoint="1,0">
+          <ColorStop offset="0" color="#FF0000"/>
+          <ColorStop offset="1" color="#0000FF"/>
+        </LinearGradient>
+      </Fill>
+    </Layer>
+  </pagx>)";
+  auto nonSquare = LoadXMLAndConvert(nonSquareXml, options);
+  ASSERT_FALSE(nonSquare.empty());
+  EXPECT_EQ(nonSquare.find("background:linear-gradient("), std::string::npos) << nonSquare;
+  EXPECT_NE(nonSquare.find("<linearGradient"), std::string::npos) << nonSquare;
+}
+
+CLI_TEST(PAGXHtmlTest, LinearGradientNonUniformDiagonalKeepsSVGFallback) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  const char* xml = R"(<pagx width="240" height="160">
+    <Layer width="240" height="160">
+      <Rectangle position="120,80" size="160,80"/>
+      <Fill>
+        <LinearGradient startPoint="0,0" endPoint="1,1" fitsToGeometry="false"
+                        matrix="160,0,0,80,40,40">
+          <ColorStop offset="0" color="#FF0000"/>
+          <ColorStop offset="0.5" color="#22C55E"/>
+          <ColorStop offset="1" color="#0000FF"/>
+        </LinearGradient>
+      </Fill>
+    </Layer>
+  </pagx>)";
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_EQ(html.find("background:linear-gradient("), std::string::npos) << html;
+  EXPECT_NE(html.find("<linearGradient"), std::string::npos) << html;
+  EXPECT_NE(html.find("fill=\"url(#grad"), std::string::npos) << html;
+}
+
+CLI_TEST(PAGXHtmlTest, TextLinearGradientUsesLayoutBoxForAbsoluteCoordinates) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  const char* xml = R"(<pagx width="500" height="120">
+    <Layer width="500" height="120">
+      <Text text="GRADIENT" fontFamily="Arial" fontSize="64" position="20,80"/>
+      <Fill>
+        <LinearGradient startPoint="0,0" endPoint="1,0" fitsToGeometry="false"
+                        matrix="200,0,0,1,0,0">
+          <ColorStop offset="0" color="#FF0000"/>
+          <ColorStop offset="1" color="#0000FF"/>
+        </LinearGradient>
+      </Fill>
+    </Layer>
+  </pagx>)";
+  auto html = LoadXMLAndConvert(xml, options);
+  ASSERT_FALSE(html.empty());
+  EXPECT_NE(html.find("background:linear-gradient(90deg,#FF0000 0%,#0000FF "), std::string::npos)
+      << html;
+  EXPECT_NE(html.find("#0000FF 100%)"), std::string::npos) << html;
+  EXPECT_EQ(html.find("#FF0000 0%,#0000FF 100%)"), std::string::npos) << html;
 }
 
 }  // namespace pag

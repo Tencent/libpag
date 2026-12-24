@@ -1088,7 +1088,25 @@ void HTMLWriter::writeText(HTMLBuilder& out, const Text* text, const Fill* fill,
       style += ";color:" + ColorToRGBA(sc->color, fill->alpha);
     } else {
       float ca = 1.0f;
-      std::string css = colorToCSS(fill->color, &ca);
+      float boxLeft = 0;
+      float boxTop = 0;
+      float boxWidth = 0;
+      float boxHeight = 0;
+      // An absolute (fitsToGeometry=false) text gradient is defined in text-local coordinates,
+      // so CSS stop positions only match when projected against the span's layout box. The box
+      // origin is the render position while the CSS span starts at layoutBounds.
+      if (tb == nullptr && fill->color->nodeType() == NodeType::LinearGradient &&
+          !static_cast<const LinearGradient*>(fill->color)->fitsToGeometry) {
+        auto bounds = text->layoutBounds();
+        if (bounds.width > 0 && bounds.height > 0) {
+          auto renderPos = text->renderPosition();
+          boxLeft = bounds.x - renderPos.x;
+          boxTop = bounds.y - renderPos.y;
+          boxWidth = bounds.width;
+          boxHeight = bounds.height;
+        }
+      }
+      std::string css = colorToCSS(fill->color, &ca, boxLeft, boxTop, boxWidth, boxHeight);
       if (!css.empty()) {
         style += ";background:" + css;
         style += ";-webkit-background-clip:text;background-clip:text";

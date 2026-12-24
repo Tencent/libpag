@@ -118,6 +118,18 @@ std::string GetImageSrc(const Image* image, HTMLWriterContext* ctx);
  */
 std::pair<int, int> GetImageNativeSize(const Image* image);
 
+/**
+ * Returns true when a LinearGradient's transform can be expressed equivalently by CSS
+ * `linear-gradient`. CSS derives its gradient direction from the mapped start/end points, so the
+ * transform must keep the gradient direction vector parallel to its inverse-transpose image,
+ * i.e. the vector must be an eigenvector of A^T A (A = box scale * gradient matrix when
+ * fitsToGeometry applies). Rotation and uniform scale always qualify; a non-uniform linear map
+ * qualifies only when the gradient vector lies along one of its principal axes.
+ */
+bool IsLinearGradientCSSCompatible(const Matrix& matrix, const Point& startPoint,
+                                   const Point& endPoint, bool fitsToGeometry, float boxWidth,
+                                   float boxHeight);
+
 std::string EscapeCSSUrl(const std::string& url);
 
 std::string BuildPolystarPath(const Polystar* ps);

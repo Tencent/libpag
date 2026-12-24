@@ -364,7 +364,13 @@ std::pair<int, int> GetImageNativeSize(const Image* image) {
     auto td = tgfx::Data::MakeWithCopy(image->data->bytes(), image->data->size());
     codec = tgfx::ImageCodec::MakeFrom(std::move(td));
   } else if (!image->filePath.empty()) {
-    codec = tgfx::ImageCodec::MakeFrom(image->filePath);
+    auto decoded = DecodeBase64DataURI(image->filePath);
+    if (decoded && !decoded->empty()) {
+      auto td = tgfx::Data::MakeWithCopy(decoded->bytes(), decoded->size());
+      codec = tgfx::ImageCodec::MakeFrom(std::move(td));
+    } else {
+      codec = tgfx::ImageCodec::MakeFrom(image->filePath);
+    }
   }
   if (!codec) {
     return {0, 0};
