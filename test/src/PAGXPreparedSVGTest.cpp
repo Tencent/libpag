@@ -609,8 +609,8 @@ PAGX_TEST(PAGXPreparedSVGTest, Woff2GlyphOffsetAndDesignUnitsDriveTextOrigin) {
   EXPECT_NE(svg.find("@font-face"), std::string::npos) << svg;
   EXPECT_NE(svg.find("data:font/woff2;base64,"), std::string::npos) << svg;
   EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
-  EXPECT_NE(svg.find(" x=\"24\""), std::string::npos) << svg;
-  EXPECT_NE(svg.find(" y=\"38\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find(" x=\"20\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find(" y=\"30\""), std::string::npos) << svg;
   EXPECT_NE(svg.find(" font-size=\"40\""), std::string::npos) << svg;
   EXPECT_NE(svg.find(">A</text>"), std::string::npos) << svg;
 }

@@ -7629,6 +7629,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_BestEffortFreezesBakedChannel) {
   diagnostics.clear();
   pagx::SVGExportOptions bestEffort = {};
   bestEffort.animation.policy = pagx::SVGAnimationPolicy::BestEffort;
+  bestEffort.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
   bestEffort.diagnostics = &diagnostics;
   auto bestEffortSvg = pagx::SVGExporter::ToSVG(*doc, bestEffort);
   EXPECT_FALSE(bestEffortSvg.empty());
@@ -14674,7 +14675,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextModifierTranslationTemplateAndWeightKee
   }
   ASSERT_NE(glyphPath, nullptr) << svg;
   EXPECT_EQ(SvgDomAttribute(*glyphPath, "transform"), "matrix(1 0 0 1 25 40)") << svg;
-  EXPECT_EQ(SvgDomAttribute(*glyphPath, "fill"), "#0000FF") << svg;
+  std::string effectiveFill = {};
+  for (const pagx::DOMNode* node = glyphPath; node != nullptr && effectiveFill.empty();
+       node = node->parent) {
+    if (node->type == pagx::DOMNodeType::Element) {
+      effectiveFill = SvgDomAttribute(*node, "fill");
+    }
+  }
+  EXPECT_EQ(effectiveFill, "#0000FF") << svg;
 }
 
 // 共享 scope 的逐字序号：两段各 1 字形的 Text 之后放同一 modifier，Index [1,2] 权重 0.5 只命中第 2 个字形；

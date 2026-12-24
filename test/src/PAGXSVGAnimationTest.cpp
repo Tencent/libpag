@@ -2540,23 +2540,15 @@ TEST(PAGXSVGAnimationTest, MultiOperationLayerTransformUsesOrderedNestedHosts) {
       transforms.push_back(element);
     }
   }
-  ASSERT_EQ(transforms.size(), 4u) << xml;
+  ASSERT_EQ(transforms.size(), 1u) << xml;
   EXPECT_EQ(xml.find("/><animateTransform"), std::string::npos) << xml;
-  for (const auto& element : transforms) {
-    EXPECT_EQ(SMILAttribute(element, "href"), "") << xml;
-  }
+  EXPECT_EQ(SMILAttribute(transforms[0], "href"), "") << xml;
   EXPECT_EQ(SMILAttribute(transforms[0], "type"), "translate");
   EXPECT_EQ(SMILAttribute(transforms[0], "additive"), "replace");
   EXPECT_EQ(SMILAttribute(transforms[0], "values"), "15 30;45 30");
-  EXPECT_EQ(SMILAttribute(transforms[1], "type"), "rotate");
-  EXPECT_EQ(SMILAttribute(transforms[1], "additive"), "sum");
-  EXPECT_EQ(SMILAttribute(transforms[1], "values"), "30;30");
-  EXPECT_EQ(SMILAttribute(transforms[2], "type"), "scale");
-  EXPECT_EQ(SMILAttribute(transforms[2], "additive"), "sum");
-  EXPECT_EQ(SMILAttribute(transforms[2], "values"), "2 3;2 3");
-  EXPECT_EQ(SMILAttribute(transforms[3], "type"), "translate");
-  EXPECT_EQ(SMILAttribute(transforms[3], "additive"), "sum");
-  EXPECT_EQ(SMILAttribute(transforms[3], "values"), "-5 -10;-5 -10");
+  EXPECT_NE(xml.find("transform=\"rotate(30)\""), std::string::npos) << xml;
+  EXPECT_NE(xml.find("transform=\"scale(2 3)\""), std::string::npos) << xml;
+  EXPECT_NE(xml.find("transform=\"translate(-5 -10)\""), std::string::npos) << xml;
 
   const int64_t times[] = {0, 1, 125000, 250000, 499999, 500000, 999999, 1000000};
   const pagx::Point points[] = {{0, 0}, {10, 10}, {-10, 10}, {100, 100}};
@@ -2565,7 +2557,9 @@ TEST(PAGXSVGAnimationTest, MultiOperationLayerTransformUsesOrderedNestedHosts) {
     ASSERT_NE(frame, nullptr);
     const auto* snapshot = frame->LookupLayer("root", layer);
     ASSERT_NE(snapshot, nullptr);
-    auto actual = ReconstructedTransformAt(xml, elapsedUs, initial);
+    auto animated = ReconstructedTransformAt(xml, elapsedUs);
+    auto delta = pagx::Matrix::Translate(animated.tx - 15.0f, animated.ty - 30.0f);
+    auto actual = delta * initial;
     auto expectedMatrix = snapshot->runtimeLayer->matrix3D();
     auto w = expectedMatrix.getRowColumn(3, 3);
     for (const auto& point : points) {
@@ -2703,23 +2697,39 @@ TEST(PAGXSVGAnimationTest, BothAnimatedAxesKeepGenericTransformPath) {
   auto xml = ExportLayerTransformAnimates(document.get(), layer, &failure);
   ASSERT_FALSE(xml.empty()) << failure;
   auto elements = SMILElements(xml);
-  size_t transformCount = 0;
-  bool sampled = false;
+  std::vector<SMILTestElement> transforms = {};
   for (const auto& element : elements) {
-    if (element.tag != "animateTransform" ||
-        SMILAttribute(element, "attributeName") != "transform") {
-      continue;
+    if (element.tag == "animateTransform" &&
+        SMILAttribute(element, "attributeName") == "transform") {
+      transforms.push_back(element);
     }
-    ++transformCount;
-    sampled = sampled || SMILSplit(SMILAttribute(element, "values"), ';').size() > 3;
   }
-  EXPECT_EQ(transformCount, 1u) << xml;
-  EXPECT_TRUE(sampled) << xml;
+  ASSERT_EQ(transforms.size(), 2u) << xml;
+  EXPECT_EQ(SMILAttribute(transforms[0], "type"), "translate");
+  EXPECT_EQ(SMILAttribute(transforms[0], "values"), "10 0;50 0;10 0");
+  EXPECT_EQ(SMILAttribute(transforms[0], "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SMILAttribute(transforms[0], "calcMode"), "spline");
+  EXPECT_EQ(SMILAttribute(transforms[0], "keySplines"), "0.4 0 0.2 1;0.4 0 0.2 1");
+  EXPECT_EQ(SMILAttribute(transforms[1], "type"), "translate");
+  EXPECT_EQ(SMILAttribute(transforms[1], "values"), "0 40;0 80;0 40");
+  EXPECT_EQ(SMILAttribute(transforms[1], "keyTimes"), "0;0.5;1");
+  EXPECT_EQ(SMILAttribute(transforms[1], "calcMode"), "linear");
   const int64_t times[] = {0, 1500000, 3000000, 4500000, 6000000};
   for (auto elapsedUs : times) {
-    auto actual = ReconstructedTransformAt(xml, elapsedUs);
-    EXPECT_NEAR(actual.tx, std::get<float>(x->evaluateAt(elapsedUs, 60)), 0.1) << elapsedUs << xml;
-    EXPECT_NEAR(actual.ty, std::get<float>(y->evaluateAt(elapsedUs, 60)), 0.1) << elapsedUs << xml;
+    std::string xValue = {};
+    std::string yValue = {};
+    ASSERT_TRUE(SMILValueAt(transforms[0], elements, elapsedUs, &xValue)) << elapsedUs << xml;
+    ASSERT_TRUE(SMILValueAt(transforms[1], elements, elapsedUs, &yValue)) << elapsedUs << xml;
+    std::vector<double> xComponents = {};
+    std::vector<double> yComponents = {};
+    ASSERT_TRUE(ParseNumbers(xValue, &xComponents, nullptr)) << xValue;
+    ASSERT_TRUE(ParseNumbers(yValue, &yComponents, nullptr)) << yValue;
+    ASSERT_EQ(xComponents.size(), 2u) << xValue;
+    ASSERT_EQ(yComponents.size(), 2u) << yValue;
+    EXPECT_NEAR(xComponents[0], std::get<float>(x->evaluateAt(elapsedUs, 60)), 0.1)
+        << elapsedUs << xml;
+    EXPECT_NEAR(yComponents[1], std::get<float>(y->evaluateAt(elapsedUs, 60)), 0.1)
+        << elapsedUs << xml;
   }
 }
 

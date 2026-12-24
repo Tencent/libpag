@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/PAGXDocument.h"
+#include "pagx/SVGExporter.h"
 #include "pagx/TextLayout.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -1032,7 +1033,10 @@ PAGX_TEST(PAGXSVGSessionTest, NoiseNoOpRequiresWholeDomainAndActualMode) {
   noise->mode = pagx::NoiseMode::Mono;
   auto active = pagx::SVGAnimationPlan::Build(document.get(), nullptr);
   ASSERT_NE(active, nullptr);
-  EXPECT_TRUE(active->rejected());
+  EXPECT_FALSE(active->rejected());
+  EXPECT_TRUE(active->hasDeferredCandidates());
+  auto activeSvg = pagx::SVGExporter::ToSVG(*document);
+  EXPECT_TRUE(activeSvg.empty());
   auto* density = document->makeNode<pagx::TypedChannel<float>>();
   density->name = "density";
   density->keyframes = {{0, 0, pagx::KeyframeInterpolationType::Bezier, {0, -4}, {}},

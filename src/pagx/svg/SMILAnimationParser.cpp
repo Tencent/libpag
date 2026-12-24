@@ -3651,13 +3651,13 @@ static SmilContributionTiming ComputeContributionTiming(const std::shared_ptr<DO
   result.beginTick = beginTick;
   double repeatCount = ResolveRepeatCount(attrs.repeatCount, attrs.repeatDur, effectiveDur);
   repeatCount = BoundRepeatCountByEnd(repeatCount, timing, effectiveDur);
-  if (repeatCount <= 0.0) {
+  const bool repeatIndefinite = repeatCount < 0.0;
+  if (!repeatIndefinite && repeatCount <= 0.0) {
     result.activeEndTick = beginTick;
     result.timelineEndTick = beginTick;
     result.fillFreeze = attrs.fill == "freeze";
     return result;
   }
-  const bool repeatIndefinite = repeatCount < 0.0;
   Frame outEnd = beginTick + durTicks;
   if (repeatCount > 1.0) {
     outEnd = beginTick + static_cast<Frame>(static_cast<double>(durTicks) * repeatCount);

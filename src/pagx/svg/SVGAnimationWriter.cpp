@@ -6014,7 +6014,13 @@ bool ShapeGeometryOutputWithinClamp(const ShapeGeometryOutput& output) {
   }
   if (output.usesRoundnessClamp) {
     if (low < 0) {
-      return false;
+      const bool provenNonNegative =
+          output.constantOffset >= 0 && output.sources.size() == 1 &&
+          output.sources[0].weight > 0 && output.sources[0].binding != nullptr &&
+          FloatChannelCurveAtLeast(output.sources[0].binding->channel, 0.0);
+      if (!provenNonNegative) {
+        return false;
+      }
     }
     double widthLow = 0;
     double widthHigh = 0;

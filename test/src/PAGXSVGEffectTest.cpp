@@ -553,7 +553,10 @@ PAG_TEST(PAGXSVGEffectTest, AnimatedExcludeChildEffectsRejectsPreserveAppearance
   auto staticDocument = MakeExcludeChildEffectsDocument();
   auto staticSvg = pagx::SVGExporter::ToSVG(*staticDocument);
   ASSERT_FALSE(staticSvg.empty()) << staticSvg;
-  EXPECT_NE(staticSvg.find("<image"), std::string::npos) << staticSvg;
+  EXPECT_NE(staticSvg.find("<g id=\"effectContour"), std::string::npos) << staticSvg;
+  EXPECT_NE(staticSvg.find("<feImage"), std::string::npos) << staticSvg;
+  EXPECT_NE(staticSvg.find("href=\"#effectContour"), std::string::npos) << staticSvg;
+  EXPECT_EQ(staticSvg.find("<image"), std::string::npos) << staticSvg;
 
   auto animatedDocument = MakeExcludeChildEffectsDocument();
   auto* parent = animatedDocument->layers.front();
