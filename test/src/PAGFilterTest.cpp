@@ -21,8 +21,11 @@
 #include "pag/file.h"
 #include "rendering/caches/RenderCache.h"
 #include "rendering/filters/FilterModifier.h"
+#include "rendering/filters/MotionBlurFilter.h"
+#include "rendering/filters/MotionTileFilter.h"
 #include "rendering/graphics/Shape.h"
 #include "rendering/layers/PAGStage.h"
+#include "tgfx/core/PictureRecorder.h"
 #include "tgfx/core/Surface.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-warning-option"
@@ -107,7 +110,8 @@ PAG_PIXEL_TEST(PAGFilterTest, MotionBlur) {
 }
 
 static std::shared_ptr<PAGFile> MakeOversizedMotionTileFile(int outputHeight, bool motionBlur,
-                                                            bool withMosaic, int layerHeight) {
+                                                            bool withMosaic, int layerHeight,
+                                                            bool withStroke) {
   auto composition = new VectorComposition();
   composition->id = 1;
   composition->width = 720;
@@ -154,6 +158,15 @@ static std::shared_ptr<PAGFile> MakeOversizedMotionTileFile(int outputHeight, bo
     mosaic->sharpColors = new Property<bool>(false);
     layer->effects.push_back(mosaic);
   }
+  if (withStroke) {
+    auto stroke = new StrokeStyle();
+    stroke->blendMode = new Property<BlendMode>(BlendMode::Normal);
+    stroke->color = new Property<Color>(Color{255, 0, 0});
+    stroke->size = new Property<float>(1);
+    stroke->opacity = new Property<Opacity>(255);
+    stroke->position = new Property<StrokePosition>(StrokePosition::Outside);
+    layer->layerStyles.push_back(stroke);
+  }
   composition->layers.push_back(layer);
 
   auto file = Codec::VerifyAndMake({composition}, {});
@@ -174,7 +187,8 @@ static void CheckOversizedMotionTile(int outputHeight, bool motionBlur, bool wit
                                      int layerHeight, float scale) {
   SCOPED_TRACE(testing::Message() << "outputHeight=" << outputHeight << " motionBlur=" << motionBlur
                                   << " mosaic=" << withMosaic << " scale=" << scale);
-  auto pagFile = MakeOversizedMotionTileFile(outputHeight, motionBlur, withMosaic, layerHeight);
+  auto pagFile =
+      MakeOversizedMotionTileFile(outputHeight, motionBlur, withMosaic, layerHeight, false);
   ASSERT_NE(pagFile, nullptr);
   auto pagSurface = OffscreenSurface::Make(720, 1280);
   ASSERT_NE(pagSurface, nullptr);
@@ -336,6 +350,162 @@ PAG_TEST(PAGFilterTest, TranslatedFilterPreservesDetail) {
   }
   cache.detachFromContext();
 }
+
+/** Verifies separate distant shadows do not downsample the visible source image. */
+PAG_TEST(PAGFilterTest, DistantShadowPreservesDetail) {
+  DeviceLockScope lock;
+  ASSERT_TRUE(static_cast<bool>(lock));
+  auto stage = PAGStage::Make(100, 100);
+  RenderCache cache(stage.get());
+  cache.attachToContext(lock.context(), false);
+  cache.setSnapshotEnabled(false);
+  VectorComposition composition;
+  composition.width = 100;
+  composition.height = 100;
+  composition.frameRate = 24;
+  composition.duration = 1;
+  auto distance = lock.context()->gpu()->limits()->maxTextureDimension2D * 4;
+  ASSERT_GT(distance, 0);
+  tgfx::Path path;
+  path.addRect(tgfx::Rect::MakeXYWH(48, 0, 1, 100));
+  path.addRect(tgfx::Rect::MakeXYWH(0, 48, 100, 1));
+  auto graphic = Shape::MakeFrom(UniqueID::Next(), path, tgfx::Color::Red());
+  ASSERT_NE(graphic, nullptr);
+  for (int angle : {0, 90, 180, 270}) {
+    SCOPED_TRACE(angle);
+    SolidLayer layer;
+    layer.containingComposition = &composition;
+    layer.duration = 1;
+    layer.width = 100;
+    layer.height = 100;
+    layer.transform = Transform2D::MakeDefault().release();
+    auto brightness = new BrightnessContrastEffect();
+    brightness->effectOpacity = new Property<Opacity>(255);
+    brightness->brightness = new Property<float>(10);
+    brightness->contrast = new Property<float>(0);
+    brightness->useOldVersion = new Property<bool>(false);
+    layer.effects.push_back(brightness);
+    auto shadow = new DropShadowStyle();
+    shadow->blendMode = new Property<BlendMode>(BlendMode::Normal);
+    shadow->color = new Property<Color>(Color{0, 0, 0});
+    shadow->opacity = new Property<Opacity>(255);
+    shadow->angle = new Property<float>(angle);
+    shadow->distance = new Property<float>(distance);
+    shadow->size = new Property<float>(0);
+    shadow->spread = new Property<Percent>(0);
+    layer.layerStyles.push_back(shadow);
+    auto modifier = FilterModifier::Make(&layer, 0);
+    ASSERT_NE(modifier, nullptr);
+    auto surface = tgfx::Surface::Make(lock.context(), 100, 100);
+    ASSERT_NE(surface, nullptr);
+    Canvas canvas(surface.get(), &cache);
+    canvas.clipRect(tgfx::Rect::MakeWH(100, 100));
+    modifier->applyToGraphic(&canvas, graphic);
+    tgfx::Bitmap bitmap(100, 100, false, false);
+    tgfx::Pixmap pixels(bitmap);
+    ASSERT_TRUE(surface->readPixels(pixels.info(), pixels.writablePixels()));
+    auto bytes = static_cast<const uint8_t*>(pixels.pixels());
+    for (int coordinate : {47, 48, 49}) {
+      auto vertical = bytes + 50 * pixels.rowBytes() + coordinate * 4;
+      auto horizontal = bytes + coordinate * pixels.rowBytes() + 50 * 4;
+      EXPECT_EQ(vertical[3], coordinate == 48 ? 255 : 0) << "x=" << coordinate;
+      EXPECT_EQ(horizontal[3], coordinate == 48 ? 255 : 0) << "y=" << coordinate;
+      if (coordinate == 48) {
+        EXPECT_GT(vertical[1], 0);
+        EXPECT_GT(horizontal[1], 0);
+      }
+    }
+  }
+  cache.detachFromContext();
+}
+
+#ifdef PAG_TEST_ACCESS_PRIVATE
+class ScaleTrackingGraphic final : public Graphic {
+ public:
+  ScaleTrackingGraphic(std::shared_ptr<Graphic> content, float* scale)
+      : content(std::move(content)), scale(scale) {
+  }
+
+  void measureBounds(tgfx::Rect* bounds) const override {
+    content->measureBounds(bounds);
+  }
+  bool hitTest(RenderCache* cache, float x, float y) override {
+    return content->hitTest(cache, x, y);
+  }
+  GraphicType type() const override {
+    return content->type();
+  }
+  bool getPath(tgfx::Path* path) const override {
+    return content->getPath(path);
+  }
+  void prepare(RenderCache* cache) const override {
+    content->prepare(cache);
+  }
+  void draw(Canvas* canvas) const override {
+    *scale = canvas->getMatrix().getScaleX();
+    content->draw(canvas);
+  }
+
+ private:
+  std::shared_ptr<Graphic> content;
+  float* scale = nullptr;
+};
+
+/** Verifies the selected source scale allows full GPU locking of motion blur before layer styles. */
+PAG_TEST(PAGFilterTest, MotionBlurStyleTextureLimit) {
+  DeviceLockScope lock;
+  ASSERT_TRUE(static_cast<bool>(lock));
+  auto maxTextureSize = lock.context()->gpu()->limits()->maxTextureDimension2D;
+  ASSERT_GT(maxTextureSize, 0);
+  auto pagFile = MakeOversizedMotionTileFile(maxTextureSize * 100 / 32, true, false, 32, true);
+  ASSERT_NE(pagFile, nullptr);
+  auto layer = pagFile->getLayerAt(0)->layer;
+  auto modifier = FilterModifier::Make(layer, 24);
+  ASSERT_NE(modifier, nullptr);
+  auto stage = PAGStage::Make(720, 1280);
+  RenderCache cache(stage.get());
+  cache.attachToContext(lock.context(), false);
+  cache.setSnapshotEnabled(false);
+  tgfx::Path path;
+  path.addRect(tgfx::Rect::MakeWH(640, 32));
+  auto content = Shape::MakeFrom(UniqueID::Next(), path, tgfx::Color::Red());
+  ASSERT_NE(content, nullptr);
+  float scale = 0;
+  auto graphic = std::make_shared<ScaleTrackingGraphic>(content, &scale);
+  tgfx::PictureRecorder recorder;
+  Canvas canvas(recorder.beginRecording(), &cache);
+  canvas.clipRect(tgfx::Rect::MakeWH(720, 1280));
+  modifier->applyToGraphic(&canvas, graphic);
+  ASSERT_GT(scale, 0);
+  ASSERT_LE(scale, 1);
+
+  tgfx::PictureRecorder sourceRecorder;
+  Canvas sourceCanvas(sourceRecorder.beginRecording(), &cache);
+  sourceCanvas.scale(scale, scale);
+  content->draw(&sourceCanvas);
+  auto sourceBounds = tgfx::Rect::MakeWH(640, 32);
+  sourceBounds.scale(scale, scale);
+  sourceBounds.roundOut();
+  auto source = tgfx::Image::MakeFrom(sourceRecorder.finishRecordingAsPicture(),
+                                      static_cast<int>(sourceBounds.width()),
+                                      static_cast<int>(sourceBounds.height()));
+  ASSERT_NE(source, nullptr);
+  auto bounds = tgfx::Rect::MakeWH(640, 32);
+  auto offset = tgfx::Point::Zero();
+  auto tile = MotionTileFilter::Apply(source, &cache, layer->effects[0], 24, bounds, &offset);
+  ASSERT_NE(tile, nullptr);
+  layer->effects[0]->transformBounds(ToPAG(&bounds), Point::Make(1, 1), 24);
+  bounds.roundOut();
+  auto motionBlur = MotionBlurFilter::Apply(tile, &cache, layer, 24, bounds, &offset);
+  ASSERT_NE(motionBlur, nullptr);
+  ASSERT_LE(motionBlur->width(), maxTextureSize);
+  ASSERT_LE(motionBlur->height(), maxTextureSize);
+  auto texture = motionBlur->makeTextureImage(lock.context());
+  ASSERT_NE(texture, nullptr);
+  ASSERT_TRUE(texture->getBackendTexture(lock.context()).isValid());
+  cache.detachFromContext();
+}
+#endif
 
 /**
  * 用例描述: GaussBlur效果测试

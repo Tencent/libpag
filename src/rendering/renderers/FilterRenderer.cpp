@@ -412,9 +412,12 @@ static float GetMaxFilterDimension(const FilterList* filterList, const tgfx::Rec
     MotionBlurFilter::TransformBounds(&bounds, filterList->layer, filterList->layerFrame);
     bounds.roundOut();
   }
-  if (!filterList->layerStyles.empty()) {
-    LayerStylesFilter::TransformBounds(&bounds, filterList);
-    maxDimension = std::max(maxDimension, GetScaledDimension(bounds, sourceScale));
+  for (auto layerStyle : filterList->layerStyles) {
+    auto styleBounds = bounds;
+    layerStyle->transformBounds(ToPAG(&styleBounds), ToPAG(filterList->layerStyleScale),
+                                filterList->layerFrame);
+    styleBounds.roundOut();
+    maxDimension = std::max(maxDimension, GetScaledDimension(styleBounds, sourceScale));
   }
   return maxDimension;
 }
@@ -445,10 +448,11 @@ static float GetRequiredFilterDimension(RenderCache* cache, const FilterList* fi
   if (input == nullptr) {
     return FLT_MAX;
   }
+  auto motionBlurEnabled =
+      filterList->layer->motionBlur && !Has3DTransform(filterList->layer) &&
+      !MotionBlurFilter::ShouldSkipFilter(filterList->layer, filterList->layerFrame);
   auto needOutputBounds =
-      Has3DTransform(filterList->layer) || !filterList->layerStyles.empty() ||
-      (filterList->layer->motionBlur &&
-       !MotionBlurFilter::ShouldSkipFilter(filterList->layer, filterList->layerFrame));
+      Has3DTransform(filterList->layer) || !filterList->layerStyles.empty() || motionBlurEnabled;
   for (size_t i = 0; i < filterList->effects.size(); i++) {
     if (i + 1 == filterList->effects.size() && !needOutputBounds) {
       break;
@@ -470,6 +474,16 @@ static float GetRequiredFilterDimension(RenderCache* cache, const FilterList* fi
     if (maxDimension > static_cast<float>(maxTextureSize)) {
       return maxDimension;
     }
+  }
+  if (motionBlurEnabled && !filterList->layerStyles.empty()) {
+    auto offset = tgfx::Point::Zero();
+    input = MotionBlurFilter::Apply(std::move(input), cache, filterList->layer,
+                                    filterList->layerFrame, filterBounds, &offset);
+    if (input == nullptr) {
+      return FLT_MAX;
+    }
+    maxDimension =
+        std::max(maxDimension, static_cast<float>(std::max(input->width(), input->height())));
   }
   return maxDimension;
 }
