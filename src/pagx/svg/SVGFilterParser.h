@@ -92,8 +92,7 @@ class SVGFilterParser {
                              size_t secondIndex) const;
   SplitBlurProof proveSplitBlurPair(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                                     const std::vector<Primitive>& graph, size_t index) const;
-  bool isShadowSourceInput(const std::string& input,
-                           const std::string& currentFilterResult) const;
+  bool isShadowSourceInput(const std::string& input, const std::string& currentFilterResult) const;
   bool filterGraphShowsSource(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                               const std::vector<Primitive>& graph) const;
   bool primitiveShowsSource(const std::vector<std::shared_ptr<DOMNode>>& primitives,

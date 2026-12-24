@@ -593,8 +593,8 @@ static bool SoftLightParseClockHostNode(const std::shared_ptr<DOMNode>& node) {
   if (node == nullptr || node->name != "animate" || node->getFirstChild() != nullptr) {
     return false;
   }
-  static const char* const allowedAttributes[] = {
-      "id", "href", "xlink:href", "attributeName", "values", "begin", "dur", "fill"};
+  static const char* const allowedAttributes[] = {"id",     "href",  "xlink:href", "attributeName",
+                                                  "values", "begin", "dur",        "fill"};
   if (!SoftLightHasOnlyAllowedAttributes(node, allowedAttributes, 8)) {
     return false;
   }
@@ -1348,7 +1348,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
         style->blendMode = shadow.blendMode;
         style->excludeChildEffects = true;
         const std::shared_ptr<DOMNode> styleSourceNodes[3] = {shadow.blurNode, shadow.offsetNode,
-                                                             shadow.colorNode};
+                                                              shadow.colorNode};
         bool animatedStyle = false;
         for (const auto& sourceNode : styleSourceNodes) {
           if (sourceNode != nullptr &&
@@ -2660,8 +2660,7 @@ void SVGParserContext::collectWoff2FontFaces(const std::shared_ptr<DOMNode>& roo
     if (typeface == nullptr) {
       continue;
     }
-    const std::string faceKey =
-        MakeWoff2FaceKey(entry.family, entry.weight, entry.style);
+    const std::string faceKey = MakeWoff2FaceKey(entry.family, entry.weight, entry.style);
     auto& face = _woff2FontFaces[faceKey];
     face.typeface = std::move(typeface);
   }
@@ -2738,7 +2737,7 @@ std::string SVGParserContext::findWoff2FamilyKey(const std::string& fontFamilyLi
   }
   auto found = _woff2FontFaces.find(selected);
   return found != _woff2FontFaces.end() && found->second.typeface != nullptr ? selected
-                                                                            : std::string();
+                                                                             : std::string();
 }
 
 bool SVGParserContext::hasWoff2TextFont(const std::shared_ptr<DOMNode>& element,
@@ -2765,8 +2764,7 @@ bool SVGParserContext::hasWoff2TextFont(const std::shared_ptr<DOMNode>& element,
     if (tspanFamily.empty()) {
       tspanFamily = hostFamily;
     }
-    std::string tspanWeight =
-        ResolveStyleValue(getAttribute(child, "font-weight"), hostWeight);
+    std::string tspanWeight = ResolveStyleValue(getAttribute(child, "font-weight"), hostWeight);
     std::string tspanStyle = ResolveStyleValue(getAttribute(child, "font-style"), hostStyle);
     if (!SelectWoff2FaceKey(_woff2FontFaces, tspanFamily, tspanWeight, tspanStyle).empty()) {
       return true;

@@ -340,8 +340,8 @@ void SVGFilterParser::registerFilterAnimationTargets(
   if (animated.empty()) {
     return;
   }
-  context_->registerFilterAnimationTarget(
-      filter, animated[0].node, animated.size() > 1 ? animated[1].node : nullptr);
+  context_->registerFilterAnimationTarget(filter, animated[0].node,
+                                          animated.size() > 1 ? animated[1].node : nullptr);
   for (size_t index = 2; index < animated.size(); ++index) {
     context_->registerFeAnimationTarget(animated[index].node, filter);
   }
@@ -895,9 +895,9 @@ bool SVGFilterParser::isShadowSourceInput(const std::string& input,
   return input == "SourceAlpha" || input == "SourceGraphic" || input == currentFilterResult;
 }
 
-bool SVGFilterParser::shadowKnocksOutSource(
-    const std::vector<std::shared_ptr<DOMNode>>& primitives, const std::vector<Primitive>& graph,
-    size_t nextIndex, const std::string& coloredOutput) const {
+bool SVGFilterParser::shadowKnocksOutSource(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                                            const std::vector<Primitive>& graph, size_t nextIndex,
+                                            const std::string& coloredOutput) const {
   if (nextIndex >= primitives.size() || nextIndex >= graph.size() ||
       primitives[nextIndex] == nullptr || primitives[nextIndex]->name != "feComposite") {
     return false;
@@ -912,11 +912,11 @@ bool SVGFilterParser::shadowKnocksOutSource(
   return true;
 }
 
-bool SVGFilterParser::inputShowsSource(
-    const std::vector<std::shared_ptr<DOMNode>>& primitives,
-    const std::vector<Primitive>& graph,
-    const std::unordered_map<std::string, size_t>& outputIndex,
-    std::unordered_map<std::string, bool>* memo, const std::string& input, int depth) const {
+bool SVGFilterParser::inputShowsSource(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                                       const std::vector<Primitive>& graph,
+                                       const std::unordered_map<std::string, size_t>& outputIndex,
+                                       std::unordered_map<std::string, bool>* memo,
+                                       const std::string& input, int depth) const {
   if (input == "SourceGraphic") {
     return true;
   }
@@ -938,8 +938,7 @@ bool SVGFilterParser::inputShowsSource(
 }
 
 bool SVGFilterParser::primitiveShowsSource(
-    const std::vector<std::shared_ptr<DOMNode>>& primitives,
-    const std::vector<Primitive>& graph,
+    const std::vector<std::shared_ptr<DOMNode>>& primitives, const std::vector<Primitive>& graph,
     const std::unordered_map<std::string, size_t>& outputIndex,
     std::unordered_map<std::string, bool>* memo, size_t index, int depth) const {
   if (index >= primitives.size() || index >= graph.size() || primitives[index] == nullptr ||
@@ -972,8 +971,7 @@ bool SVGFilterParser::primitiveShowsSource(
       }
       child = child->getNextSibling();
     }
-  } else if (node->name == "feFlood" || node->name == "feTurbulence" ||
-             node->name == "feImage") {
+  } else if (node->name == "feFlood" || node->name == "feTurbulence" || node->name == "feImage") {
     result = false;
   } else if (node->name == "feBlend") {
     result = inputShowsSource(primitives, graph, outputIndex, memo, primitive.input, depth + 1) ||
@@ -1018,8 +1016,7 @@ bool SVGFilterParser::primitiveShowsSource(
                inputShowsSource(primitives, graph, outputIndex, memo, primitive.input, depth + 1);
     }
   } else if (!primitive.input.empty()) {
-    result =
-        inputShowsSource(primitives, graph, outputIndex, memo, primitive.input, depth + 1);
+    result = inputShowsSource(primitives, graph, outputIndex, memo, primitive.input, depth + 1);
   }
   if (memo != nullptr) {
     (*memo)[output] = result;
@@ -1041,10 +1038,11 @@ bool SVGFilterParser::filterGraphShowsSource(
   return inputShowsSource(primitives, graph, outputIndex, &memo, graph.back().output, 0);
 }
 
-size_t SVGFilterParser::parseStandardShadow(
-    const std::vector<std::shared_ptr<DOMNode>>& primitives, const std::vector<Primitive>& graph,
-    size_t index, const std::string& currentFilterResult, std::vector<LayerFilter*>& filters,
-    std::vector<LayerStyle*>& styles) {
+size_t SVGFilterParser::parseStandardShadow(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                                            const std::vector<Primitive>& graph, size_t index,
+                                            const std::string& currentFilterResult,
+                                            std::vector<LayerFilter*>& filters,
+                                            std::vector<LayerStyle*>& styles) {
   const size_t size = primitives.size();
   if (index >= size || index >= graph.size() || primitives[index] == nullptr) {
     return 0;
@@ -1160,13 +1158,11 @@ size_t SVGFilterParser::parseStandardShadow(
   }
   const auto floodNode = primitives[cursor];
   const auto floodResult = graph[cursor].output;
-  const float floodOpacity =
-      ParseFloatOr(context_->getAttribute(floodNode, "flood-opacity"), 1.0f);
+  const float floodOpacity = ParseFloatOr(context_->getAttribute(floodNode, "flood-opacity"), 1.0f);
   if (!std::isfinite(floodOpacity)) {
     return 0;
   }
-  Color color =
-      context_->parseColor(context_->getAttribute(floodNode, "flood-color", "black"));
+  Color color = context_->parseColor(context_->getAttribute(floodNode, "flood-color", "black"));
   if (!std::isfinite(color.red) || !std::isfinite(color.green) || !std::isfinite(color.blue) ||
       !std::isfinite(color.alpha)) {
     return 0;
@@ -1182,9 +1178,8 @@ size_t SVGFilterParser::parseStandardShadow(
     return 0;
   }
   const auto& maskGraph = graph[cursor];
-  const bool feedsFromFlood =
-      (maskGraph.input == floodResult && maskGraph.input2 == alphaResult) ||
-      (maskGraph.input == alphaResult && maskGraph.input2 == floodResult);
+  const bool feedsFromFlood = (maskGraph.input == floodResult && maskGraph.input2 == alphaResult) ||
+                              (maskGraph.input == alphaResult && maskGraph.input2 == floodResult);
   if (!feedsFromFlood) {
     return 0;
   }
@@ -1212,8 +1207,7 @@ size_t SVGFilterParser::parseStandardShadow(
       style->blurY = blurY;
       style->spread = spread;
       style->color = color;
-      style->showBehindLayer =
-          !shadowKnocksOutSource(primitives, graph, cursor, coloredResult);
+      style->showBehindLayer = !shadowKnocksOutSource(primitives, graph, cursor, coloredResult);
       styles.push_back(style);
     }
     return consumed;

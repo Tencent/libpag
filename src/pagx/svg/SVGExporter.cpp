@@ -2563,8 +2563,7 @@ void SVGWriter::writeMaskContent(SVGBuilder& out, const Layer* layer) {
                      "mask.",
                  "style-exclude-child-effects", SVGDiagnosticAction::Dropped, layer);
       if (!layer->filters.empty()) {
-        filterId =
-            writeFilterAndStyleDefs(layer->filters, {}, layer, nullptr, nullptr, false);
+        filterId = writeFilterAndStyleDefs(layer->filters, {}, layer, nullptr, nullptr, false);
       }
     } else if (hasTextureFilter) {
       filterId =
@@ -3209,10 +3208,9 @@ void SVGWriter::writeCompositePatch(SVGBuilder& out, size_t patchIndex,
     return;
   }
   const std::string transform = MatrixToSVGTransform(FromTGFX(matrix));
-  const bool animatedFrames =
-      patch.dynamic && patch.periodUs > 0 &&
-      !(patch.frames.size() == 1 && patch.frames.front().startUs <= 0 &&
-        patch.frames.front().endUs >= patch.periodUs);
+  const bool animatedFrames = patch.dynamic && patch.periodUs > 0 &&
+                              !(patch.frames.size() == 1 && patch.frames.front().startUs <= 0 &&
+                                patch.frames.front().endUs >= patch.periodUs);
   if (!animatedFrames) {
     const std::string& href = patch.frames.front().href;
     if (href.empty()) {
@@ -3399,13 +3397,12 @@ void SVGWriter::reportUnconsumedDeferredCandidates() {
       if (nodeType != other.nodeType) {
         return nodeType < other.nodeType;
       }
-      const auto& ownMessage =
-          diagnostics == nullptr || diagnostics->empty() ? std::string()
-                                                          : diagnostics->front().message;
-      const auto& otherMessage =
-          other.diagnostics == nullptr || other.diagnostics->empty()
-              ? std::string()
-              : other.diagnostics->front().message;
+      const auto& ownMessage = diagnostics == nullptr || diagnostics->empty()
+                                   ? std::string()
+                                   : diagnostics->front().message;
+      const auto& otherMessage = other.diagnostics == nullptr || other.diagnostics->empty()
+                                     ? std::string()
+                                     : other.diagnostics->front().message;
       return ownMessage < otherMessage;
     }
   };
@@ -3499,10 +3496,9 @@ bool SVGWriter::prepareClosedCompositeBakes() {
     return false;
   }
   for (const auto& consumption : plan.consumptions) {
-    const bool unresolvedDynamic =
-        consumption.needsAnimationCompilation &&
-        (!consumption.discreteDynamic || consumption.samples.empty() ||
-         consumption.dynamicPeriodUs <= 0);
+    const bool unresolvedDynamic = consumption.needsAnimationCompilation &&
+                                   (!consumption.discreteDynamic || consumption.samples.empty() ||
+                                    consumption.dynamicPeriodUs <= 0);
     if (unresolvedDynamic || consumption.needsExternalAnimationCompilation) {
       reportClosedCompositeFailure(
           "animated content in the closed composite range cannot be baked without freezing "
@@ -3541,12 +3537,11 @@ bool SVGWriter::prepareClosedCompositeBakes() {
                                                _rasterScale, sampleIndex);
       auto state = raster.resource.state;
       if (state != ResourceState::Ready && state != ResourceState::ValidEmpty) {
-        const std::string reason =
-            budget->failed() && !budget->failureReason().empty()
-                ? budget->failureReason()
-                : (raster.resource.reason.empty()
-                       ? "the closed raster produced no replacement patch."
-                       : raster.resource.reason);
+        const std::string reason = budget->failed() && !budget->failureReason().empty()
+                                       ? budget->failureReason()
+                                       : (raster.resource.reason.empty()
+                                              ? "the closed raster produced no replacement patch."
+                                              : raster.resource.reason);
         reportClosedCompositeFailure(reason,
                                      budget->failed() ? "budget-exceeded" : "backdrop-composite");
         return false;
@@ -3566,9 +3561,8 @@ bool SVGWriter::prepareClosedCompositeBakes() {
       }
       if (state == ResourceState::Ready && raster.resource.encodedData != nullptr &&
           raster.resource.encodedData->size() > 0) {
-        frame.href = "data:image/png;base64," +
-                     Base64Encode(raster.resource.encodedData->bytes(),
-                                  raster.resource.encodedData->size());
+        frame.href = "data:image/png;base64," + Base64Encode(raster.resource.encodedData->bytes(),
+                                                             raster.resource.encodedData->size());
       }
       patch.frames.push_back(std::move(frame));
     }
@@ -3600,8 +3594,8 @@ bool SVGWriter::prepareClosedCompositeBakes() {
       const auto& scope = plan.scopes[scopeIndex];
       if (scope.source == nullptr || scope.inputOnly ||
           scope.frameLayer == std::numeric_limits<size_t>::max() ||
-          scope.firstEvent < consumption.firstEvent ||
-          scope.firstEvent >= consumption.endEvent || scope.endEvent > consumption.endEvent) {
+          scope.firstEvent < consumption.firstEvent || scope.firstEvent >= consumption.endEvent ||
+          scope.endEvent > consumption.endEvent) {
         continue;
       }
       collectCompositeConsumedNodes(scope.source, &_compositeConsumedNodes[scope.instancePath]);
@@ -4477,8 +4471,8 @@ static bool LayerSubtreeSafeForEffectContour(const Layer* layer, size_t depth) {
       layer->clipToBounds || layer->preserve3D || !layer->matrix3D.isIdentity() ||
       layer->rotationX != 0.0f || layer->rotationY != 0.0f || layer->perspective != 0.0f ||
       layer->scaleZ != 1.0f || layer->anchorZ != 0.0f || layer->z != 0.0f ||
-      !std::isfinite(layer->alpha) || layer->alpha < 0.0f ||
-      (depth > 0 && layer->alpha != 1.0f) || !IsFiniteMatrix(BuildLayerMatrix(layer))) {
+      !std::isfinite(layer->alpha) || layer->alpha < 0.0f || (depth > 0 && layer->alpha != 1.0f) ||
+      !IsFiniteMatrix(BuildLayerMatrix(layer))) {
     return false;
   }
   for (const auto* filter : layer->filters) {
@@ -4998,8 +4992,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
   // flattened into a normal feMerge.
   const bool shadowBlendUnhandled = !compositePartial && LayerHasShadowBlendStyle(layer);
   if (shadowBlendUnhandled) {
-    const std::string blendLayerName =
-        layer->id.empty() ? std::string("(unnamed)") : layer->id;
+    const std::string blendLayerName = layer->id.empty() ? std::string("(unnamed)") : layer->id;
     if (_rejectUnsupported) {
       addWarning("layer '" + blendLayerName +
                      "' uses a shadow style blend mode that is not a recognised soft-light inner "
@@ -5020,9 +5013,9 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
       }
       auto result = rasterizeLayerAsImage(out, layer);
       if (result == RasterizeResult::Failed) {
-        addWarning("layer '" + blendLayerName +
-                       "' failed its closed bake for a shadow style blend mode.",
-                   "style-blend-mode", SVGDiagnosticAction::Rejected, layer);
+        addWarning(
+            "layer '" + blendLayerName + "' failed its closed bake for a shadow style blend mode.",
+            "style-blend-mode", SVGDiagnosticAction::Rejected, layer);
         _rejected = true;
       }
       return;

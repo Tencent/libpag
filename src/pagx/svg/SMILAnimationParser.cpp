@@ -337,8 +337,7 @@ static bool HasSiblingAttributeAnimate(const std::shared_ptr<DOMNode>& element,
     return false;
   }
   for (auto child = element->parent->getFirstChild(); child; child = child->getNextSibling()) {
-    if (child.get() == element.get() ||
-        (child->name != "animate" && child->name != "set")) {
+    if (child.get() == element.get() || (child->name != "animate" && child->name != "set")) {
       continue;
     }
     const auto* name = child->findAttribute("attributeName");
@@ -1770,8 +1769,7 @@ ChannelTarget SMILAnimationParser::resolveAnimateTarget(SVGParserContext& ctx, P
          nodeInfo.targetFilter->nodeType() == NodeType::InnerShadowFilter)) {
       target.node = nodeInfo.targetFilter;
       target.nodeId = nodeInfo.targetId;
-      target.channelName =
-          attributeName == "flood-color" ? "color" : FilterColorAlphaChannelName;
+      target.channelName = attributeName == "flood-color" ? "color" : FilterColorAlphaChannelName;
       target.valueType =
           attributeName == "flood-color" ? ChannelValueType::Color : ChannelValueType::Float;
       return target;
@@ -1907,8 +1905,7 @@ KeyValue SMILAnimationParser::parseValue(SVGParserContext& ctx, const std::strin
 KeyValue SMILAnimationParser::ParseTrackToken(SVGParserContext& ctx,
                                               const AnimatedNodeInfo& nodeInfo,
                                               const std::string& attributeName,
-                                              const ChannelTarget& target,
-                                              const std::string& str) {
+                                              const ChannelTarget& target, const std::string& str) {
   if (attributeName == "stdDeviation" && nodeInfo.filterBlurAxis == 2 &&
       target.valueType == ChannelValueType::Float) {
     return ParseStdDeviationAxisValue(str, 1);
@@ -2244,7 +2241,7 @@ void SMILAnimationParser::AppendSizeAnchorChannel(PAGXDocument* doc,
 }
 
 static bool SameKeyValueForConstantTrack(const KeyValue& a, const KeyValue& b,
-                                          ChannelValueType valueType) {
+                                         ChannelValueType valueType) {
   switch (valueType) {
     case ChannelValueType::Float: {
       const auto* left = std::get_if<float>(&a);
@@ -2264,8 +2261,8 @@ static bool SameKeyValueForConstantTrack(const KeyValue& a, const KeyValue& b,
       if (left == nullptr || right == nullptr) {
         return false;
       }
-      return left->red == right->red && left->green == right->green &&
-             left->blue == right->blue && left->alpha == right->alpha;
+      return left->red == right->red && left->green == right->green && left->blue == right->blue &&
+             left->alpha == right->alpha;
     }
     case ChannelValueType::Bool: {
       const auto* left = std::get_if<bool>(&a);
@@ -2449,10 +2446,9 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
     // SMIL animates flood-color and flood-opacity separately while the PAGX shadow stores one
     // color. Animated flood-color tokens normally omit alpha, so fold the static shadow alpha
     // (from flood-opacity) back in instead of turning the shadow opaque.
-    const float staticAlpha =
-        target.node->nodeType() == NodeType::DropShadowFilter
-            ? static_cast<DropShadowFilter*>(target.node)->color.alpha
-            : static_cast<InnerShadowFilter*>(target.node)->color.alpha;
+    const float staticAlpha = target.node->nodeType() == NodeType::DropShadowFilter
+                                  ? static_cast<DropShadowFilter*>(target.node)->color.alpha
+                                  : static_cast<InnerShadowFilter*>(target.node)->color.alpha;
     if (std::isfinite(staticAlpha) && staticAlpha >= 0.0f && staticAlpha <= 1.0f) {
       for (auto& value : keyValues) {
         auto* color = std::get_if<Color>(&value);
@@ -2488,8 +2484,7 @@ std::vector<Channel*> SMILAnimationParser::parseAnimate(
   // Parse keyTimes.
   auto keyTimesStr = ctx.getAttribute(animElement, "keyTimes");
   auto keyTimes = parseKeyTimes(keyTimesStr);
-  const bool hasExplicitKeyTimes =
-      !keyTimes.empty() && keyTimes.size() == keyValues.size();
+  const bool hasExplicitKeyTimes = !keyTimes.empty() && keyTimes.size() == keyValues.size();
   if (!hasExplicitKeyTimes) {
     // Default: uniform distribution in [0, 1]; discrete overrides this below.
     keyTimes.resize(keyValues.size());
@@ -2845,8 +2840,7 @@ std::vector<Channel*> SMILAnimationParser::parseAnimateTransform(
 
   auto keyTimesStr = ctx.getAttribute(animElement, "keyTimes");
   auto keyTimes = parseKeyTimes(keyTimesStr);
-  const bool hasExplicitKeyTimes =
-      !keyTimes.empty() && keyTimes.size() == paramSets.size();
+  const bool hasExplicitKeyTimes = !keyTimes.empty() && keyTimes.size() == paramSets.size();
   if (!hasExplicitKeyTimes) {
     keyTimes.resize(paramSets.size());
     for (size_t i = 0; i < paramSets.size(); ++i) {
@@ -3939,8 +3933,8 @@ static bool SegmentValuesAreExactlyEqual(float a, float b) {
 }
 
 static bool SegmentValuesAreExactlyEqual(const Color& a, const Color& b) {
-  return a.colorSpace == b.colorSpace && a.red == b.red && a.green == b.green &&
-         a.blue == b.blue && a.alpha == b.alpha;
+  return a.colorSpace == b.colorSpace && a.red == b.red && a.green == b.green && a.blue == b.blue &&
+         a.alpha == b.alpha;
 }
 
 static bool SegmentValuesAreExactlyEqual(bool a, bool b) {
@@ -3965,8 +3959,8 @@ static bool SegmentIsStaticallyConstant(const SmilSegmentInfo<T>& segment) {
 // equal the left key is not enough evidence for a hold.
 template <typename T>
 static bool CompositeIsStaticallyConstant(
-    const std::vector<SmilChannelContribution*>& contributions, const T& baseValue,
-    bool hasReplace, double tick) {
+    const std::vector<SmilChannelContribution*>& contributions, const T& baseValue, bool hasReplace,
+    double tick) {
   (void)baseValue;
   (void)hasReplace;
   CompositeState<T> state = {};
@@ -4745,8 +4739,8 @@ static bool IsStructuralClockHost(const std::shared_ptr<DOMNode>& element) {
   if (id.empty()) {
     return false;
   }
-  static const char* const allowedAttributes[] = {
-      "id", "href", "xlink:href", "attributeName", "values", "begin", "dur", "fill"};
+  static const char* const allowedAttributes[] = {"id",     "href",  "xlink:href", "attributeName",
+                                                  "values", "begin", "dur",        "fill"};
   for (const auto& attribute : element->attributes) {
     bool allowed = false;
     for (const auto* allowedName : allowedAttributes) {
@@ -4828,8 +4822,7 @@ static std::unordered_set<std::string> CollectSourceKeyClockIds(
       clockIds.insert(id);
       continue;
     }
-    if (idCounts[id] == 1 && referencedBeginIds.count(id) != 0 &&
-        IsStructuralClockHost(element)) {
+    if (idCounts[id] == 1 && referencedBeginIds.count(id) != 0 && IsStructuralClockHost(element)) {
       clockIds.insert(id);
     }
   }
@@ -4882,8 +4875,7 @@ static bool IsSourceKeyTrackElement(const std::shared_ptr<DOMNode>& element,
   return BeginReferencesClock(element, clockIds, false);
 }
 
-static bool IsSourceKeyPreludeElement(SmilElementKind kind,
-                                      const std::shared_ptr<DOMNode>& element,
+static bool IsSourceKeyPreludeElement(SmilElementKind kind, const std::shared_ptr<DOMNode>& element,
                                       const std::unordered_set<std::string>& clockIds) {
   if (element == nullptr) {
     return false;
@@ -4943,12 +4935,11 @@ static bool ResolveIndefiniteTile(const std::vector<SmilChannelContribution*>& c
 }
 
 static void ReportFilterColorAlphaDiagnostic(PAGXDocument* doc, const std::string& targetId,
-                                           const std::string& message) {
+                                             const std::string& message) {
   if (doc == nullptr) {
     return;
   }
-  const std::string fullMessage =
-      "filter target '" + targetId + "': " + message;
+  const std::string fullMessage = "filter target '" + targetId + "': " + message;
   doc->errors.push_back("warning: " + fullMessage);
   doc->diagnostics.push_back({-1, fullMessage});
 }
@@ -5166,8 +5157,7 @@ static TypedChannel<Color>* SampleColorAlphaTrack(PAGXDocument* doc,
   if (maxTick < minTick) {
     return nullptr;
   }
-  const double frameCountValue =
-      static_cast<double>(maxTick) - static_cast<double>(minTick) + 1.0;
+  const double frameCountValue = static_cast<double>(maxTick) - static_cast<double>(minTick) + 1.0;
   if (!std::isfinite(frameCountValue) || frameCountValue < 1.0 ||
       frameCountValue > static_cast<double>(kMaxTiledKeyframes)) {
     return nullptr;
@@ -5195,8 +5185,7 @@ static TypedChannel<Color>* SampleColorAlphaTrack(PAGXDocument* doc,
   return out;
 }
 
-static TypedChannel<Color>* CombineFilterColorAlpha(PAGXDocument* doc,
-                                                    const std::string& targetId,
+static TypedChannel<Color>* CombineFilterColorAlpha(PAGXDocument* doc, const std::string& targetId,
                                                     const TypedChannel<Color>* color,
                                                     const TypedChannel<float>* alpha,
                                                     const Color& staticColor) {
@@ -5385,8 +5374,7 @@ Animation* SMILAnimationParser::buildAnimation(
           attributes.fill = ctx.getAttribute(item.node, "fill");
           SmilContributionTiming contributionTiming =
               ComputeContributionTiming(item.node, elementTiming, parseRate, item.kind, attributes);
-          contributionTiming.sourceKeyTrack =
-              IsSourceKeyTrackElement(item.node, sourceKeyClockIds);
+          contributionTiming.sourceKeyTrack = IsSourceKeyTrackElement(item.node, sourceKeyClockIds);
           for (auto* channel : parsedChannels) {
             if (channel == nullptr) {
               continue;
@@ -5460,9 +5448,8 @@ Animation* SMILAnimationParser::buildAnimation(
           }
         }
         auto* targetNode = doc->findNode(targetId);
-        if (targetNode != nullptr &&
-            (targetNode->nodeType() == NodeType::DropShadowFilter ||
-             targetNode->nodeType() == NodeType::InnerShadowFilter)) {
+        if (targetNode != nullptr && (targetNode->nodeType() == NodeType::DropShadowFilter ||
+                                      targetNode->nodeType() == NodeType::InnerShadowFilter)) {
           int colorIndex = -1;
           int alphaIndex = -1;
           for (size_t index = 0; index < channels.size(); ++index) {
@@ -5479,19 +5466,16 @@ Animation* SMILAnimationParser::buildAnimation(
           }
           if (alphaIndex >= 0) {
             auto* colorChannel =
-                colorIndex >= 0
-                    ? static_cast<TypedChannel<Color>*>(channels[colorIndex].channel)
-                    : nullptr;
-            auto* alphaChannel =
-                static_cast<TypedChannel<float>*>(channels[alphaIndex].channel);
+                colorIndex >= 0 ? static_cast<TypedChannel<Color>*>(channels[colorIndex].channel)
+                                : nullptr;
+            auto* alphaChannel = static_cast<TypedChannel<float>*>(channels[alphaIndex].channel);
             Channel* oldColor = colorChannel;
             Channel* oldAlpha = alphaChannel;
-            const Color staticColor =
-                targetNode->nodeType() == NodeType::DropShadowFilter
-                    ? static_cast<DropShadowFilter*>(targetNode)->color
-                    : static_cast<InnerShadowFilter*>(targetNode)->color;
-            auto* combined = CombineFilterColorAlpha(doc, targetId, colorChannel, alphaChannel,
-                                                     staticColor);
+            const Color staticColor = targetNode->nodeType() == NodeType::DropShadowFilter
+                                          ? static_cast<DropShadowFilter*>(targetNode)->color
+                                          : static_cast<InnerShadowFilter*>(targetNode)->color;
+            auto* combined =
+                CombineFilterColorAlpha(doc, targetId, colorChannel, alphaChannel, staticColor);
             if (combined != nullptr) {
               std::vector<ComposedEntry> remaining = {};
               remaining.reserve(channels.size());

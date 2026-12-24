@@ -8981,9 +8981,9 @@ bool SVGAnimationWriter::WriteStopAnimates(XMLBuilder& out, const ColorStop* sto
     timing.durationSeconds *= 2.0;
   }
   wrote = WriteAnimateElement(out, &_budget, "stop-color", nullptr, false, colorSequence, timing,
-                               nullptr, nullptr, &_clockIdPool) &&
+                              nullptr, nullptr, &_clockIdPool) &&
           WriteAnimateElement(out, &_budget, "stop-opacity", nullptr, false, alphaSequence, timing,
-                               nullptr, nullptr, &_clockIdPool);
+                              nullptr, nullptr, &_clockIdPool);
   if (wrote) {
     ReportTrackSubdivision(stop, "stop-color", compiled,
                            "gradient stop colour easing requires derived sampling");

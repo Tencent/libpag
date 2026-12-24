@@ -28,7 +28,6 @@
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationTimeline.h"
 #include "pagx/nodes/Channel.h"
-#include "pagx/types/Color.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Gradient.h"
@@ -43,8 +42,9 @@
 #include "pagx/nodes/TextModifier.h"
 #include "pagx/nodes/TextPath.h"
 #include "pagx/svg/SVGAnimationPlan.h"
-#include "pagx/svg/SVGTrackCompiler.h"
 #include "pagx/svg/SVGDocumentSceneRuntime.h"
+#include "pagx/svg/SVGTrackCompiler.h"
+#include "pagx/types/Color.h"
 #include "pagx/utils/RasterUtils.h"
 #include "tgfx/layers/Layer.h"
 #include "tgfx/layers/VectorLayer.h"
@@ -538,8 +538,7 @@ bool ScopeBoundsInSpace(const std::shared_ptr<tgfx::Layer>& layer, const tgfx::L
 }
 
 bool ComputeConsumptionRegions(const SVGDocumentCompositePlan& plan,
-                               SVGDocumentCompositeConsumption* range,
-                               bool includeHidden = false) {
+                               SVGDocumentCompositeConsumption* range, bool includeHidden = false) {
   if (range->coordinateScope >= plan.scopes.size()) {
     return false;
   }

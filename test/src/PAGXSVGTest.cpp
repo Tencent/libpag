@@ -9462,8 +9462,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimPolystarRadiusKeepsSourceKeysWithStaticRota
       {0, 40.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {}});
   channel->keyframes.push_back(
       {30, 60.0f, pagx::KeyframeInterpolationType::Bezier, {0.4f, 0.0f}, {0.2f, 1.0f}});
-  channel->keyframes.push_back({60, 40.0f, pagx::KeyframeInterpolationType::Linear, {},
-                                {0.2f, 1.0f}});
+  channel->keyframes.push_back(
+      {60, 40.0f, pagx::KeyframeInterpolationType::Linear, {}, {0.2f, 1.0f}});
   AttachTimeline(layer, "anim");
 
   std::vector<pagx::SVGDiagnostic> diagnostics = {};
@@ -14859,8 +14859,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextGlyphSampledTransformAndOpacityDiagnost
   rotation->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   rotation->keyframes.push_back({60, 360.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
   auto* alpha = MakeChannel<float>(doc.get(), object, "alpha");
-  alpha->keyframes.push_back(
-      {0, 1.0f, pagx::KeyframeInterpolationType::Bezier, {0.42f, 0.0f}, {}});
+  alpha->keyframes.push_back({0, 1.0f, pagx::KeyframeInterpolationType::Bezier, {0.42f, 0.0f}, {}});
   alpha->keyframes.push_back(
       {60, 0.0f, pagx::KeyframeInterpolationType::Bezier, {}, {0.58f, 1.0f}});
   AttachTimeline(layer, "anim");
@@ -14894,8 +14893,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextGlyphSampledTransformAndOpacityDiagnost
   EXPECT_EQ(opacityDiagnostic->outputClass, "native");
   EXPECT_EQ(transformDiagnostic->consumedRangeOrFreezeTime, "0s..1s");
   EXPECT_EQ(opacityDiagnostic->consumedRangeOrFreezeTime, "0s..1s");
-  EXPECT_NE(transformDiagnostic->message.find("nonlinear glyph transform"),
-            std::string::npos)
+  EXPECT_NE(transformDiagnostic->message.find("nonlinear glyph transform"), std::string::npos)
       << transformDiagnostic->message;
   EXPECT_NE(transformDiagnostic->message.find("multiple animated glyph properties"),
             std::string::npos)
@@ -14912,8 +14910,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AnimTextGlyphSampledTransformAndOpacityDiagnost
   EXPECT_GT(transformAdded, 0) << transformDiagnostic->message;
   EXPECT_EQ(transformAdded, opacityAdded);
   auto parsed = ParseSvgDom(svg);
-  auto transformTracks =
-      FindSvgDomElements(parsed.elements, "animateTransform", "type", "matrix");
+  auto transformTracks = FindSvgDomElements(parsed.elements, "animateTransform", "type", "matrix");
   auto opacityTracks = FindSvgDomElements(parsed.elements, "animate", "attributeName", "opacity");
   ASSERT_EQ(transformTracks.size(), 1u) << svg;
   ASSERT_EQ(opacityTracks.size(), 1u) << svg;
@@ -21665,10 +21662,10 @@ static void AppendSvgSyncbaseReferences(const std::string& value,
     auto leading = token.front();
     if ((leading >= '0' && leading <= '9') || leading == '-' || leading == '+' || leading == '.' ||
         token.find_first_of(" \t()") != std::string::npos || token == "click" ||
-        token == "focusin" || token == "focusout" || token == "activate" ||
-        token == "mousedown" || token == "mouseup" || token == "mouseover" ||
-        token == "mousemove" || token == "mouseout" || token == "beginEvent" ||
-        token == "endEvent" || token == "repeatEvent" || token.rfind("accessKey(", 0) == 0) {
+        token == "focusin" || token == "focusout" || token == "activate" || token == "mousedown" ||
+        token == "mouseup" || token == "mouseover" || token == "mousemove" || token == "mouseout" ||
+        token == "beginEvent" || token == "endEvent" || token == "repeatEvent" ||
+        token.rfind("accessKey(", 0) == 0) {
       continue;
     }
     references->push_back(token);
@@ -27423,8 +27420,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorFlatScopeSucceeds) {
   EXPECT_EQ(firstData, secondData) << svg;
   EXPECT_EQ(firstData.find('Z'), std::string::npos) << svg;
   const auto firstMatrix = pagx::MatrixFromSVGTransform(SvgDomAttribute(*paths[0], "transform"));
-  const auto secondMatrix =
-      pagx::MatrixFromSVGTransform(SvgDomAttribute(*paths[1], "transform"));
+  const auto secondMatrix = pagx::MatrixFromSVGTransform(SvgDomAttribute(*paths[1], "transform"));
   EXPECT_NEAR(std::fabs(firstMatrix.tx - secondMatrix.tx), 80.0f, 1e-3f) << svg;
   EXPECT_NEAR(firstMatrix.ty, secondMatrix.ty, 1e-3f) << svg;
 }

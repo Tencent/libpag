@@ -465,9 +465,8 @@ bool ResolveStyleImage(EffectPlanState* state, const SVGDocumentEffectSpec& spec
   }
   Rect imageBounds = bounds;
   const Rect& excludedBounds = state->context.inputs.contourWithoutChildEffectsBounds;
-  if (spec.excludesChildEffects && state->layer != nullptr &&
-      LayerHasChildEffects(*state->layer) && FiniteRect(excludedBounds) &&
-      excludedBounds.width > 0 && excludedBounds.height > 0) {
+  if (spec.excludesChildEffects && state->layer != nullptr && LayerHasChildEffects(*state->layer) &&
+      FiniteRect(excludedBounds) && excludedBounds.width > 0 && excludedBounds.height > 0) {
     imageBounds = excludedBounds;
   }
   std::string imageId = {};
@@ -1366,8 +1365,8 @@ bool AddColorMatrixGraph(EffectPlanState* state, const SVGDocumentEffectSpec& sp
 }
 
 bool CollectLayerContentLocalBounds(const Layer& layer, bool includeChildEffects,
-                                    const SVGAnimationWriter* animation, float scale,
-                                    Rect* bounds, bool* complete, size_t depth);
+                                    const SVGAnimationWriter* animation, float scale, Rect* bounds,
+                                    bool* complete, size_t depth);
 
 bool StartEffectPlan(EffectPlanState* state, const std::string& suffix) {
   auto& context = state->context;
@@ -1981,10 +1980,10 @@ bool LayerEffectHalo(const Layer& layer, const SVGAnimationWriter* animation, fl
             !FiniteFloat(offsetY) || !FiniteFloat(spread) || blurX < 0.0f || blurY < 0.0f) {
           return false;
         }
-        x = std::max(x, std::ceil(3.0f * blurX * scale) / scale + std::fabs(offsetX) +
-                           std::fabs(spread));
-        y = std::max(y, std::ceil(3.0f * blurY * scale) / scale + std::fabs(offsetY) +
-                           std::fabs(spread));
+        x = std::max(
+            x, std::ceil(3.0f * blurX * scale) / scale + std::fabs(offsetX) + std::fabs(spread));
+        y = std::max(
+            y, std::ceil(3.0f * blurY * scale) / scale + std::fabs(offsetY) + std::fabs(spread));
         break;
       }
       case NodeType::InnerShadowStyle:
@@ -2002,8 +2001,8 @@ bool LayerEffectHalo(const Layer& layer, const SVGAnimationWriter* animation, fl
 }
 
 bool CollectLayerContentLocalBounds(const Layer& layer, bool includeChildEffects,
-                                    const SVGAnimationWriter* animation, float scale,
-                                    Rect* bounds, bool* complete, size_t depth) {
+                                    const SVGAnimationWriter* animation, float scale, Rect* bounds,
+                                    bool* complete, size_t depth) {
   if (bounds == nullptr) {
     return false;
   }
@@ -2025,9 +2024,9 @@ bool CollectLayerContentLocalBounds(const Layer& layer, bool includeChildEffects
       }
       Rect childBounds = {};
       bool childComplete = true;
-      const bool childHas = CollectLayerContentLocalBounds(
-          *compositionLayer, includeChildEffects, animation, scale, &childBounds, &childComplete,
-          depth + 1);
+      const bool childHas =
+          CollectLayerContentLocalBounds(*compositionLayer, includeChildEffects, animation, scale,
+                                         &childBounds, &childComplete, depth + 1);
       isComplete = isComplete && childComplete;
       if (!childHas) {
         continue;

@@ -1626,14 +1626,13 @@ bool CollectTextGlyphSampleEvents(const SVGAnimationWriter* animator,
       }
     }
     std::vector<double> keyFrames = {};
-    if (!SVGTrackCompiler::CollectFrames(binding->channel,
-                                         static_cast<double>(animation->duration), &keyFrames) ||
+    if (!SVGTrackCompiler::CollectFrames(binding->channel, static_cast<double>(animation->duration),
+                                         &keyFrames) ||
         keyFrames.empty()) {
       return false;
     }
     for (double frame : keyFrames) {
-      if (!std::isfinite(frame) || frame < 0 ||
-          frame > static_cast<double>(animation->duration)) {
+      if (!std::isfinite(frame) || frame < 0 || frame > static_cast<double>(animation->duration)) {
         return false;
       }
       if (clock.loop == LoopMode::Loop) {
@@ -2119,8 +2118,7 @@ std::string SVGDocumentEmitter::writeLayerEffectDefs(const Layer* layer, bool bo
       }
       return {};
     }
-    const bool strictAnimation =
-        _animator != nullptr && _animator->TrackBudget().strict;
+    const bool strictAnimation = _animator != nullptr && _animator->TrackBudget().strict;
     if (layer->styles.empty()) {
       report(message + " The legacy aggregated filter is kept as an explicit approximation.",
              "effect-plan-unsupported", SVGDiagnosticAction::Approximated, layer);
@@ -2131,8 +2129,7 @@ std::string SVGDocumentEmitter::writeLayerEffectDefs(const Layer* layer, bool bo
       auto action = diagnostic.action;
       if (action == SVGDiagnosticAction::Rejected) {
         const bool animationDiagnostic = diagnostic.reasonCode == "animation-rejected";
-        if (!animationDiagnostic ||
-            (!strictAnimation && !filterId.empty())) {
+        if (!animationDiagnostic || (!strictAnimation && !filterId.empty())) {
           action = SVGDiagnosticAction::Approximated;
         }
       }
@@ -6604,10 +6601,9 @@ bool SVGDocumentEmitter::resolveTextModifierTranslationHost(
     if (ordinal >= entry.totalGlyphs) {
       continue;
     }
-    const bool baked =
-        std::find(_currentEntry->appliedTextModifiers.begin(),
-                  _currentEntry->appliedTextModifiers.end(),
-                  candidate) == _currentEntry->appliedTextModifiers.end();
+    const bool baked = std::find(_currentEntry->appliedTextModifiers.begin(),
+                                 _currentEntry->appliedTextModifiers.end(),
+                                 candidate) == _currentEntry->appliedTextModifiers.end();
     if (!baked && (candidate->position.x != 0.0f || candidate->position.y != 0.0f)) {
       continue;
     }
@@ -6874,8 +6870,8 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
     }
     for (const auto* modifier : modifiers) {
       if (modifier != nullptr &&
-          (modifier->rotation != 0.0f || modifier->scale.x != 1.0f ||
-           modifier->scale.y != 1.0f || modifier->skew != 0.0f || modifier->skewAxis != 0.0f)) {
+          (modifier->rotation != 0.0f || modifier->scale.x != 1.0f || modifier->scale.y != 1.0f ||
+           modifier->skew != 0.0f || modifier->skewAxis != 0.0f)) {
         nonlinearGlyphTransform = true;
       }
     }
@@ -6885,8 +6881,8 @@ bool SVGDocumentEmitter::writeTextGlyphAnimates(XMLBuilder& out, const Text* tex
       const size_t addedSamples = CountTextGlyphAddedSamples(times, basePeriod, sourceEvents);
       if (addedSamples > 0) {
         if (transformWrote) {
-          const std::string reason = BuildTextGlyphSampledReason(
-              true, nonlinearGlyphTransform, dynamicSelector, multiProperty);
+          const std::string reason = BuildTextGlyphSampledReason(true, nonlinearGlyphTransform,
+                                                                 dynamicSelector, multiProperty);
           _animator->ReportSampledRange(text, "transform", 0.0, basePeriod, addedSamples,
                                         reason.c_str());
         }

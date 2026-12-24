@@ -495,7 +495,7 @@ std::shared_ptr<SVGDocumentSceneFrame> SVGDocumentSceneRuntime::buildActors(
         budgetFailure = budgetFailure || budgetFailures[index] != 0;
         freshFailures[index] =
             reportedResourceDiagnostics.insert(ResourceFailureKey(scope.instancePath, failure))
-                .second
+                    .second
                 ? 1
                 : 0;
       }

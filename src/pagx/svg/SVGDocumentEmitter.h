@@ -310,8 +310,8 @@ class SVGDocumentEmitter {
                               const FillStrokeInfo& fs, float alpha);
   bool hasTextGlyphAnimates(const FillStrokeInfo& fs) const;
   bool resolveTextModifierTranslationHost(const Text* text, size_t glyphIndex,
-                                          const FillStrokeInfo& fs,
-                                          const TextModifier** modifier, float* factor,
+                                          const FillStrokeInfo& fs, const TextModifier** modifier,
+                                          float* factor,
                                           std::vector<const TextModifier*>* scopeModifiers) const;
   bool hasTextModifierTranslationHost(const Text* text, size_t glyphIndex,
                                       const FillStrokeInfo& fs) const;
