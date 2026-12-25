@@ -18,11 +18,20 @@
 
 #pragma once
 
+#include <memory>
 #include <vector>
+#include "pagx/SVGExporter.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/Layer.h"
 
 namespace pagx {
+
+class PAGXDocument;
+class SVGExportBudget;
+
+/** Validates reachable references and bounded source geometry before recursive layout or rendering. */
+bool ValidateReachableInput(PAGXDocument* document, const SVGExportOptions& options,
+                            const std::shared_ptr<SVGExportBudget>& budget);
 
 /**
  * Result of probing a Layer (or sub-tree of Elements) for features that the SVG emitter cannot
@@ -45,22 +54,26 @@ struct SVGFeatureFlags {
   // Perspective and shared 3D depth compositing require rasterization of the entire layer subtree.
   bool hasPerspectiveTransform = false;
   bool hasPreserve3D = false;
+  // Mirror/Clamp ImagePattern tiling has no faithful SVG pattern equivalent without a rendered tile.
+  bool hasBakedImagePattern = false;
 
   /**
    * Returns true when at least one feature is present.
    */
   bool needsRasterization() const {
     return hasTextPath || hasTextModifier || hasConicGradient || hasDiamondGradient ||
-           hasTextureFilterUnsupportedChain || hasPerspectiveTransform || hasPreserve3D;
+           hasTextureFilterUnsupportedChain || hasPerspectiveTransform || hasPreserve3D ||
+           hasBakedImagePattern;
   }
 };
 
 /**
  * Examines a single layer in isolation: its own elements (recursing through nested Group /
  * TextBox), filters, styles, and local transform. Composition layers and child layers are NOT
- * traversed — they are visited independently by the writer.
+ * traversed — they are visited independently by the writer. Bound masks pass
+ * `ignoreRootVisibility` because the runtime forces their authored hidden root visible.
  */
-SVGFeatureFlags ProbeLayerFeaturesForSVG(const Layer* layer);
+SVGFeatureFlags ProbeLayerFeaturesForSVG(const Layer* layer, bool ignoreRootVisibility = false);
 
 /**
  * Walks an element list (and any nested Group / TextBox elements) and returns the union of

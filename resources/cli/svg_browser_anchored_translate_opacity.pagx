@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Browser gate case: an anchored layer translates on y and fades with matching cubic ease-out
+     keys; the fixed anchor must not shift the real local position. Alpha stays above zero so
+     every sampled frame is non-empty, and the loop covers seams and the following cycle. -->
+<pagx width="360" height="220">
+  <Layer id="fadeLayer" x="130" y="40" width="200" height="180" anchor="36,24" alpha="0.2">
+    <Rectangle position="50,45" size="90,50"/>
+    <Fill>
+      <SolidColor color="#CC2200"/>
+    </Fill>
+  </Layer>
+  <Animations>
+    <Animation id="fadeSlide" duration="60" frameRate="60" loop="loop">
+      <Object target="fadeLayer">
+        <Channel name="y" type="float">
+          <Key time="0" value="40" interpolation="bezier" bezierOut="0,0"/>
+          <Key time="12" value="100" interpolation="bezier" bezierIn="0.58,1" bezierOut="0,0"/>
+          <Key time="24" value="100" interpolation="bezier" bezierIn="0.58,1" bezierOut="0,0"/>
+          <Key time="39" value="20" interpolation="bezier" bezierIn="0.58,1" bezierOut="0,0"/>
+          <Key time="60" value="40" bezierIn="0.58,1"/>
+        </Channel>
+        <Channel name="alpha" type="float">
+          <Key time="0" value="0.2" interpolation="bezier" bezierOut="0,0"/>
+          <Key time="12" value="1" interpolation="bezier" bezierIn="0.58,1" bezierOut="0,0"/>
+          <Key time="24" value="1" interpolation="bezier" bezierIn="0.58,1" bezierOut="0,0"/>
+          <Key time="39" value="0.3" interpolation="bezier" bezierIn="0.58,1" bezierOut="0,0"/>
+          <Key time="60" value="0.2" bezierIn="0.58,1"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

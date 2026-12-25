@@ -1410,10 +1410,10 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
       // render via SVG <text> elements so all characters share a single <linearGradient
       // gradientUnits="userSpaceOnUse"> definition. CSS background-clip:text cannot span
       // multiple independently-transformed inline-block spans, but SVG fill="url(#...)" can.
-      bool usesSVGTextGradient = fill && fill->color &&
-                                 fill->color->nodeType() != NodeType::SolidColor &&
-                                 !(modifier->fillColor.has_value()) && text->glyphData != nullptr &&
-                                 !text->glyphData->layoutRuns.empty();
+      bool usesSVGTextGradient =
+          fill && fill->color && fill->color->nodeType() != NodeType::SolidColor &&
+          !(modifier->fillColor.has_value()) && text->glyphData() != nullptr &&
+          !text->glyphData()->layoutRuns.empty();
 
       // Per-glyph SVG <text> is also the only exact layout for a TextModifier: it places every glyph
       // at the position PAGX's shaper produced (baseline coordinates), while inline-block spans let
@@ -1438,7 +1438,7 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
       bool usesSVGTextForModifier =
           modifierAnimated && !layoutAnimated && fill && fill->color &&
           fill->color->nodeType() == NodeType::SolidColor && !(modifier->fillColor.has_value()) &&
-          text->glyphData != nullptr && !text->glyphData->layoutRuns.empty();
+          text->glyphData() != nullptr && !text->glyphData()->layoutRuns.empty();
 
       if (usesSVGTextForModifier) {
         usesSVGTextGradient = true;
@@ -1511,7 +1511,7 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
         // position list indexed by glyph order within this Text element.
         std::vector<tgfx::Point> glyphPositions;
         std::vector<float> glyphAdvances;
-        for (auto& run : text->glyphData->layoutRuns) {
+        for (auto& run : text->glyphData()->layoutRuns) {
           for (size_t gi = 0; gi < run.positions.size(); gi++) {
             glyphPositions.push_back(run.positions[gi]);
             float adv = 0;
@@ -1704,8 +1704,8 @@ void HTMLWriter::writeTextModifier(HTMLBuilder& out, const std::vector<GeoInfo>&
         // PAGX measured: inline-block flow picks its own advances, which drift ~2px per glyph and
         // added up to 8px over four glyphs.
         std::vector<tgfx::Point> glyphPositions;
-        if (text->glyphData != nullptr) {
-          for (auto& run : text->glyphData->layoutRuns) {
+        if (text->glyphData() != nullptr) {
+          for (auto& run : text->glyphData()->layoutRuns) {
             for (size_t gi = 0; gi < run.positions.size(); gi++) {
               glyphPositions.push_back(run.positions[gi]);
             }

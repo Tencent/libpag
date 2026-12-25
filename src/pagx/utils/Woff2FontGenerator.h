@@ -19,39 +19,52 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
-
-namespace tgfx {
-class Path;
-}
+#include "pagx/utils/AllocationBudget.h"
+#include "tgfx/core/Path.h"
 
 namespace pagx {
 
 class Font;
 class PathData;
 
+using Woff2UnicodeMap = std::map<uint32_t, uint16_t>;
+
 struct Woff2FontResult {
   std::vector<uint8_t> woff2Data;
+  std::shared_ptr<AllocationReservation> storage = nullptr;
   std::string familyName;
   std::string relativeUrl;
   // Exported OpenType unitsPerEm read back from the generated SFNT head table.
   uint16_t unitsPerEm = 0;
   // Scale applied to PAGX font design values before writing them into the generated font.
   float designScale = 1.0f;
+  // Unicode mappings actually written to the generated cmap in addition to the PUA fallback,
+  // covering valid BMP and supplementary-plane entries.
+  std::unordered_map<uint32_t, uint16_t> unicodeToGlyph = {};
+  std::unordered_map<uint16_t, uint32_t> glyphToUnicode = {};
 };
 
 /**
  * Builds a WOFF2 font file from a PAGX Font node containing vector outlines or bitmap glyphs.
  * Returns an empty result if the font has no glyphs or contains incompatible glyph data.
+ * When `unicodeToGlyph` is supplied, its valid Unicode entries are added to the cmap alongside
+ * the PUA fallback; invalid, reserved or private-use entries are ignored. BMP mappings stay in
+ * the format 4 subtable, and any valid supplementary-plane entry emits an additional Windows
+ * Unicode full repertoire (format 12) subtable covering the complete mapping.
  */
-Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId);
+Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId,
+                                   const Woff2UnicodeMap* unicodeToGlyph = nullptr);
 
 /**
- * Resolves a winding-filled glyph path into a non-overlapping outline suitable for CFF
- * rasterizers that apply parity semantics to overlapping contours.
+ * Resolves a winding-filled glyph path into a non-overlapping CFF outline. Returns std::nullopt
+ * when the boolean operation fails; an empty path is a successfully resolved empty fill.
  */
-tgfx::Path ResolveWoff2GlyphPath(const PathData& path);
+std::optional<tgfx::Path> ResolveWoff2GlyphPath(const PathData& path);
 
 /**
  * Builds the Type 2 charstring used for a vector glyph. Exposed separately so callers can validate

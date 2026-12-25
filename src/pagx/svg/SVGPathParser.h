@@ -18,13 +18,26 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include "pagx/nodes/PathData.h"
+#include "tgfx/core/Path.h"
 
 namespace pagx {
 
 PathData PathDataFromSVGString(const std::string& d);
 
 std::string PathDataToSVGString(const PathData& path);
+
+/**
+ * Serializes bounded finite geometry with the given document-space tolerance; failure leaves result
+ * unchanged and valid empty succeeds.
+ */
+bool TGFXPathToSVGString(const tgfx::Path& path, std::string* result, size_t maxSegments,
+                         float tolerance);
+
+/** Converts a bounded path using the same certified conic approximation as SVG serialization. */
+bool TGFXPathToPathData(const tgfx::Path& path, PathData* result, size_t maxSegments,
+                        float tolerance);
 
 }  // namespace pagx

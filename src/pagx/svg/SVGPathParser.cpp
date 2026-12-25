@@ -17,12 +17,15 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/svg/SVGPathParser.h"
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include "base/utils/MathUtil.h"
+#include "pagx/utils/StringParser.h"
 
 namespace pagx {
 
@@ -33,28 +36,25 @@ std::string PathDataToSVGString(const PathData& pathData) {
   size_t pointIndex = 0;
   const auto& verbs = pathData.verbs();
   const auto& points = pathData.points();
-  result.reserve(verbs.size() * 24);
+  result.reserve(verbs.size() * 32);
 
-  char buf[128] = {};
   for (auto verb : verbs) {
     const Point* pts = points.data() + pointIndex;
     switch (verb) {
       case PathVerb::Move:
-        snprintf(buf, sizeof(buf), "M%g %g", pts[0].x, pts[0].y);
-        result += buf;
+        result += "M" + FloatToString(pts[0].x) + " " + FloatToString(pts[0].y);
         break;
       case PathVerb::Line:
-        snprintf(buf, sizeof(buf), "L%g %g", pts[0].x, pts[0].y);
-        result += buf;
+        result += "L" + FloatToString(pts[0].x) + " " + FloatToString(pts[0].y);
         break;
       case PathVerb::Quad:
-        snprintf(buf, sizeof(buf), "Q%g %g %g %g", pts[0].x, pts[0].y, pts[1].x, pts[1].y);
-        result += buf;
+        result += "Q" + FloatToString(pts[0].x) + " " + FloatToString(pts[0].y) + " " +
+                  FloatToString(pts[1].x) + " " + FloatToString(pts[1].y);
         break;
       case PathVerb::Cubic:
-        snprintf(buf, sizeof(buf), "C%g %g %g %g %g %g", pts[0].x, pts[0].y, pts[1].x, pts[1].y,
-                 pts[2].x, pts[2].y);
-        result += buf;
+        result += "C" + FloatToString(pts[0].x) + " " + FloatToString(pts[0].y) + " " +
+                  FloatToString(pts[1].x) + " " + FloatToString(pts[1].y) + " " +
+                  FloatToString(pts[2].x) + " " + FloatToString(pts[2].y);
         break;
       case PathVerb::Close:
         result += "Z";
@@ -64,6 +64,235 @@ std::string PathDataToSVGString(const PathData& pathData) {
   }
 
   return result;
+}
+
+static bool IsFinitePoint(const tgfx::Point& point) {
+  return std::isfinite(point.x) && std::isfinite(point.y);
+}
+
+// Certification may exceed the estimate's 2^5 cap: at a 1e-4 tolerance a 150x60 ellipse conic
+// needs 2^6 quads, and 2^8 covers the 16384-pixel canvas bound.
+constexpr int MAX_CERTIFIED_CONIC_POWER = 8;
+
+static int ConicQuadPower(const tgfx::Path::Segment& segment, float tolerance) {
+  if (!std::isfinite(segment.conicWeight) || segment.conicWeight <= 0) {
+    return -1;
+  }
+  constexpr int MAX_POWER = 5;
+  double weight = segment.conicWeight;
+  double factor = (weight - 1) / (4 * (weight + 1));
+  double x = factor * (static_cast<double>(segment.points[0].x) - 2.0 * segment.points[1].x +
+                       segment.points[2].x);
+  double y = factor * (static_cast<double>(segment.points[0].y) - 2.0 * segment.points[1].y +
+                       segment.points[2].y);
+  double error = std::hypot(x, y);
+  int power = 0;
+  while (error > tolerance && power < MAX_POWER) {
+    error *= 0.25;
+    ++power;
+  }
+  return power;
+}
+
+struct ConicPoint {
+  double x = 0;
+  double y = 0;
+};
+
+struct CertifiedConic {
+  std::array<ConicPoint, 3> points = {};
+  double weight = 1;
+};
+
+static void ChopConic(const CertifiedConic& source, CertifiedConic* left, CertifiedConic* right) {
+  double factor = 1 / (1 + source.weight);
+  ConicPoint first = {(source.points[0].x + source.weight * source.points[1].x) * factor,
+                      (source.points[0].y + source.weight * source.points[1].y) * factor};
+  ConicPoint last = {(source.weight * source.points[1].x + source.points[2].x) * factor,
+                     (source.weight * source.points[1].y + source.points[2].y) * factor};
+  ConicPoint middle = {(first.x + last.x) * 0.5, (first.y + last.y) * 0.5};
+  double weight = std::sqrt((1 + source.weight) * 0.5);
+  left->points = {source.points[0], first, middle};
+  left->weight = weight;
+  right->points = {middle, last, source.points[2]};
+  right->weight = weight;
+}
+
+// The Bernstein hull of N-D*Q bounds the complete rational-to-quadratic deviation.
+// A positive denominator lower bound and rounding margins make this a continuous certificate.
+static double ConicQuadErrorBound(const CertifiedConic& conic, const tgfx::Point* quad) {
+  constexpr double QUAD_BINOMIAL[] = {1, 2, 1};
+  constexpr double QUARTIC_BINOMIAL[] = {1, 4, 6, 4, 1};
+  const double weights[] = {1, conic.weight, 1};
+  double maximum = 0;
+  double magnitude = 0;
+  for (int k = 0; k <= 4; ++k) {
+    double x = 0;
+    double y = 0;
+    for (int i = std::max(0, k - 2); i <= std::min(2, k); ++i) {
+      int j = k - i;
+      double factor = QUAD_BINOMIAL[i] * QUAD_BINOMIAL[j] / QUARTIC_BINOMIAL[k] * weights[i];
+      double sourceX = conic.points[i].x - conic.points[0].x;
+      double sourceY = conic.points[i].y - conic.points[0].y;
+      double targetX = static_cast<double>(quad[j].x) - conic.points[0].x;
+      double targetY = static_cast<double>(quad[j].y) - conic.points[0].y;
+      x += factor * (sourceX - targetX);
+      y += factor * (sourceY - targetY);
+      magnitude = std::max(magnitude, std::abs(factor) * (std::hypot(sourceX, sourceY) +
+                                                          std::hypot(targetX, targetY)));
+    }
+    maximum = std::max(maximum, std::hypot(x, y));
+  }
+  double roundoff = 128 * std::numeric_limits<double>::epsilon() * magnitude;
+  return (maximum + roundoff) / std::min(1.0, conic.weight);
+}
+
+static bool CertifyConicQuads(const tgfx::Path::Segment& segment,
+                              const std::vector<tgfx::Point>& quads, int power, float tolerance) {
+  size_t count = size_t{1} << power;
+  if (quads.size() != count * 2 + 1) {
+    return false;
+  }
+  std::array<CertifiedConic, size_t{1} << MAX_CERTIFIED_CONIC_POWER> conics = {};
+  double magnitude = 0;
+  for (size_t i = 0; i < 3; ++i) {
+    conics[0].points[i] = {segment.points[i].x, segment.points[i].y};
+    magnitude = std::max(magnitude, std::hypot(static_cast<double>(segment.points[i].x),
+                                               static_cast<double>(segment.points[i].y)));
+  }
+  conics[0].weight = segment.conicWeight;
+  size_t conicCount = 1;
+  for (int level = 0; level < power; ++level) {
+    for (size_t i = conicCount; i > 0; --i) {
+      auto source = conics[i - 1];
+      ChopConic(source, &conics[(i - 1) * 2], &conics[(i - 1) * 2 + 1]);
+    }
+    conicCount *= 2;
+  }
+  double weight = segment.conicWeight;
+  double roundoff = 4096 * std::numeric_limits<double>::epsilon() * magnitude *
+                    std::max(1.0, weight) / std::min(1.0, weight);
+  for (size_t i = 0; i < count; ++i) {
+    if (ConicQuadErrorBound(conics[i], quads.data() + i * 2) + roundoff > tolerance) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool ConvertCertifiedConic(const tgfx::Path::Segment& segment, size_t maxQuads,
+                                  float tolerance, std::vector<tgfx::Point>* result) {
+  int power = ConicQuadPower(segment, tolerance);
+  if (power < 0) {
+    return false;
+  }
+  for (; power <= MAX_CERTIFIED_CONIC_POWER; ++power) {
+    if ((size_t{1} << power) > maxQuads) {
+      return false;
+    }
+    auto quads = tgfx::Path::ConvertConicToQuads(segment.points[0], segment.points[1],
+                                                 segment.points[2], segment.conicWeight, power);
+    for (const auto& point : quads) {
+      if (!IsFinitePoint(point)) {
+        return false;
+      }
+    }
+    if (CertifyConicQuads(segment, quads, power, tolerance)) {
+      *result = std::move(quads);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool TGFXPathToPathData(const tgfx::Path& path, PathData* result, size_t maxSegments,
+                        float tolerance) {
+  if (result == nullptr || path.isInverseFillType() || !std::isfinite(tolerance) ||
+      tolerance <= 0) {
+    return false;
+  }
+  auto converted = PathDataFromSVGString("");
+  size_t segmentCount = 0;
+  for (const auto& segment : path) {
+    size_t pointCount = 0;
+    switch (segment.verb) {
+      case tgfx::PathVerb::Move:
+        pointCount = 1;
+        break;
+      case tgfx::PathVerb::Line:
+        pointCount = 2;
+        break;
+      case tgfx::PathVerb::Quad:
+      case tgfx::PathVerb::Conic:
+        pointCount = 3;
+        break;
+      case tgfx::PathVerb::Cubic:
+        pointCount = 4;
+        break;
+      case tgfx::PathVerb::Close:
+      case tgfx::PathVerb::Done:
+        break;
+    }
+    for (size_t i = 0; i < pointCount; ++i) {
+      if (!IsFinitePoint(segment.points[i])) {
+        return false;
+      }
+    }
+    std::vector<tgfx::Point> quads;
+    size_t required = segment.verb == tgfx::PathVerb::Done ? 0 : 1;
+    if (segment.verb == tgfx::PathVerb::Conic) {
+      if (!ConvertCertifiedConic(segment, maxSegments - segmentCount, tolerance, &quads)) {
+        return false;
+      }
+      required = (quads.size() - 1) / 2;
+    }
+    if (required > maxSegments - segmentCount) {
+      return false;
+    }
+    segmentCount += required;
+    switch (segment.verb) {
+      case tgfx::PathVerb::Move:
+        converted.moveTo(segment.points[0].x, segment.points[0].y);
+        break;
+      case tgfx::PathVerb::Line:
+        converted.lineTo(segment.points[1].x, segment.points[1].y);
+        break;
+      case tgfx::PathVerb::Quad:
+        converted.quadTo(segment.points[1].x, segment.points[1].y, segment.points[2].x,
+                         segment.points[2].y);
+        break;
+      case tgfx::PathVerb::Conic: {
+        for (size_t i = 1; i + 1 < quads.size(); i += 2) {
+          converted.quadTo(quads[i].x, quads[i].y, quads[i + 1].x, quads[i + 1].y);
+        }
+        break;
+      }
+      case tgfx::PathVerb::Cubic:
+        converted.cubicTo(segment.points[1].x, segment.points[1].y, segment.points[2].x,
+                          segment.points[2].y, segment.points[3].x, segment.points[3].y);
+        break;
+      case tgfx::PathVerb::Close:
+        converted.close();
+        break;
+      case tgfx::PathVerb::Done:
+        break;
+    }
+  }
+  *result = converted;
+  return true;
+}
+
+bool TGFXPathToSVGString(const tgfx::Path& path, std::string* result, size_t maxSegments,
+                         float tolerance) {
+  if (result == nullptr) {
+    return false;
+  }
+  auto converted = PathDataFromSVGString("");
+  if (!TGFXPathToPathData(path, &converted, maxSegments, tolerance)) {
+    return false;
+  }
+  *result = PathDataToSVGString(converted);
+  return true;
 }
 
 static void SkipWhitespaceAndCommas(const char*& ptr, const char* end) {

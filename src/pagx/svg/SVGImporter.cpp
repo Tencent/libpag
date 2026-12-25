@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/SVGImporter.h"
+#include <woff2/decode.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -27,8 +28,12 @@
 #include "pagx/PAGXDocument.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/Channel.h"
+#include "pagx/nodes/Font.h"
+#include "pagx/nodes/GlyphRun.h"
 #include "pagx/nodes/Image.h"
+#include "pagx/nodes/InnerShadowStyle.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/runtime/MatrixDecompose.h"
 #include "pagx/svg/SVGBlendMode.h"
 #include "pagx/svg/SVGCssRules.h"
 #include "pagx/svg/SVGFilterParser.h"
@@ -36,16 +41,65 @@
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/svg/SVGTransformParser.h"
 #include "pagx/types/TextBaseline.h"
+#include "pagx/utils/Base64.h"
 #include "pagx/utils/CSSFontStyle.h"
 #include "pagx/utils/ResourcePath.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLDOM.h"
 #include "renderer/ToTGFX.h"
+#include "renderer/UTF8Utils.h"
+#include "tgfx/core/Font.h"
+#include "tgfx/core/Path.h"
 #include "tgfx/core/PathMeasure.h"
+#include "tgfx/core/Typeface.h"
 
 namespace pagx {
 
 static constexpr float DEFAULT_FONT_SIZE = 16.0f;
+static const char SoftLightRootKey[] = "\x01softlight-root";
+
+static bool ParseInternalFloat(const std::string& value, float* result) {
+  if (value.empty() || result == nullptr) return false;
+  char* end = nullptr;
+  float parsed = std::strtof(value.c_str(), &end);
+  if (end == value.c_str() || *end != '\0' || !std::isfinite(parsed)) return false;
+  *result = parsed;
+  return true;
+}
+
+static constexpr const char* SVG_NAMESPACE_URI = "http://www.w3.org/2000/svg";
+
+static bool IsSvgElement(const std::shared_ptr<DOMNode>& node) {
+  if (node == nullptr || node->type != DOMNodeType::Element) {
+    return false;
+  }
+  return node->namespaceUri.empty() || node->namespaceUri == SVG_NAMESPACE_URI;
+}
+
+struct DomNodeBorrowedDeleter {
+  void operator()(DOMNode*) const {
+  }
+};
+
+// Non-owning shared_ptr view for walking DOM parent chains during parsing.
+static std::shared_ptr<DOMNode> BorrowDomNode(const DOMNode* node) {
+  if (node == nullptr) {
+    return nullptr;
+  }
+  return std::shared_ptr<DOMNode>(const_cast<DOMNode*>(node), DomNodeBorrowedDeleter{});
+}
+
+static bool IsInheritValue(const std::string& value);
+
+static std::string ResolveStyleValue(const std::string& value, const std::string& inheritedValue);
+
+static std::string ToLowerAscii(std::string value);
+
+static Matrix ComputeViewBoxMatrix(const std::vector<float>& viewBox, float vpW, float vpH,
+                                   const std::string& preserveAspectRatio);
+
+static std::string ResolveImageHref(const std::shared_ptr<DOMNode>& imageElement,
+                                    const std::string& href);
 
 std::shared_ptr<PAGXDocument> SVGImporter::Parse(const std::string& filePath,
                                                  const Options& options) {
@@ -116,9 +170,25 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseFile(const std::string& fil
 // LayerBuilder::resolvePendingMasks' own setVisible(true)).
 static void RestoreMaskLayerVisibility(Layer* layer);
 
+// SVG resolves mask/clipPath content in the user space of the referencing element, while every
+// converted mask layer is hoisted to the document root. Baking the referencing element's
+// accumulated matrix into the mask layer keeps the mask geometry at the SVG position.
+static void BakeMaskOwnerSpace(Layer* layer, const Matrix& parentMatrix) {
+  if (layer == nullptr) {
+    return;
+  }
+  Matrix global = parentMatrix * layer->matrix;
+  if (layer->mask != nullptr) {
+    layer->mask->matrix = global * layer->mask->matrix;
+  }
+  for (auto* child : layer->children) {
+    BakeMaskOwnerSpace(child, global);
+  }
+}
+
 std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<XMLDOM>& dom) {
   auto root = dom->getRootNode();
-  if (!root || root->name != "svg") {
+  if (!root || root->name != "svg" || !IsSvgElement(root)) {
     return nullptr;
   }
 
@@ -147,7 +217,7 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   // <defs>, a common pattern in snapshotted HTML) is legal but paints nothing.
   // Return an empty document rather than failing the whole import: the caller
   // gets a valid result with no layers, and any visible siblings still resolve.
-  if (sourceW <= 0 || sourceH <= 0) {
+  if (!std::isfinite(sourceW) || !std::isfinite(sourceH) || sourceW <= 0 || sourceH <= 0) {
     return PAGXDocument::Make(0, 0);
   }
 
@@ -168,7 +238,7 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
     }
   }
 
-  if (targetW <= 0 || targetH <= 0) {
+  if (!std::isfinite(targetW) || !std::isfinite(targetH) || targetW <= 0 || targetH <= 0) {
     return PAGXDocument::Make(0, 0);
   }
 
@@ -177,18 +247,21 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
 
   // Collect all IDs from the SVG to avoid conflicts when generating new IDs.
   collectAllIds(root);
+  // Keeps the document root reachable from the recursive importer.
+  _elementsById[SoftLightRootKey] = root;
 
   // First pass: collect defs.
   auto child = root->getFirstChild();
   while (child) {
-    if (child->name == "defs") {
+    if (IsSvgElement(child) && child->name == "defs") {
       parseDefs(child);
     }
     child = child->getNextSibling();
   }
 
-  // Parse <style> elements (can be in defs or directly under svg).
-  CollectSvgClassRules(root, &_cssClassRules);
+  // Parse <style> elements anywhere in the document.
+  CollectSvgStyleRules(root, &_cssStyleRules);
+  collectWoff2FontFaces(root);
 
   // Second pass: count references to gradients/patterns.
   // This determines which ColorSources should be extracted to resources.
@@ -199,22 +272,17 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   // create Groups accordingly.
   collectSMILAnimations(root);
 
-  // Compute content transform matrix for viewBox mapping.
-  // This handles viewBox origin offset, uniform scaling, and centering in one matrix.
-  float viewBoxX = (viewBox.size() >= 4) ? viewBox[0] : 0;
-  float viewBoxY = (viewBox.size() >= 4) ? viewBox[1] : 0;
-  bool needsContentTransform = false;
+  // Map viewBox coordinates into the target viewport honoring the root preserveAspectRatio value.
+  // The mapping is folded into a single converted layer below or carried by a root wrapper layer.
+  const std::string preserveAspectRatio = getAttribute(root, "preserveAspectRatio");
   Matrix contentMatrix = Matrix::Identity();
-
-  if (targetW != sourceW || targetH != sourceH || viewBoxX != 0 || viewBoxY != 0) {
-    float scaleX = targetW / sourceW;
-    float scaleY = targetH / sourceH;
-    float scale = std::min(scaleX, scaleY);
-    float offsetX = (targetW - sourceW * scale) / 2.0f - viewBoxX * scale;
-    float offsetY = (targetH - sourceH * scale) / 2.0f - viewBoxY * scale;
-    contentMatrix = {scale, 0, 0, scale, offsetX, offsetY};
-    needsContentTransform = !contentMatrix.isIdentity();
+  if (viewBox.size() >= 4) {
+    contentMatrix = ComputeViewBoxMatrix(viewBox, targetW, targetH, preserveAspectRatio);
+  } else if (targetW != sourceW || targetH != sourceH) {
+    contentMatrix =
+        ComputeViewBoxMatrix({0, 0, sourceW, sourceH}, targetW, targetH, preserveAspectRatio);
   }
+  bool needsContentTransform = !contentMatrix.isIdentity();
 
   // Compute initial inherited style from the root <svg> element.
   InheritedStyle rootStyle = {};
@@ -224,7 +292,7 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   std::vector<Layer*> convertedLayers;
   child = root->getFirstChild();
   while (child) {
-    if (child->name != "defs") {
+    if (IsSvgElement(child) && child->name != "defs") {
       auto layer = convertToLayer(child, rootStyle);
       if (layer) {
         convertedLayers.push_back(layer);
@@ -250,6 +318,12 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   // downstream consumers once merging is done.
   for (auto* layer : convertedLayers) {
     RestoreMaskLayerVisibility(layer);
+  }
+
+  // Mask layers sit at the document root, so the referencing element's accumulated matrix has to
+  // be baked in before any viewBox wrapper introduces a shared parent transform.
+  for (auto* layer : convertedLayers) {
+    BakeMaskOwnerSpace(layer, Matrix::Identity());
   }
 
   // Apply content transform if needed. The viewBox -> target mapping must affect both the
@@ -298,15 +372,19 @@ std::shared_ptr<PAGXDocument> SVGParserContext::parseDOM(const std::shared_ptr<X
   return _document;
 }
 void SVGParserContext::parseDefs(const std::shared_ptr<DOMNode>& defsNode) {
+  if (!IsSvgElement(defsNode)) {
+    return;
+  }
   auto child = defsNode->getFirstChild();
   while (child) {
-    std::string id = getAttribute(child, "id");
-    if (!id.empty()) {
-      _defs[id] = child;
-    }
-    // Also handle nested defs.
-    if (child->name == "defs") {
-      parseDefs(child);
+    if (IsSvgElement(child)) {
+      std::string id = getAttribute(child, "id");
+      if (!id.empty()) {
+        _defs[id] = child;
+      }
+      if (child->name == "defs") {
+        parseDefs(child);
+      }
     }
     child = child->getNextSibling();
   }
@@ -333,9 +411,793 @@ static std::vector<float> ParseTransformParams(const std::string& value) {
   return params;
 }
 
+static std::string TrimWhitespace(const std::string& value);
+
+struct SoftLightInnerShadowParams {
+  float offsetX = 0.0f;
+  float offsetY = 0.0f;
+  float blurX = 0.0f;
+  float blurY = 0.0f;
+  Color color = {0.0f, 0.0f, 0.0f, 1.0f};
+  BlendMode blendMode = BlendMode::Normal;
+  std::shared_ptr<DOMNode> blurNode = nullptr;
+  std::shared_ptr<DOMNode> offsetNode = nullptr;
+  std::shared_ptr<DOMNode> colorNode = nullptr;
+};
+
+struct SoftLightInnerShadowGroupData {
+  std::shared_ptr<DOMNode> sourceGroup = nullptr;
+  std::vector<SoftLightInnerShadowParams> shadows = {};
+};
+
+static bool SoftLightParseStrictFloatList(const std::string& value, std::vector<float>* result) {
+  result->clear();
+  const char* ptr = value.c_str();
+  const char* end = ptr + value.size();
+  while (ptr < end) {
+    while (ptr < end && (std::isspace(static_cast<unsigned char>(*ptr)) != 0 || *ptr == ',')) {
+      ++ptr;
+    }
+    if (ptr >= end) {
+      break;
+    }
+    char* next = nullptr;
+    float number = std::strtof(ptr, &next);
+    if (next == ptr || !std::isfinite(number)) {
+      return false;
+    }
+    result->push_back(number);
+    ptr = next;
+  }
+  return !result->empty();
+}
+
+static bool SoftLightParseStrictFloat(const std::string& value, float* result) {
+  std::vector<float> values = {};
+  if (!SoftLightParseStrictFloatList(value, &values) || values.size() != 1) {
+    return false;
+  }
+  *result = values[0];
+  return true;
+}
+
+static bool SoftLightHasOnlyAllowedAttributes(const std::shared_ptr<DOMNode>& node,
+                                              const char* const* allowed, size_t count) {
+  for (const auto& attribute : node->attributes) {
+    bool found = false;
+    for (size_t index = 0; index < count; ++index) {
+      if (attribute.name == allowed[index]) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool SoftLightHasAttributeValue(const std::shared_ptr<DOMNode>& node, const char* name,
+                                       const std::string& expected) {
+  const std::string* value = node->findAttribute(name);
+  return value != nullptr && TrimWhitespace(*value) == expected;
+}
+
+static bool SoftLightParseLocalUrlReference(const std::string& raw, std::string* id) {
+  std::string value = TrimWhitespace(raw);
+  if (value.size() < 7 || value.compare(0, 4, "url(") != 0 || value.back() != ')') {
+    return false;
+  }
+  std::string inner = TrimWhitespace(value.substr(4, value.size() - 5));
+  if (inner.size() >= 2 && ((inner.front() == '"' && inner.back() == '"') ||
+                            (inner.front() == '\'' && inner.back() == '\''))) {
+    inner = TrimWhitespace(inner.substr(1, inner.size() - 2));
+  }
+  if (inner.size() < 2 || inner.front() != '#' ||
+      inner.find_first_of(" \t\r\n") != std::string::npos) {
+    return false;
+  }
+  *id = inner.substr(1);
+  return !id->empty();
+}
+
+static bool SoftLightDomReferencesFilter(const std::shared_ptr<DOMNode>& node,
+                                         const std::string& filterId) {
+  if (node == nullptr || !IsSvgElement(node)) {
+    return false;
+  }
+  if (node->type == DOMNodeType::Element) {
+    const std::string* filter = node->findAttribute("filter");
+    std::string refId = {};
+    if (filter != nullptr && SoftLightParseLocalUrlReference(*filter, &refId) &&
+        refId == filterId) {
+      return true;
+    }
+  }
+  for (auto child = node->getFirstChild(); child; child = child->getNextSibling()) {
+    if (SoftLightDomReferencesFilter(child, filterId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool SoftLightParseHrefReference(const std::shared_ptr<DOMNode>& node,
+                                        const std::string& sourceId) {
+  const std::string* href = node->findAttribute("href");
+  const std::string* xlinkHref = node->findAttribute("xlink:href");
+  if (href == nullptr && xlinkHref == nullptr) {
+    return false;
+  }
+  if (href != nullptr && xlinkHref != nullptr &&
+      TrimWhitespace(*href) != TrimWhitespace(*xlinkHref)) {
+    return false;
+  }
+  std::string value = TrimWhitespace(href != nullptr ? *href : *xlinkHref);
+  return value.size() > 1 && value.front() == '#' ? value.substr(1) == sourceId : false;
+}
+
+static bool SoftLightParseMixBlendStyle(const std::shared_ptr<DOMNode>& node,
+                                        BlendMode* blendMode) {
+  const std::string* styleAttr = node->findAttribute("style");
+  if (styleAttr == nullptr) {
+    return false;
+  }
+  const std::string& style = *styleAttr;
+  size_t position = 0;
+  bool found = false;
+  while (position < style.size()) {
+    size_t end = style.find(';', position);
+    if (end == std::string::npos) {
+      end = style.size();
+    }
+    std::string declaration = TrimWhitespace(style.substr(position, end - position));
+    if (!declaration.empty()) {
+      size_t colon = declaration.find(':');
+      if (colon == std::string::npos) {
+        return false;
+      }
+      std::string name = TrimWhitespace(declaration.substr(0, colon));
+      std::string value = TrimWhitespace(declaration.substr(colon + 1));
+      if (name != "mix-blend-mode" || value.empty() || found) {
+        return false;
+      }
+      found = true;
+      BlendMode parsed = SVGBlendModeFromString(value);
+      if (parsed == BlendMode::Normal || BlendModeToFEBlendString(parsed) == nullptr) {
+        return false;
+      }
+      *blendMode = parsed;
+    }
+    position = end + 1;
+  }
+  return found;
+}
+
+static bool SoftLightAllowedAnimationAttribute(const std::string& primitiveName,
+                                               const std::string& attributeName) {
+  if (primitiveName == "feGaussianBlur") {
+    return attributeName == "stdDeviation";
+  }
+  if (primitiveName == "feOffset") {
+    return attributeName == "dx" || attributeName == "dy";
+  }
+  if (primitiveName == "feColorMatrix") {
+    return attributeName == "values";
+  }
+  return false;
+}
+
+static bool SoftLightParseClockHostNode(const std::shared_ptr<DOMNode>& node) {
+  if (node == nullptr || node->name != "animate" || node->getFirstChild() != nullptr) {
+    return false;
+  }
+  static const char* const allowedAttributes[] = {"id",     "href",  "xlink:href", "attributeName",
+                                                  "values", "begin", "dur",        "fill"};
+  if (!SoftLightHasOnlyAllowedAttributes(node, allowedAttributes, 8)) {
+    return false;
+  }
+  const std::string* id = node->findAttribute("id");
+  if (id == nullptr || id->empty()) {
+    return false;
+  }
+  const std::string* href = node->findAttribute("href");
+  const std::string* xlinkHref = node->findAttribute("xlink:href");
+  const std::string* effectiveHref = href != nullptr ? href : xlinkHref;
+  if (effectiveHref == nullptr || TrimWhitespace(*effectiveHref) != "#" + *id) {
+    return false;
+  }
+  if (!SoftLightHasAttributeValue(node, "attributeName", "visibility") ||
+      !SoftLightHasAttributeValue(node, "values", "visible;visible") ||
+      !SoftLightHasAttributeValue(node, "fill", "freeze")) {
+    return false;
+  }
+  const std::string* begin = node->findAttribute("begin");
+  if (begin == nullptr) {
+    return false;
+  }
+  std::string trimmedBegin = TrimWhitespace(*begin);
+  const std::string selfEnd = *id + ".end";
+  bool validBegin = trimmedBegin == "0s";
+  auto separator = trimmedBegin.find(';');
+  if (!validBegin && separator != std::string::npos) {
+    validBegin = TrimWhitespace(trimmedBegin.substr(0, separator)) == "0s" &&
+                 TrimWhitespace(trimmedBegin.substr(separator + 1)) == selfEnd;
+  }
+  if (!validBegin) {
+    return false;
+  }
+  const std::string* dur = node->findAttribute("dur");
+  if (dur == nullptr) {
+    return false;
+  }
+  std::string trimmedDur = TrimWhitespace(*dur);
+  if (trimmedDur.size() < 2 || trimmedDur.back() != 's') {
+    return false;
+  }
+  float seconds = 0.0f;
+  if (!SoftLightParseStrictFloat(trimmedDur.substr(0, trimmedDur.size() - 1), &seconds) ||
+      seconds <= 0.0f) {
+    return false;
+  }
+  return true;
+}
+
+static bool SoftLightValidatePrimitiveChildren(const std::shared_ptr<DOMNode>& primitive,
+                                               const std::string& primitiveName) {
+  if (primitive == nullptr) {
+    return false;
+  }
+  for (auto child = primitive->getFirstChild(); child; child = child->getNextSibling()) {
+    if (!IsSvgElement(child) || (child->name != "animate" && child->name != "set") ||
+        child->getFirstChild() != nullptr) {
+      return false;
+    }
+    const std::string* attributeName = child->findAttribute("attributeName");
+    if (attributeName != nullptr &&
+        SoftLightAllowedAnimationAttribute(primitiveName, TrimWhitespace(*attributeName))) {
+      continue;
+    }
+    if (child->name == "animate" && SoftLightParseClockHostNode(child)) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+static bool SoftLightParseShadowFilter(const std::shared_ptr<DOMNode>& filter,
+                                       const std::string& expectedId,
+                                       SoftLightInnerShadowParams* result) {
+  if (filter == nullptr || filter->name != "filter") {
+    return false;
+  }
+  const std::string* filterId = filter->findAttribute("id");
+  if (filterId == nullptr || *filterId != expectedId) {
+    return false;
+  }
+  const char* const filterAttributes[] = {"id",    "x",      "y",
+                                          "width", "height", "color-interpolation-filters"};
+  if (!SoftLightHasOnlyAllowedAttributes(filter, filterAttributes, 6)) {
+    return false;
+  }
+  if (!SoftLightHasAttributeValue(filter, "x", "-50%") ||
+      !SoftLightHasAttributeValue(filter, "y", "-50%") ||
+      !SoftLightHasAttributeValue(filter, "width", "200%") ||
+      !SoftLightHasAttributeValue(filter, "height", "200%") ||
+      !SoftLightHasAttributeValue(filter, "color-interpolation-filters", "sRGB")) {
+    return false;
+  }
+  std::vector<std::shared_ptr<DOMNode>> primitives = {};
+  auto child = filter->getFirstChild();
+  while (child) {
+    if (!IsSvgElement(child)) {
+      return false;
+    }
+    primitives.push_back(child);
+    child = child->getNextSibling();
+  }
+  if (primitives.size() != 4 || primitives[0]->name != "feGaussianBlur" ||
+      primitives[1]->name != "feOffset" || primitives[2]->name != "feComposite" ||
+      primitives[3]->name != "feColorMatrix") {
+    return false;
+  }
+  if (primitives[2]->getFirstChild() != nullptr ||
+      !SoftLightValidatePrimitiveChildren(primitives[0], "feGaussianBlur") ||
+      !SoftLightValidatePrimitiveChildren(primitives[1], "feOffset") ||
+      !SoftLightValidatePrimitiveChildren(primitives[3], "feColorMatrix")) {
+    return false;
+  }
+
+  const char* const blurAttributes[] = {"in", "stdDeviation", "result"};
+  if (!SoftLightHasOnlyAllowedAttributes(primitives[0], blurAttributes, 3) ||
+      !SoftLightHasAttributeValue(primitives[0], "in", "SourceAlpha")) {
+    return false;
+  }
+  const std::string* blurResult = primitives[0]->findAttribute("result");
+  const std::string* deviation = primitives[0]->findAttribute("stdDeviation");
+  std::vector<float> deviations = {};
+  if (blurResult == nullptr || blurResult->empty() || deviation == nullptr ||
+      !SoftLightParseStrictFloatList(*deviation, &deviations) || deviations.size() > 2 ||
+      deviations[0] < 0.0f || (deviations.size() == 2 && deviations[1] < 0.0f)) {
+    return false;
+  }
+  float blurX = deviations[0];
+  float blurY = deviations.size() == 2 ? deviations[1] : blurX;
+
+  const char* const offsetAttributes[] = {"in", "dx", "dy", "result"};
+  if (!SoftLightHasOnlyAllowedAttributes(primitives[1], offsetAttributes, 4) ||
+      !SoftLightHasAttributeValue(primitives[1], "in", *blurResult)) {
+    return false;
+  }
+  float offsetX = 0.0f;
+  float offsetY = 0.0f;
+  const std::string* dx = primitives[1]->findAttribute("dx");
+  const std::string* dy = primitives[1]->findAttribute("dy");
+  if ((dx != nullptr && !SoftLightParseStrictFloat(*dx, &offsetX)) ||
+      (dy != nullptr && !SoftLightParseStrictFloat(*dy, &offsetY))) {
+    return false;
+  }
+  const std::string* offsetResult = primitives[1]->findAttribute("result");
+  if (offsetResult == nullptr || offsetResult->empty() || *offsetResult == *blurResult) {
+    return false;
+  }
+
+  const char* const compositeAttributes[] = {"in", "in2", "operator", "k1",
+                                             "k2", "k3",  "k4",       "result"};
+  if (!SoftLightHasOnlyAllowedAttributes(primitives[2], compositeAttributes, 8) ||
+      !SoftLightHasAttributeValue(primitives[2], "in", "SourceAlpha") ||
+      !SoftLightHasAttributeValue(primitives[2], "in2", *offsetResult) ||
+      !SoftLightHasAttributeValue(primitives[2], "operator", "arithmetic")) {
+    return false;
+  }
+  float k1 = 0.0f;
+  float k2 = 0.0f;
+  float k3 = 0.0f;
+  float k4 = 0.0f;
+  const std::string* k1Attr = primitives[2]->findAttribute("k1");
+  const std::string* k2Attr = primitives[2]->findAttribute("k2");
+  const std::string* k3Attr = primitives[2]->findAttribute("k3");
+  const std::string* k4Attr = primitives[2]->findAttribute("k4");
+  if (k1Attr == nullptr || k2Attr == nullptr || !SoftLightParseStrictFloat(*k1Attr, &k1) ||
+      !SoftLightParseStrictFloat(*k2Attr, &k2) ||
+      (k3Attr != nullptr && !SoftLightParseStrictFloat(*k3Attr, &k3)) ||
+      (k4Attr != nullptr && !SoftLightParseStrictFloat(*k4Attr, &k4)) ||
+      std::fabs(k1 + 1.0f) > 1e-5f || std::fabs(k2 - 1.0f) > 1e-5f || std::fabs(k3) > 1e-5f ||
+      std::fabs(k4) > 1e-5f) {
+    return false;
+  }
+  const std::string* compositeResult = primitives[2]->findAttribute("result");
+  if (compositeResult == nullptr || compositeResult->empty() || *compositeResult == *blurResult ||
+      *compositeResult == *offsetResult) {
+    return false;
+  }
+
+  const char* const colorAttributes[] = {"in", "type", "values", "result"};
+  if (!SoftLightHasOnlyAllowedAttributes(primitives[3], colorAttributes, 4) ||
+      !SoftLightHasAttributeValue(primitives[3], "in", *compositeResult) ||
+      !SoftLightHasAttributeValue(primitives[3], "type", "matrix")) {
+    return false;
+  }
+  const std::string* valuesAttr = primitives[3]->findAttribute("values");
+  const std::string* colorResult = primitives[3]->findAttribute("result");
+  std::vector<float> values = {};
+  if (valuesAttr == nullptr || colorResult == nullptr || colorResult->empty() ||
+      !SoftLightParseStrictFloatList(*valuesAttr, &values) || values.size() != 20) {
+    return false;
+  }
+  for (size_t index = 0; index < values.size(); ++index) {
+    if (index == 4 || index == 9 || index == 14 || index == 18) {
+      continue;
+    }
+    if (std::fabs(values[index]) > 1e-6f) {
+      return false;
+    }
+  }
+  if (*colorResult == *blurResult || *colorResult == *offsetResult ||
+      *colorResult == *compositeResult) {
+    return false;
+  }
+
+  result->offsetX = offsetX;
+  result->offsetY = offsetY;
+  result->blurX = blurX;
+  result->blurY = blurY;
+  result->color = {values[4], values[9], values[14], values[18], ColorSpace::SRGB};
+  result->blurNode = primitives[0];
+  result->offsetNode = primitives[1];
+  result->colorNode = primitives[3];
+  return true;
+}
+
+static bool SoftLightStyleHasOnlyPaintProperties(const std::string& style) {
+  size_t position = 0;
+  while (position < style.size()) {
+    size_t end = style.find(';', position);
+    if (end == std::string::npos) {
+      end = style.size();
+    }
+    std::string declaration = TrimWhitespace(style.substr(position, end - position));
+    if (!declaration.empty()) {
+      size_t colon = declaration.find(':');
+      if (colon == std::string::npos) {
+        return false;
+      }
+      std::string name = TrimWhitespace(declaration.substr(0, colon));
+      if (name != "fill" && name != "stroke" && name != "fill-opacity" &&
+          name != "stroke-opacity") {
+        return false;
+      }
+    }
+    position = end + 1;
+  }
+  return true;
+}
+
+static bool SoftLightValidateShapeTransform(const std::string& value) {
+  Matrix matrix = MatrixFromSVGTransform(value);
+  if (!std::isfinite(matrix.a) || !std::isfinite(matrix.b) || !std::isfinite(matrix.c) ||
+      !std::isfinite(matrix.d) || !std::isfinite(matrix.tx) || !std::isfinite(matrix.ty)) {
+    return false;
+  }
+  if (matrix.isIdentity()) {
+    return true;
+  }
+  auto decomposed = DecomposeAffine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty);
+  float a = 0.0f;
+  float b = 0.0f;
+  float c = 0.0f;
+  float d = 0.0f;
+  float tx = 0.0f;
+  float ty = 0.0f;
+  RecomposeAffine(decomposed, &a, &b, &c, &d, &tx, &ty);
+  float scale = std::max({1.0f, std::fabs(matrix.a), std::fabs(matrix.b), std::fabs(matrix.c),
+                          std::fabs(matrix.d), std::fabs(matrix.tx), std::fabs(matrix.ty)});
+  float tolerance = 1e-4f * scale;
+  return std::fabs(a - matrix.a) <= tolerance && std::fabs(b - matrix.b) <= tolerance &&
+         std::fabs(c - matrix.c) <= tolerance && std::fabs(d - matrix.d) <= tolerance &&
+         std::fabs(tx - matrix.tx) <= tolerance && std::fabs(ty - matrix.ty) <= tolerance;
+}
+
+static bool SoftLightValidateShapeChild(const std::shared_ptr<DOMNode>& child) {
+  if (!IsSvgElement(child)) {
+    return false;
+  }
+  static const char* const shapeTags[] = {"path", "rect",     "circle", "ellipse",
+                                          "line", "polyline", "polygon"};
+  bool isShape = false;
+  for (const auto* tag : shapeTags) {
+    if (child->name == tag) {
+      isShape = true;
+      break;
+    }
+  }
+  if (!isShape || child->getFirstChild() != nullptr) {
+    return false;
+  }
+  const char* const disallowedAttributes[] = {
+      "filter",     "mask",  "clip-path",    "opacity",    "mix-blend-mode", "display",
+      "visibility", "class", "marker-start", "marker-mid", "marker-end"};
+  for (const auto& attribute : child->attributes) {
+    for (const auto* disallowed : disallowedAttributes) {
+      if (attribute.name == disallowed) {
+        return false;
+      }
+    }
+    if (attribute.name == "style" && !SoftLightStyleHasOnlyPaintProperties(attribute.value)) {
+      return false;
+    }
+    if (attribute.name == "transform" && !SoftLightValidateShapeTransform(attribute.value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool SoftLightParseInnerShadowGroup(
+    const std::shared_ptr<DOMNode>& element,
+    const std::unordered_map<std::string, std::shared_ptr<DOMNode>>& defs,
+    const std::unordered_map<std::string, std::shared_ptr<DOMNode>>& elementsById,
+    SoftLightInnerShadowGroupData* result) {
+  if (element == nullptr || !IsSvgElement(element) ||
+      (element->name != "g" && element->name != "svg") || result == nullptr) {
+    return false;
+  }
+  std::shared_ptr<DOMNode> sourceGroup = nullptr;
+  std::vector<std::shared_ptr<DOMNode>> uses = {};
+  auto child = element->getFirstChild();
+  size_t childIndex = 0;
+  while (child) {
+    if (!IsSvgElement(child)) {
+      return false;
+    }
+    if (childIndex == 0) {
+      if (child->name != "g") {
+        return false;
+      }
+      sourceGroup = child;
+    } else {
+      if (child->name != "use") {
+        return false;
+      }
+      uses.push_back(child);
+    }
+    child = child->getNextSibling();
+    ++childIndex;
+  }
+  if (sourceGroup == nullptr || uses.empty()) {
+    return false;
+  }
+  const std::string* sourceIdAttr = sourceGroup->findAttribute("id");
+  if (sourceIdAttr == nullptr || sourceIdAttr->empty()) {
+    return false;
+  }
+  const std::string sourceId = *sourceIdAttr;
+  const std::string* outerId = element->findAttribute("id");
+  if (outerId != nullptr && *outerId == sourceId) {
+    return false;
+  }
+  auto sourceIt = elementsById.find(sourceId);
+  if (sourceIt == elementsById.end() || sourceIt->second.get() != sourceGroup.get()) {
+    return false;
+  }
+  for (const auto& attribute : sourceGroup->attributes) {
+    if (attribute.name == "id") {
+      continue;
+    }
+    if (attribute.name.size() > 5 && attribute.name.compare(0, 5, "data-") == 0) {
+      continue;
+    }
+    return false;
+  }
+  size_t shapeCount = 0;
+  auto sourceChild = sourceGroup->getFirstChild();
+  while (sourceChild) {
+    if (sourceChild->type != DOMNodeType::Element || !SoftLightValidateShapeChild(sourceChild)) {
+      return false;
+    }
+    ++shapeCount;
+    sourceChild = sourceChild->getNextSibling();
+  }
+  if (shapeCount == 0) {
+    return false;
+  }
+  std::unordered_set<std::string> usedFilterIds = {};
+  result->sourceGroup = sourceGroup;
+  result->shadows.clear();
+  for (const auto& use : uses) {
+    const char* const useAttributes[] = {"href", "xlink:href", "filter", "style"};
+    if (!SoftLightHasOnlyAllowedAttributes(use, useAttributes, 4) ||
+        !SoftLightParseHrefReference(use, sourceId)) {
+      return false;
+    }
+    const std::string* filterAttr = use->findAttribute("filter");
+    std::string filterId = {};
+    if (filterAttr == nullptr || !SoftLightParseLocalUrlReference(*filterAttr, &filterId) ||
+        filterId == sourceId || !usedFilterIds.insert(filterId).second) {
+      return false;
+    }
+    auto defIt = defs.find(filterId);
+    if (defIt == defs.end() || defIt->second == nullptr) {
+      return false;
+    }
+    auto elementIt = elementsById.find(filterId);
+    if (elementIt == elementsById.end() || elementIt->second.get() != defIt->second.get()) {
+      return false;
+    }
+    SoftLightInnerShadowParams params = {};
+    if (!SoftLightParseShadowFilter(defIt->second, filterId, &params)) {
+      return false;
+    }
+    BlendMode blendMode = BlendMode::Normal;
+    if (!SoftLightParseMixBlendStyle(use, &blendMode)) {
+      return false;
+    }
+    params.blendMode = blendMode;
+    result->shadows.push_back(params);
+  }
+  auto rootIt = elementsById.find(SoftLightRootKey);
+  const std::shared_ptr<DOMNode> root = rootIt == elementsById.end() ? nullptr : rootIt->second;
+  for (const auto& entry : defs) {
+    if (entry.second == nullptr || entry.second->name != "filter") {
+      continue;
+    }
+    const std::string* id = entry.second->findAttribute("id");
+    if (id == nullptr || id->empty() || usedFilterIds.count(*id) != 0) {
+      continue;
+    }
+    if (root != nullptr && SoftLightDomReferencesFilter(root, *id)) {
+      continue;
+    }
+    SoftLightInnerShadowParams unused = {};
+    if (SoftLightParseShadowFilter(entry.second, *id, &unused)) {
+      return false;
+    }
+  }
+  return !result->shadows.empty();
+}
+
+// An SVG filter with no fe* primitive produces empty output, which hides the filtered element.
+static bool IsEmptySvgFilter(const std::shared_ptr<DOMNode>& filterElement) {
+  if (filterElement == nullptr) {
+    return true;
+  }
+  for (auto child = filterElement->getFirstChild(); child; child = child->getNextSibling()) {
+    if (IsSvgElement(child) && child->name.size() >= 2 && child->name.compare(0, 2, "fe") == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool SVGParserContext::isElementHidden(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return true;
+  }
+  std::string display = getAttribute(element, "display");
+  if (display == "none") {
+    return true;
+  }
+  std::string visibility = getAttribute(element, "visibility");
+  return visibility == "hidden";
+}
+
+bool SVGParserContext::isElementHiddenIncludingAncestors(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return true;
+  }
+  std::unordered_set<const DOMNode*> visited = {};
+  bool visibilityResolved = false;
+  bool visibilityHidden = false;
+  const DOMNode* current = element.get();
+  for (int depth = 0; current != nullptr && depth < MAX_SVG_RECURSION_DEPTH; ++depth) {
+    if (!visited.insert(current).second) {
+      break;
+    }
+    if (current->type == DOMNodeType::Element) {
+      auto node = BorrowDomNode(current);
+      if (getAttribute(node, "display") == "none") {
+        return true;
+      }
+      if (!visibilityResolved) {
+        std::string visibility = getAttribute(node, "visibility");
+        if (!visibility.empty() && !IsInheritValue(visibility)) {
+          visibilityResolved = true;
+          visibilityHidden = visibility == "hidden" || visibility == "collapse";
+        }
+      }
+    }
+    current = current->parent;
+  }
+  return visibilityHidden;
+}
+
+bool SVGParserContext::isUseTargetHidden(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return true;
+  }
+  std::unordered_set<const DOMNode*> visited = {};
+  auto current = element;
+  for (int depth = 0; current != nullptr && depth < MAX_SVG_RECURSION_DEPTH; ++depth) {
+    if (!IsSvgElement(current) || !visited.insert(current.get()).second) {
+      return false;
+    }
+    if (isElementHiddenIncludingAncestors(current)) {
+      return true;
+    }
+    if (current->name != "use") {
+      return false;
+    }
+    std::string refId = resolveUrl(getHrefAttribute(current));
+    if (refId.empty()) {
+      return false;
+    }
+    auto it = _elementsById.find(refId);
+    if (it == _elementsById.end() || !IsSvgElement(it->second) || it->second == current) {
+      return false;
+    }
+    current = it->second;
+  }
+  return false;
+}
+
+static bool IsSupportedSvgFeature(const std::string& feature) {
+  static const std::string prefix = "http://www.w3.org/TR/SVG11/feature#";
+  if (feature.compare(0, prefix.size(), prefix) != 0) {
+    return false;
+  }
+  auto name = feature.substr(prefix.size());
+  // clang-format off
+  static const std::unordered_set<std::string> supportedFeatures = {
+      "SVG", "SVG-static", "SVGDOM", "SVG-static-DOM", "SVG-animation", "SVG-dynamic",
+      "Animation", "BasicClip", "BasicFonts", "BasicGraphics", "BasicPaint", "BasicStructure",
+      "BasicText", "Clipping", "ColorProfile", "ConditionalProcessing", "Cursors", "DOM",
+      "DOMSubtree", "DocumentEvents", "Extensibility", "Filter", "Filters", "Font", "Fonts",
+      "Gradient", "Hyperlinking", "Image", "Interaction", "Link", "Marker", "Masking", "Metadata",
+      "Motion", "PaintServers", "Pattern", "Script", "Scripting", "Shape", "Structure", "Style",
+      "Styling", "Text", "TextContent", "Transforms", "Units", "View", "Viewer", "Views", "XLink"};
+  // clang-format on
+  return supportedFeatures.count(name) > 0;
+}
+
+static bool AllRequiredFeaturesSupported(const std::string& value) {
+  std::istringstream stream(value);
+  std::string feature;
+  while (stream >> feature) {
+    if (!IsSupportedSvgFeature(feature)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool MatchesSystemLanguage(const std::string& tag) {
+  auto lower = ToLowerAscii(tag);
+  return lower == "en" || (lower.size() > 3 && lower.compare(0, 3, "en-") == 0);
+}
+
+static bool EvaluateSystemLanguageAttribute(const std::string& value) {
+  std::string token = {};
+  for (size_t index = 0; index <= value.size(); ++index) {
+    char ch = index < value.size() ? value[index] : ',';
+    if (ch == ',' || std::isspace(static_cast<unsigned char>(ch)) != 0) {
+      if (!token.empty()) {
+        if (MatchesSystemLanguage(token)) {
+          return true;
+        }
+        token.clear();
+      }
+      continue;
+    }
+    token.push_back(ch);
+  }
+  return false;
+}
+
+bool SVGParserContext::evaluateSwitchConditions(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return false;
+  }
+  const std::string* requiredFeatures = element->findAttribute("requiredFeatures");
+  if (requiredFeatures != nullptr && !AllRequiredFeaturesSupported(*requiredFeatures)) {
+    return false;
+  }
+  const std::string* requiredExtensions = element->findAttribute("requiredExtensions");
+  if (requiredExtensions != nullptr && !TrimWhitespace(*requiredExtensions).empty()) {
+    return false;
+  }
+  const std::string* systemLanguage = element->findAttribute("systemLanguage");
+  if (systemLanguage != nullptr && !EvaluateSystemLanguageAttribute(*systemLanguage)) {
+    return false;
+  }
+  const std::string* requiredFormats = element->findAttribute("requiredFormats");
+  if (requiredFormats != nullptr && !TrimWhitespace(*requiredFormats).empty()) {
+    return false;
+  }
+  const std::string* requiredFonts = element->findAttribute("requiredFonts");
+  if (requiredFonts != nullptr && !TrimWhitespace(*requiredFonts).empty()) {
+    return false;
+  }
+  return true;
+}
+
+std::shared_ptr<DOMNode> SVGParserContext::selectSwitchChild(
+    const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return nullptr;
+  }
+  for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+    if (IsSvgElement(child) && evaluateSwitchConditions(child)) {
+      return child;
+    }
+  }
+  return nullptr;
+}
+
 Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
                                         const InheritedStyle& parentStyle, int depth) {
-  if (depth >= MAX_SVG_RECURSION_DEPTH) {
+  if (!IsSvgElement(element) || depth >= MAX_SVG_RECURSION_DEPTH) {
     return nullptr;
   }
   const auto& tag = element->name;
@@ -349,12 +1211,10 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
 
   // Skip invisible elements (display:none or visibility:hidden).
   // Mask layers are handled separately via convertMaskElement.
-  std::string display = getAttribute(element, "display");
-  if (display == "none") {
+  if (isElementHidden(element)) {
     return nullptr;
   }
-  std::string visibility = getAttribute(element, "visibility");
-  if (visibility == "hidden") {
+  if (tag == "use" && isUseTargetHidden(element)) {
     return nullptr;
   }
 
@@ -368,11 +1228,52 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
 
   // Parse data-* custom attributes.
   parseCustomData(element, layer);
+  Matrix viewportMatrix = Matrix::Identity();
+  bool overrideNestedViewBox = false;
+  float nestedViewBoxWidth = _viewBoxWidth;
+  float nestedViewBoxHeight = _viewBoxHeight;
+  if (tag == "svg") {
+    parseNestedSvgDimensions(element, layer);
+    float viewportX = parseLength(getAttribute(element, "x", "0"), _viewBoxWidth);
+    float viewportY = parseLength(getAttribute(element, "y", "0"), _viewBoxHeight);
+    if (!std::isfinite(viewportX)) {
+      viewportX = 0.0f;
+    }
+    if (!std::isfinite(viewportY)) {
+      viewportY = 0.0f;
+    }
+    float viewportWidth = _viewBoxWidth;
+    float viewportHeight = _viewBoxHeight;
+    std::string widthAttr = getAttribute(element, "width");
+    float parsedWidth = 0.0f;
+    if (!widthAttr.empty() && parseExplicitDimension(widthAttr, _viewBoxWidth, &parsedWidth) &&
+        parsedWidth > 0.0f) {
+      viewportWidth = parsedWidth;
+    }
+    std::string heightAttr = getAttribute(element, "height");
+    float parsedHeight = 0.0f;
+    if (!heightAttr.empty() && parseExplicitDimension(heightAttr, _viewBoxHeight, &parsedHeight) &&
+        parsedHeight > 0.0f) {
+      viewportHeight = parsedHeight;
+    }
+    auto nestedViewBox = parseViewBox(getAttribute(element, "viewBox"));
+    viewportMatrix = Matrix::Translate(viewportX, viewportY);
+    if (nestedViewBox.size() >= 4 && std::isfinite(nestedViewBox[2]) &&
+        std::isfinite(nestedViewBox[3]) && nestedViewBox[2] > 0.0f && nestedViewBox[3] > 0.0f &&
+        std::isfinite(viewportWidth) && std::isfinite(viewportHeight) && viewportWidth > 0.0f &&
+        viewportHeight > 0.0f) {
+      Matrix fitMatrix = ComputeViewBoxMatrix(nestedViewBox, viewportWidth, viewportHeight,
+                                              getAttribute(element, "preserveAspectRatio"));
+      viewportMatrix = viewportMatrix * fitMatrix;
+      nestedViewBoxWidth = nestedViewBox[2];
+      nestedViewBoxHeight = nestedViewBox[3];
+      overrideNestedViewBox = true;
+    }
+  }
 
   std::string transform = getAttribute(element, "transform");
-  if (!transform.empty()) {
-    layer->matrix = MatrixFromSVGTransform(transform);
-  }
+  Matrix elementMatrix = transform.empty() ? Matrix::Identity() : MatrixFromSVGTransform(transform);
+  layer->matrix = elementMatrix * viewportMatrix;
 
   std::string opacity = getAttribute(element, "opacity");
   if (!opacity.empty()) {
@@ -382,6 +1283,100 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
   std::string mixBlendMode = getAttribute(element, "mix-blend-mode");
   if (!mixBlendMode.empty()) {
     layer->blendMode = SVGBlendModeFromString(mixBlendMode);
+  }
+
+  if (tag == "g" || tag == "svg") {
+    std::string softLightFilterAttr = getAttribute(element, "filter");
+    std::string softLightMaskAttr = getAttribute(element, "mask");
+    std::string softLightClipPathAttr = getAttribute(element, "clip-path");
+    std::string softLightMarkerStart = getAttribute(element, "marker-start");
+    std::string softLightMarkerMid = getAttribute(element, "marker-mid");
+    std::string softLightMarkerEnd = getAttribute(element, "marker-end");
+    bool softLightEffectsAbsent =
+        (softLightFilterAttr.empty() || softLightFilterAttr == "none") &&
+        (softLightMaskAttr.empty() || softLightMaskAttr == "none") &&
+        (softLightClipPathAttr.empty() || softLightClipPathAttr == "none") &&
+        softLightMarkerStart.empty() && softLightMarkerMid.empty() && softLightMarkerEnd.empty();
+    SoftLightInnerShadowGroupData softLightData = {};
+    if (softLightEffectsAbsent &&
+        SoftLightParseInnerShadowGroup(element, _defs, _elementsById, &softLightData)) {
+      InheritedStyle softLightSourceStyle =
+          computeInheritedStyle(softLightData.sourceGroup, inheritedStyle);
+      auto softLightChild = softLightData.sourceGroup->getFirstChild();
+      while (softLightChild) {
+        InheritedStyle softLightChildStyle =
+            computeInheritedStyle(softLightChild, softLightSourceStyle);
+        std::vector<Element*> softLightShapeElements = {};
+        convertChildren(softLightChild, softLightShapeElements, softLightChildStyle);
+        auto* softLightGroup = _document->makeNode<Group>();
+        std::string softLightTransform = getAttribute(softLightChild, "transform");
+        if (!softLightTransform.empty()) {
+          Matrix softLightMatrix = MatrixFromSVGTransform(softLightTransform);
+          if (!softLightMatrix.isIdentity()) {
+            auto softLightDecomposed =
+                DecomposeAffine(softLightMatrix.a, softLightMatrix.b, softLightMatrix.c,
+                                softLightMatrix.d, softLightMatrix.tx, softLightMatrix.ty);
+            softLightGroup->position = {softLightDecomposed.translateX,
+                                        softLightDecomposed.translateY};
+            softLightGroup->rotation =
+                softLightDecomposed.rotation * 180.0f / 3.14159265358979323846f;
+            softLightGroup->scale = {softLightDecomposed.scaleX, softLightDecomposed.scaleY};
+            softLightGroup->skew = -softLightDecomposed.skew * 180.0f / 3.14159265358979323846f;
+          }
+        }
+        softLightGroup->elements = std::move(softLightShapeElements);
+        layer->contents.push_back(softLightGroup);
+        softLightChild = softLightChild->getNextSibling();
+      }
+      for (const auto& attribute : softLightData.sourceGroup->attributes) {
+        if (attribute.name.size() <= 5 || attribute.name.compare(0, 5, "data-") != 0) {
+          continue;
+        }
+        auto key = attribute.name.substr(5);
+        if (IsValidCustomDataKey(key) && layer->customData.find(key) == layer->customData.end()) {
+          layer->customData[key] = attribute.value;
+        }
+      }
+      for (const auto& shadow : softLightData.shadows) {
+        auto* style = _document->makeNode<InnerShadowStyle>();
+        style->offsetX = shadow.offsetX;
+        style->offsetY = shadow.offsetY;
+        style->blurX = shadow.blurX;
+        style->blurY = shadow.blurY;
+        style->spread = 0.0f;
+        style->color = shadow.color;
+        style->blendMode = shadow.blendMode;
+        style->excludeChildEffects = true;
+        const std::shared_ptr<DOMNode> styleSourceNodes[3] = {shadow.blurNode, shadow.offsetNode,
+                                                              shadow.colorNode};
+        bool animatedStyle = false;
+        for (const auto& sourceNode : styleSourceNodes) {
+          if (sourceNode != nullptr &&
+              _smilAnimations.find(sourceNode.get()) != _smilAnimations.end()) {
+            animatedStyle = true;
+            break;
+          }
+        }
+        if (animatedStyle) {
+          style->id = generateUniqueId("innerShadowStyle");
+          detail::DocumentAccess::RegisterNode(*_document, style, style->id);
+          for (const auto& sourceNode : styleSourceNodes) {
+            if (sourceNode == nullptr ||
+                _smilAnimations.find(sourceNode.get()) == _smilAnimations.end()) {
+              continue;
+            }
+            AnimatedNodeInfo info = {};
+            info.targetStyle = style;
+            info.targetId = style->id;
+            info.domElement = sourceNode;
+            _animatedNodeMap[sourceNode.get()].push_back(std::move(info));
+          }
+        }
+        layer->styles.push_back(style);
+      }
+      layer->passThroughBackground = true;
+      return layer;
+    }
   }
 
   // Handle mask attribute.
@@ -410,23 +1405,28 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     std::string clipId = resolveUrl(clipPathAttr);
     auto clipIt = _defs.find(clipId);
     if (clipIt != _defs.end()) {
-      // Check if the clipPath is a single full-canvas rect, which has no visual effect.
-      bool isFullCanvasClip = false;
       auto clipElement = clipIt->second;
       auto firstChild = clipElement->getFirstChild();
-      if (firstChild && !firstChild->getNextSibling() && firstChild->name == "rect") {
-        std::string rectTransform = getAttribute(firstChild, "transform");
-        if (rectTransform.empty()) {
-          float cx = parseLength(getAttribute(firstChild, "x"), _viewBoxWidth);
-          float cy = parseLength(getAttribute(firstChild, "y"), _viewBoxHeight);
-          float cw = parseLength(getAttribute(firstChild, "width"), _viewBoxWidth);
-          float ch = parseLength(getAttribute(firstChild, "height"), _viewBoxHeight);
-          if (cx <= 0 && cy <= 0 && cw >= _viewBoxWidth && ch >= _viewBoxHeight) {
-            isFullCanvasClip = true;
-          }
+      // A single plain rect keeps clipping as scrollRect only when it starts at the origin: TGFX
+      // applies scrollRect as a content translation, so a non-zero origin would move the clipped
+      // content instead of just clipping it. Everything else uses the contour mask.
+      bool mappedToScrollRect = false;
+      if (firstChild && IsSvgElement(firstChild) && !firstChild->getNextSibling() &&
+          firstChild->name == "rect" && !isElementHiddenIncludingAncestors(firstChild) &&
+          getAttribute(firstChild, "transform").empty() && getAttribute(firstChild, "rx").empty() &&
+          getAttribute(firstChild, "ry").empty() &&
+          getAttribute(clipElement, "clipPathUnits") != "objectBoundingBox") {
+        float cx = parseLength(getAttribute(firstChild, "x"), _viewBoxWidth);
+        float cy = parseLength(getAttribute(firstChild, "y"), _viewBoxHeight);
+        float cw = parseLength(getAttribute(firstChild, "width"), _viewBoxWidth);
+        float ch = parseLength(getAttribute(firstChild, "height"), _viewBoxHeight);
+        if (cx == 0.0f && cy == 0.0f && cw > 0 && ch > 0) {
+          layer->hasScrollRect = true;
+          layer->scrollRect = Rect::MakeXYWH(cx, cy, cw, ch);
+          mappedToScrollRect = true;
         }
       }
-      if (!isFullCanvasClip) {
+      if (!mappedToScrollRect) {
         // Convert clipPath element to a mask layer.
         auto clipLayer = convertMaskElement(clipElement, inheritedStyle);
         if (clipLayer) {
@@ -436,7 +1436,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
             // so that the mask stays on the inner layer and clip-path goes on the outer layer.
             auto wrapperLayer = _document->makeNode<Layer>();
             wrapperLayer->mask = clipLayer;
-            wrapperLayer->maskType = MaskType::Alpha;
+            wrapperLayer->maskType = clipPathMaskType(clipElement);
             // Move properties from layer to wrapper.
             wrapperLayer->id = std::move(layer->id);
             wrapperLayer->matrix = layer->matrix;
@@ -449,8 +1449,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
             layer = wrapperLayer;
           } else {
             layer->mask = clipLayer;
-            // SVG clip-path uses alpha (shape outline) for clipping.
-            layer->maskType = MaskType::Alpha;
+            layer->maskType = clipPathMaskType(clipElement);
             // Add clip layer as invisible layer to the document.
             _maskLayers.push_back(clipLayer);
           }
@@ -466,6 +1465,9 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     std::string filterId = resolveUrl(filterAttr);
     auto filterIt = _defs.find(filterId);
     if (filterIt != _defs.end()) {
+      if (IsEmptySvgFilter(filterIt->second)) {
+        return nullptr;
+      }
       bool filterConverted =
           convertFilterElement(filterIt->second, layer->filters, layer->styles, &shadowOnlyType);
       if (!filterConverted) {
@@ -484,15 +1486,36 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
   }
 
   // Convert contents.
-  if (tag == "g" || tag == "svg") {
-    // Group: convert children as child layers.
-    auto child = element->getFirstChild();
-    while (child) {
-      auto childLayer = convertToLayer(child, inheritedStyle, depth + 1);
-      if (childLayer) {
-        layer->children.push_back(childLayer);
+  if (tag == "g" || tag == "svg" || tag == "switch") {
+    // Nested <svg> children resolve percentages against the nested viewBox while converting.
+    float savedViewBoxWidth = _viewBoxWidth;
+    float savedViewBoxHeight = _viewBoxHeight;
+    if (overrideNestedViewBox) {
+      _viewBoxWidth = nestedViewBoxWidth;
+      _viewBoxHeight = nestedViewBoxHeight;
+    }
+    if (tag == "switch") {
+      auto selectedChild = selectSwitchChild(element);
+      if (selectedChild) {
+        auto childLayer = convertToLayer(selectedChild, inheritedStyle, depth + 1);
+        if (childLayer) {
+          layer->children.push_back(childLayer);
+        }
       }
-      child = child->getNextSibling();
+    } else {
+      // Group: convert children as child layers.
+      auto child = element->getFirstChild();
+      while (child) {
+        auto childLayer = convertToLayer(child, inheritedStyle, depth + 1);
+        if (childLayer) {
+          layer->children.push_back(childLayer);
+        }
+        child = child->getNextSibling();
+      }
+    }
+    if (overrideNestedViewBox) {
+      _viewBoxWidth = savedViewBoxWidth;
+      _viewBoxHeight = savedViewBoxHeight;
     }
     // Skip empty <g> elements that have no renderable content and no visual effects.
     if (tag == "g" && layer->children.empty() && layer->contents.empty() &&
@@ -559,7 +1582,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
     auto refIt = refId.empty() ? _elementsById.end() : _elementsById.find(refId);
     bool handledAsContainer = false;
     if (_options.expandUseReferences && refIt != _elementsById.end() &&
-        _useStack.count(refId) == 0 &&
+        IsSvgElement(refIt->second) && _useStack.count(refId) == 0 &&
         (refIt->second->name == "symbol" || refIt->second->name == "g" ||
          refIt->second->name == "svg")) {
       auto* useGroup = convertUseContainer(element, refIt->second, inheritedStyle, depth);
@@ -573,7 +1596,7 @@ Layer* SVGParserContext::convertToLayer(const std::shared_ptr<DOMNode>& element,
       // A <use> referencing a shape converts that shape's content into this layer, so the
       // referenced element's SMIL animations belong to this instance as well. Registering them on
       // the <use> element itself would find nothing: the animations live on the referenced node.
-      if (refIt != _elementsById.end() && refIt->second != element) {
+      if (refIt != _elementsById.end() && IsSvgElement(refIt->second) && refIt->second != element) {
         registerAnimatedElement(refIt->second, layer);
       }
     }
@@ -657,7 +1680,7 @@ static MarkerPoint GetPathStartPoint(const PathData* pathData) {
   if (verbs.size() >= 2 && points.size() >= 2) {
     float dx = points[1].x - points[0].x;
     float dy = points[1].y - points[0].y;
-    result.angle = std::atan2(dy, dx);
+    result.angle = (dx == 0.0f && dy == 0.0f) ? 0.0f : std::atan2(dy, dx);
   }
   return result;
 }
@@ -695,7 +1718,7 @@ static MarkerPoint GetPathEndPoint(const PathData* pathData) {
     }
     float dx = points[endIdx].x - points[prevIdx].x;
     float dy = points[endIdx].y - points[prevIdx].y;
-    result.angle = std::atan2(dy, dx);
+    result.angle = (dx == 0.0f && dy == 0.0f) ? 0.0f : std::atan2(dy, dx);
   }
   return result;
 }
@@ -759,15 +1782,34 @@ std::vector<Layer*> SVGParserContext::expandMarkers(const std::shared_ptr<DOMNod
   if (shapeElement && shapeElement->nodeType() == NodeType::Path) {
     pathData = static_cast<Path*>(shapeElement)->data;
   }
+  PathData fallbackPathData = {};
+  if (!pathData) {
+    if (element->name == "line") {
+      float x1 = parseLength(getAttribute(element, "x1"), _viewBoxWidth);
+      float y1 = parseLength(getAttribute(element, "y1"), _viewBoxHeight);
+      float x2 = parseLength(getAttribute(element, "x2"), _viewBoxWidth);
+      float y2 = parseLength(getAttribute(element, "y2"), _viewBoxHeight);
+      fallbackPathData.moveTo(x1, y1);
+      fallbackPathData.lineTo(x2, y2);
+    } else if (element->name == "path") {
+      auto d = getAttribute(element, "d");
+      if (!d.empty()) {
+        fallbackPathData = PathDataFromSVGString(d);
+      }
+    } else if (element->name == "polyline" || element->name == "polygon") {
+      fallbackPathData = parsePoints(getAttribute(element, "points"), element->name == "polygon");
+    }
+    if (!fallbackPathData.isEmpty()) {
+      pathData = &fallbackPathData;
+    }
+  }
   if (!pathData) {
     return markerLayers;
   }
 
   // Get the stroke width from the referencing element for markerUnits="strokeWidth".
-  std::string strokeWidthStr = getAttribute(element, "stroke-width");
-  if (strokeWidthStr.empty()) {
-    strokeWidthStr = inheritedStyle.strokeWidth;
-  }
+  std::string strokeWidthStr =
+      ResolveStyleValue(getAttribute(element, "stroke-width"), inheritedStyle.strokeWidth);
   float strokeWidth = strokeWidthStr.empty() ? 1.0f : parseLength(strokeWidthStr, _viewBoxWidth);
 
   // Create marker-start layer.
@@ -810,7 +1852,7 @@ Layer* SVGParserContext::createMarkerLayer(const std::string& markerId, const Ma
     return nullptr;
   }
   auto markerDef = markerIt->second;
-  if (markerDef->name != "marker") {
+  if (!IsSvgElement(markerDef) || markerDef->name != "marker") {
     return nullptr;
   }
 
@@ -821,6 +1863,14 @@ Layer* SVGParserContext::createMarkerLayer(const std::string& markerId, const Ma
   std::string orientStr = getAttribute(markerDef, "orient", "0");
   std::string markerUnitsStr = getAttribute(markerDef, "markerUnits", "strokeWidth");
 
+  auto viewBox = parseViewBox(getAttribute(markerDef, "viewBox"));
+  Matrix viewBoxMatrix = Matrix::Identity();
+  if (viewBox.size() >= 4 && std::isfinite(viewBox[2]) && std::isfinite(viewBox[3]) &&
+      viewBox[2] > 0.0f && viewBox[3] > 0.0f && markerWidth > 0.0f && markerHeight > 0.0f) {
+    viewBoxMatrix = ComputeViewBoxMatrix(viewBox, markerWidth, markerHeight,
+                                         getAttribute(markerDef, "preserveAspectRatio"));
+  }
+
   float angle = 0;
   if (orientStr == "auto" || orientStr == "auto-start-reverse") {
     angle = point.angle;
@@ -828,20 +1878,13 @@ Layer* SVGParserContext::createMarkerLayer(const std::string& markerId, const Ma
     angle = strtof(orientStr.c_str(), nullptr) * 3.14159265358979323846f / 180.0f;
   }
 
-  float cosA = std::cos(angle);
-  float sinA = std::sin(angle);
-
-  // Build marker transform: translate(point) * rotate(angle) * scale * translate(-refX, -refY)
-  // For markerUnits="strokeWidth" (default), scale by strokeWidth.
-  float scale = (markerUnitsStr != "userSpaceOnUse") ? strokeWidth : 1.0f;
-
-  Matrix markerMatrix = {};
-  markerMatrix.a = cosA * scale;
-  markerMatrix.b = sinA * scale;
-  markerMatrix.c = -sinA * scale;
-  markerMatrix.d = cosA * scale;
-  markerMatrix.tx = point.x - (cosA * scale * refX - sinA * scale * refY);
-  markerMatrix.ty = point.y - (sinA * scale * refX + cosA * scale * refY);
+  // The marker's own coordinates are fitted from its viewBox into the marker viewport, scaled by
+  // markerUnits, then rotated and anchored so (refX, refY) lands on the path point.
+  float unitScale = (markerUnitsStr != "userSpaceOnUse") ? strokeWidth : 1.0f;
+  Matrix markerMatrix = Matrix::Translate(point.x, point.y) *
+                        Matrix::Rotate(angle * 180.0f / 3.14159265358979323846f) *
+                        Matrix::Scale(unitScale, unitScale) * viewBoxMatrix *
+                        Matrix::Translate(-refX, -refY);
 
   auto markerLayer = _document->makeNode<Layer>();
   markerLayer->matrix = markerMatrix;
@@ -882,7 +1925,13 @@ void SVGParserContext::convertChildren(const std::shared_ptr<DOMNode>& element,
                                        std::vector<Element*>& contents,
                                        const InheritedStyle& inheritedStyle,
                                        ShadowOnlyType shadowOnlyType) {
+  if (!IsSvgElement(element)) {
+    return;
+  }
   const auto& tag = element->name;
+  if (tag == "use" && isUseTargetHidden(element)) {
+    return;
+  }
 
   // Handle text element specially - it returns a Group with Text.
   if (tag == "text") {
@@ -902,7 +1951,7 @@ void SVGParserContext::convertChildren(const std::shared_ptr<DOMNode>& element,
   } else if (tag == "use") {
     std::string refId = resolveUrl(getHrefAttribute(element));
     auto it = _elementsById.find(refId);
-    if (it != _elementsById.end() && it->second->name == "image") {
+    if (it != _elementsById.end() && IsSvgElement(it->second) && it->second->name == "image") {
       skipFillStroke = true;
     }
   }
@@ -935,16 +1984,12 @@ void SVGParserContext::convertChildren(const std::shared_ptr<DOMNode>& element,
       InheritedStyle effectiveStyle = inheritedStyle;
       if (tag == "use") {
         std::string refId = resolveUrl(getHrefAttribute(element));
-        auto it = _defs.find(refId);
-        if (it != _defs.end()) {
-          std::string refFill = getAttribute(it->second, "fill");
-          if (!refFill.empty()) {
-            effectiveStyle.fill = refFill;
-          }
-          std::string refStroke = getAttribute(it->second, "stroke");
-          if (!refStroke.empty()) {
-            effectiveStyle.stroke = refStroke;
-          }
+        auto it = _elementsById.find(refId);
+        if (it != _elementsById.end() && IsSvgElement(it->second)) {
+          InheritedStyle refStyle = computeInheritedStyle(it->second, effectiveStyle);
+          effectiveStyle.fill = refStyle.fill;
+          effectiveStyle.stroke = refStyle.stroke;
+          effectiveStyle.color = refStyle.color;
         }
       }
       addFillStroke(element, contents, effectiveStyle);
@@ -952,6 +1997,9 @@ void SVGParserContext::convertChildren(const std::shared_ptr<DOMNode>& element,
   }
 }
 Element* SVGParserContext::convertElement(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return nullptr;
+  }
   const auto& tag = element->name;
 
   Element* result = nullptr;
@@ -1109,20 +2157,73 @@ static std::string NormalizeTextWhitespace(const std::string& text) {
   return normalized;
 }
 
+static void AppendTrimmedFontFamily(const std::string& value, std::vector<std::string>* families) {
+  if (families == nullptr) {
+    return;
+  }
+  size_t start = value.find_first_not_of(" \t\r\n");
+  if (start == std::string::npos) {
+    return;
+  }
+  size_t end = value.find_last_not_of(" \t\r\n");
+  families->push_back(value.substr(start, end - start + 1));
+}
+
+// Splits a CSS font-family value into unquoted, trimmed family names. Commas inside quotes do not
+// split, and backslash escapes are resolved so names escaped by EscapeCssFontFamily match their
+// @font-face declarations.
+static std::vector<std::string> ParseFontFamilyList(const std::string& value) {
+  std::vector<std::string> families = {};
+  std::string current = {};
+  char quote = 0;
+  for (size_t index = 0; index < value.size(); ++index) {
+    char character = value[index];
+    if (character == '\\' && index + 1 < value.size()) {
+      current += value[++index];
+      continue;
+    }
+    if (quote != 0) {
+      if (character == quote) {
+        quote = 0;
+      } else {
+        current += character;
+      }
+      continue;
+    }
+    if (character == '\'' || character == '"') {
+      quote = character;
+      continue;
+    }
+    if (character == ',') {
+      AppendTrimmedFontFamily(current, &families);
+      current.clear();
+      continue;
+    }
+    current += character;
+  }
+  AppendTrimmedFontFamily(current, &families);
+  return families;
+}
+
 // SVG font-family may list fallbacks ("A, B"); PAGX stores a single family, so keep the first.
 static std::string FirstFontFamily(const std::string& value) {
-  std::string first = value.substr(0, value.find(','));
-  size_t start = first.find_first_not_of(" \t\r\n");
-  size_t end = first.find_last_not_of(" \t\r\n");
-  if (start == std::string::npos) {
-    return {};
+  auto families = ParseFontFamilyList(value);
+  return families.empty() ? std::string() : families.front();
+}
+
+// Returns the authored family from a CSS fallback chain, skipping the generated pagx-font-*
+// families that name embedded @font-face declarations.
+static std::string AuthoredFontFamily(const std::string& value) {
+  for (const auto& family : ParseFontFamilyList(value)) {
+    std::string key = family;
+    for (auto& character : key) {
+      character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+    }
+    if (key.rfind("pagx-font-", 0) != 0) {
+      return family;
+    }
   }
-  first = first.substr(start, end - start + 1);
-  if (first.size() >= 2 && (first.front() == '\'' || first.front() == '"') &&
-      first.back() == first.front()) {
-    first = first.substr(1, first.size() - 2);
-  }
-  return first;
+  return {};
 }
 
 // A Text run owns exactly one solid paint. Gradients, patterns and "none" need the element-level
@@ -1136,8 +2237,862 @@ static bool IsUrlPaint(const std::string& paint) {
   return paint.rfind("url(", 0) == 0;
 }
 
+// Resolves the CSS text-transform values that change only ASCII letter case. full-width and
+// full-size-kana require character folding and are left to the viewer.
+static int ResolveTextTransform(const std::string& value) {
+  if (value.find("uppercase") != std::string::npos) {
+    return 1;
+  }
+  if (value.find("lowercase") != std::string::npos) {
+    return 2;
+  }
+  if (value.find("capitalize") != std::string::npos) {
+    return 3;
+  }
+  return 0;
+}
+
+static void ApplyTextTransform(std::string* text, int textTransform) {
+  if (text == nullptr) {
+    return;
+  }
+  if (textTransform == 1) {
+    for (auto& ch : *text) {
+      if (ch >= 'a' && ch <= 'z') {
+        ch = static_cast<char>(ch - ('a' - 'A'));
+      }
+    }
+    return;
+  }
+  if (textTransform == 2) {
+    for (auto& ch : *text) {
+      if (ch >= 'A' && ch <= 'Z') {
+        ch = static_cast<char>(ch + ('a' - 'A'));
+      }
+    }
+    return;
+  }
+  if (textTransform == 3) {
+    bool wordStart = true;
+    for (auto& ch : *text) {
+      const bool letter = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+      if (letter && wordStart && ch >= 'a' && ch <= 'z') {
+        ch = static_cast<char>(ch - ('a' - 'A'));
+      }
+      wordStart = !letter && ch != '\'';
+    }
+  }
+}
+
+// Maps the SVG text-decoration tokens Ardot can represent. Overline has no Ardot enum and is
+// ignored; when both underline and line-through are present underline wins.
+static int ResolveTextDecoration(const std::string& value) {
+  if (value.find("underline") != std::string::npos) {
+    return 1;
+  }
+  if (value.find("line-through") != std::string::npos) {
+    return 2;
+  }
+  return 0;
+}
+
+static std::string ToLowerAscii(std::string value) {
+  for (auto& ch : value) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return value;
+}
+
+static bool IsInheritValue(const std::string& value) {
+  return ToLowerAscii(TrimWhitespace(value)) == "inherit";
+}
+
+static std::string ResolveStyleValue(const std::string& value, const std::string& inheritedValue) {
+  if (!value.empty() && !IsInheritValue(value)) {
+    return value;
+  }
+  if (!inheritedValue.empty() && !IsInheritValue(inheritedValue)) {
+    return inheritedValue;
+  }
+  return {};
+}
+
+static TextAnchor ParseTextAnchor(const std::string& value) {
+  std::string anchor = ToLowerAscii(TrimWhitespace(value));
+  if (anchor == "middle") {
+    return TextAnchor::Center;
+  }
+  if (anchor == "end") {
+    return TextAnchor::End;
+  }
+  return TextAnchor::Start;
+}
+
+static bool IsCssIdentifierChar(char ch) {
+  auto byte = static_cast<unsigned char>(ch);
+  return std::isalnum(byte) != 0 || ch == '-' || ch == '_';
+}
+
+static void AppendStyleElementText(const std::shared_ptr<DOMNode>& styleNode, std::string* output) {
+  if (styleNode == nullptr || output == nullptr) {
+    return;
+  }
+  for (auto child = styleNode->getFirstChild(); child; child = child->getNextSibling()) {
+    if (child->type == DOMNodeType::Text) {
+      output->append(child->name);
+    }
+  }
+}
+
+static void CollectWoff2StyleText(const std::shared_ptr<DOMNode>& node, std::string* output) {
+  if (node == nullptr || output == nullptr || !IsSvgElement(node)) {
+    return;
+  }
+  if (node->name == "style") {
+    AppendStyleElementText(node, output);
+    return;
+  }
+  for (auto child = node->getFirstChild(); child; child = child->getNextSibling()) {
+    if (child->type == DOMNodeType::Text) {
+      continue;
+    }
+    CollectWoff2StyleText(child, output);
+  }
+}
+
+struct ParsedWoff2FontFace {
+  std::string family = {};
+  std::string weight = {};
+  std::string style = {};
+  std::string dataUri = {};
+};
+
+static void ParseWoff2FontFaceDeclarations(const std::string& body, ParsedWoff2FontFace* face) {
+  if (face == nullptr) {
+    return;
+  }
+  size_t pos = 0;
+  while (pos < body.size()) {
+    while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos])) != 0) {
+      ++pos;
+    }
+    if (pos + 1 < body.size() && body[pos] == '/' && body[pos + 1] == '*') {
+      auto commentEnd = body.find("*/", pos + 2);
+      pos = commentEnd == std::string::npos ? body.size() : commentEnd + 2;
+      continue;
+    }
+    if (pos >= body.size()) {
+      break;
+    }
+    if (body[pos] == ';') {
+      ++pos;
+      continue;
+    }
+    size_t nameStart = pos;
+    while (pos < body.size() && body[pos] != ':' && body[pos] != ';') {
+      ++pos;
+    }
+    std::string name = TrimWhitespace(body.substr(nameStart, pos - nameStart));
+    if (pos >= body.size() || body[pos] != ':') {
+      if (pos < body.size()) {
+        ++pos;
+      }
+      continue;
+    }
+    ++pos;
+    size_t valueStart = pos;
+    int parenDepth = 0;
+    char quote = 0;
+    while (pos < body.size()) {
+      char ch = body[pos];
+      if (quote != 0) {
+        if (ch == quote) {
+          quote = 0;
+        }
+        ++pos;
+        continue;
+      }
+      if (ch == '\'' || ch == '"') {
+        quote = ch;
+        ++pos;
+        continue;
+      }
+      if (ch == '(') {
+        ++parenDepth;
+        ++pos;
+        continue;
+      }
+      if (ch == ')') {
+        if (parenDepth > 0) {
+          --parenDepth;
+        }
+        ++pos;
+        continue;
+      }
+      if (ch == ';' && parenDepth == 0) {
+        break;
+      }
+      ++pos;
+    }
+    std::string value = TrimWhitespace(body.substr(valueStart, pos - valueStart));
+    if (pos < body.size() && body[pos] == ';') {
+      ++pos;
+    }
+    std::string lowerName = ToLowerAscii(name);
+    if (lowerName == "font-family") {
+      face->family = FirstFontFamily(value);
+      continue;
+    }
+    if (lowerName == "font-weight") {
+      face->weight = TrimWhitespace(value);
+      continue;
+    }
+    if (lowerName == "font-style") {
+      face->style = TrimWhitespace(value);
+      continue;
+    }
+    if (lowerName != "src") {
+      continue;
+    }
+    std::string lowerValue = ToLowerAscii(value);
+    size_t search = 0;
+    while (search < value.size()) {
+      size_t urlStart = lowerValue.find("url(", search);
+      if (urlStart == std::string::npos) {
+        break;
+      }
+      size_t cursor = urlStart + 4;
+      while (cursor < value.size() &&
+             std::isspace(static_cast<unsigned char>(value[cursor])) != 0) {
+        ++cursor;
+      }
+      std::string inner = {};
+      if (cursor < value.size() && (value[cursor] == '\'' || value[cursor] == '"')) {
+        char quoteChar = value[cursor];
+        size_t endQuote = value.find(quoteChar, cursor + 1);
+        if (endQuote == std::string::npos) {
+          break;
+        }
+        inner = value.substr(cursor + 1, endQuote - cursor - 1);
+        search = endQuote + 1;
+      } else {
+        size_t endParen = value.find(')', cursor);
+        if (endParen == std::string::npos) {
+          break;
+        }
+        inner = value.substr(cursor, endParen - cursor);
+        search = endParen + 1;
+      }
+      inner = TrimWhitespace(inner);
+      std::string prefix = ToLowerAscii(inner.substr(0, std::min<size_t>(inner.size(), 24)));
+      if (prefix.rfind("data:font/woff2", 0) == 0) {
+        face->dataUri = inner;
+        break;
+      }
+    }
+  }
+}
+
+static void ParseWoff2FontFaceRules(const std::string& cssContent,
+                                    std::vector<ParsedWoff2FontFace>* fontFaces) {
+  if (fontFaces == nullptr) {
+    return;
+  }
+  static constexpr const char* FONT_FACE_RULE = "@font-face";
+  static constexpr size_t FONT_FACE_RULE_LENGTH = 10;
+  size_t pos = 0;
+  while (pos < cssContent.size()) {
+    if (pos + 1 < cssContent.size() && cssContent[pos] == '/' && cssContent[pos + 1] == '*') {
+      auto commentEnd = cssContent.find("*/", pos + 2);
+      pos = commentEnd == std::string::npos ? cssContent.size() : commentEnd + 2;
+      continue;
+    }
+    if (cssContent[pos] != '@') {
+      ++pos;
+      continue;
+    }
+    if (pos + FONT_FACE_RULE_LENGTH > cssContent.size()) {
+      break;
+    }
+    bool matches = true;
+    for (size_t index = 0; index < FONT_FACE_RULE_LENGTH; ++index) {
+      auto actual =
+          static_cast<char>(std::tolower(static_cast<unsigned char>(cssContent[pos + index])));
+      if (actual != FONT_FACE_RULE[index]) {
+        matches = false;
+        break;
+      }
+    }
+    if (!matches) {
+      ++pos;
+      continue;
+    }
+    size_t afterRule = pos + FONT_FACE_RULE_LENGTH;
+    if (afterRule < cssContent.size() && IsCssIdentifierChar(cssContent[afterRule])) {
+      ++pos;
+      continue;
+    }
+    size_t openBrace = cssContent.find('{', afterRule);
+    if (openBrace == std::string::npos) {
+      break;
+    }
+    size_t closeBrace = cssContent.find('}', openBrace + 1);
+    if (closeBrace == std::string::npos) {
+      break;
+    }
+    ParsedWoff2FontFace face = {};
+    ParseWoff2FontFaceDeclarations(cssContent.substr(openBrace + 1, closeBrace - openBrace - 1),
+                                   &face);
+    std::string familyKey = ToLowerAscii(TrimWhitespace(face.family));
+    if (!familyKey.empty() && !face.dataUri.empty()) {
+      face.family = familyKey;
+      fontFaces->push_back(std::move(face));
+    }
+    pos = closeBrace + 1;
+  }
+}
+
+static std::string NormalizeWoff2Weight(const std::string& value) {
+  const std::string lower = ToLowerAscii(TrimWhitespace(value));
+  if (lower.empty() || lower == "normal") {
+    return "400";
+  }
+  if (lower == "bold" || lower == "bolder") {
+    return "700";
+  }
+  if (lower == "lighter") {
+    return "300";
+  }
+  char* end = nullptr;
+  long number = std::strtol(lower.c_str(), &end, 10);
+  if (end == lower.c_str() || number <= 0) {
+    return "400";
+  }
+  if (number < 1) {
+    number = 1;
+  }
+  if (number > 1000) {
+    number = 1000;
+  }
+  return std::to_string(number);
+}
+
+static std::string NormalizeWoff2Style(const std::string& value) {
+  const std::string lower = ToLowerAscii(TrimWhitespace(value));
+  return (lower == "italic" || lower == "oblique") ? "italic" : "normal";
+}
+
+static std::string MakeWoff2FaceKey(const std::string& family, const std::string& weight,
+                                    const std::string& style) {
+  return family + "\x1f" + NormalizeWoff2Weight(weight) + "\x1f" + NormalizeWoff2Style(style);
+}
+
+template <typename FaceMap>
+static std::string SelectWoff2FaceKey(const FaceMap& faces, const std::string& fontFamilyList,
+                                      const std::string& weight, const std::string& style) {
+  const std::string wantedWeight = NormalizeWoff2Weight(weight);
+  const std::string wantedStyle = NormalizeWoff2Style(style);
+  const int wantedWeightNumber = std::atoi(wantedWeight.c_str());
+  for (const auto& family : ParseFontFamilyList(fontFamilyList)) {
+    const std::string familyKey = ToLowerAscii(family);
+    std::string bestKey = {};
+    int bestWeightDistance = 0;
+    bool bestStyleMatched = false;
+    for (const auto& entry : faces) {
+      const auto& key = entry.first;
+      std::string faceFamily = key;
+      std::string faceWeight = "400";
+      std::string faceStyle = "normal";
+      const auto firstSeparator = key.find('\x1f');
+      if (firstSeparator != std::string::npos) {
+        faceFamily = key.substr(0, firstSeparator);
+        const auto secondSeparator = key.find('\x1f', firstSeparator + 1);
+        if (secondSeparator != std::string::npos) {
+          faceWeight = key.substr(firstSeparator + 1, secondSeparator - firstSeparator - 1);
+          faceStyle = key.substr(secondSeparator + 1);
+        }
+      }
+      if (faceFamily != familyKey) {
+        continue;
+      }
+      const bool styleMatched = faceStyle == wantedStyle;
+      const int distance = std::abs(std::atoi(faceWeight.c_str()) - wantedWeightNumber);
+      if (bestKey.empty() || (styleMatched && !bestStyleMatched) ||
+          (styleMatched == bestStyleMatched && distance < bestWeightDistance)) {
+        bestKey = key;
+        bestWeightDistance = distance;
+        bestStyleMatched = styleMatched;
+      }
+    }
+    if (!bestKey.empty()) {
+      return bestKey;
+    }
+  }
+  return {};
+}
+
+void SVGParserContext::collectWoff2FontFaces(const std::shared_ptr<DOMNode>& root) {
+  if (root == nullptr || !IsSvgElement(root)) {
+    return;
+  }
+  std::string cssText = {};
+  CollectWoff2StyleText(root, &cssText);
+  if (cssText.empty()) {
+    return;
+  }
+  std::vector<ParsedWoff2FontFace> fontFaces = {};
+  ParseWoff2FontFaceRules(cssText, &fontFaces);
+  static constexpr size_t MAX_WOFF2_DECODED_SIZE = 64u * 1024u * 1024u;
+  for (const auto& entry : fontFaces) {
+    auto decoded = DecodeBase64DataURI(entry.dataUri);
+    if (decoded == nullptr || decoded->empty()) {
+      continue;
+    }
+    size_t finalSize = woff2::ComputeWOFF2FinalSize(decoded->bytes(), decoded->size());
+    if (finalSize == 0 || finalSize > MAX_WOFF2_DECODED_SIZE) {
+      continue;
+    }
+    std::vector<uint8_t> sfnt(finalSize);
+    if (!woff2::ConvertWOFF2ToTTF(sfnt.data(), sfnt.size(), decoded->bytes(), decoded->size())) {
+      continue;
+    }
+    auto typeface = tgfx::Typeface::MakeFromBytes(sfnt.data(), sfnt.size(), 0);
+    if (typeface == nullptr) {
+      continue;
+    }
+    const std::string faceKey = MakeWoff2FaceKey(entry.family, entry.weight, entry.style);
+    auto& face = _woff2FontFaces[faceKey];
+    face.typeface = std::move(typeface);
+  }
+}
+
+Font* SVGParserContext::getOrCreateWoff2Font(const std::string& familyKey) {
+  auto cached = _woff2PAGXFonts.find(familyKey);
+  if (cached != _woff2PAGXFonts.end()) {
+    return cached->second;
+  }
+  if (_document == nullptr || _woff2FailedFamilies.count(familyKey) > 0) {
+    return nullptr;
+  }
+  auto faceIt = _woff2FontFaces.find(familyKey);
+  if (faceIt == _woff2FontFaces.end() || faceIt->second.typeface == nullptr) {
+    _woff2FailedFamilies.insert(familyKey);
+    return nullptr;
+  }
+  auto typeface = faceIt->second.typeface;
+  int unitsPerEm = typeface->unitsPerEm();
+  size_t glyphCount = typeface->glyphsCount();
+  if (!typeface->hasOutlines() || unitsPerEm <= 0 || glyphCount <= 1 || glyphCount > 65536u) {
+    _woff2FailedFamilies.insert(familyKey);
+    return nullptr;
+  }
+  tgfx::Font tgfxFont(typeface, static_cast<float>(unitsPerEm));
+  std::vector<Glyph*> glyphs = {};
+  glyphs.reserve(glyphCount - 1);
+  for (size_t glyphIndex = 1; glyphIndex < glyphCount; ++glyphIndex) {
+    auto glyphID = static_cast<tgfx::GlyphID>(glyphIndex);
+    auto* glyph = _document->makeNode<Glyph>();
+    float advance = tgfxFont.getAdvance(glyphID);
+    if (!std::isfinite(advance)) {
+      _woff2FailedFamilies.insert(familyKey);
+      return nullptr;
+    }
+    glyph->advance = advance;
+    tgfx::Path glyphPath = {};
+    if (!tgfxFont.getPath(glyphID, &glyphPath)) {
+      _woff2FailedFamilies.insert(familyKey);
+      return nullptr;
+    }
+    if (!glyphPath.isEmpty()) {
+      auto pathData = _document->makeNode<PathData>();
+      if (!TGFXPathToPathData(glyphPath, pathData, 200000, 0.25f) || pathData->isEmpty()) {
+        _woff2FailedFamilies.insert(familyKey);
+        return nullptr;
+      }
+      glyph->path = pathData;
+    }
+    glyphs.push_back(glyph);
+  }
+  auto* font = _document->makeNode<Font>(generateUniqueId("font"));
+  font->unitsPerEm = unitsPerEm;
+  font->glyphs = std::move(glyphs);
+  _woff2PAGXFonts.emplace(familyKey, font);
+  return font;
+}
+
+std::string SVGParserContext::findWoff2FamilyKey(const std::string& fontFamilyList) const {
+  if (_woff2FontFaces.empty()) {
+    return {};
+  }
+  for (const auto& family : ParseFontFamilyList(fontFamilyList)) {
+    std::string key = ToLowerAscii(family);
+    auto found = _woff2FontFaces.find(key);
+    if (found != _woff2FontFaces.end() && found->second.typeface != nullptr) {
+      return key;
+    }
+  }
+  const std::string selected = SelectWoff2FaceKey(_woff2FontFaces, fontFamilyList, "", "");
+  if (selected.empty()) {
+    return {};
+  }
+  auto found = _woff2FontFaces.find(selected);
+  return found != _woff2FontFaces.end() && found->second.typeface != nullptr ? selected
+                                                                             : std::string();
+}
+
+bool SVGParserContext::hasWoff2TextFont(const std::shared_ptr<DOMNode>& element,
+                                        const InheritedStyle& inheritedStyle) {
+  if (element == nullptr || _woff2FontFaces.empty()) {
+    return false;
+  }
+  std::string hostFamily = getAttribute(element, "font-family");
+  if (hostFamily.empty()) {
+    hostFamily = inheritedStyle.fontFamily;
+  }
+  std::string hostWeight =
+      ResolveStyleValue(getAttribute(element, "font-weight"), inheritedStyle.fontWeight);
+  std::string hostStyle =
+      ResolveStyleValue(getAttribute(element, "font-style"), inheritedStyle.fontStyle);
+  if (!SelectWoff2FaceKey(_woff2FontFaces, hostFamily, hostWeight, hostStyle).empty()) {
+    return true;
+  }
+  for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+    if (!IsSvgElement(child) || child->name != "tspan") {
+      continue;
+    }
+    std::string tspanFamily = getAttribute(child, "font-family");
+    if (tspanFamily.empty()) {
+      tspanFamily = hostFamily;
+    }
+    std::string tspanWeight = ResolveStyleValue(getAttribute(child, "font-weight"), hostWeight);
+    std::string tspanStyle = ResolveStyleValue(getAttribute(child, "font-style"), hostStyle);
+    if (!SelectWoff2FaceKey(_woff2FontFaces, tspanFamily, tspanWeight, tspanStyle).empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void CollectTextRunContent(const std::shared_ptr<DOMNode>& node, std::string* output) {
+  if (node == nullptr || output == nullptr) {
+    return;
+  }
+  for (auto child = node->getFirstChild(); child; child = child->getNextSibling()) {
+    if (child->type == DOMNodeType::Text) {
+      output->append(child->name);
+    } else if (IsSvgElement(child) && child->name == "tspan") {
+      CollectTextRunContent(child, output);
+    }
+  }
+}
+
+static bool HasDirectChild(const std::shared_ptr<DOMNode>& element, const std::string& name) {
+  if (element == nullptr) {
+    return false;
+  }
+  for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+    if (IsSvgElement(child) && child->name == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct Woff2TextRunSpec {
+  std::shared_ptr<DOMNode> node = nullptr;
+  std::string familyKey = {};
+  std::string fontWeight = {};
+  std::string fontStyle = {};
+  std::string rawText = {};
+  float fontSize = DEFAULT_FONT_SIZE;
+  std::vector<float> xValues = {};
+  std::vector<float> yValues = {};
+  std::vector<float> dxValues = {};
+  std::vector<float> dyValues = {};
+};
+
+struct Woff2GlyphRunData {
+  std::string familyKey = {};
+  float fontSize = DEFAULT_FONT_SIZE;
+  std::vector<uint16_t> glyphs = {};
+  std::vector<float> xs = {};
+  std::vector<float> ys = {};
+};
+
+// XMLDOM keeps whitespace-only text nodes only inside xml:space="preserve" scopes, so exported
+// standalone space <tspan> children arrive as real text nodes while legacy files without the
+// attribute keep dropping them.
+Group* SVGParserContext::convertWoff2Text(const std::shared_ptr<DOMNode>& element,
+                                          const InheritedStyle& inheritedStyle) {
+  if (element == nullptr || _document == nullptr) {
+    return nullptr;
+  }
+  if (HasDirectChild(element, "textPath")) {
+    return nullptr;
+  }
+  std::string hostFamilyRaw = getAttribute(element, "font-family");
+  if (hostFamilyRaw.empty()) {
+    hostFamilyRaw = inheritedStyle.fontFamily;
+  }
+  std::string hostWeight =
+      ResolveStyleValue(getAttribute(element, "font-weight"), inheritedStyle.fontWeight);
+  std::string hostStyle =
+      ResolveStyleValue(getAttribute(element, "font-style"), inheritedStyle.fontStyle);
+  const std::string hostFamilyKey =
+      SelectWoff2FaceKey(_woff2FontFaces, hostFamilyRaw, hostWeight, hostStyle);
+  std::string hostFontSizeAttr = getAttribute(element, "font-size");
+  if (hostFontSizeAttr.empty()) {
+    hostFontSizeAttr = inheritedStyle.fontSize;
+  }
+  float hostFontSize =
+      hostFontSizeAttr.empty() ? DEFAULT_FONT_SIZE : parseLength(hostFontSizeAttr, _viewBoxHeight);
+  if (!std::isfinite(hostFontSize) || hostFontSize < 0) {
+    hostFontSize = DEFAULT_FONT_SIZE;
+  }
+  std::string hostXAttr = getAttribute(element, "x");
+  std::string hostYAttr = getAttribute(element, "y");
+  auto hostXValues = ParseFloatList(hostXAttr);
+  auto hostYValues = ParseFloatList(hostYAttr);
+  float hostOriginX = !hostXValues.empty()
+                          ? hostXValues.front()
+                          : (hostXAttr.empty() ? 0.0f : parseLength(hostXAttr, _viewBoxWidth));
+  float hostOriginY = !hostYValues.empty()
+                          ? hostYValues.front()
+                          : (hostYAttr.empty() ? 0.0f : parseLength(hostYAttr, _viewBoxHeight));
+  if (!std::isfinite(hostOriginX)) {
+    hostOriginX = 0.0f;
+  }
+  if (!std::isfinite(hostOriginY)) {
+    hostOriginY = 0.0f;
+  }
+  const bool hasTspan = HasDirectChild(element, "tspan");
+  const bool hostPreservesSpace = getAttribute(element, "xml:space") == "preserve";
+  std::vector<Woff2TextRunSpec> specs = {};
+  if (hasTspan) {
+    for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+      Woff2TextRunSpec spec = {};
+      if (IsSvgElement(child) && child->name == "tspan") {
+        spec.node = child;
+        CollectTextRunContent(child, &spec.rawText);
+        if (spec.rawText.empty()) {
+          continue;
+        }
+        std::string tspanFamily = getAttribute(child, "font-family");
+        if (tspanFamily.empty()) {
+          tspanFamily = hostFamilyRaw;
+        }
+        spec.fontWeight = ResolveStyleValue(getAttribute(child, "font-weight"), hostWeight);
+        spec.fontStyle = ResolveStyleValue(getAttribute(child, "font-style"), hostStyle);
+        spec.familyKey =
+            SelectWoff2FaceKey(_woff2FontFaces, tspanFamily, spec.fontWeight, spec.fontStyle);
+        std::string tspanSizeAttr = getAttribute(child, "font-size");
+        if (tspanSizeAttr.empty()) {
+          tspanSizeAttr = hostFontSizeAttr;
+        }
+        spec.fontSize =
+            tspanSizeAttr.empty() ? DEFAULT_FONT_SIZE : parseLength(tspanSizeAttr, _viewBoxHeight);
+        if (!std::isfinite(spec.fontSize) || spec.fontSize < 0) {
+          spec.fontSize = hostFontSize;
+        }
+      } else if (child->type == DOMNodeType::Text) {
+        spec.node = element;
+        spec.rawText = child->name;
+        if (spec.rawText.empty()) {
+          continue;
+        }
+        spec.familyKey = hostFamilyKey;
+        spec.fontWeight = hostWeight;
+        spec.fontStyle = hostStyle;
+        spec.fontSize = hostFontSize;
+      } else {
+        continue;
+      }
+      spec.xValues = ParseFloatList(getAttribute(spec.node, "x"));
+      spec.yValues = ParseFloatList(getAttribute(spec.node, "y"));
+      spec.dxValues = ParseFloatList(getAttribute(spec.node, "dx"));
+      spec.dyValues = ParseFloatList(getAttribute(spec.node, "dy"));
+      specs.push_back(std::move(spec));
+    }
+  } else {
+    Woff2TextRunSpec spec = {};
+    spec.node = element;
+    CollectTextRunContent(element, &spec.rawText);
+    if (!hostPreservesSpace) {
+      spec.rawText = NormalizeTextWhitespace(spec.rawText);
+    }
+    spec.familyKey = hostFamilyKey;
+    spec.fontWeight = hostWeight;
+    spec.fontStyle = hostStyle;
+    spec.fontSize = hostFontSize;
+    if (!spec.rawText.empty()) {
+      spec.xValues = ParseFloatList(getAttribute(element, "x"));
+      spec.yValues = ParseFloatList(getAttribute(element, "y"));
+      spec.dxValues = ParseFloatList(getAttribute(element, "dx"));
+      spec.dyValues = ParseFloatList(getAttribute(element, "dy"));
+      specs.push_back(std::move(spec));
+    }
+  }
+  if (specs.empty()) {
+    return nullptr;
+  }
+
+  std::vector<Woff2GlyphRunData> runs = {};
+  runs.reserve(specs.size());
+  bool hasAnchor = false;
+  float anchorX = 0.0f;
+  float anchorY = 0.0f;
+  float lastPenX = 0.0f;
+  float lastAdvance = 0.0f;
+  float lastY = 0.0f;
+  std::string concatenatedText = {};
+  for (const auto& spec : specs) {
+    auto faceIt = _woff2FontFaces.find(spec.familyKey);
+    if (spec.familyKey.empty() || faceIt == _woff2FontFaces.end() ||
+        faceIt->second.typeface == nullptr) {
+      return nullptr;
+    }
+    auto typeface = faceIt->second.typeface;
+    if (typeface->unitsPerEm() <= 0) {
+      return nullptr;
+    }
+    tgfx::Font measureFont(typeface, spec.fontSize);
+    Woff2GlyphRunData run = {};
+    run.familyKey = spec.familyKey;
+    run.fontSize = spec.fontSize;
+    concatenatedText.append(spec.rawText);
+    size_t textPosition = 0;
+    size_t glyphIndex = 0;
+    float penX =
+        spec.xValues.empty() ? (hasAnchor ? lastPenX + lastAdvance : hostOriginX) : spec.xValues[0];
+    float currentY = spec.yValues.empty() ? (hasAnchor ? lastY : hostOriginY) : spec.yValues[0];
+    while (textPosition < spec.rawText.size()) {
+      int32_t codePoint = 0;
+      size_t consumed = DecodeUTF8(spec.rawText.data() + textPosition,
+                                   spec.rawText.size() - textPosition, &codePoint);
+      if (consumed == 0) {
+        break;
+      }
+      textPosition += consumed;
+      if (glyphIndex < spec.xValues.size()) {
+        penX = spec.xValues[glyphIndex];
+      }
+      float glyphX = penX;
+      if (glyphIndex < spec.dxValues.size()) {
+        glyphX += spec.dxValues[glyphIndex];
+      }
+      float glyphY = glyphIndex < spec.yValues.size() ? spec.yValues[glyphIndex] : currentY;
+      if (glyphIndex < spec.dyValues.size()) {
+        glyphY += spec.dyValues[glyphIndex];
+      }
+      currentY = glyphY;
+      tgfx::GlyphID glyphID = typeface->getGlyphID(static_cast<tgfx::Unichar>(codePoint));
+      float advance = glyphID != 0 && spec.fontSize > 0 ? measureFont.getAdvance(glyphID) : 0.0f;
+      if (!std::isfinite(glyphX) || !std::isfinite(glyphY) || !std::isfinite(advance)) {
+        return nullptr;
+      }
+      run.glyphs.push_back(static_cast<uint16_t>(glyphID));
+      run.xs.push_back(glyphX);
+      run.ys.push_back(glyphY);
+      penX = glyphX + advance;
+      lastPenX = glyphX;
+      lastAdvance = advance;
+      lastY = glyphY;
+      if (!hasAnchor) {
+        anchorX = glyphX;
+        anchorY = glyphY;
+        hasAnchor = true;
+      }
+      ++glyphIndex;
+    }
+    if (run.glyphs.empty()) {
+      continue;
+    }
+    runs.push_back(std::move(run));
+  }
+  if (!hasAnchor || runs.empty()) {
+    return nullptr;
+  }
+
+  std::vector<Font*> runFonts = {};
+  runFonts.reserve(runs.size());
+  for (const auto& runData : runs) {
+    auto* font = getOrCreateWoff2Font(runData.familyKey);
+    if (font == nullptr) {
+      return nullptr;
+    }
+    runFonts.push_back(font);
+  }
+
+  auto group = _document->makeNode<Group>();
+  auto text = _document->makeNode<Text>();
+  text->text = concatenatedText;
+  text->position = {anchorX, anchorY};
+  // SVG y coordinates address the alphabetic baseline of the first glyph.
+  text->baseline = TextBaseline::Alphabetic;
+
+  std::string fontFamily = AuthoredFontFamily(hostFamilyRaw);
+  if (!fontFamily.empty()) {
+    text->fontFamily = fontFamily;
+  }
+  // Standard CSS only carries the real face weight and slant; map them back to PAGX fontStyle and
+  // keep italic's synthesis fallback instead of inventing synthetic flags.
+  const auto fontStyle = ResolveFontStyleSynthesis(hostWeight, hostStyle);
+  text->fontStyle = fontStyle.fontStyleName;
+  text->fauxBold = fontStyle.fauxBold;
+  text->fauxItalic = fontStyle.fauxItalic;
+  text->fontSize = hostFontSize;
+
+  std::string letterSpacing = getAttribute(element, "letter-spacing");
+  if (letterSpacing.empty()) {
+    letterSpacing = inheritedStyle.letterSpacing;
+  }
+  if (!letterSpacing.empty()) {
+    float letterSpacingValue = parseLength(letterSpacing, _viewBoxWidth);
+    if (std::isfinite(letterSpacingValue)) {
+      text->letterSpacing = letterSpacingValue;
+    }
+  }
+
+  std::string anchor = getAttribute(element, "text-anchor");
+  if (anchor.empty()) {
+    anchor = inheritedStyle.textAnchor;
+  }
+  text->textAnchor = ParseTextAnchor(anchor);
+  int decoration = ResolveTextDecoration(inheritedStyle.textDecoration);
+  if (decoration != 0) {
+    text->customData["text-decoration"] = std::to_string(decoration);
+  }
+
+  for (size_t runIndex = 0; runIndex < runs.size(); ++runIndex) {
+    const auto& runData = runs[runIndex];
+    auto* run = _document->makeNode<GlyphRun>();
+    run->font = runFonts[runIndex];
+    run->fontSize = runData.fontSize;
+    run->glyphs = runData.glyphs;
+    run->x = 0.0f;
+    float firstY = runData.ys.empty() ? anchorY : runData.ys.front();
+    run->y = firstY - anchorY;
+    run->positions.reserve(runData.xs.size());
+    for (size_t index = 0; index < runData.xs.size(); ++index) {
+      run->positions.push_back({runData.xs[index] - anchorX, runData.ys[index] - firstY});
+    }
+    text->glyphRuns.push_back(run);
+  }
+
+  group->elements.push_back(text);
+  std::string fillValue = ResolveStyleValue(getAttribute(element, "fill"), inheritedStyle.fill);
+  addFillStroke(element, group->elements, inheritedStyle, fillValue != "none");
+  return group;
+}
+
 Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
                                      const InheritedStyle& inheritedStyle) {
+  if (hasWoff2TextFont(element, inheritedStyle)) {
+    auto woff2Group = convertWoff2Text(element, inheritedStyle);
+    if (woff2Group != nullptr) {
+      return woff2Group;
+    }
+  }
   auto group = _document->makeNode<Group>();
 
   float x = parseLength(getAttribute(element, "x"), _viewBoxWidth);
@@ -1175,18 +3130,26 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
 
   // Collect the emitted runs: one per detected line, or a single combined run when a
   // <textPath> child turns the text into path-following text.
+  const bool preservesSpace = getAttribute(element, "xml:space") == "preserve";
   std::vector<TextLine> emittedRuns;
   if (state.textPathElement) {
-    auto normalized = NormalizeTextWhitespace(state.textContent);
+    auto normalized =
+        preservesSpace ? state.textContent : NormalizeTextWhitespace(state.textContent);
     if (!normalized.empty()) {
-      emittedRuns.push_back(TextLine{x, y, normalized});
+      emittedRuns.push_back(TextLine{x,
+                                     y,
+                                     normalized,
+                                     {},
+                                     1.0f,
+                                     ResolveTextDecoration(inheritedStyle.textDecoration),
+                                     ResolveTextTransform(inheritedStyle.textTransform)});
     }
   } else {
     for (const auto& line : state.lines) {
-      auto normalized = NormalizeTextWhitespace(line.text);
+      auto normalized = preservesSpace ? line.text : NormalizeTextWhitespace(line.text);
       if (!normalized.empty()) {
-        emittedRuns.push_back(
-            TextLine{line.startX, line.baseline, normalized, line.fill, line.fillOpacity});
+        emittedRuns.push_back(TextLine{line.startX, line.baseline, normalized, line.fill,
+                                       line.fillOpacity, line.decoration, line.textTransform});
       }
     }
   }
@@ -1205,46 +3168,36 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
     if (fontFamily.empty()) {
       fontFamily = inheritedStyle.fontFamily;
     }
-    fontFamily = FirstFontFamily(fontFamily);
+    fontFamily = AuthoredFontFamily(fontFamily);
 
     // Font weight: element attribute > inherited style.
     // SVG font-weight maps to fontStyle in PAGX (e.g., "Bold", "Light", "Black").
-    std::string fontWeight = getAttribute(element, "font-weight");
-    if (fontWeight.empty()) {
-      fontWeight = inheritedStyle.fontWeight;
-    }
+    std::string fontWeight =
+        ResolveStyleValue(getAttribute(element, "font-weight"), inheritedStyle.fontWeight);
     // Font style: element attribute > inherited style.
-    std::string fontStyleAttr = getAttribute(element, "font-style");
-    if (fontStyleAttr.empty()) {
-      fontStyleAttr = inheritedStyle.fontStyle;
-    }
+    std::string fontStyleAttr =
+        ResolveStyleValue(getAttribute(element, "font-style"), inheritedStyle.fontStyle);
     // Combine font-weight and font-style into the PAGX fontStyle attribute. Numeric
     // weights are rounded to the nearest 100 and mapped to OpenType keywords (Thin,
     // Light, Medium, SemiBold, Bold, ExtraBold, Black) so that 900 does not collapse
     // to 700.
-    auto fontStyleName = ResolveFontStyleName(fontWeight, fontStyleAttr);
+    const auto fontStyleSynthesis = ResolveFontStyleSynthesis(fontWeight, fontStyleAttr);
+    const std::string fontStyleName = fontStyleSynthesis.fontStyleName;
 
     // Letter spacing: element attribute > inherited style.
     std::string letterSpacing = getAttribute(element, "letter-spacing");
     if (letterSpacing.empty()) {
       letterSpacing = inheritedStyle.letterSpacing;
     }
-    float letterSpacingValue =
+    const float letterSpacingValue =
         letterSpacing.empty() ? 0.0f : parseLength(letterSpacing, _viewBoxWidth);
+    const bool hasLetterSpacing = !letterSpacing.empty();
 
     // Map SVG text-anchor to PAGX TextAnchor. SVG values: start (default), middle, end.
-    auto textAnchorValue = TextAnchor::Start;
-    if (anchor == "middle") {
-      textAnchorValue = TextAnchor::Center;
-    } else if (anchor == "end") {
-      textAnchorValue = TextAnchor::End;
-    }
+    const auto textAnchorValue = ParseTextAnchor(anchor);
 
     // Element-level fill; SVG defaults to black when nothing is specified.
-    std::string elementFill = getAttribute(element, "fill");
-    if (elementFill.empty()) {
-      elementFill = inheritedStyle.fill;
-    }
+    std::string elementFill = ResolveStyleValue(getAttribute(element, "fill"), inheritedStyle.fill);
     if (elementFill.empty()) {
       elementFill = "#000000";
     }
@@ -1283,7 +3236,9 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
     for (const auto& run : emittedRuns) {
       auto text = _document->makeNode<Text>();
       text->position = {run.startX, run.baseline};
-      text->text = run.text;
+      std::string transformedText = run.text;
+      ApplyTextTransform(&transformedText, run.textTransform);
+      text->text = transformedText;
       if (!fontFamily.empty()) {
         text->fontFamily = fontFamily;
       }
@@ -1291,10 +3246,15 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
       // SVG <text> y attribute specifies the alphabetic baseline position.
       text->baseline = TextBaseline::Alphabetic;
       text->fontStyle = fontStyleName;
-      if (!letterSpacing.empty()) {
+      text->fauxBold = fontStyleSynthesis.fauxBold;
+      text->fauxItalic = fontStyleSynthesis.fauxItalic;
+      if (hasLetterSpacing) {
         text->letterSpacing = letterSpacingValue;
       }
       text->textAnchor = textAnchorValue;
+      if (run.decoration != 0) {
+        text->customData["text-decoration"] = std::to_string(run.decoration);
+      }
       auto fill = run.fill.empty() ? elementFill : run.fill;
       if (!uniformFill && fill != "none") {
         auto runGroup = _document->makeNode<Group>();
@@ -1306,7 +3266,7 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
           fillNode->color = getColorSourceForRef(resolveUrl(fill), textBounds);
         } else {
           auto solidColor = _document->makeNode<SolidColor>();
-          solidColor->color = parseColor(fill);
+          solidColor->color = parseColorWithStyle(fill, inheritedStyle);
           fillNode->color = solidColor;
         }
         fillNode->alpha = run.fillOpacity;
@@ -1330,10 +3290,8 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
     // Runs may be the only place a paint is declared (a tspan fill with no <text> fill). When
     // every run agrees, use that paint for the group instead of the element default.
     if (uniformFill && !firstFill.empty()) {
-      std::string elementFill = getAttribute(element, "fill");
-      if (elementFill.empty()) {
-        elementFill = inheritedStyle.fill;
-      }
+      std::string elementFill =
+          ResolveStyleValue(getAttribute(element, "fill"), inheritedStyle.fill);
       if (elementFill.empty()) {
         elementFill = "#000000";
       }
@@ -1341,10 +3299,8 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
       // different colour, or the same colour with a different opacity (the element-level
       // addFillStroke would otherwise swallow the tspan's fill-opacity).
       float elementFillOpacity = 1.0f;
-      std::string elementOpacityAttr = getAttribute(element, "fill-opacity");
-      if (elementOpacityAttr.empty()) {
-        elementOpacityAttr = inheritedStyle.fillOpacity;
-      }
+      std::string elementOpacityAttr =
+          ResolveStyleValue(getAttribute(element, "fill-opacity"), inheritedStyle.fillOpacity);
       if (!elementOpacityAttr.empty()) {
         elementFillOpacity = std::strtof(elementOpacityAttr.c_str(), nullptr);
       }
@@ -1362,7 +3318,7 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
   if (!groupFill.empty()) {
     auto fillNode = _document->makeNode<Fill>();
     auto solidColor = _document->makeNode<SolidColor>();
-    solidColor->color = parseColor(groupFill);
+    solidColor->color = parseColorWithStyle(groupFill, inheritedStyle);
     fillNode->color = solidColor;
     fillNode->alpha = groupFillOpacity;
     group->elements.push_back(fillNode);
@@ -1381,8 +3337,31 @@ Group* SVGParserContext::convertText(const std::shared_ptr<DOMNode>& element,
   return group;
 }
 
+void SVGParserContext::advanceTextPosition(const std::shared_ptr<DOMNode>& element,
+                                           TextWalkState* state) {
+  if (element == nullptr || state == nullptr) {
+    return;
+  }
+  auto xAttribute = getAttribute(element, "x");
+  auto yAttribute = getAttribute(element, "y");
+  if (!xAttribute.empty()) {
+    state->currentX = parseLength(xAttribute, _viewBoxWidth);
+  } else {
+    state->currentX += parseLengthEm(getAttribute(element, "dx"), _viewBoxWidth, state->fontSize);
+  }
+  if (!yAttribute.empty()) {
+    state->currentY = parseLength(yAttribute, _viewBoxHeight);
+  } else {
+    state->currentY += parseLengthEm(getAttribute(element, "dy"), _viewBoxHeight, state->fontSize);
+  }
+}
+
 void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
-                                       TextWalkState* state, const InheritedStyle& parentStyle) {
+                                       TextWalkState* state, const InheritedStyle& parentStyle,
+                                       int depth) {
+  if (!IsSvgElement(element) || state == nullptr || depth >= MAX_SVG_RECURSION_DEPTH) {
+    return;
+  }
   // Only an explicit x on THIS element anchors the text that follows: a tspan without x continues
   // the previous run's advance, which the importer cannot measure, so a fill split there would
   // start the new run at a stale pen position and overlap the previous one.
@@ -1402,10 +3381,8 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       // A fill change inside one visual line also opens a run, so each Text keeps one paint.
       // fill-opacity lives on the element that owns the run (the <text> or <tspan>), not on the
       // text node being visited.
-      std::string fillOpacityAttr = getAttribute(element, "fill-opacity");
-      if (fillOpacityAttr.empty()) {
-        fillOpacityAttr = parentStyle.fillOpacity;
-      }
+      std::string fillOpacityAttr =
+          ResolveStyleValue(getAttribute(element, "fill-opacity"), parentStyle.fillOpacity);
       float fillOpacity = 1.0f;
       if (!fillOpacityAttr.empty()) {
         fillOpacity = std::strtof(fillOpacityAttr.c_str(), nullptr);
@@ -1416,32 +3393,22 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       bool opacityChanged = currentLine != nullptr && currentLine->fillOpacity != fillOpacity &&
                             anchored && IsSolidTextPaint(fill);
       if (opensLine || fillChanged || opacityChanged) {
-        state->lines.push_back(TextLine{state->currentX, state->currentY, "", fill, fillOpacity});
+        state->lines.push_back(TextLine{state->currentX, state->currentY, "", fill, fillOpacity,
+                                        ResolveTextDecoration(childStyle.textDecoration),
+                                        ResolveTextTransform(childStyle.textTransform)});
         state->currentLineIndex = static_cast<int>(state->lines.size()) - 1;
         currentLine = &state->lines.back();
       }
       currentLine->text += child->name;
       state->textContent += child->name;
-    } else if (child->name == "tspan") {
+    } else if (IsSvgElement(child) && child->name == "tspan") {
       // A tspan's explicit x/y replace the pen position (absolute in the <text> element's
       // coordinate space); dx/dy shift it. Nested tspans continue the walk: Illustrator wraps
       // whole lines in an outer tspan while the inner ones carry the actual positions.
       InheritedStyle childStyle = computeInheritedStyle(child, parentStyle);
-      auto xAttribute = getAttribute(child, "x");
-      auto yAttribute = getAttribute(child, "y");
-      if (!xAttribute.empty()) {
-        state->currentX = parseLength(xAttribute, _viewBoxWidth);
-      } else {
-        state->currentX += parseLengthEm(getAttribute(child, "dx"), _viewBoxWidth, state->fontSize);
-      }
-      if (!yAttribute.empty()) {
-        state->currentY = parseLength(yAttribute, _viewBoxHeight);
-      } else {
-        state->currentY +=
-            parseLengthEm(getAttribute(child, "dy"), _viewBoxHeight, state->fontSize);
-      }
-      collectTextRuns(child, state, childStyle);
-    } else if (child->name == "textPath") {
+      advanceTextPosition(child, state);
+      collectTextRuns(child, state, childStyle, depth + 1);
+    } else if (IsSvgElement(child) && child->name == "textPath") {
       // <textPath> places the run along a referenced path; SVG ignores x/y on its inner
       // tspans, so no line splitting applies. Reuse the recursive walk to collect every
       // descendant text node into the combined content buffer; line entries it may produce
@@ -1449,7 +3416,14 @@ void SVGParserContext::collectTextRuns(const std::shared_ptr<DOMNode>& element,
       // only. The path geometry and offset descriptors are converted separately into a
       // TextPath modifier sibling below.
       state->textPathElement = child;
-      collectTextRuns(child, state, computeInheritedStyle(child, parentStyle));
+      collectTextRuns(child, state, computeInheritedStyle(child, parentStyle), depth + 1);
+    } else if (IsSvgElement(child)) {
+      // Inline wrappers such as <a> keep their text inside the surrounding <text> run.
+      if (!isElementHidden(child)) {
+        InheritedStyle childStyle = computeInheritedStyle(child, parentStyle);
+        advanceTextPosition(child, state);
+        collectTextRuns(child, state, childStyle, depth + 1);
+      }
     }
     child = child->getNextSibling();
   }
@@ -1462,7 +3436,7 @@ TextPath* SVGParserContext::convertTextPath(const std::shared_ptr<DOMNode>& text
     return nullptr;
   }
   auto it = _elementsById.find(refId);
-  if (it == _elementsById.end() || it->second->name != "path") {
+  if (it == _elementsById.end() || !IsSvgElement(it->second) || it->second->name != "path") {
     return nullptr;
   }
   std::string d = getAttribute(it->second, "d");
@@ -1506,12 +3480,15 @@ TextPath* SVGParserContext::convertTextPath(const std::shared_ptr<DOMNode>& text
   return textPath;
 }
 Element* SVGParserContext::convertUse(const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element) || isUseTargetHidden(element)) {
+    return nullptr;
+  }
   std::string refId = resolveUrl(getHrefAttribute(element));
   if (refId.empty() || _useStack.count(refId) > 0) {
     return nullptr;
   }
   auto it = _elementsById.find(refId);
-  if (it == _elementsById.end()) {
+  if (it == _elementsById.end() || !IsSvgElement(it->second)) {
     return nullptr;
   }
 
@@ -1521,7 +3498,7 @@ Element* SVGParserContext::convertUse(const std::shared_ptr<DOMNode>& element) {
 
   // Check if referenced element is an image.
   if (it->second->name == "image") {
-    std::string imageHref = getHrefAttribute(it->second);
+    std::string imageHref = ResolveImageHref(it->second, getHrefAttribute(it->second));
     if (imageHref.empty()) {
       return nullptr;
     }
@@ -1561,6 +3538,11 @@ Element* SVGParserContext::convertUse(const std::shared_ptr<DOMNode>& element) {
 // matrix converts points from viewBox coordinates into the viewport's local space.
 static Matrix ComputeViewBoxMatrix(const std::vector<float>& viewBox, float vpW, float vpH,
                                    const std::string& preserveAspectRatio) {
+  if (viewBox.size() < 4 || !std::isfinite(viewBox[0]) || !std::isfinite(viewBox[1]) ||
+      !std::isfinite(viewBox[2]) || !std::isfinite(viewBox[3]) || viewBox[2] <= 0 ||
+      viewBox[3] <= 0 || !std::isfinite(vpW) || !std::isfinite(vpH) || vpW <= 0 || vpH <= 0) {
+    return Matrix::Identity();
+  }
   float vbX = viewBox[0];
   float vbY = viewBox[1];
   float vbW = viewBox[2];
@@ -1612,6 +3594,10 @@ static Matrix ComputeViewBoxMatrix(const std::vector<float>& viewBox, float vpW,
 Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& useElement,
                                              const std::shared_ptr<DOMNode>& refElement,
                                              const InheritedStyle& inheritedStyle, int depth) {
+  if (!IsSvgElement(useElement) || !IsSvgElement(refElement) ||
+      isElementHiddenIncludingAncestors(refElement)) {
+    return nullptr;
+  }
   std::string refId = resolveUrl(getHrefAttribute(useElement));
   float x = parseLength(getAttribute(useElement, "x"), _viewBoxWidth);
   float y = parseLength(getAttribute(useElement, "y"), _viewBoxHeight);
@@ -1693,7 +3679,7 @@ Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& use
           // mask stays on the inner one.
           auto* wrapper = _document->makeNode<Layer>();
           wrapper->mask = clipLayer;
-          wrapper->maskType = MaskType::Alpha;
+          wrapper->maskType = clipPathMaskType(clipIt->second);
           wrapper->matrix = group->matrix;
           wrapper->alpha = group->alpha;
           group->matrix = Matrix::Identity();
@@ -1703,7 +3689,7 @@ Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& use
           group = wrapper;
         } else {
           group->mask = clipLayer;
-          group->maskType = MaskType::Alpha;
+          group->maskType = clipPathMaskType(clipIt->second);
           _maskLayers.push_back(clipLayer);
         }
       }
@@ -1716,6 +3702,51 @@ Layer* SVGParserContext::convertUseContainer(const std::shared_ptr<DOMNode>& use
 
   return group;
 }
+// Resolves an image href against the xml:base chain inherited from the image element and its
+// ancestors. Absolute URLs, rooted paths and fragment references are used as-is.
+static std::string ResolveImageHref(const std::shared_ptr<DOMNode>& imageElement,
+                                    const std::string& href) {
+  if (imageElement == nullptr || href.empty()) {
+    return href;
+  }
+  if (!IsRelativeFilePath(href) || href[0] == '#') {
+    return href;
+  }
+  std::vector<std::string> bases = {};
+  const DOMNode* current = imageElement.get();
+  for (int depth = 0; current != nullptr && depth < MAX_SVG_RECURSION_DEPTH; ++depth) {
+    const std::string* baseAttr = current->findAttribute("xml:base");
+    if (baseAttr != nullptr && !baseAttr->empty()) {
+      bases.push_back(*baseAttr);
+    }
+    current = current->parent;
+  }
+  std::string base = {};
+  for (auto it = bases.rbegin(); it != bases.rend(); ++it) {
+    std::string value = TrimWhitespace(*it);
+    if (value.empty()) {
+      continue;
+    }
+    if (!IsRelativeFilePath(value)) {
+      base = value;
+    } else if (base.empty()) {
+      base = value;
+    } else {
+      if (base.back() != '/') {
+        base += '/';
+      }
+      base += value;
+    }
+  }
+  if (base.empty()) {
+    return href;
+  }
+  if (base.back() != '/') {
+    base += '/';
+  }
+  return base + href;
+}
+
 // Builds a Rectangle + ImagePattern fill group rendering an image at the given box. Shared by the
 // direct <image> element and <use> references to an image. The box (x, y, width, height) is in the
 // element's own coordinate space; any transform on the host element is applied by the parent Layer.
@@ -1752,7 +3783,7 @@ Group* SVGParserContext::buildImageGroup(const std::string& imageHref, float x, 
 // Converts a direct <image> element into a Rectangle + ImagePattern fill group. The element's
 // transform / clip-path / mask are handled by convertToLayer on the owning Layer.
 Element* SVGParserContext::convertImage(const std::shared_ptr<DOMNode>& element) {
-  std::string imageHref = getHrefAttribute(element);
+  std::string imageHref = ResolveImageHref(element, getHrefAttribute(element));
   if (imageHref.empty()) {
     return nullptr;
   }
@@ -1762,43 +3793,139 @@ Element* SVGParserContext::convertImage(const std::shared_ptr<DOMNode>& element)
   float height = parseLength(getAttribute(element, "height"), _viewBoxHeight);
   return buildImageGroup(imageHref, x, y, width, height);
 }
+
+static float SanitizeGradientCoordinate(float value, float defaultValue) {
+  return std::isfinite(value) ? value : defaultValue;
+}
+
+// objectBoundingBox maps gradient space through the shape bounds before gradientTransform.
+static Matrix BuildGradientMappingMatrix(const std::string& gradientUnits,
+                                         const std::string& gradientTransform,
+                                         const Rect& shapeBounds) {
+  Matrix mapping = Matrix::Identity();
+  if (gradientUnits == "objectBoundingBox") {
+    mapping = Matrix::Translate(shapeBounds.x, shapeBounds.y) *
+              Matrix::Scale(shapeBounds.width, shapeBounds.height);
+  }
+  return mapping * MatrixFromSVGTransform(gradientTransform);
+}
+
+static bool HasDirectStopElement(const std::shared_ptr<DOMNode>& element) {
+  for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+    if (IsSvgElement(child) && child->name == "stop") {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::shared_ptr<DOMNode> SVGParserContext::resolveGradientReference(
+    const std::shared_ptr<DOMNode>& element) {
+  if (element == nullptr) {
+    return nullptr;
+  }
+  std::string href = TrimWhitespace(getHrefAttribute(element));
+  if (href.size() < 2 || href[0] != '#') {
+    return nullptr;
+  }
+  auto it = _elementsById.find(href.substr(1));
+  if (it == _elementsById.end() || it->second == nullptr || !IsSvgElement(it->second)) {
+    return nullptr;
+  }
+  const auto& name = it->second->name;
+  if (name != "linearGradient" && name != "radialGradient") {
+    return nullptr;
+  }
+  return it->second;
+}
+
+std::string SVGParserContext::getGradientAttribute(const std::shared_ptr<DOMNode>& element,
+                                                   const std::string& name,
+                                                   const std::string& defaultValue) {
+  std::unordered_set<const DOMNode*> visited = {};
+  auto current = element;
+  for (int depth = 0; current != nullptr && depth < MAX_SVG_RECURSION_DEPTH; depth++) {
+    if (!visited.insert(current.get()).second) {
+      break;
+    }
+    std::string value = getAttribute(current, name);
+    if (!value.empty()) {
+      return value;
+    }
+    current = resolveGradientReference(current);
+  }
+  return defaultValue;
+}
+
+void SVGParserContext::collectGradientStops(const std::shared_ptr<DOMNode>& element,
+                                            std::vector<ColorStop*>& colorStops) {
+  std::unordered_set<const DOMNode*> visited = {};
+  auto current = element;
+  for (int depth = 0; current != nullptr && depth < MAX_SVG_RECURSION_DEPTH; depth++) {
+    if (!visited.insert(current.get()).second) {
+      return;
+    }
+    if (HasDirectStopElement(current)) {
+      parseGradientStops(current, colorStops);
+      return;
+    }
+    current = resolveGradientReference(current);
+  }
+}
+
 LinearGradient* SVGParserContext::convertLinearGradient(const std::shared_ptr<DOMNode>& element,
                                                         const Rect& shapeBounds) {
   auto gradient = _document->makeNode<LinearGradient>();
 
   gradient->id = getAttribute(element, "id");
 
-  // Check gradientUnits - determines how gradient coordinates are interpreted.
-  // Default is objectBoundingBox, meaning values are 0-1 ratios of the shape bounds.
-  std::string gradientUnits = getAttribute(element, "gradientUnits", "objectBoundingBox");
-  bool useObjectBoundingBox = (gradientUnits == "objectBoundingBox");
+  std::string gradientUnits = getGradientAttribute(element, "gradientUnits", "objectBoundingBox");
+  float x1 = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "x1", "0%"), 1.0f), 0.0f);
+  float y1 = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "y1", "0%"), 1.0f), 0.0f);
+  float x2 = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "x2", "100%"), 1.0f), 1.0f);
+  float y2 = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "y2", "0%"), 1.0f), 0.0f);
+  std::string gradientTransform = getGradientAttribute(element, "gradientTransform", "");
 
-  // Parse gradient coordinates.
-  float x1 = parseLength(getAttribute(element, "x1", "0%"), 1.0f);
-  float y1 = parseLength(getAttribute(element, "y1", "0%"), 1.0f);
-  float x2 = parseLength(getAttribute(element, "x2", "100%"), 1.0f);
-  float y2 = parseLength(getAttribute(element, "y2", "0%"), 1.0f);
+  Matrix matrix = BuildGradientMappingMatrix(gradientUnits, gradientTransform, shapeBounds);
 
-  // Parse gradientTransform.
-  std::string gradientTransform = getAttribute(element, "gradientTransform");
-  Matrix transformMatrix = MatrixFromSVGTransform(gradientTransform);
+  Point start = matrix.mapPoint(Point{x1, y1});
+  if (!std::isfinite(start.x) || !std::isfinite(start.y)) {
+    start = {x1, y1};
+  }
+  Point end = matrix.mapPoint(Point{x2, y2});
+  if (!std::isfinite(end.x) || !std::isfinite(end.y)) {
+    end = {x2, y2};
+  }
+  float dx = x2 - x1;
+  float dy = y2 - y1;
+  float lenSq = dx * dx + dy * dy;
+  float det = matrix.a * matrix.d - matrix.b * matrix.c;
+  if (lenSq > 1e-12f && std::isfinite(det) && std::fabs(det) > 1e-12f) {
+    // Under an affine mapping the level sets of the gradient field stay correct when the PAGX end
+    // point is derived from L^-T * d scaled to |end - start| instead of mapping (x2, y2) directly.
+    float cx = (matrix.d * dx - matrix.b * dy) / det / lenSq;
+    float cy = (-matrix.c * dx + matrix.a * dy) / det / lenSq;
+    float coeffSq = cx * cx + cy * cy;
+    if (std::isfinite(coeffSq) && coeffSq > 1e-20f) {
+      float endX = start.x + cx / coeffSq;
+      float endY = start.y + cy / coeffSq;
+      if (std::isfinite(endX) && std::isfinite(endY)) {
+        end = {endX, endY};
+      }
+    }
+  }
+  gradient->startPoint = start;
+  gradient->endPoint = end;
 
-  Point start = useObjectBoundingBox ? Point{shapeBounds.x + x1 * shapeBounds.width,
-                                             shapeBounds.y + y1 * shapeBounds.height}
-                                     : Point{x1, y1};
-  Point end = useObjectBoundingBox ? Point{shapeBounds.x + x2 * shapeBounds.width,
-                                           shapeBounds.y + y2 * shapeBounds.height}
-                                   : Point{x2, y2};
-  gradient->startPoint = transformMatrix.mapPoint(start);
-  gradient->endPoint = transformMatrix.mapPoint(end);
-
-  // SVG gradients are already resolved into absolute coordinates above (the parent container's
-  // (Layer or Group) coordinate space in PAGX), so disable per-geometry fitting instead of
-  // using the default normalized 0-1 space.
+  // SVG gradients are resolved into the parent container's coordinate space above, so disable
+  // per-geometry fitting instead of using the default normalized 0-1 space.
   gradient->fitsToGeometry = false;
 
-  // Parse stops.
-  parseGradientStops(element, gradient->colorStops);
+  collectGradientStops(element, gradient->colorStops);
 
   return gradient;
 }
@@ -1808,42 +3935,23 @@ RadialGradient* SVGParserContext::convertRadialGradient(const std::shared_ptr<DO
 
   gradient->id = getAttribute(element, "id");
 
-  // Check gradientUnits - determines how gradient coordinates are interpreted.
-  std::string gradientUnits = getAttribute(element, "gradientUnits", "objectBoundingBox");
-  bool useObjectBoundingBox = (gradientUnits == "objectBoundingBox");
+  std::string gradientUnits = getGradientAttribute(element, "gradientUnits", "objectBoundingBox");
+  float cx = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "cx", "50%"), 1.0f), 0.5f);
+  float cy = SanitizeGradientCoordinate(
+      parseLength(getGradientAttribute(element, "cy", "50%"), 1.0f), 0.5f);
+  float r = SanitizeGradientCoordinate(parseLength(getGradientAttribute(element, "r", "50%"), 1.0f),
+                                       0.5f);
+  std::string gradientTransform = getGradientAttribute(element, "gradientTransform", "");
 
-  // Parse gradient coordinates.
-  float cx = parseLength(getAttribute(element, "cx", "50%"), 1.0f);
-  float cy = parseLength(getAttribute(element, "cy", "50%"), 1.0f);
-  float r = parseLength(getAttribute(element, "r", "50%"), 1.0f);
-
-  // Parse gradientTransform.
-  std::string gradientTransform = getAttribute(element, "gradientTransform");
-  Matrix transformMatrix = MatrixFromSVGTransform(gradientTransform);
-
-  if (useObjectBoundingBox) {
-    // For objectBoundingBox, convert normalized coordinates to actual coordinates.
-    gradient->center = {shapeBounds.x + cx * shapeBounds.width,
-                        shapeBounds.y + cy * shapeBounds.height};
-    // Radius is scaled by the average of width and height.
-    gradient->radius = r * (shapeBounds.width + shapeBounds.height) / 2.0f;
-  } else {
-    // For userSpaceOnUse, coordinates are in user space.
-    gradient->center = {cx, cy};
-    gradient->radius = r;
-  }
-
-  if (!transformMatrix.isIdentity()) {
-    gradient->matrix = transformMatrix;
-  }
-
-  // SVG gradients are already resolved into absolute coordinates above (the parent container's
-  // (Layer or Group) coordinate space in PAGX), so disable per-geometry fitting instead of
-  // using the default normalized 0-1 space.
+  // Center and radius stay in gradient space; the matrix carries objectBoundingBox scaling
+  // (including non-uniform bounds) and gradientTransform so the gradient stays elliptical.
+  gradient->center = {cx, cy};
+  gradient->radius = r;
+  gradient->matrix = BuildGradientMappingMatrix(gradientUnits, gradientTransform, shapeBounds);
   gradient->fitsToGeometry = false;
 
-  // Parse stops.
-  parseGradientStops(element, gradient->colorStops);
+  collectGradientStops(element, gradient->colorStops);
 
   return gradient;
 }
@@ -1887,13 +3995,14 @@ ImagePattern* SVGParserContext::convertPattern(const std::shared_ptr<DOMNode>& e
   // Look for image reference inside the pattern.
   auto child = element->getFirstChild();
   while (child) {
-    if (child->name == "use") {
+    if (IsSvgElement(child) && child->name == "use") {
       std::string imageId = resolveUrl(getHrefAttribute(child));
 
       // Find the referenced image in defs.
       auto imgIt = _elementsById.find(imageId);
-      if (imgIt != _elementsById.end() && imgIt->second->name == "image") {
-        std::string imageHref = getHrefAttribute(imgIt->second);
+      if (imgIt != _elementsById.end() && IsSvgElement(imgIt->second) &&
+          imgIt->second->name == "image") {
+        std::string imageHref = ResolveImageHref(imgIt->second, getHrefAttribute(imgIt->second));
 
         // Register the image resource and use the reference pointer.
         auto imageNode = registerImageResource(imageHref);
@@ -1932,9 +4041,9 @@ ImagePattern* SVGParserContext::convertPattern(const std::shared_ptr<DOMNode>& e
 
         pattern->matrix = forwardMatrix;
       }
-    } else if (child->name == "image") {
+    } else if (IsSvgElement(child) && child->name == "image") {
       // Direct image element inside pattern.
-      std::string imageHref = getHrefAttribute(child);
+      std::string imageHref = ResolveImageHref(child, getHrefAttribute(child));
 
       // Register the image resource and use the reference pointer.
       auto imageNode = registerImageResource(imageHref);
@@ -2001,12 +4110,56 @@ static void EnsureOpaqueClipMaskFill(const std::shared_ptr<PAGXDocument>& docume
   EnsureOpaqueClipFill(document, layer->contents);
 }
 
+static bool IsClipPathShape(const std::shared_ptr<DOMNode>& node) {
+  const std::string& name = node->name;
+  return name == "rect" || name == "circle" || name == "ellipse" || name == "path" ||
+         name == "polygon" || name == "polyline" || name == "line";
+}
+
+bool SVGParserContext::clipPathContentHasStroke(const std::shared_ptr<DOMNode>& element,
+                                                bool inheritedStroke) {
+  if (!IsSvgElement(element)) {
+    return false;
+  }
+  bool stroked = inheritedStroke;
+  std::string stroke = getAttribute(element, "stroke");
+  if (!stroke.empty() && !IsInheritValue(stroke)) {
+    stroked = stroke != "none";
+  }
+  if (IsClipPathShape(element)) {
+    return stroked;
+  }
+  // A <use> can resolve to a stroked shape the walker cannot inspect from here.
+  if (element->name == "use") {
+    return true;
+  }
+  for (auto child = element->getFirstChild(); child; child = child->getNextSibling()) {
+    if (clipPathContentHasStroke(child, stroked)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+MaskType SVGParserContext::clipPathMaskType(const std::shared_ptr<DOMNode>& clipElement) {
+  if (!IsSvgElement(clipElement)) {
+    return MaskType::Alpha;
+  }
+  if (getAttribute(clipElement, "clipPathUnits") == "objectBoundingBox") {
+    return MaskType::Alpha;
+  }
+  return clipPathContentHasStroke(clipElement, false) ? MaskType::Alpha : MaskType::Contour;
+}
+
 Layer* SVGParserContext::convertMaskElement(const std::shared_ptr<DOMNode>& maskElement,
                                             const InheritedStyle& parentStyle) {
+  if (!IsSvgElement(maskElement)) {
+    return nullptr;
+  }
   auto maskLayer = _document->makeNode<Layer>();
   maskLayer->id = getAttribute(maskElement, "id");
   maskLayer->name = maskLayer->id;
-  maskLayer->visible = false;
+  maskLayer->visible = true;
 
   // Compute inherited style from the mask element itself (it may have fill="white" etc.).
   InheritedStyle maskStyle = computeInheritedStyle(maskElement, parentStyle);
@@ -2023,6 +4176,11 @@ void SVGParserContext::parseMaskChildren(const std::shared_ptr<DOMNode>& parent,
                                          const Matrix& parentMatrix) {
   auto child = parent->getFirstChild();
   while (child) {
+    if (!IsSvgElement(child) || isElementHidden(child) ||
+        (child->name == "use" && isUseTargetHidden(child))) {
+      child = child->getNextSibling();
+      continue;
+    }
     if (child->name == "rect" || child->name == "circle" || child->name == "ellipse" ||
         child->name == "path" || child->name == "polygon" || child->name == "polyline" ||
         child->name == "use" || child->name == "image") {
@@ -2076,6 +4234,21 @@ void SVGParserContext::parseMaskChildren(const std::shared_ptr<DOMNode>& parent,
     child = child->getNextSibling();
   }
 }
+static bool IsEmptyGradientColorSource(const ColorSource* source) {
+  if (source == nullptr) {
+    return true;
+  }
+  switch (source->nodeType()) {
+    case NodeType::LinearGradient:
+    case NodeType::RadialGradient:
+    case NodeType::ConicGradient:
+    case NodeType::DiamondGradient:
+      return static_cast<const Gradient*>(source)->colorStops.empty();
+    default:
+      return false;
+  }
+}
+
 bool SVGParserContext::convertFilterElement(const std::shared_ptr<DOMNode>& filterElement,
                                             std::vector<LayerFilter*>& filters,
                                             std::vector<LayerStyle*>& styles,
@@ -2092,21 +4265,23 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
   Rect shapeBounds = {};
 
   // Determine effective fill value (element attribute overrides inherited).
-  std::string fill = getAttribute(element, "fill");
-  if (fill.empty()) {
-    fill = inheritedStyle.fill;
-  }
+  std::string fill = ResolveStyleValue(getAttribute(element, "fill"), inheritedStyle.fill);
 
   // Determine the effective fill-rule once so it applies to every fill branch below. Inside a
   // <clipPath> the winding rule is carried by `clip-rule` rather than `fill-rule`, and a clip
   // child usually has no `fill` attribute (taking the default-black branch), so honour either
   // spelling here to keep an even-odd clip's interior hole intact.
   std::string fillRule = getAttribute(element, "fill-rule");
-  if (fillRule.empty()) {
-    fillRule = getAttribute(element, "clip-rule");
-  }
-  if (fillRule.empty()) {
+  if (IsInheritValue(fillRule)) {
     fillRule = inheritedStyle.fillRule;
+  } else if (fillRule.empty()) {
+    fillRule = getAttribute(element, "clip-rule");
+    if (fillRule.empty() || IsInheritValue(fillRule)) {
+      fillRule = inheritedStyle.fillRule;
+    }
+  }
+  if (IsInheritValue(fillRule)) {
+    fillRule.clear();
   }
   FillRule effectiveFillRule = (fillRule == "evenodd") ? FillRule::EvenOdd : FillRule::Winding;
 
@@ -2131,41 +4306,40 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
       fillNode->fillRule = effectiveFillRule;
       contents.push_back(fillNode);
     } else if (fill.compare(0, 4, "url(") == 0) {
-      auto fillNode = _document->makeNode<Fill>();
-      fillNode->id = fillId;
       std::string refId = resolveUrl(fill);
       // Use getColorSourceForRef which handles reference counting.
       if (!boundsComputed) {
         shapeBounds = getShapeBounds(element);
         boundsComputed = true;
       }
-      fillNode->color = getColorSourceForRef(refId, shapeBounds);
-      // Apply fill-opacity even for url() fills.
-      std::string fillOpacity = getAttribute(element, "fill-opacity");
-      if (fillOpacity.empty()) {
-        fillOpacity = inheritedStyle.fillOpacity;
+      ColorSource* colorSource = getColorSourceForRef(refId, shapeBounds);
+      if (!IsEmptyGradientColorSource(colorSource)) {
+        auto fillNode = _document->makeNode<Fill>();
+        fillNode->id = fillId;
+        fillNode->color = colorSource;
+        // Apply fill-opacity even for url() fills.
+        std::string fillOpacity =
+            ResolveStyleValue(getAttribute(element, "fill-opacity"), inheritedStyle.fillOpacity);
+        if (!fillOpacity.empty()) {
+          fillNode->alpha = strtof(fillOpacity.c_str(), nullptr);
+        }
+        fillNode->fillRule = effectiveFillRule;
+        contents.push_back(fillNode);
       }
-      if (!fillOpacity.empty()) {
-        fillNode->alpha = strtof(fillOpacity.c_str(), nullptr);
-      }
-      fillNode->fillRule = effectiveFillRule;
-      contents.push_back(fillNode);
     } else {
       auto fillNode = _document->makeNode<Fill>();
       fillNode->id = fillId;
 
       // Determine effective fill-opacity.
-      std::string fillOpacity = getAttribute(element, "fill-opacity");
-      if (fillOpacity.empty()) {
-        fillOpacity = inheritedStyle.fillOpacity;
-      }
+      std::string fillOpacity =
+          ResolveStyleValue(getAttribute(element, "fill-opacity"), inheritedStyle.fillOpacity);
       if (!fillOpacity.empty()) {
         fillNode->alpha = strtof(fillOpacity.c_str(), nullptr);
       }
 
       // Convert color to SolidColor for PAGX compatibility.
       // SolidColor is always inlined (no id).
-      Color parsedColor = parseColor(fill);
+      Color parsedColor = parseColorWithStyle(fill, inheritedStyle);
       auto solidColor = _document->makeNode<SolidColor>();
       solidColor->color = parsedColor;
       fillNode->color = solidColor;
@@ -2176,50 +4350,52 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
   }
 
   // Determine effective stroke value (element attribute overrides inherited).
-  std::string stroke = getAttribute(element, "stroke");
-  if (stroke.empty()) {
-    stroke = inheritedStyle.stroke;
-  }
+  std::string stroke = ResolveStyleValue(getAttribute(element, "stroke"), inheritedStyle.stroke);
 
   if (!stroke.empty() && stroke != "none") {
     // Check stroke width first. A zero-width stroke is invisible and should be skipped.
-    std::string strokeWidth = getAttribute(element, "stroke-width");
-    if (strokeWidth.empty()) {
-      strokeWidth = inheritedStyle.strokeWidth;
-    }
+    std::string strokeWidth =
+        ResolveStyleValue(getAttribute(element, "stroke-width"), inheritedStyle.strokeWidth);
     float parsedStrokeWidth = 1;
     if (!strokeWidth.empty()) {
       parsedStrokeWidth = parseLength(strokeWidth, _viewBoxWidth);
     }
-    if (parsedStrokeWidth <= 0) {
+    if (!std::isfinite(parsedStrokeWidth) || parsedStrokeWidth <= 0) {
       // Skip creating an invisible zero-width stroke.
       return;
     }
 
-    auto strokeNode = _document->makeNode<Stroke>();
-    strokeNode->id = strokeId;
-
-    // Determine effective stroke-opacity. Applies to both url() and solid color strokes.
-    std::string strokeOpacity = getAttribute(element, "stroke-opacity");
-    if (strokeOpacity.empty()) {
-      strokeOpacity = inheritedStyle.strokeOpacity;
-    }
-    if (!strokeOpacity.empty()) {
-      strokeNode->alpha = strtof(strokeOpacity.c_str(), nullptr);
-    }
-
-    if (stroke.compare(0, 4, "url(") == 0) {
+    ColorSource* strokeColorSource = nullptr;
+    bool isUrlStroke = stroke.compare(0, 4, "url(") == 0;
+    if (isUrlStroke) {
       std::string refId = resolveUrl(stroke);
       // Use getColorSourceForRef which handles reference counting.
       if (!boundsComputed) {
         shapeBounds = getShapeBounds(element);
         boundsComputed = true;
       }
-      strokeNode->color = getColorSourceForRef(refId, shapeBounds);
+      strokeColorSource = getColorSourceForRef(refId, shapeBounds);
+      if (IsEmptyGradientColorSource(strokeColorSource)) {
+        return;
+      }
+    }
+
+    auto strokeNode = _document->makeNode<Stroke>();
+    strokeNode->id = strokeId;
+
+    // Determine effective stroke-opacity. Applies to both url() and solid color strokes.
+    std::string strokeOpacity =
+        ResolveStyleValue(getAttribute(element, "stroke-opacity"), inheritedStyle.strokeOpacity);
+    if (!strokeOpacity.empty()) {
+      strokeNode->alpha = strtof(strokeOpacity.c_str(), nullptr);
+    }
+
+    if (isUrlStroke) {
+      strokeNode->color = strokeColorSource;
     } else {
       // Convert color to SolidColor for PAGX compatibility.
       // SolidColor is always inlined (no id).
-      Color parsedColor = parseColor(stroke);
+      Color parsedColor = parseColorWithStyle(stroke, inheritedStyle);
       auto solidColor = _document->makeNode<SolidColor>();
       solidColor->color = parsedColor;
       strokeNode->color = solidColor;
@@ -2227,34 +4403,35 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
 
     strokeNode->width = parsedStrokeWidth;
 
-    std::string strokeLinecap = getAttribute(element, "stroke-linecap");
-    if (strokeLinecap.empty()) {
-      strokeLinecap = inheritedStyle.strokeLinecap;
-    }
+    std::string strokeLinecap =
+        ResolveStyleValue(getAttribute(element, "stroke-linecap"), inheritedStyle.strokeLinecap);
     if (!strokeLinecap.empty()) {
-      strokeNode->cap = LineCapFromString(strokeLinecap);
+      std::string normalizedCap = ToLowerAscii(strokeLinecap);
+      if (IsValidLineCapString(normalizedCap)) {
+        strokeNode->cap = LineCapFromString(normalizedCap);
+      }
     }
 
-    std::string strokeLinejoin = getAttribute(element, "stroke-linejoin");
-    if (strokeLinejoin.empty()) {
-      strokeLinejoin = inheritedStyle.strokeLinejoin;
-    }
+    std::string strokeLinejoin =
+        ResolveStyleValue(getAttribute(element, "stroke-linejoin"), inheritedStyle.strokeLinejoin);
     if (!strokeLinejoin.empty()) {
-      strokeNode->join = LineJoinFromString(strokeLinejoin);
+      std::string normalizedJoin = ToLowerAscii(strokeLinejoin);
+      if (IsValidLineJoinString(normalizedJoin)) {
+        strokeNode->join = LineJoinFromString(normalizedJoin);
+      }
     }
 
-    std::string strokeMiterlimit = getAttribute(element, "stroke-miterlimit");
-    if (strokeMiterlimit.empty()) {
-      strokeMiterlimit = inheritedStyle.strokeMiterlimit;
-    }
+    std::string strokeMiterlimit = ResolveStyleValue(getAttribute(element, "stroke-miterlimit"),
+                                                     inheritedStyle.strokeMiterlimit);
     if (!strokeMiterlimit.empty()) {
-      strokeNode->miterLimit = strtof(strokeMiterlimit.c_str(), nullptr);
+      float miterLimit = 0.0f;
+      if (ParseInternalFloat(TrimWhitespace(strokeMiterlimit), &miterLimit) && miterLimit > 0.0f) {
+        strokeNode->miterLimit = miterLimit;
+      }
     }
 
-    std::string dashArray = getAttribute(element, "stroke-dasharray");
-    if (dashArray.empty()) {
-      dashArray = inheritedStyle.strokeDasharray;
-    }
+    std::string dashArray = ResolveStyleValue(getAttribute(element, "stroke-dasharray"),
+                                              inheritedStyle.strokeDasharray);
     if (!dashArray.empty() && dashArray != "none") {
       // Parse dash array values, which may contain units (e.g., "2px,2px" or "2,2").
       // Use parseLength to handle both numeric values and values with units.
@@ -2272,10 +4449,8 @@ void SVGParserContext::addFillStroke(const std::shared_ptr<DOMNode>& element,
       }
     }
 
-    std::string dashOffset = getAttribute(element, "stroke-dashoffset");
-    if (dashOffset.empty()) {
-      dashOffset = inheritedStyle.strokeDashoffset;
-    }
+    std::string dashOffset = ResolveStyleValue(getAttribute(element, "stroke-dashoffset"),
+                                               inheritedStyle.strokeDashoffset);
     if (!dashOffset.empty()) {
       strokeNode->dashOffset = parseLength(dashOffset, _viewBoxWidth);
     }
@@ -2391,7 +4566,7 @@ static float CollectTextAdvanceEm(const std::shared_ptr<DOMNode>& node) {
       for (size_t index = 0; index < text.size();) {
         advance += Utf8AdvanceEm(text, &index);
       }
-    } else {
+    } else if (IsSvgElement(child)) {
       advance += CollectTextAdvanceEm(child);
     }
     child = child->getNextSibling();
@@ -2461,7 +4636,7 @@ Rect SVGParserContext::getShapeBounds(const std::shared_ptr<DOMNode>& element) {
       return Rect::MakeXYWH(0, 0, 0, 0);
     }
     auto it = _elementsById.find(refId);
-    if (it != _elementsById.end()) {
+    if (it != _elementsById.end() && IsSvgElement(it->second)) {
       _useStack.insert(refId);
       Rect refBounds = getShapeBounds(it->second);
       _useStack.erase(refId);
@@ -2558,6 +4733,9 @@ float SVGParserContext::computePathTotalLength(const std::shared_ptr<DOMNode>& e
 InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOMNode>& element,
                                                        const InheritedStyle& parentStyle) {
   InheritedStyle style = parentStyle;
+  if (element == nullptr) {
+    return style;
+  }
 
   static const std::pair<const char*, std::string InheritedStyle::*> StyleProperties[] = {
       {"fill", &InheritedStyle::fill},
@@ -2571,21 +4749,47 @@ InheritedStyle SVGParserContext::computeInheritedStyle(const std::shared_ptr<DOM
       {"stroke-linecap", &InheritedStyle::strokeLinecap},
       {"stroke-linejoin", &InheritedStyle::strokeLinejoin},
       {"stroke-miterlimit", &InheritedStyle::strokeMiterlimit},
+      {"color", &InheritedStyle::color},
+      {"stop-color", &InheritedStyle::stopColor},
+      {"stop-opacity", &InheritedStyle::stopOpacity},
       {"font-family", &InheritedStyle::fontFamily},
       {"font-size", &InheritedStyle::fontSize},
       {"font-weight", &InheritedStyle::fontWeight},
       {"font-style", &InheritedStyle::fontStyle},
       {"letter-spacing", &InheritedStyle::letterSpacing},
       {"text-anchor", &InheritedStyle::textAnchor},
+      {"text-decoration", &InheritedStyle::textDecoration},
+      {"text-transform", &InheritedStyle::textTransform},
   };
 
   for (const auto& [propName, memberPtr] : StyleProperties) {
     auto value = getAttribute(element, propName);
-    if (!value.empty()) {
+    if (!value.empty() && !IsInheritValue(value)) {
       style.*memberPtr = value;
     }
   }
 
+  return style;
+}
+
+InheritedStyle SVGParserContext::computeInheritedStyleFromRoot(
+    const std::shared_ptr<DOMNode>& element) {
+  if (!IsSvgElement(element)) {
+    return {};
+  }
+  std::vector<const DOMNode*> chain = {};
+  std::unordered_set<const DOMNode*> visited = {};
+  for (const DOMNode* node = element.get();
+       node != nullptr && chain.size() < MAX_SVG_RECURSION_DEPTH; node = node->parent) {
+    if (!visited.insert(node).second) {
+      break;
+    }
+    chain.push_back(node);
+  }
+  InheritedStyle style = {};
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    style = computeInheritedStyle(BorrowDomNode(*it), style);
+  }
   return style;
 }
 
@@ -2671,9 +4875,48 @@ static Color ParseCSSColorFunction(const std::string& value) {
   }
   return {0, 0, 0, -1};
 }
+static bool LookupSystemColor(const std::string& name, uint32_t* rgb) {
+  // clang-format off
+  static const std::unordered_map<std::string, uint32_t> systemColors = {
+      {"activeborder", 0xB4B4B4},       {"activecaption", 0x99B4D1},
+      {"activecaptiontext", 0x101010},  {"appworkspace", 0xABABAB},
+      {"background", 0x3A6EA5},         {"buttonface", 0xF0F0F0},
+      {"buttonhighlight", 0xFFFFFF},    {"buttonshadow", 0xA0A0A0},
+      {"buttontext", 0x101010},         {"captiontext", 0x101010},
+      {"graytext", 0x6D6D6D},           {"highlight", 0x3399FF},
+      {"highlighttext", 0xFFFFFF},      {"inactiveborder", 0xD0D0D0},
+      {"inactivecaption", 0xBFCDDB},    {"inactivecaptiontext", 0x6A6A6A},
+      {"infobackground", 0xFFFFE1},     {"infotext", 0x1A1A1A},
+      {"menu", 0xF0F0F0},               {"menutext", 0x181818},
+      {"scrollbar", 0xC8C8C8},          {"threeddarkshadow", 0x404040},
+      {"threedface", 0xF0F0F0},         {"threedhighlight", 0xFFFFFF},
+      {"threedlightshadow", 0xC0C0C0},  {"threedshadow", 0x808080},
+      {"window", 0xFFFFFF},             {"windowframe", 0x666666},
+      {"windowtext", 0x121212},         {"canvas", 0xFFFFFF},
+      {"canvastext", 0x121212},         {"linktext", 0x0000EE},
+      {"visitedtext", 0x551A8B},        {"activetext", 0xEE0000},
+      {"field", 0xFFFFFF},              {"fieldtext", 0x121212},
+      {"mark", 0xFFFF00},               {"marktext", 0x101010},
+      {"buttonborder", 0x808080},       {"selecteditem", 0x3399FF},
+      {"selecteditemtext", 0xFFFFFF},   {"accentcolor", 0x3399FF},
+      {"accentcolortext", 0xFFFFFF},
+  };
+  // clang-format on
+  auto it = systemColors.find(name);
+  if (it == systemColors.end()) {
+    return false;
+  }
+  *rgb = it->second;
+  return true;
+}
+
 Color SVGParserContext::parseColor(const std::string& value) {
   if (value.empty() || value == "none") {
     return {0, 0, 0, 0, ColorSpace::SRGB};
+  }
+  std::string loweredValue = ToLowerAscii(TrimWhitespace(value));
+  if (loweredValue == "currentcolor") {
+    return {0, 0, 0, 1, ColorSpace::SRGB};
   }
 
   if (value[0] == '#') {
@@ -2714,6 +4957,14 @@ Color SVGParserContext::parseColor(const std::string& value) {
     size_t end = value.find(')');
     if (start != std::string::npos && end != std::string::npos) {
       std::string inner = value.substr(start + 1, end - start - 1);
+      bool percent = inner.find('%') != std::string::npos;
+      if (percent) {
+        for (char& character : inner) {
+          if (character == '%') {
+            character = ' ';
+          }
+        }
+      }
       auto components = ParseFloatList(inner);
       float r = 0, g = 0, b = 0, a = 1.0f;
       if (components.size() >= 3) {
@@ -2723,6 +4974,9 @@ Color SVGParserContext::parseColor(const std::string& value) {
         if (components.size() >= 4) {
           a = components[3];
         }
+      }
+      if (percent) {
+        return {r / 100.0f, g / 100.0f, b / 100.0f, a, ColorSpace::SRGB};
       }
       return {r / 255.0f, g / 255.0f, b / 255.0f, a, ColorSpace::SRGB};
     }
@@ -2904,19 +5158,42 @@ Color SVGParserContext::parseColor(const std::string& value) {
   };
   // clang-format on
 
-  auto it = namedColors.find(value);
+  uint32_t systemHex = 0;
+  if (LookupSystemColor(loweredValue, &systemHex)) {
+    Color color = {};
+    color.red = static_cast<float>((systemHex >> 16) & 0xFF) / 255.0f;
+    color.green = static_cast<float>((systemHex >> 8) & 0xFF) / 255.0f;
+    color.blue = static_cast<float>(systemHex & 0xFF) / 255.0f;
+    color.alpha = 1.0f;
+    color.colorSpace = ColorSpace::SRGB;
+    return color;
+  }
+
+  auto it = namedColors.find(loweredValue);
   if (it != namedColors.end()) {
     uint32_t hex = it->second;
     Color color = {};
     color.red = static_cast<float>((hex >> 16) & 0xFF) / 255.0f;
     color.green = static_cast<float>((hex >> 8) & 0xFF) / 255.0f;
     color.blue = static_cast<float>(hex & 0xFF) / 255.0f;
-    color.alpha = (value == "transparent") ? 0.0f : 1.0f;
+    color.alpha = (loweredValue == "transparent") ? 0.0f : 1.0f;
     color.colorSpace = ColorSpace::SRGB;
     return color;
   }
 
   return {0, 0, 0, 1, ColorSpace::SRGB};
+}
+
+Color SVGParserContext::parseColorWithStyle(const std::string& value,
+                                            const InheritedStyle& inheritedStyle) {
+  std::string resolved = TrimWhitespace(value);
+  if (ToLowerAscii(resolved) == "currentcolor") {
+    resolved = TrimWhitespace(inheritedStyle.color);
+    if (resolved.empty() || IsInheritValue(resolved) || ToLowerAscii(resolved) == "currentcolor") {
+      resolved = "#000000";
+    }
+  }
+  return parseColor(resolved);
 }
 float SVGParserContext::parseLength(const std::string& value, float containerSize) {
   if (value.empty()) {
@@ -2958,13 +5235,34 @@ float SVGParserContext::parseLength(const std::string& value, float containerSiz
 }
 void SVGParserContext::parseGradientStops(const std::shared_ptr<DOMNode>& element,
                                           std::vector<ColorStop*>& colorStops) {
+  if (!IsSvgElement(element)) {
+    return;
+  }
+  InheritedStyle gradientStyle = computeInheritedStyleFromRoot(element);
   auto child = element->getFirstChild();
   while (child) {
-    if (child->name == "stop") {
+    if (IsSvgElement(child) && child->name == "stop") {
+      InheritedStyle stopStyle = computeInheritedStyle(child, gradientStyle);
       auto stop = _document->makeNode<ColorStop>();
       stop->offset = parseLength(getAttribute(child, "offset", "0"), 1.0f);
-      stop->color = parseColor(getAttribute(child, "stop-color", "#000000"));
-      float opacity = parseLength(getAttribute(child, "stop-opacity", "1"), 1.0f);
+      if (!std::isfinite(stop->offset)) {
+        stop->offset = 0.0f;
+      }
+      std::string stopColor =
+          ResolveStyleValue(getAttribute(child, "stop-color"), stopStyle.stopColor);
+      if (stopColor.empty()) {
+        stopColor = "#000000";
+      }
+      stop->color = parseColorWithStyle(stopColor, stopStyle);
+      std::string stopOpacity =
+          ResolveStyleValue(getAttribute(child, "stop-opacity"), stopStyle.stopOpacity);
+      float opacity = 1.0f;
+      if (!stopOpacity.empty()) {
+        float parsedOpacity = parseLength(stopOpacity, 1.0f);
+        if (std::isfinite(parsedOpacity)) {
+          opacity = std::clamp(parsedOpacity, 0.0f, 1.0f);
+        }
+      }
       stop->color.alpha = opacity;
       colorStops.push_back(stop);
     }
@@ -2985,6 +5283,52 @@ float SVGParserContext::parseLengthEm(const std::string& value, float containerS
     return num * fontSize;
   }
   return parseLength(value, containerSize);
+}
+bool SVGParserContext::parseExplicitDimension(const std::string& value, float containerSize,
+                                              float* result) {
+  if (result == nullptr) {
+    return false;
+  }
+  std::string trimmed = TrimWhitespace(value);
+  if (trimmed.empty() || trimmed == "auto") {
+    return false;
+  }
+  char* end = nullptr;
+  float number = std::strtof(trimmed.c_str(), &end);
+  if (end == trimmed.c_str() || !std::isfinite(number)) {
+    return false;
+  }
+  std::string unit = end;
+  if (!unit.empty() && unit != "%" && unit != "px" && unit != "pt" && unit != "em" &&
+      unit != "rem" && unit != "in" && unit != "cm" && unit != "mm") {
+    return false;
+  }
+  float parsed = parseLength(trimmed, containerSize);
+  if (!std::isfinite(parsed) || parsed < 0.0f) {
+    return false;
+  }
+  *result = parsed == 0.0f ? 0.0f : parsed;
+  return true;
+}
+void SVGParserContext::parseNestedSvgDimensions(const std::shared_ptr<DOMNode>& element,
+                                                Layer* layer) {
+  if (!element || !layer) {
+    return;
+  }
+  const std::string* width = element->findAttribute("width");
+  if (width != nullptr) {
+    float dimension = 0.0f;
+    if (parseExplicitDimension(*width, _viewBoxWidth, &dimension)) {
+      layer->width = dimension;
+    }
+  }
+  const std::string* height = element->findAttribute("height");
+  if (height != nullptr) {
+    float dimension = 0.0f;
+    if (parseExplicitDimension(*height, _viewBoxHeight, &dimension)) {
+      layer->height = dimension;
+    }
+  }
 }
 std::vector<float> SVGParserContext::parseViewBox(const std::string& value) {
   if (value.empty()) {
@@ -3221,6 +5565,13 @@ static void ParseStyleString(const std::string& styleStr,
     }
     if (!propName.empty() && !propValue.empty()) {
       out[propName] = propValue;
+      // The `marker` shorthand sets every marker position; explicit longhands declared later in
+      // source order overwrite their own key.
+      if (propName == "marker") {
+        out["marker-start"] = propValue;
+        out["marker-mid"] = propValue;
+        out["marker-end"] = propValue;
+      }
     }
     pos = semicolonPos + 1;
   }
@@ -3228,9 +5579,9 @@ static void ParseStyleString(const std::string& styleStr,
 std::string SVGParserContext::getAttribute(const std::shared_ptr<DOMNode>& node,
                                            const std::string& name,
                                            const std::string& defaultValue) {
-  // CSS priority: style attribute > presentation attribute > CSS class rules
-  // The cached style properties map merges both style attribute and class rules,
-  // with style attribute values overriding class rule values.
+  // CSS priority: style attribute > presentation attribute > CSS style rules. The cached style
+  // properties map merges both style rules and the style attribute, with inline style values
+  // overriding rule values.
   const auto& styleProps = getStyleProperties(node);
   auto styleIt = styleProps.find(name);
   if (styleIt != styleProps.end()) {
@@ -3252,24 +5603,22 @@ const std::unordered_map<std::string, std::string>& SVGParserContext::getStylePr
     return cacheIt->second;
   }
 
-  auto* classPtr = node->findAttribute("class");
   auto* stylePtr = node->findAttribute("style");
-  bool hasClass = classPtr && !classPtr->empty();
   bool hasStyle = stylePtr && !stylePtr->empty();
+  std::string cssDeclarations = CollectSvgStyleDeclarations(_cssStyleRules, node);
+  bool hasCssDeclarations = !cssDeclarations.empty();
 
-  if (!hasClass && !hasStyle) {
+  if (!hasCssDeclarations && !hasStyle) {
     return _stylePropertiesCache[node.get()];
   }
 
   auto& result = _stylePropertiesCache[node.get()];
 
-  // CSS class rules (lowest priority): parse all matching classes. The concatenated declarations
-  // parse the same as applying each class rule in order.
-  if (hasClass) {
-    ParseStyleString(CollectSvgClassDeclarations(_cssClassRules, node), result);
+  if (hasCssDeclarations) {
+    ParseStyleString(cssDeclarations, result);
   }
 
-  // Style attribute (highest priority): overwrites class rules.
+  // Inline style has the highest priority and overwrites matching CSS rule declarations.
   if (hasStyle) {
     ParseStyleString(*stylePtr, result);
   }
@@ -3366,6 +5715,14 @@ static bool isSimpleShapeLayer(const Layer* layer, const Element*& outGeometry,
   if (layer->mask != nullptr) {
     return false;
   }
+  // Merging copies only the id, so a scrollRect clip would be dropped with the source layer.
+  if (layer->hasScrollRect) {
+    return false;
+  }
+  // Merging copies only the id, so authored layer dimensions would be dropped as well.
+  if (!std::isnan(layer->width) || !std::isnan(layer->height)) {
+    return false;
+  }
   if (!layer->matrix.isIdentity() || layer->alpha != 1.0f) {
     return false;
   }
@@ -3456,7 +5813,7 @@ void SVGParserContext::mergeAdjacentLayers(std::vector<Layer*>& layers) {
   layers = std::move(merged);
 }
 void SVGParserContext::collectAllIds(const std::shared_ptr<DOMNode>& node) {
-  if (!node) {
+  if (!IsSvgElement(node)) {
     return;
   }
 
@@ -3486,7 +5843,7 @@ void SVGParserContext::countColorSourceReferences(const std::shared_ptr<DOMNode>
   // Traverse all elements and count references to gradients/patterns.
   auto child = root->getFirstChild();
   while (child) {
-    if (child->name != "defs") {
+    if (IsSvgElement(child) && child->name != "defs") {
       countColorSourceReferencesInElement(child);
     }
     child = child->getNextSibling();
@@ -3494,7 +5851,7 @@ void SVGParserContext::countColorSourceReferences(const std::shared_ptr<DOMNode>
 }
 void SVGParserContext::countColorSourceReferencesInElement(
     const std::shared_ptr<DOMNode>& element) {
-  if (!element) {
+  if (!IsSvgElement(element)) {
     return;
   }
 
@@ -3550,7 +5907,7 @@ void SVGParserContext::parseCustomData(const std::shared_ptr<DOMNode>& element, 
 ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
                                                     const Rect& shapeBounds) {
   auto defIt = _defs.find(refId);
-  if (defIt == _defs.end()) {
+  if (defIt == _defs.end() || !IsSvgElement(defIt->second)) {
     return nullptr;
   }
 
@@ -3596,7 +5953,7 @@ ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
     colorSource = convertPattern(defNode, shapeBounds);
   }
 
-  if (!colorSource) {
+  if (!colorSource || IsEmptyGradientColorSource(colorSource)) {
     return nullptr;
   }
 
@@ -3612,7 +5969,7 @@ ColorSource* SVGParserContext::getColorSourceForRef(const std::string& refId,
 }
 
 void SVGParserContext::collectSMILAnimations(const std::shared_ptr<DOMNode>& node) {
-  if (!node) {
+  if (!IsSvgElement(node)) {
     return;
   }
 
@@ -3640,19 +5997,21 @@ void SVGParserContext::collectSMILAnimations(const std::shared_ptr<DOMNode>& nod
   bool hasAnimation = false;
   auto child = node->getFirstChild();
   while (child) {
-    const auto& childName = child->name;
-    if (childName == "animate") {
-      group.animates.push_back(child);
-      hasAnimation = true;
-    } else if (!isFilterPrimitive && childName == "animateTransform") {
-      group.animateTransforms.push_back(child);
-      hasAnimation = true;
-    } else if (!isFilterPrimitive && childName == "animateMotion") {
-      group.animateMotions.push_back(child);
-      hasAnimation = true;
-    } else if (childName == "set") {
-      group.sets.push_back(child);
-      hasAnimation = true;
+    if (IsSvgElement(child)) {
+      const auto& childName = child->name;
+      if (childName == "animate") {
+        group.animates.push_back(child);
+        hasAnimation = true;
+      } else if (!isFilterPrimitive && childName == "animateTransform") {
+        group.animateTransforms.push_back(child);
+        hasAnimation = true;
+      } else if (!isFilterPrimitive && childName == "animateMotion") {
+        group.animateMotions.push_back(child);
+        hasAnimation = true;
+      } else if (childName == "set") {
+        group.sets.push_back(child);
+        hasAnimation = true;
+      }
     }
     child = child->getNextSibling();
   }

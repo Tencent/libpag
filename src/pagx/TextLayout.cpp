@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include "LayoutContext.h"
 #include "TextLayoutParams.h"
 #include "base/utils/MathUtil.h"
@@ -31,6 +32,7 @@
 #include "renderer/LineBreaker.h"
 #include "renderer/PunctuationSquash.h"
 #include "renderer/TextShaper.h"
+#include "renderer/UTF8Utils.h"
 #include "renderer/VerticalTextUtils.h"
 #include "tgfx/core/Font.h"
 #include "tgfx/core/TextBlob.h"
@@ -161,6 +163,7 @@ class TextLayoutContext {
     Text* text = nullptr;
     float totalWidth = 0;
     std::vector<GlyphInfo> allGlyphs = {};
+    std::shared_ptr<AllocationReservation> storage = nullptr;
     bool paragraphRTL = false;
   };
 
@@ -302,13 +305,60 @@ class TextLayoutContext {
     }
   }
 
+  static void CollectScopeTextElementsWithMatrices(const std::vector<Element*>& elements,
+                                                   std::vector<Text*>& outText,
+                                                   std::vector<tgfx::Matrix>& outMatrices,
+                                                   const tgfx::Matrix& parentMatrix) {
+    for (auto* element : elements) {
+      if (element == nullptr) {
+        continue;
+      }
+      if (element->nodeType() == NodeType::Text) {
+        auto* text = static_cast<Text*>(element);
+        auto matrix = parentMatrix;
+        auto position = text->renderPosition();
+        matrix.postTranslate(position.x, position.y);
+        outText.push_back(text);
+        outMatrices.push_back(matrix);
+      } else if (element->nodeType() == NodeType::Group) {
+        auto* group = static_cast<Group*>(element);
+        if (FindModifierTextBox(group->elements) != nullptr) {
+          continue;
+        }
+        auto matrix = parentMatrix;
+        matrix.preConcat(ComputeGroupMatrix(group));
+        CollectScopeTextElementsWithMatrices(group->elements, outText, outMatrices, matrix);
+      }
+    }
+  }
+
   TextLayoutResult processTextWithLayout(const std::vector<TextElement>& textElements,
                                          const TextLayoutParams& params) {
-    // Shape each Text and concatenate all glyphs for unified layout within the TextBox.
+    TextLayoutResult result = {};
     std::vector<GlyphInfo> allGlyphs = {};
+    auto budget = layoutContext_->getAllocationBudget();
     size_t estimatedGlyphCount = 0;
     for (const auto& element : textElements) {
-      estimatedGlyphCount += element.glyph.text.size();
+      size_t position = 0;
+      while (position < element.glyph.text.size()) {
+        if (estimatedGlyphCount >= budget->remaining(AllocationKind::Glyphs)) {
+          budget->reject("source allocation budget exceeded: layout input glyphs");
+          result.status = TextLayoutStatus::Failed;
+          result.failedText = element.node;
+          return result;
+        }
+        position += UTF8CharLength(element.glyph.text.data() + position,
+                                   element.glyph.text.size() - position);
+        ++estimatedGlyphCount;
+      }
+    }
+    size_t inputBytes = 0;
+    AllocationReservation inputStorage(budget, AllocationKind::WorkingBytes);
+    if (!CheckedAllocationSize(estimatedGlyphCount, sizeof(GlyphInfo), &inputBytes) ||
+        !inputStorage.resize(inputBytes)) {
+      budget->reject("layout input allocation size is invalid");
+      result.status = TextLayoutStatus::Failed;
+      return result;
     }
     allGlyphs.reserve(estimatedGlyphCount);
     float totalWidth = 0;
@@ -316,12 +366,17 @@ class TextLayoutContext {
     bool directionResolved = false;
     for (const auto& element : textElements) {
       auto* text = element.node;
+      result.textStatus[text] = TextLayoutStatus::ValidEmpty;
       glyphContent_[text] = element.glyph.text;
       ShapedInfo info = {};
       info.text = text;
       if (!element.glyph.text.empty()) {
-        shapeText(text, element.glyph, info, params.writingMode == WritingMode::Vertical,
-                  params.textScale);
+        if (!shapeText(text, element.glyph, info, params.writingMode == WritingMode::Vertical,
+                       params.textScale)) {
+          result.status = TextLayoutStatus::Failed;
+          result.failedText = text;
+          return result;
+        }
         if (!directionResolved) {
           paragraphRTL = info.paragraphRTL;
           directionResolved = true;
@@ -332,11 +387,51 @@ class TextLayoutContext {
           g.xPosition += totalWidth;
         }
       }
+      if (info.allGlyphs.size() > std::numeric_limits<size_t>::max() - allGlyphs.size()) {
+        budget->reject("layout glyph allocation count overflow");
+        result.status = TextLayoutStatus::Failed;
+        result.failedText = text;
+        return result;
+      }
+      auto capacity = std::max(allGlyphs.capacity(), allGlyphs.size() + info.allGlyphs.size());
+      size_t bytes = 0;
+      size_t copyCount = 0;
+      for (const auto& glyph : info.allGlyphs) {
+        copyCount += glyph.glyphID != 0;
+      }
+      AllocationReservation copies(budget, AllocationKind::Glyphs);
+      if (!CheckedAllocationSize(capacity, sizeof(GlyphInfo), &bytes) ||
+          !inputStorage.resize(bytes) || !copies.resize(copyCount)) {
+        result.status = TextLayoutStatus::Failed;
+        result.failedText = text;
+        return result;
+      }
+      allGlyphs.reserve(capacity);
       allGlyphs.insert(allGlyphs.end(), info.allGlyphs.begin(), info.allGlyphs.end());
+      copies.commit();
       totalWidth += info.totalWidth;
+      if (!std::isfinite(totalWidth)) {
+        result.status = TextLayoutStatus::Failed;
+        result.failedText = text;
+        return result;
+      }
     }
-    TextLayoutResult result = {};
     if (allGlyphs.empty()) {
+      return result;
+    }
+    constexpr size_t LAYOUT_GLYPH_BYTES = 4 * sizeof(GlyphInfo) + sizeof(PositionedGlyph) +
+                                          sizeof(VerticalPositionedGlyph) +
+                                          sizeof(TextLayoutGlyphRun) + 128;
+    size_t layoutBytes = 0;
+    size_t outputCount = 0;
+    for (const auto& glyph : allGlyphs) {
+      outputCount += glyph.glyphID != 0;
+    }
+    AllocationReservation outputGlyphs(budget, AllocationKind::Glyphs);
+    result.storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+    if (!CheckedAllocationSize(allGlyphs.size(), LAYOUT_GLYPH_BYTES, &layoutBytes) ||
+        !result.storage->resize(layoutBytes) || !outputGlyphs.resize(outputCount)) {
+      result.status = TextLayoutStatus::Failed;
       return result;
     }
     if (params.writingMode == WritingMode::Vertical) {
@@ -395,11 +490,57 @@ class TextLayoutContext {
     }
     // Build layoutGlyphRuns from positioned glyph data, grouping consecutive same-font glyphs.
     BuildLayoutGlyphRuns(result);
+    size_t actualGlyphs = 0;
+    for (const auto& entry : result.layoutGlyphRuns) {
+      for (const auto& run : entry.second) {
+        if (run.glyphs.size() > std::numeric_limits<size_t>::max() - actualGlyphs) {
+          budget->reject("layout output glyph count overflow");
+          result.status = TextLayoutStatus::Failed;
+          return result;
+        }
+        actualGlyphs += run.glyphs.size();
+        if (!run.glyphs.empty()) {
+          result.textStatus[entry.first] = TextLayoutStatus::Ready;
+          result.status = TextLayoutStatus::Ready;
+        }
+      }
+    }
+    if (!outputGlyphs.resize(actualGlyphs)) {
+      result.status = TextLayoutStatus::Failed;
+      return result;
+    }
+    outputGlyphs.commit();
+    if (actualGlyphs == 0) {
+      result.storage->resize(0);
+    }
     return result;
   }
 
-  void shapeText(Text* text, const TextGlyphParams& glyph, ShapedInfo& info, bool vertical = false,
+  static bool ReserveShapedInfo(ShapedInfo& info, size_t count,
+                                const std::shared_ptr<AllocationBudget>& budget) {
+    size_t capacity = std::max(count, info.allGlyphs.capacity());
+    size_t bytes = 0;
+    if (!CheckedAllocationSize(capacity, sizeof(GlyphInfo), &bytes)) {
+      budget->reject("shaped layout allocation size overflow");
+      return false;
+    }
+    if (info.storage == nullptr) {
+      info.storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+    }
+    if (!info.storage->resize(bytes)) {
+      return false;
+    }
+    info.allGlyphs.reserve(capacity);
+    return true;
+  }
+
+  bool shapeText(Text* text, const TextGlyphParams& glyph, ShapedInfo& info, bool vertical = false,
                  float textScale = 1.0f) {
+    float effectiveFontSize = glyph.fontSize * textScale;
+    float effectiveLetterSpacing = glyph.letterSpacing * textScale;
+    if (!std::isfinite(effectiveFontSize) || !std::isfinite(effectiveLetterSpacing)) {
+      return false;
+    }
     auto primaryTypeface = findTypeface(glyph.fontFamily, glyph.fontStyle);
 
     // When the primary typeface is not found, find a fallback typeface for font metrics used by
@@ -409,7 +550,6 @@ class TextLayoutContext {
       metricsTypeface = layoutContext_->fallbackTypeface('A', nullptr);
     }
 
-    float effectiveFontSize = glyph.fontSize * textScale;
     bool typefaceIsItalic = TypefaceHasItalicSlant(primaryTypeface);
     tgfx::Font primaryFont(primaryTypeface, effectiveFontSize);
     primaryFont.setFauxBold(glyph.fauxBold);
@@ -419,12 +559,23 @@ class TextLayoutContext {
     metricsFont.setFauxItalic(glyph.fauxItalic && !typefaceIsItalic);
     float currentX = 0;
     const std::string& content = glyph.text;
-    float effectiveLetterSpacing = glyph.letterSpacing * textScale;
     bool hasLetterSpacing = !FloatNearlyEqual(effectiveLetterSpacing, 0.0f);
 
     // Collect newline and tab positions, then shape non-special segments.
     std::vector<TextSegment> segments = {};
-
+    auto budget = layoutContext_->getAllocationBudget();
+    size_t characters = 0;
+    for (size_t position = 0; position < content.size();) {
+      position += UTF8CharLength(content.data() + position, content.size() - position);
+      ++characters;
+    }
+    size_t segmentBytes = 0;
+    AllocationReservation segmentStorage(budget, AllocationKind::WorkingBytes);
+    if (!CheckedAllocationSize(characters, 2 * sizeof(TextSegment) + 32, &segmentBytes) ||
+        !segmentStorage.resize(segmentBytes)) {
+      return false;
+    }
+    segments.reserve(characters);
     // Use BiDi resolver to split text into directional runs, then further split by newlines/tabs.
     auto bidiResult = BidiResolver::Resolve(content);
     info.paragraphRTL = bidiResult.isRTL;
@@ -437,6 +588,10 @@ class TextLayoutContext {
 
     for (auto& seg : segments) {
       if (seg.isNewline) {
+        if (metricsTypeface == nullptr ||
+            !ReserveShapedInfo(info, info.allGlyphs.size() + 1, budget)) {
+          return false;
+        }
         info.allGlyphs.push_back(CreateNewlineGlyph(text, metricsFont));
         currentX = 0;
         currentTypeface = nullptr;
@@ -444,6 +599,10 @@ class TextLayoutContext {
       }
 
       if (seg.isTab) {
+        if (metricsTypeface == nullptr ||
+            !ReserveShapedInfo(info, info.allGlyphs.size() + 1, budget)) {
+          return false;
+        }
         auto tabGlyph = CreateTabGlyph(text, metricsFont, tabWidth, currentX);
         currentX += tabGlyph.advance;
         info.allGlyphs.push_back(std::move(tabGlyph));
@@ -452,9 +611,25 @@ class TextLayoutContext {
       }
 
       // Shape this text segment with HarfBuzz.
+      AllocationReservation substringStorage(budget, AllocationKind::WorkingBytes);
+      if (seg.length == std::numeric_limits<size_t>::max() ||
+          !substringStorage.resize(seg.length + 1)) {
+        return false;
+      }
       auto substring = content.substr(seg.start, seg.length);
       bool rtl = seg.bidiLevel & 1;
-      auto shapedGlyphs = TextShaper::Shape(substring, primaryFont, *layoutContext_, vertical, rtl);
+      auto shaped = TextShaper::Shape(substring, primaryFont, *layoutContext_, vertical, rtl);
+      if (!shaped.success) {
+        return false;
+      }
+      auto& shapedGlyphs = shaped.glyphs;
+      AllocationReservation layoutGlyphs(budget, AllocationKind::Glyphs);
+      if (shapedGlyphs.size() > std::numeric_limits<size_t>::max() - info.allGlyphs.size() ||
+          !layoutGlyphs.resize(shapedGlyphs.size()) ||
+          !ReserveShapedInfo(info, info.allGlyphs.size() + shapedGlyphs.size(), budget)) {
+        return false;
+      }
+      layoutGlyphs.commit();
 
       // HarfBuzz returns RTL glyphs in visual order (left-to-right). Sort them by cluster
       // to restore logical order so that allGlyphs is always in logical order. Simple reverse
@@ -466,16 +641,16 @@ class TextLayoutContext {
       }
 
       for (auto& sg : shapedGlyphs) {
-        if (sg.glyphID == 0) {
-          continue;
-        }
-
         auto glyphTypeface = sg.font.getTypeface();
         if (currentTypeface == nullptr || glyphTypeface != currentTypeface) {
           currentTypeface = glyphTypeface;
         }
 
         auto metrics = GetFontMetrics(sg.font);
+        if (!std::isfinite(metrics.ascent) || !std::isfinite(metrics.descent) ||
+            !std::isfinite(metrics.leading)) {
+          return false;
+        }
         // Decode the unichar at this cluster position for line breaking and other logic.
         int32_t unichar = 0;
         size_t clusterByteOffset = seg.start + sg.cluster;
@@ -512,6 +687,7 @@ class TextLayoutContext {
       currentX -= effectiveLetterSpacing;
     }
     info.totalWidth = currentX;
+    return std::isfinite(currentX);
   }
 
   std::vector<LineInfo> layoutLines(const std::vector<GlyphInfo>& allGlyphs,
@@ -1607,7 +1783,18 @@ class TextLayoutContext {
   std::unordered_map<Text*, std::string> glyphContent_ = {};
 };
 
+TextLayoutStatus TextLayoutResult::getTextStatus(Text* text) const {
+  if (status == TextLayoutStatus::Failed) {
+    return TextLayoutStatus::Failed;
+  }
+  auto it = textStatus.find(text);
+  return it != textStatus.end() ? it->second : TextLayoutStatus::Uninitialized;
+}
+
 Rect TextLayoutResult::getTextBounds(Text* text) const {
+  if (status == TextLayoutStatus::Failed) {
+    return {};
+  }
   auto it = perTextBounds.find(text);
   if (it != perTextBounds.end()) {
     return it->second;
@@ -1616,6 +1803,9 @@ Rect TextLayoutResult::getTextBounds(Text* text) const {
 }
 
 const std::vector<TextLayoutLineInfo>* TextLayoutResult::getTextLines(Text* text) const {
+  if (status == TextLayoutStatus::Failed) {
+    return nullptr;
+  }
   auto it = textLines.find(text);
   if (it != textLines.end()) {
     return &it->second;
@@ -1624,6 +1814,9 @@ const std::vector<TextLayoutLineInfo>* TextLayoutResult::getTextLines(Text* text
 }
 
 const std::vector<TextLayoutGlyphRun>* TextLayoutResult::getGlyphRuns(Text* text) const {
+  if (status == TextLayoutStatus::Failed) {
+    return nullptr;
+  }
   auto it = layoutGlyphRuns.find(text);
   if (it != layoutGlyphRuns.end()) {
     return &it->second;
@@ -1632,6 +1825,9 @@ const std::vector<TextLayoutGlyphRun>* TextLayoutResult::getGlyphRuns(Text* text
 }
 
 std::vector<TextLayoutGlyphRun> TextLayoutResult::extractLayoutRuns(Text* text) {
+  if (status == TextLayoutStatus::Failed) {
+    return {};
+  }
   auto it = layoutGlyphRuns.find(text);
   if (it != layoutGlyphRuns.end()) {
     auto runs = std::move(it->second);
@@ -1659,6 +1855,21 @@ void TextLayout::CollectTextElements(const std::vector<Element*>& elements,
                                      std::vector<tgfx::Matrix>& outMatrices) {
   TextLayoutContext::CollectTextElementsWithMatrices(elements, outText, outMatrices,
                                                      tgfx::Matrix::I());
+}
+
+void TextLayout::CollectScopeTextElements(const std::vector<Element*>& elements,
+                                          std::vector<Text*>& outText,
+                                          std::vector<tgfx::Matrix>& outMatrices) {
+  TextLayoutContext::CollectScopeTextElementsWithMatrices(elements, outText, outMatrices,
+                                                          tgfx::Matrix::I());
+}
+
+void TextLayout::ApplyModifierTextBoxes(const std::vector<Element*>& elements,
+                                        LayoutContext* context) {
+  const auto* box = FindModifierTextBox(elements);
+  if (box != nullptr) {
+    box->applyTextLayout(elements, context);
+  }
 }
 
 std::vector<TextElement> TextLayout::MakeElements(const std::vector<Text*>& textNodes) {
@@ -1701,7 +1912,7 @@ static Rect ComputeEmbeddedTextBounds(const Text* text) {
   // results). Only the first GlyphRun carries the bounds to avoid double-counting when a Text
   // has multiple GlyphRuns (e.g. vector + bitmap font splits).
   for (auto* glyphRun : text->glyphRuns) {
-    if (glyphRun->bounds.width > 0 || glyphRun->bounds.height > 0) {
+    if (glyphRun != nullptr && (glyphRun->bounds.width > 0 || glyphRun->bounds.height > 0)) {
       return glyphRun->bounds;
     }
   }
@@ -1737,17 +1948,75 @@ static Rect MergeEmbeddedBounds(const std::vector<TextElement>& textElements) {
 TextLayoutResult TextLayout::Layout(const std::vector<TextElement>& textElements,
                                     const TextLayoutParams& params, LayoutContext* context,
                                     bool useEmbeddedGlyphRuns) {
+  auto budget = context != nullptr ? context->getAllocationBudget() : GetAllocationBudget();
+  ScopedAllocationBudget allocationScope(budget);
+  TextLayoutResult result = {};
+  if (budget->failed()) {
+    result.status = TextLayoutStatus::Failed;
+    return result;
+  }
   if (textElements.empty()) {
-    return {};
+    return result;
+  }
+  if ((!std::isnan(params.boxWidth) && !std::isfinite(params.boxWidth)) ||
+      (!std::isnan(params.boxHeight) && !std::isfinite(params.boxHeight)) ||
+      !std::isfinite(params.lineHeight) || !std::isfinite(params.textScale) ||
+      params.textScale < 0) {
+    result.status = TextLayoutStatus::Failed;
+    result.failedText = textElements.front().node;
+    return result;
+  }
+  for (const auto& element : textElements) {
+    if (element.node == nullptr || !element.glyph.valid || !std::isfinite(element.glyph.fontSize) ||
+        element.glyph.fontSize < 0 || !std::isfinite(element.glyph.letterSpacing)) {
+      result.status = TextLayoutStatus::Failed;
+      result.failedText = element.node;
+      return result;
+    }
   }
   TextLayoutContext layoutContext(context);
-  TextLayoutResult result = {};
   if (useEmbeddedGlyphRuns && AllHaveEmbeddedGlyphRuns(textElements)) {
     // Embedded path: only compute bounds. TextBlob generation is deferred to the caller
     // (TextBox::updateLayout or LayerBuilder) which applies the inverse matrix.
     result.bounds = MergeEmbeddedBounds(textElements);
+    result.embeddedGlyphRuns = true;
+    for (const auto& element : textElements) {
+      auto state = TextLayoutStatus::ValidEmpty;
+      for (const auto* run : element.node->glyphRuns) {
+        if (run == nullptr) {
+          result.status = TextLayoutStatus::Failed;
+          result.failedText = element.node;
+          return result;
+        }
+        if (!run->glyphs.empty()) {
+          state = TextLayoutStatus::Ready;
+        }
+      }
+      result.textStatus[element.node] = state;
+      result.perTextBounds[element.node] = ComputeEmbeddedTextBounds(element.node);
+      if (state == TextLayoutStatus::Ready) {
+        result.status = state;
+      }
+    }
   } else {
+    if (context == nullptr) {
+      for (const auto& element : textElements) {
+        if (!element.glyph.text.empty()) {
+          result.status = TextLayoutStatus::Failed;
+          result.failedText = element.node;
+          return result;
+        }
+        result.textStatus[element.node] = TextLayoutStatus::ValidEmpty;
+      }
+      return result;
+    }
     result = layoutContext.processTextWithLayout(textElements, params);
+  }
+  if (!std::isfinite(result.bounds.x) || !std::isfinite(result.bounds.y) ||
+      !std::isfinite(result.bounds.width) || !std::isfinite(result.bounds.height)) {
+    result.status = TextLayoutStatus::Failed;
+    result.failedText = textElements.front().node;
+    result.bounds = {};
   }
   return result;
 }

@@ -66,6 +66,10 @@ inline float SanitizePerspectiveDistance(float distance) {
 }
 
 inline tgfx::Color MixTGFXColor(const tgfx::Color& current, const tgfx::Color& target, float mix) {
+  // A full mix must land on the target exactly; the weighted sum loses low bits near zero.
+  if (mix == 1.0f) {
+    return target;
+  }
   tgfx::Color result = current;
   result.red = MixFloat(current.red, target.red, mix);
   result.green = MixFloat(current.green, target.green, mix);

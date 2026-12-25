@@ -83,6 +83,13 @@ Rect FromTGFX(const tgfx::Rect& rect);
 
 tgfx::Path ToTGFX(const PathData& pathData);
 
+/**
+ * Converts `pathData` while replacing every point with the matching entry in `points`. Falls back
+ * to the authored points when the array length differs. Used when animated point channels drive
+ * the geometry without cloning the PathData node.
+ */
+tgfx::Path ToTGFX(const PathData& pathData, const std::vector<Point>& points);
+
 tgfx::LineCap ToTGFX(LineCap cap);
 
 tgfx::LineJoin ToTGFX(LineJoin join);

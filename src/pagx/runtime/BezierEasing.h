@@ -20,6 +20,8 @@
 
 namespace pagx {
 
+constexpr double BezierValuePrecision = 1.0e-12;
+
 /**
  * Solves the cubic-bezier easing function defined by control points P1=(p1x,p1y) and P2=(p2x,p2y)
  * with implicit endpoints P0=(0,0) and P3=(1,1).

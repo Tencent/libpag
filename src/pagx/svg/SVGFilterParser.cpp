@@ -21,10 +21,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include "pagx/nodes/BlurFilter.h"
 #include "pagx/nodes/DropShadowStyle.h"
 #include "pagx/nodes/InnerShadowFilter.h"
+#include "pagx/nodes/InnerShadowStyle.h"
 #include "pagx/nodes/NoiseFilter.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/svg/SVGNoiseUtils.h"
@@ -49,6 +52,70 @@ float ParseFloatOr(const std::string& value, float fallback) {
 
 bool IsFinitePositive(float value) {
   return std::isfinite(value) && value > 0.0f;
+}
+
+bool IsBlurTokenSeparator(char value) {
+  return value == ' ' || value == '\t' || value == '\n' || value == '\r' || value == ',';
+}
+
+// Only finite non-negative one- or two-number literals prove stdDeviation behavior; a single number
+// applies to both axes like SVG's uniform form, and anything else is not counted as evidence.
+bool ParseBlurPairLiteral(const std::string& text, float* blurX, float* blurY) {
+  if (blurX == nullptr || blurY == nullptr) {
+    return false;
+  }
+  const char* ptr = text.c_str();
+  const char* end = ptr + text.size();
+  float parsed[2] = {0.0f, 0.0f};
+  int count = 0;
+  while (ptr < end) {
+    while (ptr < end && IsBlurTokenSeparator(*ptr)) {
+      ++ptr;
+    }
+    if (ptr >= end) {
+      break;
+    }
+    char* numberEnd = nullptr;
+    const float value = std::strtof(ptr, &numberEnd);
+    if (numberEnd == ptr || !std::isfinite(value) || count >= 2 || value < 0.0f) {
+      return false;
+    }
+    if (numberEnd < end && !IsBlurTokenSeparator(*numberEnd)) {
+      return false;
+    }
+    parsed[count++] = value;
+    ptr = numberEnd;
+  }
+  if (count == 0) {
+    return false;
+  }
+  *blurX = parsed[0];
+  *blurY = count > 1 ? parsed[1] : parsed[0];
+  return true;
+}
+
+bool ParseBlurPairValueList(const std::string& text, std::vector<std::pair<float, float>>* pairs) {
+  if (pairs == nullptr || text.empty()) {
+    return false;
+  }
+  pairs->clear();
+  size_t start = 0;
+  while (start < text.size()) {
+    const size_t semicolon = text.find(';', start);
+    const std::string token =
+        semicolon == std::string::npos ? text.substr(start) : text.substr(start, semicolon - start);
+    float blurX = 0.0f;
+    float blurY = 0.0f;
+    if (!ParseBlurPairLiteral(token, &blurX, &blurY)) {
+      return false;
+    }
+    pairs->emplace_back(blurX, blurY);
+    if (semicolon == std::string::npos) {
+      return true;
+    }
+    start = semicolon + 1;
+  }
+  return false;
 }
 
 void ReportWarning(const std::shared_ptr<PAGXDocument>& document, const DOMNode* node,
@@ -108,19 +175,13 @@ bool SVGFilterParser::parse(const std::shared_ptr<DOMNode>& filterElement,
   const size_t initialStyleCount = styles.size();
 
   std::vector<std::shared_ptr<DOMNode>> primitives;
-  bool hasMerge = false;
   auto child = filterElement->getFirstChild();
   while (child) {
     if (!child->name.empty() && child->name.compare(0, 2, "fe") == 0) {
       primitives.push_back(child);
-      if (child->name == "feMerge" || child->name == "feBlend") {
-        hasMerge = true;
-      }
     }
     child = child->getNextSibling();
   }
-
-  const bool shadowOnly = !hasMerge;
 
   // A blur merged back with the sharp source is a glow composite; blurring the layer itself
   // would soften the artwork instead of adding a halo, so keep the graphic sharp.
@@ -157,6 +218,7 @@ bool SVGFilterParser::parse(const std::shared_ptr<DOMNode>& filterElement,
   }
 
   auto graph = resolvePrimitives(primitives);
+  const bool shadowOnly = !filterGraphShowsSource(primitives, graph);
 
   // Texture is a pipeline stage. Track the current primitive output so a shadow or blur that
   // follows it remains part of the same layer filter chain.
@@ -171,22 +233,29 @@ bool SVGFilterParser::parse(const std::shared_ptr<DOMNode>& filterElement,
     }
 
     size_t consumed = 0;
-    if (node->name == "feDisplacementMap") {
-      consumed = parseTexture(primitives, graph, index, currentFilterResult, filters);
-    } else if (node->name == "feColorMatrix" && graph[index].input == currentFilterResult &&
-               isAlphaExtractMatrix(node)) {
-      consumed = parseCurrentResultShadow(primitives, graph, index, filters);
-    } else if (node->name == "feColorMatrix" && graph[index].input == "SourceAlpha") {
-      consumed = parseColorMatrixShadow(primitives, index, shadowOnly, filters);
-    } else if (node->name == "feGaussianBlur" && graph[index].input == "SourceAlpha") {
-      consumed = parseBlurFirstShadow(primitives, index, shadowOnly, filters);
-    } else if (node->name == "feOffset") {
-      consumed = parseOffsetShadow(primitives, index, shadowOnly, filters, styles);
-    } else if (node->name == "feGaussianBlur") {
-      consumed = parseForegroundBlur(
-          primitives, graph, index,
-          hasTextureStage ? reachesSourceGraphicMerge(graph, index) : blurMergesWithSource,
-          currentFilterResult, filters);
+    if (node->name == "feColorMatrix" || node->name == "feGaussianBlur" ||
+        node->name == "feOffset" || node->name == "feMorphology") {
+      consumed =
+          parseStandardShadow(primitives, graph, index, currentFilterResult, filters, styles);
+    }
+    if (consumed == 0) {
+      if (node->name == "feDisplacementMap") {
+        consumed = parseTexture(primitives, graph, index, currentFilterResult, filters);
+      } else if (node->name == "feColorMatrix" && graph[index].input == currentFilterResult &&
+                 isAlphaExtractMatrix(node)) {
+        consumed = parseCurrentResultShadow(primitives, graph, index, filters);
+      } else if (node->name == "feColorMatrix" && graph[index].input == "SourceAlpha") {
+        consumed = parseColorMatrixShadow(primitives, index, shadowOnly, filters);
+      } else if (node->name == "feGaussianBlur" && graph[index].input == "SourceAlpha") {
+        consumed = parseBlurFirstShadow(primitives, index, shadowOnly, filters);
+      } else if (node->name == "feOffset") {
+        consumed = parseOffsetShadow(primitives, index, shadowOnly, filters, styles);
+      } else if (node->name == "feGaussianBlur") {
+        consumed = parseForegroundBlur(
+            primitives, graph, index,
+            hasTextureStage ? reachesSourceGraphicMerge(graph, index) : blurMergesWithSource,
+            currentFilterResult, filters);
+      }
     }
 
     if (consumed > 0) {
@@ -226,6 +295,59 @@ InnerShadowFilter* SVGFilterParser::createInnerShadow(float offsetX, float offse
   innerShadow->color = color;
   innerShadow->shadowOnly = shadowOnly;
   return innerShadow;
+}
+
+void SVGFilterParser::setFilterBlurAxis(LayerFilter* filter, const std::shared_ptr<DOMNode>& node,
+                                        int axis) const {
+  if (filter == nullptr || node == nullptr || axis == 0) {
+    return;
+  }
+  auto found = context_->_animatedNodeMap.find(node.get());
+  if (found == context_->_animatedNodeMap.end()) {
+    return;
+  }
+  for (auto& info : found->second) {
+    if (info.targetFilter == filter) {
+      info.filterBlurAxis = axis;
+    }
+  }
+}
+
+void SVGFilterParser::registerFilterAnimationTargets(
+    LayerFilter* filter, const std::shared_ptr<DOMNode>& blurNode, int blurAxis,
+    const std::shared_ptr<DOMNode>& blurNode2, int blurAxis2,
+    const std::shared_ptr<DOMNode>& offsetNode, const std::shared_ptr<DOMNode>& floodNode) const {
+  struct AnimatedNode {
+    std::shared_ptr<DOMNode> node = nullptr;
+    int axis = 0;
+  };
+  if (filter == nullptr) {
+    return;
+  }
+  std::vector<AnimatedNode> animated = {};
+  if (blurNode != nullptr && context_->hasSmilAnimation(blurNode)) {
+    animated.push_back({blurNode, blurAxis});
+  }
+  if (blurNode2 != nullptr && context_->hasSmilAnimation(blurNode2)) {
+    animated.push_back({blurNode2, blurAxis2});
+  }
+  if (offsetNode != nullptr && context_->hasSmilAnimation(offsetNode)) {
+    animated.push_back({offsetNode, 0});
+  }
+  if (floodNode != nullptr && context_->hasSmilAnimation(floodNode)) {
+    animated.push_back({floodNode, 0});
+  }
+  if (animated.empty()) {
+    return;
+  }
+  context_->registerFilterAnimationTarget(filter, animated[0].node,
+                                          animated.size() > 1 ? animated[1].node : nullptr);
+  for (size_t index = 2; index < animated.size(); ++index) {
+    context_->registerFeAnimationTarget(animated[index].node, filter);
+  }
+  for (const auto& entry : animated) {
+    setFilterBlurAxis(filter, entry.node, entry.axis);
+  }
 }
 
 bool SVGFilterParser::isInnerShadowComposite(const std::shared_ptr<DOMNode>& node) const {
@@ -436,6 +558,9 @@ size_t SVGFilterParser::parseBlurFirstShadow(
   if (index + 1 >= size || primitives[index + 1]->name != "feOffset") {
     return 0;
   }
+  if (index + 2 < size && primitives[index + 2]->name == "feFlood") {
+    return 0;
+  }
 
   const bool hasComposite = index + 2 < size && primitives[index + 2]->name == "feComposite";
   const bool innerShadow = hasComposite && isInnerShadowComposite(primitives[index + 2]);
@@ -492,6 +617,9 @@ size_t SVGFilterParser::parseOffsetShadow(const std::vector<std::shared_ptr<DOMN
   if (index + 1 >= size || primitives[index + 1]->name != "feGaussianBlur") {
     return 0;
   }
+  if (index + 2 < size && primitives[index + 2]->name == "feFlood") {
+    return 0;
+  }
 
   auto [offsetX, offsetY] = context_->parseFilterOffset(node);
   auto [blurX, blurY] = context_->parseFilterBlur(primitives[index + 1]);
@@ -521,6 +649,210 @@ size_t SVGFilterParser::parseOffsetShadow(const std::vector<std::shared_ptr<DOMN
   return 2 + (hasColor ? 1u : 0u);
 }
 
+SVGFilterParser::BlurAxisEvidence SVGFilterParser::readBlurAxisEvidence(
+    const std::shared_ptr<DOMNode>& node) const {
+  BlurAxisEvidence evidence = {};
+  if (node == nullptr || node->name != "feGaussianBlur") {
+    return evidence;
+  }
+  const std::string staticValue = context_->getAttribute(node, "stdDeviation", "0");
+  float staticX = 0.0f;
+  float staticY = 0.0f;
+  if (!ParseBlurPairLiteral(staticValue, &staticX, &staticY)) {
+    return evidence;
+  }
+  evidence.blurX = staticX;
+  evidence.blurY = staticY;
+  bool zeroX = staticX == 0.0f;
+  bool zeroY = staticY == 0.0f;
+  auto child = node->getFirstChild();
+  while (child) {
+    if (child->type != DOMNodeType::Element || child->name.empty()) {
+      child = child->getNextSibling();
+      continue;
+    }
+    const std::string& name = child->name;
+    const bool isAnimate = name == "animate";
+    const bool isSet = name == "set";
+    const bool isUnknownSmil = name == "animateTransform" || name == "animateMotion" ||
+                               (name.size() > 7 && name.compare(0, 7, "animate") == 0);
+    if (!isAnimate && !isSet && !isUnknownSmil) {
+      child = child->getNextSibling();
+      continue;
+    }
+    const std::string childId = context_->getAttribute(child, "id");
+    const std::string childHref = context_->getHrefAttribute(child);
+    const std::string attributeName = context_->getAttribute(child, "attributeName");
+    const std::string attributeType = context_->getAttribute(child, "attributeType");
+    // A self-targeting visibility clock host is a timing resource, not stdDeviation evidence.
+    if (isAnimate && !childId.empty() && childHref == "#" + childId &&
+        attributeName != "stdDeviation") {
+      child = child->getNextSibling();
+      continue;
+    }
+    if (!isAnimate && !isSet) {
+      return {};
+    }
+    if (!childHref.empty() || attributeName != "stdDeviation" ||
+        (!attributeType.empty() && attributeType != "XML")) {
+      return {};
+    }
+    if (isSet) {
+      if (!context_->getAttribute(child, "values").empty() ||
+          !context_->getAttribute(child, "from").empty() ||
+          !context_->getAttribute(child, "by").empty()) {
+        return {};
+      }
+      float literalX = 0.0f;
+      float literalY = 0.0f;
+      if (!ParseBlurPairLiteral(context_->getAttribute(child, "to"), &literalX, &literalY)) {
+        return {};
+      }
+      zeroX = zeroX && literalX == 0.0f;
+      zeroY = zeroY && literalY == 0.0f;
+      child = child->getNextSibling();
+      continue;
+    }
+    const std::string values = context_->getAttribute(child, "values");
+    const std::string from = context_->getAttribute(child, "from");
+    const std::string to = context_->getAttribute(child, "to");
+    const std::string by = context_->getAttribute(child, "by");
+    const bool hasValues = !values.empty();
+    const bool hasFrom = !from.empty();
+    const bool hasTo = !to.empty();
+    const bool hasBy = !by.empty();
+    const bool supported = hasValues
+                               ? (!hasFrom && !hasTo && !hasBy)
+                               : ((hasFrom && hasTo && !hasBy) || (hasFrom && hasBy && !hasTo) ||
+                                  (!hasFrom && hasTo && !hasBy) || (!hasFrom && !hasTo && hasBy));
+    if (!supported) {
+      return {};
+    }
+    if (hasValues) {
+      std::vector<std::pair<float, float>> pairs = {};
+      if (!ParseBlurPairValueList(values, &pairs)) {
+        return {};
+      }
+      for (const auto& pair : pairs) {
+        zeroX = zeroX && pair.first == 0.0f;
+        zeroY = zeroY && pair.second == 0.0f;
+      }
+    } else {
+      const std::string literals[3] = {from, to, by};
+      for (const auto& literal : literals) {
+        if (literal.empty()) {
+          continue;
+        }
+        float literalX = 0.0f;
+        float literalY = 0.0f;
+        if (!ParseBlurPairLiteral(literal, &literalX, &literalY)) {
+          return {};
+        }
+        zeroX = zeroX && literalX == 0.0f;
+        zeroY = zeroY && literalY == 0.0f;
+      }
+    }
+    child = child->getNextSibling();
+  }
+  evidence.zeroX = zeroX;
+  evidence.zeroY = zeroY;
+  evidence.valid = true;
+  return evidence;
+}
+
+bool SVGFilterParser::blurOutputHasOtherUse(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                                            const std::vector<Primitive>& graph, size_t firstIndex,
+                                            size_t secondIndex) const {
+  if (firstIndex >= graph.size() || secondIndex >= graph.size()) {
+    return true;
+  }
+  const std::string& output = graph[firstIndex].output;
+  if (output.empty()) {
+    return true;
+  }
+  for (size_t index = 0; index < graph.size(); ++index) {
+    if (index == secondIndex) {
+      if (graph[index].input2 == output) {
+        return true;
+      }
+      continue;
+    }
+    if (graph[index].input == output || graph[index].input2 == output) {
+      return true;
+    }
+  }
+  for (size_t index = 0; index < primitives.size() && index < graph.size(); ++index) {
+    const auto& node = primitives[index];
+    if (node == nullptr || node->name != "feMerge") {
+      continue;
+    }
+    const std::string previous = index > 0 ? graph[index - 1].output : std::string("SourceGraphic");
+    auto child = node->getFirstChild();
+    while (child) {
+      if (child->name == "feMergeNode") {
+        std::string input = context_->getAttribute(child, "in");
+        if (input.empty()) {
+          input = previous;
+        }
+        if (input == output) {
+          return true;
+        }
+      }
+      child = child->getNextSibling();
+    }
+  }
+  return false;
+}
+
+// Only fold two adjacent connected blurs when their static values and supported inline stdDeviation
+// literals prove complementary constant-zero axes without any other consumer of the first output.
+SVGFilterParser::SplitBlurProof SVGFilterParser::proveSplitBlurPair(
+    const std::vector<std::shared_ptr<DOMNode>>& primitives, const std::vector<Primitive>& graph,
+    size_t index) const {
+  SplitBlurProof proof = {};
+  if (index + 1 >= primitives.size() || index + 1 >= graph.size()) {
+    return proof;
+  }
+  const auto& first = primitives[index];
+  const auto& second = primitives[index + 1];
+  if (first == nullptr || second == nullptr || first->name != "feGaussianBlur" ||
+      second->name != "feGaussianBlur") {
+    return proof;
+  }
+  const auto& firstGraph = graph[index];
+  const auto& secondGraph = graph[index + 1];
+  if (secondGraph.input != firstGraph.output || !secondGraph.input2.empty() ||
+      secondGraph.output == firstGraph.output) {
+    return proof;
+  }
+  if (blurOutputHasOtherUse(primitives, graph, index, index + 1)) {
+    return proof;
+  }
+  const BlurAxisEvidence firstEvidence = readBlurAxisEvidence(first);
+  const BlurAxisEvidence secondEvidence = readBlurAxisEvidence(second);
+  if (!firstEvidence.valid || !secondEvidence.valid) {
+    return proof;
+  }
+  const bool firstXOnly = firstEvidence.zeroY && !firstEvidence.zeroX;
+  const bool firstYOnly = firstEvidence.zeroX && !firstEvidence.zeroY;
+  const bool secondXOnly = secondEvidence.zeroY && !secondEvidence.zeroX;
+  const bool secondYOnly = secondEvidence.zeroX && !secondEvidence.zeroY;
+  if (firstXOnly && secondYOnly) {
+    proof.valid = true;
+    proof.blurX = firstEvidence.blurX;
+    proof.blurY = secondEvidence.blurY;
+    proof.firstAxis = 1;
+    proof.secondAxis = 2;
+  } else if (firstYOnly && secondXOnly) {
+    proof.valid = true;
+    proof.blurX = secondEvidence.blurX;
+    proof.blurY = firstEvidence.blurY;
+    proof.firstAxis = 2;
+    proof.secondAxis = 1;
+  }
+  return proof;
+}
+
 size_t SVGFilterParser::parseForegroundBlur(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                                             const std::vector<Primitive>& graph, size_t index,
                                             bool blurMergesWithSource,
@@ -536,12 +868,363 @@ size_t SVGFilterParser::parseForegroundBlur(const std::vector<std::shared_ptr<DO
   }
 
   auto [blurX, blurY] = context_->parseFilterBlur(node);
+  std::shared_ptr<DOMNode> secondBlurNode = nullptr;
+  int firstAxis = 0;
+  int secondAxis = 0;
+  size_t consumed = 1;
+  const SplitBlurProof proof = proveSplitBlurPair(primitives, graph, index);
+  if (proof.valid) {
+    blurX = proof.blurX;
+    blurY = proof.blurY;
+    secondBlurNode = primitives[index + 1];
+    firstAxis = proof.firstAxis;
+    secondAxis = proof.secondAxis;
+    consumed = 2;
+  }
   auto* blurFilter = context_->_document->makeNode<BlurFilter>();
   blurFilter->blurX = blurX;
   blurFilter->blurY = blurY;
-  context_->registerFilterAnimationTarget(blurFilter, node, nullptr);
+  registerFilterAnimationTargets(blurFilter, node, firstAxis, secondBlurNode, secondAxis, nullptr,
+                                 nullptr);
   filters.push_back(blurFilter);
-  return 1;
+  return consumed;
+}
+
+bool SVGFilterParser::isShadowSourceInput(const std::string& input,
+                                          const std::string& currentFilterResult) const {
+  return input == "SourceAlpha" || input == "SourceGraphic" || input == currentFilterResult;
+}
+
+bool SVGFilterParser::shadowKnocksOutSource(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                                            const std::vector<Primitive>& graph, size_t nextIndex,
+                                            const std::string& coloredOutput) const {
+  if (nextIndex >= primitives.size() || nextIndex >= graph.size() ||
+      primitives[nextIndex] == nullptr || primitives[nextIndex]->name != "feComposite") {
+    return false;
+  }
+  if (context_->getAttribute(primitives[nextIndex], "operator") != "out") {
+    return false;
+  }
+  if (graph[nextIndex].input != coloredOutput || graph[nextIndex].input2.empty() ||
+      graph[nextIndex].input2 == coloredOutput) {
+    return false;
+  }
+  return true;
+}
+
+bool SVGFilterParser::inputShowsSource(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                                       const std::vector<Primitive>& graph,
+                                       const std::unordered_map<std::string, size_t>& outputIndex,
+                                       std::unordered_map<std::string, bool>* memo,
+                                       const std::string& input, int depth) const {
+  if (input == "SourceGraphic") {
+    return true;
+  }
+  if (input.empty() || input == "SourceAlpha" || input == "BackgroundImage" ||
+      input == "BackgroundAlpha" || input == "FillPaint" || input == "StrokePaint") {
+    return false;
+  }
+  if (memo != nullptr) {
+    auto found = memo->find(input);
+    if (found != memo->end()) {
+      return found->second;
+    }
+  }
+  auto it = outputIndex.find(input);
+  if (it == outputIndex.end()) {
+    return false;
+  }
+  return primitiveShowsSource(primitives, graph, outputIndex, memo, it->second, depth + 1);
+}
+
+bool SVGFilterParser::primitiveShowsSource(
+    const std::vector<std::shared_ptr<DOMNode>>& primitives, const std::vector<Primitive>& graph,
+    const std::unordered_map<std::string, size_t>& outputIndex,
+    std::unordered_map<std::string, bool>* memo, size_t index, int depth) const {
+  if (index >= primitives.size() || index >= graph.size() || primitives[index] == nullptr ||
+      depth > 32) {
+    return false;
+  }
+  const std::string& output = graph[index].output;
+  if (memo != nullptr) {
+    auto found = memo->find(output);
+    if (found != memo->end()) {
+      return found->second;
+    }
+    (*memo)[output] = false;
+  }
+  const auto& node = primitives[index];
+  const auto& primitive = graph[index];
+  bool result = false;
+  if (node->name == "feMerge") {
+    const std::string previous = index > 0 && index - 1 < graph.size()
+                                     ? graph[index - 1].output
+                                     : std::string("SourceGraphic");
+    auto child = node->getFirstChild();
+    while (child && !result) {
+      if (child->name == "feMergeNode") {
+        std::string childInput = context_->getAttribute(child, "in");
+        if (childInput.empty()) {
+          childInput = previous;
+        }
+        result = inputShowsSource(primitives, graph, outputIndex, memo, childInput, depth + 1);
+      }
+      child = child->getNextSibling();
+    }
+  } else if (node->name == "feFlood" || node->name == "feTurbulence" || node->name == "feImage") {
+    result = false;
+  } else if (node->name == "feBlend") {
+    result = inputShowsSource(primitives, graph, outputIndex, memo, primitive.input, depth + 1) ||
+             inputShowsSource(primitives, graph, outputIndex, memo, primitive.input2, depth + 1);
+  } else if (node->name == "feComposite") {
+    const std::string operation = context_->getAttribute(node, "operator", "over");
+    const bool inA =
+        inputShowsSource(primitives, graph, outputIndex, memo, primitive.input, depth + 1);
+    const bool inB =
+        inputShowsSource(primitives, graph, outputIndex, memo, primitive.input2, depth + 1);
+    if (operation == "arithmetic") {
+      const float k1 = ParseFloatOr(context_->getAttribute(node, "k1"), 0.0f);
+      const float k2 = ParseFloatOr(context_->getAttribute(node, "k2"), 0.0f);
+      const float k3 = ParseFloatOr(context_->getAttribute(node, "k3"), 0.0f);
+      result = (k2 != 0.0f && inA) || (k3 != 0.0f && inB) || (k1 != 0.0f && inA && inB);
+    } else if (operation == "dst-in" || operation == "dst-out" || operation == "dst-over" ||
+               operation == "dst-atop") {
+      result = inB;
+    } else if (operation == "over" || operation == "xor" || operation == "lighter" ||
+               operation == "multiply" || operation == "screen" || operation == "darken" ||
+               operation == "lighten") {
+      result = inA || inB;
+    } else {
+      result = inA;
+    }
+  } else if (node->name == "feColorMatrix") {
+    if (isAlphaExtractMatrix(node) || context_->getAttribute(node, "type") == "luminanceToAlpha") {
+      result = false;
+    } else {
+      const auto values = ParseFloatList(context_->getAttribute(node, "values"));
+      bool usesSourceColor = values.size() < 19;
+      if (!usesSourceColor) {
+        static const size_t colorIndices[] = {0, 1, 2, 5, 6, 7, 10, 11, 12};
+        for (const auto coefficient : colorIndices) {
+          if (std::isfinite(values[coefficient]) && std::fabs(values[coefficient]) > 1e-6f) {
+            usesSourceColor = true;
+            break;
+          }
+        }
+      }
+      result = usesSourceColor &&
+               inputShowsSource(primitives, graph, outputIndex, memo, primitive.input, depth + 1);
+    }
+  } else if (!primitive.input.empty()) {
+    result = inputShowsSource(primitives, graph, outputIndex, memo, primitive.input, depth + 1);
+  }
+  if (memo != nullptr) {
+    (*memo)[output] = result;
+  }
+  return result;
+}
+
+bool SVGFilterParser::filterGraphShowsSource(
+    const std::vector<std::shared_ptr<DOMNode>>& primitives,
+    const std::vector<Primitive>& graph) const {
+  if (graph.empty()) {
+    return false;
+  }
+  std::unordered_map<std::string, size_t> outputIndex = {};
+  for (size_t index = 0; index < graph.size(); ++index) {
+    outputIndex[graph[index].output] = index;
+  }
+  std::unordered_map<std::string, bool> memo = {};
+  return inputShowsSource(primitives, graph, outputIndex, &memo, graph.back().output, 0);
+}
+
+size_t SVGFilterParser::parseStandardShadow(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                                            const std::vector<Primitive>& graph, size_t index,
+                                            const std::string& currentFilterResult,
+                                            std::vector<LayerFilter*>& filters,
+                                            std::vector<LayerStyle*>& styles) {
+  const size_t size = primitives.size();
+  if (index >= size || index >= graph.size() || primitives[index] == nullptr) {
+    return 0;
+  }
+  const auto& first = primitives[index];
+  std::string alphaResult = {};
+  size_t cursor = index;
+  if (first->name == "feColorMatrix" && isAlphaExtractMatrix(first) &&
+      isShadowSourceInput(graph[index].input, currentFilterResult)) {
+    alphaResult = graph[index].output;
+    cursor = index + 1;
+  } else if ((first->name == "feGaussianBlur" || first->name == "feOffset" ||
+              first->name == "feMorphology") &&
+             isShadowSourceInput(graph[index].input, currentFilterResult)) {
+    alphaResult = graph[index].input;
+  } else {
+    return 0;
+  }
+
+  float offsetX = 0.0f;
+  float offsetY = 0.0f;
+  float blurX = 0.0f;
+  float blurY = 0.0f;
+  float spread = 0.0f;
+  struct BlurBinding {
+    std::shared_ptr<DOMNode> node = nullptr;
+    int axis = 0;
+  };
+  BlurBinding blurBindings[2] = {};
+  int blurBindingCount = 0;
+  bool hasMorphology = false;
+  bool hasBlur = false;
+  bool hasOffset = false;
+  size_t stageCount = 0;
+  std::shared_ptr<DOMNode> offsetNode = nullptr;
+  while (cursor < size && cursor < graph.size()) {
+    const auto& node = primitives[cursor];
+    if (node == nullptr || graph[cursor].input != alphaResult) {
+      break;
+    }
+    if (node->name == "feMorphology") {
+      if (hasMorphology) {
+        return 0;
+      }
+      const auto radiusValues = ParseFloatList(context_->getAttribute(node, "radius", "0"));
+      if (radiusValues.empty() || !std::isfinite(radiusValues[0]) || radiusValues[0] < 0.0f) {
+        return 0;
+      }
+      const bool erode = context_->getAttribute(node, "operator") == "erode";
+      if (radiusValues[0] > 0.0f) {
+        spread = erode ? -radiusValues[0] : radiusValues[0];
+        hasMorphology = true;
+      }
+      alphaResult = graph[cursor].output;
+      ++cursor;
+      ++stageCount;
+      continue;
+    }
+    if (node->name == "feGaussianBlur") {
+      if (hasBlur) {
+        return 0;
+      }
+      const SplitBlurProof proof = proveSplitBlurPair(primitives, graph, cursor);
+      if (proof.valid) {
+        blurX = proof.blurX;
+        blurY = proof.blurY;
+        blurBindings[0] = {node, proof.firstAxis};
+        blurBindings[1] = {primitives[cursor + 1], proof.secondAxis};
+        blurBindingCount = 2;
+        hasBlur = true;
+        alphaResult = graph[cursor + 1].output;
+        cursor += 2;
+        stageCount += 2;
+        continue;
+      }
+      auto blur = context_->parseFilterBlur(node);
+      if (!std::isfinite(blur.first) || !std::isfinite(blur.second) || blur.first < 0.0f ||
+          blur.second < 0.0f) {
+        return 0;
+      }
+      blurX = blur.first;
+      blurY = blur.second;
+      blurBindings[0] = {node, 0};
+      blurBindingCount = 1;
+      hasBlur = true;
+      alphaResult = graph[cursor].output;
+      ++cursor;
+      ++stageCount;
+      continue;
+    }
+    if (node->name == "feOffset") {
+      if (hasOffset) {
+        return 0;
+      }
+      auto offset = context_->parseFilterOffset(node);
+      if (!std::isfinite(offset.first) || !std::isfinite(offset.second)) {
+        return 0;
+      }
+      offsetX = offset.first;
+      offsetY = offset.second;
+      hasOffset = true;
+      offsetNode = node;
+      alphaResult = graph[cursor].output;
+      ++cursor;
+      ++stageCount;
+      continue;
+    }
+    break;
+  }
+  if (stageCount == 0 || cursor >= size || cursor >= graph.size() ||
+      primitives[cursor] == nullptr || primitives[cursor]->name != "feFlood") {
+    return 0;
+  }
+  const auto floodNode = primitives[cursor];
+  const auto floodResult = graph[cursor].output;
+  const float floodOpacity = ParseFloatOr(context_->getAttribute(floodNode, "flood-opacity"), 1.0f);
+  if (!std::isfinite(floodOpacity)) {
+    return 0;
+  }
+  Color color = context_->parseColor(context_->getAttribute(floodNode, "flood-color", "black"));
+  if (!std::isfinite(color.red) || !std::isfinite(color.green) || !std::isfinite(color.blue) ||
+      !std::isfinite(color.alpha)) {
+    return 0;
+  }
+  color.alpha = std::clamp(color.alpha * floodOpacity, 0.0f, 1.0f);
+  ++cursor;
+  if (cursor >= size || cursor >= graph.size() || primitives[cursor] == nullptr ||
+      primitives[cursor]->name != "feComposite") {
+    return 0;
+  }
+  const auto operation = context_->getAttribute(primitives[cursor], "operator", "over");
+  if (operation != "in" && operation != "out") {
+    return 0;
+  }
+  const auto& maskGraph = graph[cursor];
+  const bool feedsFromFlood = (maskGraph.input == floodResult && maskGraph.input2 == alphaResult) ||
+                              (maskGraph.input == alphaResult && maskGraph.input2 == floodResult);
+  if (!feedsFromFlood) {
+    return 0;
+  }
+  const bool inner = operation == "out";
+  const std::string coloredResult = maskGraph.output;
+  ++cursor;
+  const size_t consumed = cursor - index;
+  const bool shadowOnly = !filterGraphShowsSource(primitives, graph);
+
+  if (hasMorphology) {
+    if (inner) {
+      auto* style = context_->_document->makeNode<InnerShadowStyle>();
+      style->offsetX = offsetX;
+      style->offsetY = offsetY;
+      style->blurX = blurX;
+      style->blurY = blurY;
+      style->spread = spread;
+      style->color = color;
+      styles.push_back(style);
+    } else {
+      auto* style = context_->_document->makeNode<DropShadowStyle>();
+      style->offsetX = offsetX;
+      style->offsetY = offsetY;
+      style->blurX = blurX;
+      style->blurY = blurY;
+      style->spread = spread;
+      style->color = color;
+      style->showBehindLayer = !shadowKnocksOutSource(primitives, graph, cursor, coloredResult);
+      styles.push_back(style);
+    }
+    return consumed;
+  }
+
+  LayerFilter* filter = nullptr;
+  if (inner) {
+    filter = createInnerShadow(offsetX, offsetY, blurX, blurY, color, shadowOnly);
+  } else {
+    filter = context_->createDropShadow(offsetX, offsetY, blurX, blurY, color, shadowOnly);
+  }
+  registerFilterAnimationTargets(filter, blurBindings[0].node, blurBindings[0].axis,
+                                 blurBindingCount > 1 ? blurBindings[1].node : nullptr,
+                                 blurBindingCount > 1 ? blurBindings[1].axis : 0, offsetNode,
+                                 floodNode);
+  filters.push_back(filter);
+  return consumed;
 }
 
 bool SVGFilterParser::reachesSourceGraphicMerge(const std::vector<Primitive>& graph,

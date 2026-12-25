@@ -25,10 +25,10 @@ namespace pagx {
 void TextPath::onMeasure(LayoutContext*) {
   if (path) {
     auto bounds = path->getBounds();
-    preferredX = bounds.x;
-    preferredY = bounds.y;
-    preferredWidth = std::isnan(width) ? bounds.width : width;
-    preferredHeight = std::isnan(height) ? bounds.height : height;
+    preferredX() = bounds.x;
+    preferredY() = bounds.y;
+    preferredWidth() = std::isnan(width) ? bounds.width : width;
+    preferredHeight() = std::isnan(height) ? bounds.height : height;
   }
 }
 
@@ -40,12 +40,12 @@ void TextPath::setLayoutSize(LayoutContext*, float targetWidth, float targetHeig
   float tW = targetWidth;
   float tH = targetHeight;
   if (std::isnan(tW) && std::isnan(tH)) {
-    tW = preferredWidth;
-    tH = preferredHeight;
+    tW = preferredWidth();
+    tH = preferredHeight();
   }
   float scale = LayoutNode::ComputeUniformScale(bounds.width, bounds.height, tW, tH);
-  layoutWidth = bounds.width * scale;
-  layoutHeight = bounds.height * scale;
+  layoutWidth() = bounds.width * scale;
+  layoutHeight() = bounds.height * scale;
 }
 
 Point TextPath::renderPosition() const {

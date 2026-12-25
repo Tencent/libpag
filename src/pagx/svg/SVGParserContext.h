@@ -47,9 +47,16 @@
 #include "pagx/nodes/TextBox.h"
 #include "pagx/nodes/TextPath.h"
 #include "pagx/svg/SMILAnimationParser.h"
+#include "pagx/svg/SVGCssRules.h"
 #include "pagx/xml/XMLDOM.h"
 
+namespace tgfx {
+class Typeface;
+}
+
 namespace pagx {
+
+class Font;
 
 static constexpr int MAX_SVG_RECURSION_DEPTH = 128;
 
@@ -86,13 +93,18 @@ struct InheritedStyle {
   std::string strokeLinecap = {};     // Empty means not set.
   std::string strokeLinejoin = {};    // Empty means not set.
   std::string strokeMiterlimit = {};  // Empty means not set.
+  std::string color = {};             // Empty means not set.
+  std::string stopColor = {};         // Empty means not set.
+  std::string stopOpacity = {};       // Empty means not set.
   // Text properties.
-  std::string fontFamily = {};     // Empty means not set.
-  std::string fontSize = {};       // Empty means not set.
-  std::string fontWeight = {};     // Empty means not set.
-  std::string fontStyle = {};      // Empty means not set (normal/italic/oblique).
-  std::string letterSpacing = {};  // Empty means not set.
-  std::string textAnchor = {};     // Empty means not set (start/middle/end).
+  std::string fontFamily = {};      // Empty means not set.
+  std::string fontSize = {};        // Empty means not set.
+  std::string fontWeight = {};      // Empty means not set.
+  std::string fontStyle = {};       // Empty means not set (normal/italic/oblique).
+  std::string letterSpacing = {};   // Empty means not set.
+  std::string textAnchor = {};      // Empty means not set (start/middle/end).
+  std::string textDecoration = {};  // Empty means not set (underline/line-through).
+  std::string textTransform = {};   // Empty means not set (uppercase/lowercase/capitalize).
 };
 
 /**
@@ -112,6 +124,10 @@ class SVGParserContext {
 
   void parseDefs(const std::shared_ptr<DOMNode>& defsNode);
 
+  bool isElementHidden(const std::shared_ptr<DOMNode>& element);
+  bool isElementHiddenIncludingAncestors(const std::shared_ptr<DOMNode>& element);
+  bool isUseTargetHidden(const std::shared_ptr<DOMNode>& element);
+
   Layer* convertToLayer(const std::shared_ptr<DOMNode>& element, const InheritedStyle& parentStyle,
                         int depth = 0);
   // Instantiates a <use> that references a container element (<symbol>/<g>/<svg>) as a group layer.
@@ -124,6 +140,8 @@ class SVGParserContext {
   void convertChildren(const std::shared_ptr<DOMNode>& element, std::vector<Element*>& contents,
                        const InheritedStyle& inheritedStyle,
                        ShadowOnlyType shadowOnlyType = ShadowOnlyType::None);
+  std::shared_ptr<DOMNode> selectSwitchChild(const std::shared_ptr<DOMNode>& element);
+  bool evaluateSwitchConditions(const std::shared_ptr<DOMNode>& element);
   Element* convertElement(const std::shared_ptr<DOMNode>& element);
   Element* convertRect(const std::shared_ptr<DOMNode>& element);
   Element* convertCircle(const std::shared_ptr<DOMNode>& element);
@@ -133,6 +151,25 @@ class SVGParserContext {
   Element* convertPolygon(const std::shared_ptr<DOMNode>& element);
   Element* convertPath(const std::shared_ptr<DOMNode>& element);
   Group* convertText(const std::shared_ptr<DOMNode>& element, const InheritedStyle& inheritedStyle);
+  // Decoded @font-face typeface keyed by normalized CSS family name.
+  struct Woff2FontFace {
+    std::shared_ptr<tgfx::Typeface> typeface = {};
+  };
+  // Scans the document's <style> text for @font-face WOFF2 data URIs and decodes them.
+  void collectWoff2FontFaces(const std::shared_ptr<DOMNode>& root);
+  // True when the <text> element or one of its direct <tspan> children lists a decoded family in
+  // its CSS font-family fallback chain.
+  bool hasWoff2TextFont(const std::shared_ptr<DOMNode>& element,
+                        const InheritedStyle& inheritedStyle);
+  // Returns the normalized key of the first family in a CSS font-family list that names a decoded
+  // @font-face, or an empty string when none matches.
+  std::string findWoff2FamilyKey(const std::string& fontFamilyList) const;
+  // Rebuilds a <text> (single run or <tspan> runs) as one Text with pre-shaped GlyphRuns.
+  // Returns nullptr when the element cannot be represented this way so the legacy path runs.
+  Group* convertWoff2Text(const std::shared_ptr<DOMNode>& element,
+                          const InheritedStyle& inheritedStyle);
+  // Returns the PAGX Font resource for a decoded family, building its glyphs on first use.
+  Font* getOrCreateWoff2Font(const std::string& familyKey);
   // One positioned line of text collected while walking a <text> element's children.
   struct TextLine {
     float startX = 0;
@@ -143,6 +180,8 @@ class SVGParserContext {
     // alpha to the whole run.
     std::string fill = {};
     float fillOpacity = 1.0f;
+    int decoration = 0;     // Schema::TextDecoration value carried by the run.
+    int textTransform = 0;  // Resolved CSS text-transform of the run.
   };
   // State shared across the recursive <text>/<tspan> walk in collectTextRuns.
   struct TextWalkState {
@@ -156,11 +195,12 @@ class SVGParserContext {
     std::string textContent = {};
     std::shared_ptr<DOMNode> textPathElement = nullptr;
   };
-  // Recursively walks <text> children and nested <tspan> elements, tracking explicit x/y
-  // (absolute) and dx/dy (relative) pen positioning, and splits content into lines on
-  // baseline jumps larger than half the font size.
+  // Recursively walks <text> children, nested <tspan> elements and inline wrappers such as <a>,
+  // tracking explicit x/y (absolute) and dx/dy (relative) pen positioning, and splits content into
+  // lines on baseline jumps larger than half the font size.
   void collectTextRuns(const std::shared_ptr<DOMNode>& element, TextWalkState* state,
-                       const InheritedStyle& parentStyle);
+                       const InheritedStyle& parentStyle, int depth = 0);
+  void advanceTextPosition(const std::shared_ptr<DOMNode>& element, TextWalkState* state);
   TextPath* convertTextPath(const std::shared_ptr<DOMNode>& textPathElement,
                             const std::shared_ptr<DOMNode>& textElement);
   Element* convertUse(const std::shared_ptr<DOMNode>& element);
@@ -171,12 +211,25 @@ class SVGParserContext {
                                         const Rect& shapeBounds);
   RadialGradient* convertRadialGradient(const std::shared_ptr<DOMNode>& element,
                                         const Rect& shapeBounds);
+  // Resolves a gradient's local href / xlink:href to another linearGradient or radialGradient.
+  std::shared_ptr<DOMNode> resolveGradientReference(const std::shared_ptr<DOMNode>& element);
+  // Returns the first non-empty value of `name` found along the gradient's href chain.
+  std::string getGradientAttribute(const std::shared_ptr<DOMNode>& element, const std::string& name,
+                                   const std::string& defaultValue);
+  // Appends stops from the first gradient in the href chain that declares direct <stop> children.
+  void collectGradientStops(const std::shared_ptr<DOMNode>& element,
+                            std::vector<ColorStop*>& colorStops);
   ImagePattern* convertPattern(const std::shared_ptr<DOMNode>& element, const Rect& shapeBounds);
 
   Layer* convertMaskElement(const std::shared_ptr<DOMNode>& maskElement,
                             const InheritedStyle& parentStyle);
   void parseMaskChildren(const std::shared_ptr<DOMNode>& parent, Layer* maskLayer,
                          const InheritedStyle& parentStyle, const Matrix& parentMatrix);
+  // SVG clip-path samples only the filled area, which is what a contour mask expresses. Strokes
+  // would widen that area and objectBoundingBox units are not rescaled by the importer, so both
+  // keep the alpha mask form instead.
+  MaskType clipPathMaskType(const std::shared_ptr<DOMNode>& clipElement);
+  bool clipPathContentHasStroke(const std::shared_ptr<DOMNode>& element, bool inheritedStroke);
   // Converts SVG filter element to PAGX filters/styles.
   // Returns true if the filter was successfully converted, false otherwise.
   // If outShadowOnlyType is provided, it will be set to indicate the type of shadow-only filter
@@ -197,14 +250,21 @@ class SVGParserContext {
 
   InheritedStyle computeInheritedStyle(const std::shared_ptr<DOMNode>& element,
                                        const InheritedStyle& parentStyle);
+  InheritedStyle computeInheritedStyleFromRoot(const std::shared_ptr<DOMNode>& element);
 
   Color parseColor(const std::string& value);
+  Color parseColorWithStyle(const std::string& value, const InheritedStyle& inheritedStyle);
   float parseLength(const std::string& value, float containerSize);
   void parseGradientStops(const std::shared_ptr<DOMNode>& element,
                           std::vector<ColorStop*>& colorStops);
   // Like parseLength, but uses the given fontSize for em/rem unit conversion instead of the
   // default 16px. Returns 0 if value is empty.
   float parseLengthEm(const std::string& value, float containerSize, float fontSize);
+  // Parses one explicit SVG dimension attribute into `result`. Percentages resolve against
+  // `containerSize`; absent, auto, malformed, non-finite or negative values return false.
+  bool parseExplicitDimension(const std::string& value, float containerSize, float* result);
+  // Parses explicit width/height on a nested <svg> into the layer's authored dimensions.
+  void parseNestedSvgDimensions(const std::shared_ptr<DOMNode>& element, Layer* layer);
   std::vector<float> parseViewBox(const std::string& value);
   PathData parsePoints(const std::string& value, bool closed);
   std::string resolveUrl(const std::string& url);
@@ -222,7 +282,7 @@ class SVGParserContext {
   std::string getAttribute(const std::shared_ptr<DOMNode>& node, const std::string& name,
                            const std::string& defaultValue = "");
 
-  // Parse style properties (from style attribute and CSS class rules) for a node.
+  // Parse style properties (from CSS style rules and the inline style attribute) for a node.
   // Returns a cached reference to avoid redundant parsing for the same node.
   const std::unordered_map<std::string, std::string>& getStyleProperties(
       const std::shared_ptr<DOMNode>& node);
@@ -328,7 +388,11 @@ class SVGParserContext {
   // across runs and do not race when several documents parse concurrently.
   int _maskInstanceSeq = 0;
   std::unordered_map<std::string, Image*> _imageSourceToId =
-      {};                                             // Maps image source to resource node.
+      {};  // Maps image source to resource node.
+  // Decoded WOFF2 faces keyed by normalized font-family; PAGX Fonts are built lazily per family.
+  std::unordered_map<std::string, Woff2FontFace> _woff2FontFaces = {};
+  std::unordered_map<std::string, Font*> _woff2PAGXFonts = {};
+  std::unordered_set<std::string> _woff2FailedFamilies = {};
   std::unordered_set<std::string> _existingIds = {};  // All IDs found in SVG to avoid conflicts.
   std::unordered_set<std::string> _useStack =
       {};  // Tracks <use> references being resolved to detect cycles.
@@ -381,9 +445,8 @@ class SVGParserContext {
   }
 
  private:
-  // CSS class rules: key is class name (without dot), value is style properties.
-  // Example: {"cls-1": "fill: #fcfae9"}
-  std::unordered_map<std::string, std::string> _cssClassRules = {};
+  // CSS style rules collected from every <style> element in the document.
+  std::vector<SvgCssRule> _cssStyleRules = {};
 
   // Cache of parsed style properties per DOMNode to avoid redundant CSS parsing.
   std::unordered_map<const DOMNode*, std::unordered_map<std::string, std::string>>

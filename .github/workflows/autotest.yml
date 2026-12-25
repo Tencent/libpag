@@ -293,6 +293,110 @@ jobs:
           path: result
           include-hidden-files: true
 
+  svg_browser:
+    # D6 browser gate: exports every animated/static/text case, rasterizes it in the Playwright
+    # Chromium pinned by tools/html-snapshot/package-lock.json, seeks SMIL to each sampled time and
+    # compares each source-prepared draw at exact selected-driver clock samples.
+    # The matrix covers key neighbours, offsets, paused clocks and two complete repeating periods.
+    name: svg-browser (chromium)
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Check Out Repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: true
+
+      - name: Get Third-Party Cache
+        id: third-party-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: third_party
+          key: third-party-autotest-opengl-swiftshader-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
+          restore-keys: third-party-autotest-opengl-swiftshader-
+
+      - uses: tecolicom/actions-use-homebrew-tools@v1
+        with:
+          tools: ninja yasm
+
+      - name: Run depsync
+        run: |
+          npm install depsync -g
+          depsync
+        shell: bash
+
+      - name: Get Playwright Cache
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            tools/html-snapshot/node_modules
+            ~/Library/Caches/ms-playwright
+            ~/.cache/puppeteer
+          key: playwright-svg-gate-${{ hashFiles('tools/html-snapshot/package-lock.json') }}
+          restore-keys: playwright-svg-gate-
+
+      - name: Install and Build SVG Gate Dependencies
+        run: |
+          cd tools/html-snapshot
+          npm ci
+          npm run build
+          npx playwright install --with-deps chromium
+        shell: bash
+
+      - name: Configure SVG Gate Build
+        run: |
+          cmake -G Ninja -B cmake-build-svg-gate \
+            -DPAG_USE_METAL=OFF -DPAG_USE_OPENGL=ON -DPAG_USE_SWIFTSHADER=ON \
+            -DPAG_BUILD_CLI=ON -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+        shell: bash
+
+      - name: Run SVG Browser Gates
+        id: svg-gates
+        run: |
+          set +e
+          status=0
+          for target in SVGBrowserTest SVGBrowserTextTest SVGBrowserAnimTest SVGBrowserAnimCertifiedTest; do
+            echo "::group::${target}"
+            cmake --build cmake-build-svg-gate --target "${target}"
+            result=$?
+            echo "::endgroup::"
+            if [ ${result} -ne 0 ]; then
+              echo "::error::${target} failed with exit code ${result}"
+              status=1
+            fi
+          done
+          exit ${status}
+        shell: bash
+
+      - name: SVG Gate Difference Summary
+        if: ${{ always() }}
+        run: |
+          node test/svg_browser_ci_summary.js --out test/out/svg-browser-ci-summary.md \
+            test/out/svg-browser-static \
+            test/out/svg-browser-text \
+            test/out/svg-browser-anim-gate \
+            test/out/svg-browser-anim-cert
+        shell: bash
+
+      - name: Upload SVG Gate Reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-browser-gate
+          path: |
+            test/out/svg-browser-*
+            test/out/svg-browser-*/report.md
+          if-no-files-found: warn
+
+      - name: Save Third-Party Cache
+        if: ${{ (github.event_name == 'push') && (steps.third-party-cache.outputs.cache-hit != 'true') }}
+        uses: actions/cache/save@v4
+        with:
+          path: third_party
+          key: third-party-autotest-opengl-swiftshader-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}-${{ hashFiles('test/baseline/version.json') }}
+
   pagx_ffmpeg_downloader:
     name: pagx ffmpeg downloader (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

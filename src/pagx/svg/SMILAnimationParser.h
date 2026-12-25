@@ -38,6 +38,7 @@
 namespace pagx {
 
 class SVGParserContext;
+class LayerStyle;
 
 /**
  * Bezier control points parsed from an SVG SMIL keySplines value. Each entry describes one
@@ -107,6 +108,14 @@ struct AnimatedNodeInfo {
   // registerAnimatedElement when the element is a feGaussianBlur/feOffset recorded in
   // _feToFilterMap. Null for shape/<g> elements whose animations target Layer/content nodes.
   LayerFilter* targetFilter = nullptr;
+
+  // Axis driven by an animate on feGaussianBlur stdDeviation: 0 both axes, 1 blurX only,
+  // 2 blurY only. Split blur graphs register one node per axis so the two tracks do not
+  // overwrite each other's channel.
+  int filterBlurAxis = 0;
+
+  // LayerStyle targeted by SMIL on soft-light inner-shadow filter primitives.
+  LayerStyle* targetStyle = nullptr;
 
   std::unordered_map<Node*, std::string> contentNodeIds = {};
 
@@ -284,6 +293,12 @@ class SMILAnimationParser {
   // Parses a single SMIL value string into a KeyValue based on the target channel's value type.
   static KeyValue parseValue(SVGParserContext& ctx, const std::string& str,
                              ChannelValueType valueType);
+
+  // Parses one keyframe value, including the feColorMatrix 20-number color form used by
+  // animated shadow style color tracks.
+  static KeyValue ParseTrackToken(SVGParserContext& ctx, const AnimatedNodeInfo& nodeInfo,
+                                  const std::string& attributeName, const ChannelTarget& target,
+                                  const std::string& str);
 };
 
 }  // namespace pagx

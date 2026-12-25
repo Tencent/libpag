@@ -69,7 +69,9 @@ static std::shared_ptr<tgfx::Typeface> ResolveCachedLayoutTypeface(
   return it->second;
 }
 
-LayoutContext::LayoutContext(FontConfig* fontConfig) : fontConfig(fontConfig) {
+LayoutContext::LayoutContext(const FontConfig* fontConfig, bool snapLayoutPositions)
+    : fontConfig(fontConfig), snapLayoutPositions(snapLayoutPositions),
+      allocationBudget(GetAllocationBudget()) {
 }
 
 std::shared_ptr<tgfx::Typeface> LayoutContext::findTypeface(const std::string& fontFamily,

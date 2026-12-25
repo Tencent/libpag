@@ -388,6 +388,16 @@ if (PAG_BUILD_PAGX)
         list(APPEND PAG_FILES src/pagx/svg/SVGFilterParser.cpp src/pagx/svg/SVGFilterParser.h)
         list(APPEND PAG_FILES src/pagx/svg/SVGNoiseUtils.cpp src/pagx/svg/SVGNoiseUtils.h)
         list(APPEND PAG_FILES src/pagx/svg/SVGExporter.cpp src/pagx/svg/SVGFeatureProbe.cpp)
+        list(APPEND PAG_FILES src/pagx/svg/SVGNativeTrim.cpp src/pagx/svg/SVGNativeTrim.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGAnimationPlan.cpp src/pagx/svg/SVGAnimationPlan.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGAnimationWriter.cpp src/pagx/svg/SVGAnimationWriter.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGTrackCompiler.cpp src/pagx/svg/SVGTrackCompiler.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGDocumentSceneRuntime.cpp src/pagx/svg/SVGDocumentSceneRuntime.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGDocumentTypes.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGDocumentEmitter.cpp src/pagx/svg/SVGDocumentEmitter.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGDocumentEffectPlan.cpp src/pagx/svg/SVGDocumentEffectPlan.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGDocumentComposite.cpp src/pagx/svg/SVGDocumentComposite.h)
+        list(APPEND PAG_FILES src/pagx/svg/SVGCoverageLedger.cpp src/pagx/svg/SVGCoverageLedger.h)
         list(APPEND PAG_FILES src/pagx/svg/SMILAnimationParser.cpp src/pagx/svg/SMILAnimationParser.h)
     endif ()
 
@@ -452,7 +462,8 @@ if (PAG_BUILD_PAGX)
     list(FILTER HTML_EXPORTER_SOURCES EXCLUDE REGEX "src/pagx/html/importer/")
     list(APPEND PAG_FILES ${HTML_EXPORTER_SOURCES})
 
-    # woff2 encoder + brotli (for embedded font → WOFF2 conversion in HTML/SVG exporters)
+    # woff2 encoder + decoder + brotli (embedded font → WOFF2 in HTML/SVG exporters, WOFF2 reading
+    # in the SVG importer)
     set(WOFF2_DIR third_party/woff2)
     set(BROTLI_DIR ${WOFF2_DIR}/brotli)
     set(WOFF2_SOURCES
@@ -464,10 +475,13 @@ if (PAG_BUILD_PAGX)
             ${WOFF2_DIR}/src/variable_length.cc
             ${WOFF2_DIR}/src/woff2_common.cc
             ${WOFF2_DIR}/src/woff2_enc.cc
+            ${WOFF2_DIR}/src/woff2_dec.cc
             ${WOFF2_DIR}/src/woff2_out.cc)
     file(GLOB BROTLI_COMMON_SOURCES ${BROTLI_DIR}/c/common/*.c)
     file(GLOB BROTLI_ENC_SOURCES ${BROTLI_DIR}/c/enc/*.c)
-    set(WOFF2_ALL_SOURCES ${WOFF2_SOURCES} ${BROTLI_COMMON_SOURCES} ${BROTLI_ENC_SOURCES})
+    file(GLOB BROTLI_DEC_SOURCES ${BROTLI_DIR}/c/dec/*.c)
+    set(WOFF2_ALL_SOURCES ${WOFF2_SOURCES} ${BROTLI_COMMON_SOURCES} ${BROTLI_ENC_SOURCES}
+            ${BROTLI_DEC_SOURCES})
     list(APPEND PAG_FILES ${WOFF2_ALL_SOURCES})
     list(APPEND PAG_INCLUDES ${WOFF2_DIR}/include ${BROTLI_DIR}/c/include)
     # Suppress warnings for third-party woff2/brotli code that does not pass -Werror -Weffc++.
@@ -885,7 +899,7 @@ if (TGFX_LIB AND TGFX_INCLUDE)
 elseif (HAS_CUSTOM_TGFX_DIR)
     # Priority 2: Custom tgfx source directory, build via add_subdirectory.
     message("TGFX_DIR: ${TGFX_DIR}")
-    list(APPEND PAG_INCLUDES ${TGFX_DIR}/include)
+    list(APPEND PAG_INCLUDES ${TGFX_DIR}/include ${TGFX_DIR}/vector/include)
     set(TGFX_USE_OPENGL ${PAG_USE_OPENGL})
     set(TGFX_USE_METAL ${PAG_USE_METAL})
     set(TGFX_USE_VULKAN ${PAG_USE_VULKAN})
@@ -910,7 +924,7 @@ elseif (HAS_CUSTOM_TGFX_DIR)
     list(APPEND PAG_DEPEND_TARGETS tgfx)
 else ()
     # Priority 3: Built-in tgfx, use cache build or add_subdirectory.
-    list(APPEND PAG_INCLUDES ${TGFX_DIR}/include)
+    list(APPEND PAG_INCLUDES ${TGFX_DIR}/include ${TGFX_DIR}/vector/include)
     set(TGFX_CACHE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/tgfx/out/cache)
     if (EXISTS ${TGFX_CACHE_DIR})
         message("TGFX_CACHE_DIR: ${TGFX_CACHE_DIR}")
@@ -1241,6 +1255,92 @@ if (PAG_BUILD_CLI)
             USES_TERMINAL
             COMMENT "Running HTML browser-fidelity eval over resources/html corpora")
 
+    add_custom_target(SVGBrowserGateUnitTest
+            COMMAND node --test ${CMAKE_CURRENT_SOURCE_DIR}/test/svg_browser_gate.test.js
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            USES_TERMINAL
+            COMMENT "Checking independent SVG clock and pixel contracts without Chromium")
+
+    # Browser gate evidence only; this does not change compilation, linking or dependency selection.
+    set(PAGX_SVG_GATE_SOURCE_ENV)
+    if (TGFX_LIB AND TGFX_INCLUDE)
+        set(PAGX_SVG_GATE_SOURCE_ENV
+                "SVG_GATE_TGFX_SOURCE=prebuilt"
+                "SVG_GATE_TGFX_LIB=${TGFX_LIB}"
+                "SVG_GATE_TGFX_INCLUDE=${TGFX_INCLUDE}")
+    else ()
+        set(PAGX_SVG_GATE_SOURCE_ENV
+                "SVG_GATE_TGFX_SOURCE=source"
+                "SVG_GATE_TGFX_DIR=${TGFX_DIR}")
+    endif ()
+
+    # Each source draw and clock is prepared independently of the tested SVG.
+    # The fixed Chromium screenshot retains the 0.25 document-pixel and 1/255 channel limits.
+    add_custom_target(SVGBrowserTest
+            COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
+            ${PAGX_SVG_GATE_SOURCE_ENV}
+            SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-static
+            bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
+            --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_static_cases.json
+            DEPENDS pagx-cli SVGBrowserGateUnitTest
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            VERBATIM
+            USES_TERMINAL
+            COMMENT "Running SVG browser-fidelity gate in fixed Chromium")
+
+    # Every glyph is matched to its actual source outline, font, matrix, and paint.
+    # Text antialiasing receives no additional device-pixel allowance.
+    add_custom_target(SVGBrowserTextTest
+            COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
+            ${PAGX_SVG_GATE_SOURCE_ENV}
+            SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-text
+            bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
+            --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_text_case.json
+            DEPENDS pagx-cli SVGBrowserGateUnitTest
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            VERBATIM
+            USES_TERMINAL
+            COMMENT "Running the certified SVG text case in fixed Chromium")
+
+    # Samples union actual selected root/nested clock events at integer microsecond precision.
+    # Loop and PingPong include two complete periods, offsets, paused state, and key neighbours.
+    add_custom_target(SVGBrowserAnimTest
+            COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
+            ${PAGX_SVG_GATE_SOURCE_ENV}
+            SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-anim-gate
+            bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
+            --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_anim_matrix_cases.json
+            DEPENDS pagx-cli SVGBrowserGateUnitTest
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            VERBATIM
+            USES_TERMINAL
+            COMMENT "Running the animated SVG browser-fidelity matrix in fixed Chromium")
+
+    # Pinned assertions supplement independent per-frame source correspondence.
+    # Unpinned samples retain the same strict channel and source-contour requirements.
+    add_custom_target(SVGBrowserAnimCertifiedTest
+            COMMAND ${CMAKE_COMMAND} -E env PAGX_BIN=$<TARGET_FILE:pagx-cli>
+            ${PAGX_SVG_GATE_SOURCE_ENV}
+            SVG_BROWSER_OUT=${CMAKE_CURRENT_SOURCE_DIR}/test/out/svg-browser-anim-cert
+            bash ${CMAKE_CURRENT_SOURCE_DIR}/test/run_svg_browser_gate.sh
+            --cases ${CMAKE_CURRENT_SOURCE_DIR}/resources/cli/svg_browser_anim_certified_cases.json
+            DEPENDS pagx-cli SVGBrowserGateUnitTest
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            VERBATIM
+            USES_TERMINAL
+            COMMENT "Running the certified animated SVG cases in fixed Chromium")
+
+    # Regenerates docs/svg-policy-baseline.md from resources/**/*.pagx across the three static
+    # policies. Not part of the normal test run; run when policy defaults or resources change.
+    add_custom_target(SVGPolicyBaseline
+            COMMAND ${CMAKE_COMMAND} -E env
+            node ${CMAKE_CURRENT_SOURCE_DIR}/test/svg_policy_baseline.js
+            --pagx-bin $<TARGET_FILE:pagx-cli>
+            DEPENDS pagx-cli
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            USES_TERMINAL
+            COMMENT "Regenerating docs/svg-policy-baseline.md")
+
     # PPT visual-fidelity eval target. This is an end-to-end test rather than a
     # gtest binary: PAGX files are rendered natively, exported to PPTX, opened
     # by headless LibreOffice, rasterized, and compared against the native
@@ -1336,17 +1436,13 @@ if (PAG_BUILD_TESTS)
     # Build minizip's reader into test binaries only, so archive-producing tests
     # validate the central directory, entry data, and CRCs by actually extracting.
     list(APPEND PAG_TEST_FILES ${SRC_FILES} ${CLI_TEST_FILES} ${MINIZIP_DIR}/unzip.c)
-    # woff2 decoder + brotli dec, test-only: lets font-export tests decompress the generated
-    # WOFF2 data and validate the embedded CFF structure (the pag library only embeds the encoder).
+    # woff2 decoder + brotli dec are compiled into the pag library for WOFF2 import in
+    # SVGImporter, so test binaries link them through pag instead of adding duplicate copies.
     if (PAG_BUILD_PAGX)
         # Selection resolution is host policy, but it is testable without emscripten. Link the
         # production resolver into tests so the climb-to-reference-layer behavior cannot regress.
         list(APPEND PAG_TEST_FILES playground/pagx-viewer/src/cpp/PAGXSelectionResolver.cpp
                 playground/pagx-viewer/src/cpp/PAGXPlaybackClock.cpp)
-        file(GLOB BROTLI_DEC_SOURCES ${BROTLI_DIR}/c/dec/*.c)
-        list(APPEND PAG_TEST_FILES ${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES})
-        set_source_files_properties(${WOFF2_DIR}/src/woff2_dec.cc ${BROTLI_DEC_SOURCES}
-                PROPERTIES COMPILE_OPTIONS "-w")
         include(pagx/imagecorrection/ImageCorrectionSources.cmake)
         list(APPEND PAG_TEST_FILES ${PAGX_IMAGE_CORRECTION_SOURCES})
     endif ()
@@ -1374,6 +1470,9 @@ if (PAG_BUILD_TESTS)
     list(APPEND PAG_TEST_INCLUDES vendor/ffavc/include)
 
     list(APPEND PAG_TEST_COMPILE_OPTIONS ${PAG_COMPILE_OPTIONS})
+    if (MSVC)
+        list(APPEND PAG_TEST_COMPILE_OPTIONS /bigobj)
+    endif ()
     if (MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         # clang-cl ignores the GNU flag unless it is forwarded to the clang driver.
         list(APPEND PAG_TEST_COMPILE_OPTIONS /clang:-fno-access-control)

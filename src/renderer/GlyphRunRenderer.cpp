@@ -18,6 +18,7 @@
 
 #include "GlyphRunRenderer.h"
 #include <cmath>
+#include <limits>
 #include "base/utils/MathUtil.h"
 #include "pagx/TextLayout.h"
 #include "pagx/nodes/Font.h"
@@ -25,7 +26,10 @@
 #include "pagx/nodes/GlyphRun.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/nodes/Text.h"
+#include "pagx/utils/AllocationBudget.h"
 #include "pagx/utils/Base64.h"
+#include "pagx/utils/ImageFormatUtils.h"
+#include "pagx/utils/TextUtils.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/CustomTypeface.h"
 #include "tgfx/core/Font.h"
@@ -62,12 +66,19 @@ static GlyphPositionMode PromoteMode(GlyphPositionMode a, GlyphPositionMode b) {
   return a > b ? a : b;
 }
 
-static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font& font,
+static bool WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font& font,
                                 const tgfx::GlyphID* glyphs, size_t count,
                                 const std::vector<tgfx::Matrix>& glyphMatrices,
                                 GlyphPositionMode mode) {
+  if (count > glyphMatrices.size() ||
+      count > std::numeric_limits<size_t>::max() / (6 * sizeof(float) + sizeof(tgfx::GlyphID))) {
+    return false;
+  }
   if (mode == GlyphPositionMode::Matrix) {
     auto& buffer = builder.allocRunMatrix(font, count);
+    if (buffer.glyphs == nullptr || buffer.positions == nullptr) {
+      return false;
+    }
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
     for (size_t i = 0; i < count; i++) {
       auto& m = glyphMatrices[i];
@@ -81,6 +92,9 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
     }
   } else if (mode == GlyphPositionMode::RSXform) {
     auto& buffer = builder.allocRunRSXform(font, count);
+    if (buffer.glyphs == nullptr || buffer.positions == nullptr) {
+      return false;
+    }
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
     auto* xforms = reinterpret_cast<tgfx::RSXform*>(buffer.positions);
     for (size_t i = 0; i < count; i++) {
@@ -90,6 +104,9 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
     }
   } else {
     auto& buffer = builder.allocRunPos(font, count);
+    if (buffer.glyphs == nullptr || buffer.positions == nullptr) {
+      return false;
+    }
     memcpy(buffer.glyphs, glyphs, count * sizeof(tgfx::GlyphID));
     auto* positions = reinterpret_cast<tgfx::Point*>(buffer.positions);
     for (size_t i = 0; i < count; i++) {
@@ -97,11 +114,22 @@ static void WriteGlyphsWithMode(tgfx::TextBlobBuilder& builder, const tgfx::Font
           tgfx::Point::Make(glyphMatrices[i].getTranslateX(), glyphMatrices[i].getTranslateY());
     }
   }
+  return true;
 }
 
-std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fontNode) {
+std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(
+    Font* fontNode, TypefaceCache* typefaceCache) {
   if (fontNode == nullptr) {
     return nullptr;
+  }
+  if (typefaceCache != nullptr) {
+    auto it = typefaceCache->find(fontNode);
+    if (it != typefaceCache->end()) {
+      return it->second;
+    }
+    auto typeface = BuildTypefaceUncached(fontNode);
+    (*typefaceCache)[fontNode] = typeface;
+    return typeface;
   }
   if (fontNode->renderCache == nullptr) {
     fontNode->renderCache = std::make_unique<FontRenderCache>();
@@ -114,14 +142,23 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
   // Mark the build as attempted up-front so that pathological Fonts (empty glyphs, mixed
   // path+image, or builders that fail to detach) are not retried on every render call.
   cache.built = true;
+  cache.typeface = BuildTypefaceUncached(fontNode);
+  return cache.typeface;
+}
 
-  if (fontNode->glyphs.empty()) {
+std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceUncached(Font* fontNode) {
+  if (fontNode->glyphs.empty() ||
+      fontNode->glyphs.size() > std::numeric_limits<tgfx::GlyphID>::max()) {
     return nullptr;
   }
 
   bool hasPath = false;
   bool hasImage = false;
-  for (const auto& glyph : fontNode->glyphs) {
+  for (const auto* glyph : fontNode->glyphs) {
+    if (glyph == nullptr || !std::isfinite(glyph->advance) || !std::isfinite(glyph->offset.x) ||
+        !std::isfinite(glyph->offset.y)) {
+      return nullptr;
+    }
     if (glyph->path != nullptr) {
       hasPath = true;
     }
@@ -129,22 +166,47 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
       hasImage = true;
     }
   }
-  if (hasPath == hasImage) {
+  if (hasPath && hasImage) {
     return nullptr;
   }
 
+  auto budget = GetAllocationBudget();
+  AllocationReservation glyphs(budget, AllocationKind::Glyphs);
+  auto storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  size_t bytes = 0;
+  if (!glyphs.resize(fontNode->glyphs.size()) ||
+      !CheckedAllocationSize(fontNode->glyphs.size(), 256, &bytes) || !storage->resize(bytes)) {
+    return nullptr;
+  }
   std::shared_ptr<tgfx::Typeface> typeface = nullptr;
-  if (hasPath) {
+  if (!hasImage) {
     tgfx::PathTypefaceBuilder builder;
     for (const auto& glyph : fontNode->glyphs) {
       if (glyph->path != nullptr) {
+        for (const auto& point : glyph->path->points()) {
+          if (!std::isfinite(point.x + glyph->offset.x) ||
+              !std::isfinite(point.y + glyph->offset.y)) {
+            return nullptr;
+          }
+        }
+        AllocationReservation geometry(budget, AllocationKind::GeometryPoints);
+        size_t pathBytes = 0;
+        if (!geometry.resize(glyph->path->countPoints()) ||
+            !CheckedAllocationSize(glyph->path->countPoints(), 4 * sizeof(tgfx::Point),
+                                   &pathBytes) ||
+            !storage->grow(pathBytes)) {
+          return nullptr;
+        }
         auto path = ToTGFX(*glyph->path);
+        geometry.commit();
         if (glyph->offset.x != 0 || glyph->offset.y != 0) {
           path.transform(tgfx::Matrix::MakeTrans(glyph->offset.x, glyph->offset.y));
         }
-        builder.addGlyph(path, glyph->advance);
-      } else {
-        builder.addGlyph(tgfx::Path(), glyph->advance);
+        if (builder.addGlyph(path, glyph->advance) == 0) {
+          return nullptr;
+        }
+      } else if (builder.addGlyph(tgfx::Path(), glyph->advance) == 0) {
+        return nullptr;
       }
     }
     typeface = builder.detach();
@@ -152,11 +214,20 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
     tgfx::ImageTypefaceBuilder builder;
     for (const auto& glyph : fontNode->glyphs) {
       if (glyph->image == nullptr) {
-        continue;
+        return nullptr;
       }
       std::shared_ptr<tgfx::ImageCodec> codec = nullptr;
       auto imageNode = glyph->image;
-      if (imageNode->data != nullptr) {
+      auto resources = ScopedImageResourceCache::Current();
+      if (resources != nullptr) {
+        ImageResourceLimits limits = {};
+        auto resource = resources->resolve(imageNode, ImageConsumer::BitmapGlyph, limits, nullptr,
+                                           ScopedImageResourceCache::CurrentDocument());
+        if (resource->state != ResourceState::Ready) {
+          return nullptr;
+        }
+        codec = resource->decodedCodec;
+      } else if (imageNode->data != nullptr) {
         codec = tgfx::ImageCodec::MakeFrom(ToTGFXData(imageNode->data));
       } else if (IsDataUri(imageNode->filePath)) {
         auto data = DecodeBase64DataURI(imageNode->filePath);
@@ -166,172 +237,185 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
       } else if (!imageNode->filePath.empty()) {
         codec = tgfx::ImageCodec::MakeFrom(imageNode->filePath);
       }
-      if (codec) {
-        builder.addGlyph(codec, ToTGFX(glyph->offset), glyph->advance);
+      if (codec == nullptr || codec->width() <= 0 || codec->height() <= 0 ||
+          builder.addGlyph(codec, ToTGFX(glyph->offset), glyph->advance) == 0) {
+        return nullptr;
       }
     }
     typeface = builder.detach();
   }
 
-  fontNode->renderCache->typeface = typeface;
+  if (typeface != nullptr) {
+    glyphs.commit();
+    typeface = RetainAllocation(std::move(typeface), std::move(storage));
+  }
   return typeface;
 }
+// Typeface and TextBlob internals are foreign providers; their bounded visible inputs are reserved.
+static std::shared_ptr<AllocationReservation> ReserveGlyphBlobStorage(
+    const std::shared_ptr<AllocationBudget>& budget, size_t count) {
+  constexpr size_t GLYPH_STORAGE_BYTES =
+      sizeof(tgfx::GlyphID) + 6 * sizeof(float) + sizeof(tgfx::Point) + 128;
+  size_t bytes = 0;
+  if (!CheckAllocationCount(budget, AllocationKind::Glyphs, count) ||
+      !CheckedAllocationSize(count, GLYPH_STORAGE_BYTES, &bytes)) {
+    budget->reject("glyph blob allocation size is invalid");
+    return nullptr;
+  }
+  auto storage = std::make_shared<AllocationReservation>(budget, AllocationKind::WorkingBytes);
+  return storage->resize(bytes) ? storage : nullptr;
+}
 
-void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
+GlyphRunRenderer::BuildResult GlyphRunRenderer::BuildTextBlob(const Text* text,
+                                                              const tgfx::Matrix& inverseMatrix,
+                                                              TypefaceCache* typefaceCache) {
+  if (text == nullptr || !inverseMatrix.isFinite() || inverseMatrix.hasPerspective()) {
+    return {};
+  }
+  BuildResult result = {};
+  bool hasAnchors = false;
+  size_t glyphCount = 0;
+  for (const auto* run : text->glyphRuns) {
+    if (run == nullptr || run->glyphs.size() > std::numeric_limits<size_t>::max() - glyphCount) {
+      return {};
+    }
+    glyphCount += run->glyphs.size();
+    hasAnchors = hasAnchors || (!run->glyphs.empty() && !run->anchors.empty());
+  }
+  auto budget = GetAllocationBudget();
+  ScopedAllocationBudget allocationScope(budget);
+  auto storage = ReserveGlyphBlobStorage(budget, glyphCount);
+  if (storage == nullptr) {
+    return {};
+  }
+  if (hasAnchors) {
+    result.anchors.reserve(glyphCount);
+  }
   tgfx::TextBlobBuilder builder = {};
-  std::vector<tgfx::Point> anchors;
-
-  for (const auto& run : text->glyphRuns) {
+  bool hasGlyphs = false;
+  for (const auto* run : text->glyphRuns) {
     if (run->glyphs.empty()) {
       continue;
     }
-
-    auto typeface = BuildTypefaceFromFont(run->font);
+    if (run->font == nullptr || run->font->unitsPerEm <= 0 || !std::isfinite(run->fontSize) ||
+        run->fontSize < 0) {
+      return {};
+    }
+    auto typeface = BuildTypefaceFromFont(run->font, typefaceCache);
     if (typeface == nullptr) {
-      continue;
+      return {};
     }
-
-    int unitsPerEm = run->font->unitsPerEm;
-    if (unitsPerEm <= 0) {
-      unitsPerEm = 1;
-    }
-    float fontSizeForTypeface = run->fontSize / static_cast<float>(unitsPerEm);
+    float fontSizeForTypeface = run->fontSize / static_cast<float>(run->font->unitsPerEm);
     tgfx::Font font(typeface, fontSizeForTypeface);
     font.setFauxBold(text->fauxBold);
     font.setFauxItalic(text->fauxItalic);
     size_t count = run->glyphs.size();
-
-    // Collect anchors for each glyph in this run.
-    if (!run->anchors.empty()) {
-      for (size_t i = 0; i < count; i++) {
-        if (i < run->anchors.size()) {
-          anchors.push_back(tgfx::Point::Make(run->anchors[i].x, run->anchors[i].y));
-        } else {
-          anchors.push_back(tgfx::Point::Zero());
-        }
-      }
-    }
-
-    // Step 1: Compute the final matrix for each glyph (source transform × inverseMatrix).
-    bool hasTransforms = !run->scales.empty() || !run->rotations.empty() || !run->skews.empty();
     std::vector<tgfx::Matrix> glyphMatrices(count);
     float currentX = run->x;
-    for (size_t i = 0; i < count; i++) {
-      float posX = 0;
-      float posY = 0;
-      if (i < run->positions.size()) {
-        posX = run->x + run->positions[i].x;
-        posY = run->y + run->positions[i].y;
-        if (i < run->xOffsets.size()) {
-          posX += run->xOffsets[i];
-        }
-      } else if (i < run->xOffsets.size()) {
-        posX = run->x + run->xOffsets[i];
-        posY = run->y;
-      } else {
-        posX = currentX;
-        posY = run->y;
-        currentX += font.getAdvance(run->glyphs[i]);
-      }
-
-      if (hasTransforms) {
-        float sx = (i < run->scales.size()) ? run->scales[i].x : 1.0f;
-        float sy = (i < run->scales.size()) ? run->scales[i].y : 1.0f;
-        float rotation = (i < run->rotations.size()) ? run->rotations[i] : 0.0f;
-        float skew = (i < run->skews.size()) ? run->skews[i] : 0.0f;
-
-        float anchorX = font.getAdvance(run->glyphs[i]) * 0.5f;
-        float anchorY = 0.0f;
-        if (i < run->anchors.size()) {
-          anchorX += run->anchors[i].x;
-          anchorY += run->anchors[i].y;
-        }
-
-        auto matrix = tgfx::Matrix::I();
-        matrix.preTranslate(-anchorX, -anchorY);
-        if (sx != 1.0f || sy != 1.0f) {
-          matrix.preScale(sx, sy);
-        }
-        if (skew != 0.0f) {
-          float skewRadians = skew * static_cast<float>(M_PI) / 180.0f;
-          auto skewMatrix = tgfx::Matrix::I();
-          skewMatrix.setSkewX(-std::tan(skewRadians));
-          matrix.preConcat(skewMatrix);
-        }
-        if (rotation != 0.0f) {
-          matrix.preRotate(rotation);
-        }
-        matrix.preTranslate(anchorX, anchorY);
-        matrix.preTranslate(posX, posY);
-        matrix.postConcat(inverseMatrix);
-        glyphMatrices[i] = matrix;
-      } else {
-        auto matrix = tgfx::Matrix::MakeTrans(posX, posY);
-        matrix.postConcat(inverseMatrix);
-        glyphMatrices[i] = matrix;
-      }
-    }
-
-    // Step 2: Classify all glyph matrices to find the most compact positioning mode.
     auto mode = GlyphPositionMode::Point;
-    for (size_t i = 0; i < count; i++) {
-      mode = PromoteMode(mode, ClassifyMatrix(glyphMatrices[i]));
-      if (mode == GlyphPositionMode::Matrix) {
-        break;
+    for (size_t i = 0; i < count; ++i) {
+      auto advance = font.getAdvance(run->glyphs[i]);
+      auto placement = ResolveGlyphRunPlacement(*run, i, advance, currentX);
+      currentX += advance;
+      auto matrix = ToTGFX(placement.transform);
+      matrix.postConcat(inverseMatrix);
+      if (!matrix.isFinite() || !std::isfinite(currentX) ||
+          !std::isfinite(placement.anchorOffset.x) || !std::isfinite(placement.anchorOffset.y)) {
+        return {};
+      }
+      glyphMatrices[i] = matrix;
+      mode = PromoteMode(mode, ClassifyMatrix(matrix));
+      if (hasAnchors) {
+        result.anchors.push_back(ToTGFX(placement.anchorOffset));
       }
     }
-
-    // Step 3: Write glyphs into the TextBlob with the determined mode.
-    WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode);
+    AllocationReservation glyphs(budget, AllocationKind::Glyphs);
+    if (!glyphs.resize(count) ||
+        !WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode)) {
+      return {};
+    }
+    glyphs.commit();
+    hasGlyphs = true;
   }
-
-  text->glyphData->textBlob = builder.build();
-  text->glyphData->anchors = std::move(anchors);
+  if (!hasGlyphs) {
+    result.status = TextLayoutStatus::ValidEmpty;
+    return result;
+  }
+  result.textBlob = RetainAllocation(builder.build(), std::move(storage));
+  if (result.textBlob == nullptr) {
+    return {};
+  }
+  result.status = TextLayoutStatus::Ready;
+  return result;
 }
 
-std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
+GlyphRunRenderer::BuildResult GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
     const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix) {
-  tgfx::TextBlobBuilder builder = {};
-
-  for (auto& run : runs) {
-    if (run.glyphs.empty() || run.font.getTypeface() == nullptr) {
-      continue;
+  if (!inverseMatrix.isFinite() || inverseMatrix.hasPerspective()) {
+    return {};
+  }
+  BuildResult result = {};
+  size_t glyphCount = 0;
+  for (const auto& run : runs) {
+    if (run.glyphs.size() > std::numeric_limits<size_t>::max() - glyphCount) {
+      return {};
     }
-    if (run.positions.size() < run.glyphs.size()) {
+    glyphCount += run.glyphs.size();
+  }
+  auto budget = GetAllocationBudget();
+  ScopedAllocationBudget allocationScope(budget);
+  auto storage = ReserveGlyphBlobStorage(budget, glyphCount);
+  if (storage == nullptr) {
+    return {};
+  }
+  tgfx::TextBlobBuilder builder = {};
+  bool hasGlyphs = false;
+  for (const auto& run : runs) {
+    if (run.glyphs.empty()) {
       continue;
     }
     size_t count = run.glyphs.size();
-    bool hasXforms = !run.xforms.empty() && run.xforms.size() >= count;
-
-    // Step 1: Compute the final matrix for each glyph.
+    bool hasXforms = !run.xforms.empty();
+    if (run.font.getTypeface() == nullptr || !std::isfinite(run.font.getSize()) ||
+        (hasXforms ? run.xforms.size() < count : run.positions.size() < count)) {
+      return {};
+    }
     std::vector<tgfx::Matrix> glyphMatrices(count);
-    for (size_t i = 0; i < count; i++) {
+    auto mode = GlyphPositionMode::Point;
+    for (size_t i = 0; i < count; ++i) {
       tgfx::Matrix matrix;
       if (hasXforms) {
-        auto& xf = run.xforms[i];
+        const auto& xf = run.xforms[i];
         matrix.setAll(xf.scos, -xf.ssin, xf.tx, xf.ssin, xf.scos, xf.ty);
       } else {
-        auto& pos = run.positions[i];
+        const auto& pos = run.positions[i];
         matrix = tgfx::Matrix::MakeTrans(pos.x, pos.y);
       }
       matrix.postConcat(inverseMatrix);
-      glyphMatrices[i] = matrix;
-    }
-
-    // Step 2: Classify all glyph matrices to find the most compact positioning mode.
-    auto mode = GlyphPositionMode::Point;
-    for (size_t i = 0; i < count; i++) {
-      mode = PromoteMode(mode, ClassifyMatrix(glyphMatrices[i]));
-      if (mode == GlyphPositionMode::Matrix) {
-        break;
+      if (!matrix.isFinite()) {
+        return {};
       }
+      glyphMatrices[i] = matrix;
+      mode = PromoteMode(mode, ClassifyMatrix(matrix));
     }
-
-    // Step 3: Write glyphs into the TextBlob with the determined mode.
-    WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode);
+    AllocationReservation glyphs(budget, AllocationKind::Glyphs);
+    if (!glyphs.resize(count) ||
+        !WriteGlyphsWithMode(builder, run.font, run.glyphs.data(), count, glyphMatrices, mode)) {
+      return {};
+    }
+    glyphs.commit();
+    hasGlyphs = true;
   }
-
-  return builder.build();
+  if (!hasGlyphs) {
+    result.status = TextLayoutStatus::ValidEmpty;
+    return result;
+  }
+  result.textBlob = RetainAllocation(builder.build(), std::move(storage));
+  if (result.textBlob == nullptr) {
+    return {};
+  }
+  result.status = TextLayoutStatus::Ready;
+  return result;
 }
 
 }  // namespace pagx
