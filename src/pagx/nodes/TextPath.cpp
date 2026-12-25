@@ -18,21 +18,25 @@
 
 #include "pagx/nodes/TextPath.h"
 #include <cmath>
+#include "pagx/LayoutContext.h"
 #include "pagx/nodes/LayoutNode.h"
+#include "pagx/nodes/LayoutResult.h"
 
 namespace pagx {
 
-void TextPath::onMeasure(LayoutContext*) {
+void TextPath::onMeasure(LayoutContext* context) {
+  auto& result = ResultOf(context, *this);
   if (path) {
     auto bounds = path->getBounds();
-    preferredX = bounds.x;
-    preferredY = bounds.y;
-    preferredWidth = std::isnan(width) ? bounds.width : width;
-    preferredHeight = std::isnan(height) ? bounds.height : height;
+    result.preferredX = bounds.x;
+    result.preferredY = bounds.y;
+    result.preferredWidth = std::isnan(width) ? bounds.width : width;
+    result.preferredHeight = std::isnan(height) ? bounds.height : height;
   }
 }
 
-void TextPath::setLayoutSize(LayoutContext*, float targetWidth, float targetHeight) {
+void TextPath::setLayoutSize(LayoutContext* context, float targetWidth, float targetHeight) {
+  auto& result = ResultOf(context, *this);
   if (!path) {
     return;
   }
@@ -40,33 +44,45 @@ void TextPath::setLayoutSize(LayoutContext*, float targetWidth, float targetHeig
   float tW = targetWidth;
   float tH = targetHeight;
   if (std::isnan(tW) && std::isnan(tH)) {
-    tW = preferredWidth;
-    tH = preferredHeight;
+    tW = result.preferredWidth;
+    tH = result.preferredHeight;
   }
   float scale = LayoutNode::ComputeUniformScale(bounds.width, bounds.height, tW, tH);
-  layoutWidth = bounds.width * scale;
-  layoutHeight = bounds.height * scale;
+  result.layoutWidth = bounds.width * scale;
+  result.layoutHeight = bounds.height * scale;
 }
 
 Point TextPath::renderPosition() const {
+  return renderPosition(static_cast<const LayoutResult&>(*this));
+}
+
+Point TextPath::renderPosition(const LayoutResult& result) const {
   if (!path) {
-    return computeRenderPosition({}, 0, 0);
+    return computeRenderPosition(result, {}, 0, 0);
   }
   auto bounds = path->getBounds();
-  return computeRenderPosition(bounds, bounds.width, bounds.height);
+  return computeRenderPosition(result, bounds, bounds.width, bounds.height);
 }
 
 float TextPath::renderScale() const {
+  return renderScale(static_cast<const LayoutResult&>(*this));
+}
+
+float TextPath::renderScale(const LayoutResult& result) const {
   if (!path) {
     return 1.0f;
   }
   auto bounds = path->getBounds();
-  return computeRenderScale(bounds.width, bounds.height);
+  return computeRenderScale(result, bounds.width, bounds.height);
 }
 
 Point TextPath::renderBaselineOrigin() const {
-  auto pos = renderPosition();
-  float scale = renderScale();
+  return renderBaselineOrigin(static_cast<const LayoutResult&>(*this));
+}
+
+Point TextPath::renderBaselineOrigin(const LayoutResult& result) const {
+  auto pos = renderPosition(result);
+  float scale = renderScale(result);
   return {pos.x + baselineOrigin.x * scale, pos.y + baselineOrigin.y * scale};
 }
 

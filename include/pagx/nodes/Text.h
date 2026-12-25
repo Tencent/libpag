@@ -20,14 +20,16 @@
 
 #include <string>
 #include <vector>
-#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/GlyphRun.h"
+#include "pagx/nodes/LayoutNode.h"
 #include "pagx/types/Point.h"
 #include "pagx/types/TextAnchor.h"
 #include "pagx/types/TextBaseline.h"
 
 namespace pagx {
+
+class LayoutContext;
 
 /**
  * Text is a geometry element that produces a glyph list after text shaping, which accumulates into
@@ -105,9 +107,12 @@ class Text : public Element, public LayoutNode {
 
   /** Returns the text position adjusted to the layout bounds. */
   Point renderPosition() const;
+  Point renderPosition(const LayoutResult& result) const;
+  Point renderPosition(const LayoutContext* context, const LayoutResult& result) const;
 
   /** Returns the effective font size after layout scaling. */
   float renderFontSize() const;
+  float renderFontSize(const LayoutContext* context) const;
 
   NodeType nodeType() const override {
     return NodeType::Text;
@@ -126,6 +131,7 @@ class Text : public Element, public LayoutNode {
   float textScale = 1.0f;
 
   friend class FontEmbedder;
+  friend class LayoutContext;
   friend class GlyphRunRenderer;
   friend class HTMLWriter;
   friend class LayerBuilderContext;

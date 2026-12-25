@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include "base/utils/Log.h"
@@ -40,7 +41,17 @@ namespace pagx {
 
 class ColorSource;
 class ImagePattern;
+class Layer;
+class LayoutContext;
+class LayoutNode;
+class LayoutRuntime;
+class Text;
 class TextHolder;
+struct LayoutResult;
+struct TextGlyphParams;
+
+// Returns true when the (node, channel) pair addresses one of the two runtime layout size inputs.
+bool IsLayerLayoutSizeChannel(const Node* node, const std::string& channel);
 
 /**
  * Runtime color stop binding keeps the parent gradient and stop index for a ColorStop node.
@@ -62,6 +73,13 @@ using RuntimeWriter = void (*)(void* object, const KeyValue& value, float mix);
 // channel is skipped by DataBind syncBack. Symmetric to RuntimeWriter; used to flow target changes
 // back into ViewModel properties.
 using RuntimeReader = bool (*)(const void* object, KeyValue* out);
+
+struct RuntimeTarget;
+
+// Writes the layout-derived geometry of one bound target. The same function is used for the initial
+// static build and for every subsequent runtime reflow; *context is null for static builds.
+using LayoutGeometryWriter = void (*)(RuntimeTarget* target, const LayoutContext* context,
+                                      const LayoutResult& result);
 
 struct RuntimeTarget {
   virtual ~RuntimeTarget() = default;
@@ -124,6 +142,42 @@ struct RuntimeTarget {
     return it->second(object.get(), out);
   }
 
+  void addChannelSource(const std::string& channel, const void* source) {
+    channelSources[channel].insert(source);
+  }
+
+  // Removes one writer from the channel's source set. Returns true when the last writer is gone.
+  bool removeChannelSource(const std::string& channel, const void* source) {
+    auto it = channelSources.find(channel);
+    if (it == channelSources.end()) {
+      return false;
+    }
+    if (it->second.erase(source) == 0) {
+      return false;
+    }
+    if (!it->second.empty()) {
+      return false;
+    }
+    channelSources.erase(it);
+    return true;
+  }
+
+  virtual void releaseChannel(const std::string&) {
+  }
+
+  virtual bool derivedClipEmpty() const {
+    return false;
+  }
+
+  virtual void updateMaskState(bool, bool) {
+  }
+
+  const LayoutNode* layoutNode = nullptr;
+  LayoutGeometryWriter applyLayoutGeometry = nullptr;
+  bool textShapingTarget = false;
+  std::unordered_set<std::string> visualOverrides = {};
+  std::unordered_map<std::string, std::unordered_set<const void*>> channelSources = {};
+
  protected:
   std::shared_ptr<void> object = nullptr;
   std::unordered_map<std::string, RuntimeWriter> writers = {};
@@ -170,12 +224,36 @@ struct RuntimeBinding {
   // used by in-place refresh to map a tgfx child layer back to its source node when reconciling
   // child lists.
   const Node* findNode(const void* object) const {
+    auto placeholder = nodeByPlaceholder.find(object);
+    if (placeholder != nodeByPlaceholder.end()) {
+      return placeholder->second;
+    }
     for (const auto& entry : targets) {
       if (entry.second->rawObject() == object) {
         return entry.first;
       }
     }
     return nullptr;
+  }
+
+  // Registers the empty placeholder element standing in for a Text node without glyphs so
+  // reverse lookups and refresh cleanups can still map it back to its source node.
+  void trackPlaceholder(const Node* node, const void* placeholder) {
+    if (node == nullptr || placeholder == nullptr) {
+      return;
+    }
+    untrackPlaceholder(node);
+    placeholderByNode[node] = placeholder;
+    nodeByPlaceholder[placeholder] = node;
+  }
+
+  void untrackPlaceholder(const Node* node) {
+    auto it = placeholderByNode.find(node);
+    if (it == placeholderByNode.end()) {
+      return;
+    }
+    nodeByPlaceholder.erase(it->second);
+    placeholderByNode.erase(it);
   }
 
   // Returns true if the node currently has a binding entry.
@@ -263,16 +341,42 @@ struct RuntimeBinding {
     return false;
   }
 
-  bool apply(const Node* node, const std::string& channel, const KeyValue& value, float mix) const {
-    auto it = targets.find(node);
-    if (it == targets.end()) {
-      // A miss is legitimate when a cached target was removed from the binding after cache
-      // population (e.g. a Layer targeted by a top-level timeline is deleted without resetting the
-      // timeline's resolved cache). Fail gracefully.
-      return false;
+  // Registers the single geometry writer for a layout node. `node` is the binding key (a Node
+  // subobject), `layoutNode` is the LayoutNode subobject used to address the solve result.
+  void bindLayoutGeometry(const Node* node, const LayoutNode* layoutNode,
+                          LayoutGeometryWriter writer);
+
+  void bindAndApplyLayoutGeometry(const Node* node, const LayoutNode* layoutNode,
+                                  LayoutGeometryWriter writer, const LayoutResult& result) {
+    bindLayoutGeometry(node, layoutNode, writer);
+    auto* target = getTarget(node);
+    if (target != nullptr) {
+      writer(target, nullptr, result);
     }
-    return it->second->apply(channel, value, mix);
   }
+
+  // Applies the solved layout results to every registered target in this binding and resyncs
+  // mask attachments whose derived clips may have changed.
+  void commitLayout(const LayoutContext& context,
+                    const std::unordered_map<const LayoutNode*, LayoutResult>& results);
+
+  // Removes `source` from the layout size input or visual override it wrote. The last writer of a
+  // channel clears the override and requests the restored geometry be published.
+  void releaseSource(const void* source, const Node* node, const std::string& channel);
+
+  void addMaskLink(const Layer* owner, const Layer* mask, tgfx::LayerMaskType type);
+  void removeMaskLinksForOwner(const Node* owner);
+  void removeMaskLinksForNode(const Node* node);
+  void syncMaskVisibility();
+
+  // Connects this binding to the owning composition's layout runtime once the binding has reached
+  // its final location. Must outlive this binding.
+  void setLayoutRuntime(LayoutRuntime* runtime) {
+    layoutRuntime = runtime;
+  }
+
+  bool apply(const Node* node, const std::string& channel, const KeyValue& value, float mix,
+             const void* source = nullptr) const;
 
   // Reads the current value of a node's channel back into out. Returns false if the node has no
   // target or no reader for the channel. Used by DataBind syncBack.
@@ -291,19 +395,15 @@ struct RuntimeBinding {
     if (it == targets.end()) {
       return false;
     }
+    if (layoutRuntime != nullptr && IsLayerLayoutSizeChannel(node, channel)) {
+      return true;
+    }
     return it->second->hasWriter(channel);
   }
 
   // Installs a specific RuntimeTarget subclass for a node (e.g. LayerRuntimeTarget). Replaces any
-  // existing target for the node. Returns the installed target for further setup.
-  RuntimeTarget* setTarget(const Node* node, std::unique_ptr<RuntimeTarget> target) {
-    if (node == nullptr || target == nullptr) {
-      return nullptr;
-    }
-    auto* raw = target.get();
-    targets[node] = std::move(target);
-    return raw;
-  }
+  // existing target for the node after unregistering the old one. Returns the installed target.
+  RuntimeTarget* setTarget(const Node* node, std::unique_ptr<RuntimeTarget> target);
 
   // Returns the node's installed RuntimeTarget, or nullptr if none. Used to re-seed a layer's
   // transform baseline on an in-place refresh.
@@ -332,6 +432,13 @@ struct RuntimeBinding {
     }
   }
 
+  // Returns the active runtime glyph override for a Text node, if any.
+  bool effectiveGlyph(const Text* node, TextGlyphParams* out) const;
+
+  // Consumes the text results of a runtime layout solve, or reshapes dirty holders on a local
+  // text-only refresh when context is null.
+  void flushTextHolders(FontConfig* fontConfig, const LayoutContext* context);
+
  private:
   // Returns the existing target for the node, creating a plain RuntimeTarget if none exists yet.
   RuntimeTarget* ensureTarget(const Node* node) {
@@ -345,7 +452,21 @@ struct RuntimeBinding {
     return raw;
   }
 
+  void unregisterTarget(RuntimeTarget* target);
+
+  struct MaskLink {
+    const Layer* owner = nullptr;
+    const Layer* mask = nullptr;
+    tgfx::LayerMaskType type = tgfx::LayerMaskType::Alpha;
+    bool detached = false;
+  };
+
   std::unordered_map<const Node*, std::unique_ptr<RuntimeTarget>> targets = {};
+  std::vector<RuntimeTarget*> layoutTargets = {};
+  std::vector<MaskLink> maskLinks = {};
+  std::unordered_map<const Node*, const void*> placeholderByNode = {};
+  std::unordered_map<const void*, const Node*> nodeByPlaceholder = {};
+  LayoutRuntime* layoutRuntime = nullptr;
 
   // Reverse index: for each ColorSource bound to any Fill/Stroke, the set of Elements
   // (Fill/Stroke) that reference it. Maintained incrementally by set/remove so

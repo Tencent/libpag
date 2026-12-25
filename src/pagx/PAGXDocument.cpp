@@ -367,11 +367,7 @@ void PAGXDocument::applyLayout(const FontConfig* config,
 
 void PAGXDocument::layoutLayers(const std::vector<Layer*>& layers, float containerW,
                                 float containerH, LayoutContext* context) {
-  for (auto* layer : layers) {
-    layer->updateSize(context);
-  }
-  std::vector<LayoutNode*> nodes(layers.begin(), layers.end());
-  LayoutNode::PerformConstraintLayout(nodes, containerW, containerH, {}, context);
+  context->layoutLayers(layers, containerW, containerH);
 }
 
 std::shared_ptr<PAGXDocument> PAGXDocument::Make(float docWidth, float docHeight) {

@@ -19,6 +19,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
 #include "tgfx/core/Matrix.h"
 #include "tgfx/core/TextBlob.h"
@@ -41,18 +42,26 @@ struct TextLayoutGlyphRun;
  * - TextLayoutGlyphRun: runtime layout output with source fonts (tgfx::Font).
  * - pagx::GlyphRun: embedded/precomposed format with embedded fonts (pagx::Font).
  */
+struct TextBlobBuildResult {
+  std::shared_ptr<tgfx::TextBlob> blob = nullptr;
+  std::vector<tgfx::Point> anchors = {};
+  bool hasSource = false;
+};
+
 class GlyphRunRenderer {
  public:
   /**
    * Builds a TextBlob from a Text element's embedded GlyphRuns (pagx::GlyphRun), applying the
    * inverse matrix to convert from layout coordinates to Text local coordinates. Writes the
-   * resulting TextBlob and per-glyph anchors directly into text->glyphData.
+   * resulting TextBlob and per-glyph anchors into caller-owned outBlob / outAnchors.
    *
    * Side effect: lazily caches a built tgfx::Typeface on each referenced pagx::Font node, so
    * concurrent calls touching overlapping Font nodes are not safe; callers must serialize per
    * PAGXDocument.
    */
-  static void BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix);
+  static void BuildTextBlob(const Text* text, const tgfx::Matrix& inverseMatrix,
+                            std::shared_ptr<tgfx::TextBlob>& outBlob,
+                            std::vector<tgfx::Point>& outAnchors);
 
   /**
    * Builds a TextBlob from runtime layout glyph runs (TextLayoutGlyphRun), applying the inverse
@@ -60,6 +69,18 @@ class GlyphRunRenderer {
    */
   static std::shared_ptr<tgfx::TextBlob> BuildTextBlobFromLayoutRuns(
       const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix);
+
+  /**
+   * Builds a TextBlob for a Text node, preferring runtime layout runs over embedded GlyphRuns.
+   * Embedded glyphs are only used when `requireMatchingText` is false or when `effectiveText`
+   * matches the node's source text and is non-empty, so an actively cleared text never revives
+   * stale embedded glyphs. hasSource is false when neither source produced a blob.
+   */
+  static TextBlobBuildResult BuildTextBlobForText(const Text* text,
+                                                  const std::vector<TextLayoutGlyphRun>& layoutRuns,
+                                                  const std::string& effectiveText,
+                                                  const tgfx::Matrix& inverseMatrix,
+                                                  bool requireMatchingText);
 
  private:
   static std::shared_ptr<tgfx::Typeface> BuildTypefaceFromFont(Font* fontNode);

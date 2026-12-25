@@ -35,6 +35,7 @@
 namespace pagx {
 
 class Image;
+class LayoutContext;
 class PathData;
 
 struct GlyphPath {
@@ -217,18 +218,21 @@ std::string UTF8ToUTF16BEHex(const std::string& utf8);
  * (e.g. when the TextBox is positioned via left/right/top/bottom constraints), and returns
  * NaN when neither an explicit nor a resolved value is available (auto-sized in that axis).
  */
-float EffectiveTextBoxWidth(const TextBox* box);
-float EffectiveTextBoxHeight(const TextBox* box);
+float EffectiveTextBoxWidth(const TextBox* box, const LayoutContext* context = nullptr);
+float EffectiveTextBoxHeight(const TextBox* box, const LayoutContext* context = nullptr);
 
 /**
  * Builds TextLayoutParams from a TextBox's attributes with padding-adjusted content dimensions.
+ * When context is in runtime mode, the dimensions come from the current solve's result.
  */
-TextLayoutParams MakeTextBoxParams(const TextBox* box);
+TextLayoutParams MakeTextBoxParams(const TextBox* box, const LayoutContext* context = nullptr);
+TextLayoutParams MakeTextBoxParams(const TextBox* box, float boxWidth, float boxHeight,
+                                   const LayoutContext* context = nullptr);
 
 /**
  * Builds TextLayoutParams from a standalone Text element's attributes.
  */
-TextLayoutParams MakeStandaloneParams(const Text* text);
+TextLayoutParams MakeStandaloneParams(const Text* text, const LayoutContext* context = nullptr);
 
 /**
  * Builds per-Text shaping attributes (text content, font, size, spacing, faux flags) from a Text

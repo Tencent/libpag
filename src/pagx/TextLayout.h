@@ -186,7 +186,8 @@ class TextLayout {
    */
   static void CollectTextElements(const std::vector<Element*>& elements,
                                   std::vector<Text*>& outText,
-                                  std::vector<tgfx::Matrix>& outMatrices);
+                                  std::vector<tgfx::Matrix>& outMatrices,
+                                  LayoutContext* context = nullptr);
 
   /**
    * Builds TextElement entries from Text nodes, deriving each node's glyph attributes from its

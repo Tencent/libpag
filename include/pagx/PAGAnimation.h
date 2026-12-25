@@ -53,6 +53,8 @@ class PAGAnimation : public PAGTimeline {
   /**
    * Returns the concrete timeline kind.
    */
+  ~PAGAnimation() override;
+
   TimelineType type() const override {
     return TimelineType::Animation;
   }
@@ -138,13 +140,20 @@ class PAGAnimation : public PAGTimeline {
   // animation pointing at a node living inside a nested composition's separate binding) are dropped
   // here, keeping the animation from reaching across a composition boundary. apply() reuses the
   // cached result and only re-runs this when targetsDirty is set.
-  void resolveTargets(const RuntimeBinding* effectiveBinding);
+  void resolveTargets(RuntimeBinding* effectiveBinding);
+  void releaseSourceKeys(RuntimeBinding* binding,
+                         const std::vector<std::pair<Node*, std::string>>& previous,
+                         const std::vector<std::pair<Node*, std::string>>& current);
 
   Animation* animation = nullptr;
   // Scratch buffer holding the resolved (target node, channels) pairs. Rebuilt by resolveTargets()
   // only when targetsDirty is set, and reused across frames otherwise; its capacity is retained to
   // avoid per-frame reallocation.
   std::vector<std::pair<Node*, std::vector<Channel*>>> resolvedTargets = {};
+  // Snapshot of the (node, channel name) pairs owned by this animation. Kept separately from
+  // resolvedTargets because channel nodes are mutable: renaming or switching a channel in place
+  // must still release the previously applied axis name.
+  std::vector<std::pair<Node*, std::string>> sourceKeys = {};
   // Whether resolvedTargets must be rebuilt before the next apply(). Set on construction and when
   // an incremental tree refresh changes binding membership in place, which keeps this timeline and
   // its binding pointer so no other signal would trigger a re-resolve.

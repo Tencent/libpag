@@ -1308,21 +1308,25 @@ PAGX_TEST(PAGXTest, NotifyChangeRebuildsTextBlobOnFontEdit) {
   }
   ASSERT_NE(text, nullptr);
 
-  // Building the scene shapes the text and populates the cached TextBlob.
+  // Building the scene shapes the text and populates the runtime TextBlob.
   auto scene = pagx::PAGScene::Make(doc);
   ASSERT_TRUE(scene != nullptr);
-  ASSERT_NE(text->glyphData->textBlob, nullptr);
-  auto oldBlob = text->glyphData->textBlob;
+  auto oldTgfxText = scene->mutableBinding()->get<tgfx::Text>(text);
+  ASSERT_TRUE(oldTgfxText != nullptr);
+  ASSERT_NE(oldTgfxText->textBlob(), nullptr);
+  auto oldBlob = oldTgfxText->textBlob();
   float oldHeight = text->textBounds.height;
 
-  // Edit the font size and notify with layoutChanged=true: this re-runs layout (clearing the cached
-  // blob) and refreshes the runtime tree in place, re-shaping from the new layout runs.
+  // Edit the font size and notify with layoutChanged=true: this re-runs layout and refreshes the
+  // runtime tree in place, re-shaping from the new layout runs.
   text->fontSize = 40;
   doc->notifyChange({text}, true);
 
   // The runtime tree now holds a freshly shaped blob (not the original) reflecting the larger font.
-  ASSERT_NE(text->glyphData->textBlob, nullptr);
-  EXPECT_NE(text->glyphData->textBlob, oldBlob);
+  auto newTgfxText = scene->mutableBinding()->get<tgfx::Text>(text);
+  ASSERT_TRUE(newTgfxText != nullptr);
+  ASSERT_NE(newTgfxText->textBlob(), nullptr);
+  EXPECT_NE(newTgfxText->textBlob(), oldBlob);
   EXPECT_GT(text->textBounds.height, oldHeight);
 }
 
@@ -12220,7 +12224,8 @@ PAGX_TEST(PAGXTest, NodeChannelTableConsistency) {
 PAGX_TEST(PAGXTest, NodeChannelAnimatableClass) {
   EXPECT_TRUE(pagx::IsAnimatableChannel(pagx::NodeType::Layer, "alpha"));
   EXPECT_TRUE(pagx::IsAnimatableChannel(pagx::NodeType::Layer, "x"));
-  EXPECT_FALSE(pagx::IsAnimatableChannel(pagx::NodeType::Layer, "width"));
+  EXPECT_TRUE(pagx::IsAnimatableChannel(pagx::NodeType::Layer, "width"));
+  EXPECT_TRUE(pagx::IsAnimatableChannel(pagx::NodeType::Layer, "height"));
   EXPECT_FALSE(pagx::IsAnimatableChannel(pagx::NodeType::Layer, "padding.left"));
   EXPECT_FALSE(pagx::IsAnimatableChannel(pagx::NodeType::Layer, "name"));
 

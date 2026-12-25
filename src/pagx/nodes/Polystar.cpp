@@ -20,7 +20,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include "pagx/LayoutContext.h"
 #include "pagx/nodes/LayoutNode.h"
+#include "pagx/nodes/LayoutResult.h"
 #include "pagx/utils/NodeLimits.h"
 
 namespace pagx {
@@ -73,45 +75,63 @@ Rect Polystar::getContentBounds() const {
   return Rect::MakeXYWH(minX, minY, maxX - minX, maxY - minY);
 }
 
-void Polystar::onMeasure(LayoutContext*) {
+void Polystar::onMeasure(LayoutContext* context) {
+  auto& result = ResultOf(context, *this);
   auto bounds = getContentBounds();
   // position specifies the polystar center; when unset, top-left of the bounding box sits at (0,0).
-  preferredX = std::isnan(position.x) ? 0 : (position.x + bounds.x);
-  preferredY = std::isnan(position.y) ? 0 : (position.y + bounds.y);
+  result.preferredX = std::isnan(position.x) ? 0 : (position.x + bounds.x);
+  result.preferredY = std::isnan(position.y) ? 0 : (position.y + bounds.y);
   // Preferred size: authored width/height overrides the intrinsic content bounds when present.
-  preferredWidth = std::isnan(width) ? bounds.width : width;
-  preferredHeight = std::isnan(height) ? bounds.height : height;
+  result.preferredWidth = std::isnan(width) ? bounds.width : width;
+  result.preferredHeight = std::isnan(height) ? bounds.height : height;
 }
 
-void Polystar::setLayoutSize(LayoutContext*, float targetWidth, float targetHeight) {
+void Polystar::setLayoutSize(LayoutContext* context, float targetWidth, float targetHeight) {
+  auto& result = ResultOf(context, *this);
   auto bounds = getContentBounds();
   float tW = targetWidth;
   float tH = targetHeight;
   if (std::isnan(tW) && std::isnan(tH)) {
-    tW = preferredWidth;
-    tH = preferredHeight;
+    tW = result.preferredWidth;
+    tH = result.preferredHeight;
   }
   float scale = LayoutNode::ComputeUniformScale(bounds.width, bounds.height, tW, tH);
-  layoutWidth = bounds.width * scale;
-  layoutHeight = bounds.height * scale;
+  result.layoutWidth = bounds.width * scale;
+  result.layoutHeight = bounds.height * scale;
 }
 
 Point Polystar::renderPosition() const {
+  return renderPosition(static_cast<const LayoutResult&>(*this));
+}
+
+Point Polystar::renderPosition(const LayoutResult& result) const {
   auto bounds = getContentBounds();
-  return computeRenderPosition(bounds, bounds.width, bounds.height);
+  return computeRenderPosition(result, bounds, bounds.width, bounds.height);
 }
 
 float Polystar::renderScale() const {
+  return renderScale(static_cast<const LayoutResult&>(*this));
+}
+
+float Polystar::renderScale(const LayoutResult& result) const {
   auto bounds = getContentBounds();
-  return computeRenderScale(bounds.width, bounds.height);
+  return computeRenderScale(result, bounds.width, bounds.height);
 }
 
 float Polystar::renderOuterRadius() const {
-  return outerRadius * renderScale();
+  return renderOuterRadius(static_cast<const LayoutResult&>(*this));
+}
+
+float Polystar::renderOuterRadius(const LayoutResult& result) const {
+  return outerRadius * renderScale(result);
 }
 
 float Polystar::renderInnerRadius() const {
-  return innerRadius * renderScale();
+  return renderInnerRadius(static_cast<const LayoutResult&>(*this));
+}
+
+float Polystar::renderInnerRadius(const LayoutResult& result) const {
+  return innerRadius * renderScale(result);
 }
 
 }  // namespace pagx

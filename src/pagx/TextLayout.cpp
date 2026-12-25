@@ -41,7 +41,7 @@ namespace pagx {
 using pag::DegreesToRadians;
 using pag::FloatNearlyEqual;
 
-static tgfx::Matrix ComputeGroupMatrix(const Group* group) {
+static tgfx::Matrix ComputeGroupMatrix(const Group* group, LayoutContext* context) {
   auto matrix = tgfx::Matrix::I();
   matrix.postTranslate(-group->anchor.x, -group->anchor.y);
   matrix.postScale(group->scale.x, group->scale.y);
@@ -60,7 +60,7 @@ static tgfx::Matrix ComputeGroupMatrix(const Group* group) {
     matrix.postConcat(temp);
   }
   matrix.postRotate(group->rotation);
-  auto pos = group->renderPosition();
+  auto pos = group->renderPosition(ReadResult(context, *group));
   matrix.postTranslate(pos.x, pos.y);
   return matrix;
 }
@@ -284,7 +284,8 @@ class TextLayoutContext {
   static void CollectTextElementsWithMatrices(const std::vector<Element*>& elements,
                                               std::vector<Text*>& outText,
                                               std::vector<tgfx::Matrix>& outMatrices,
-                                              const tgfx::Matrix& parentMatrix) {
+                                              const tgfx::Matrix& parentMatrix,
+                                              LayoutContext* context) {
     for (auto* element : elements) {
       if (element->nodeType() == NodeType::Text) {
         auto* text = static_cast<Text*>(element);
@@ -296,8 +297,9 @@ class TextLayoutContext {
                  element->nodeType() == NodeType::TextBox) {
         auto* group = static_cast<Group*>(element);
         auto groupMatrix = parentMatrix;
-        groupMatrix.preConcat(ComputeGroupMatrix(group));
-        CollectTextElementsWithMatrices(group->elements, outText, outMatrices, groupMatrix);
+        groupMatrix.preConcat(ComputeGroupMatrix(group, context));
+        CollectTextElementsWithMatrices(group->elements, outText, outMatrices, groupMatrix,
+                                        context);
       }
     }
   }
@@ -1656,9 +1658,10 @@ void TextLayout::CollectTextElements(const std::vector<Element*>& elements,
 
 void TextLayout::CollectTextElements(const std::vector<Element*>& elements,
                                      std::vector<Text*>& outText,
-                                     std::vector<tgfx::Matrix>& outMatrices) {
+                                     std::vector<tgfx::Matrix>& outMatrices,
+                                     LayoutContext* context) {
   TextLayoutContext::CollectTextElementsWithMatrices(elements, outText, outMatrices,
-                                                     tgfx::Matrix::I());
+                                                     tgfx::Matrix::I(), context);
 }
 
 std::vector<TextElement> TextLayout::MakeElements(const std::vector<Text*>& textNodes) {
@@ -1739,6 +1742,9 @@ TextLayoutResult TextLayout::Layout(const std::vector<TextElement>& textElements
                                     bool useEmbeddedGlyphRuns) {
   if (textElements.empty()) {
     return {};
+  }
+  if (context != nullptr) {
+    context->textLayoutCount++;
   }
   TextLayoutContext layoutContext(context);
   TextLayoutResult result = {};

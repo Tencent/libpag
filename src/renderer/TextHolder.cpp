@@ -17,16 +17,143 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "renderer/TextHolder.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <variant>
 #include "pagx/LayoutContext.h"
+#include "pagx/nodes/TextBox.h"
 #include "pagx/runtime/MixUtils.h"
+#include "pagx/utils/TextUtils.h"
 #include "renderer/GlyphRunRenderer.h"
 #include "renderer/LayerBuilder.h"
 
 namespace pagx {
 
+namespace {
+
+void MixBytes(uint64_t* hash, const void* data, size_t bytes) {
+  constexpr uint64_t FNV_PRIME = 0x100000001b3ULL;
+  const auto* bytesData = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < bytes; ++i) {
+    *hash ^= bytesData[i];
+    *hash *= FNV_PRIME;
+  }
+}
+
+template <typename T>
+void MixValue(uint64_t* hash, const T& value) {
+  MixBytes(hash, &value, sizeof(value));
+}
+
+void MixString(uint64_t* hash, const std::string& value) {
+  size_t size = value.size();
+  MixValue(hash, size);
+  if (size > 0) {
+    MixBytes(hash, value.data(), size);
+  }
+}
+
+void MixMatrix(uint64_t* hash, const tgfx::Matrix& matrix) {
+  float values[6] = {};
+  matrix.get6(values);
+  MixBytes(hash, values, sizeof(values));
+}
+
+void MixGlyphParams(uint64_t* hash, const TextGlyphParams& glyph) {
+  MixString(hash, glyph.text);
+  MixString(hash, glyph.fontFamily);
+  MixString(hash, glyph.fontStyle);
+  MixValue(hash, glyph.fontSize);
+  MixValue(hash, glyph.letterSpacing);
+  MixValue(hash, glyph.fauxBold);
+  MixValue(hash, glyph.fauxItalic);
+}
+
+uint64_t LayoutRunsSignature(const TextGlyphParams& glyph, const tgfx::Matrix& inverse,
+                             const std::vector<TextLayoutGlyphRun>& runs) {
+  uint64_t hash = 0xcbf29ce484222325ULL;
+  MixGlyphParams(&hash, glyph);
+  MixMatrix(&hash, inverse);
+  size_t runCount = runs.size();
+  MixValue(&hash, runCount);
+  for (const auto& run : runs) {
+    auto typeface = run.font.getTypeface();
+    const void* typefacePtr = typeface.get();
+    MixValue(&hash, typefacePtr);
+    float size = run.font.getSize();
+    MixValue(&hash, size);
+    bool fauxBold = run.font.isFauxBold();
+    bool fauxItalic = run.font.isFauxItalic();
+    MixValue(&hash, fauxBold);
+    MixValue(&hash, fauxItalic);
+    size_t glyphCount = run.glyphs.size();
+    MixValue(&hash, glyphCount);
+    if (glyphCount > 0) {
+      MixBytes(&hash, run.glyphs.data(), glyphCount * sizeof(run.glyphs[0]));
+    }
+    size_t positionCount = run.positions.size();
+    MixValue(&hash, positionCount);
+    if (positionCount > 0) {
+      MixBytes(&hash, run.positions.data(), positionCount * sizeof(run.positions[0]));
+    }
+    size_t xformCount = run.xforms.size();
+    MixValue(&hash, xformCount);
+    for (const auto& xform : run.xforms) {
+      MixValue(&hash, xform.scos);
+      MixValue(&hash, xform.ssin);
+      MixValue(&hash, xform.tx);
+      MixValue(&hash, xform.ty);
+    }
+  }
+  return hash;
+}
+
+uint64_t EmbeddedSignature(const std::string& text, const tgfx::Matrix& inverse) {
+  uint64_t hash = 0xcbf29ce484222325ULL;
+  MixString(&hash, text);
+  MixMatrix(&hash, inverse);
+  return hash;
+}
+
+void AttachCreatedText(const TextHolderEntry& entry, const std::shared_ptr<tgfx::Text>& created) {
+  if (entry.placeholder != nullptr && entry.parentGroup != nullptr) {
+    auto elements = entry.parentGroup->elements();
+    for (auto& element : elements) {
+      if (element.get() == entry.placeholder.get()) {
+        element = created;
+        entry.parentGroup->setElements(std::move(elements));
+        return;
+      }
+    }
+  }
+  if (entry.placeholder != nullptr && entry.parentLayer != nullptr) {
+    auto contents = entry.parentLayer->contents();
+    for (auto& content : contents) {
+      if (content.get() == entry.placeholder.get()) {
+        content = created;
+        entry.parentLayer->setContents(std::move(contents));
+        return;
+      }
+    }
+  }
+  if (entry.parentGroup != nullptr) {
+    auto elements = entry.parentGroup->elements();
+    elements.push_back(created);
+    entry.parentGroup->setElements(std::move(elements));
+  } else if (entry.parentLayer != nullptr) {
+    auto contents = entry.parentLayer->contents();
+    contents.push_back(created);
+    entry.parentLayer->setContents(std::move(contents));
+  }
+}
+
+}  // namespace
+
 void TextHolder::addEntry(Text* node, RuntimeTarget* target, const TextGlyphParams& glyph,
-                          const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop) {
+                          std::shared_ptr<tgfx::VectorGroup> parentGroup,
+                          std::shared_ptr<tgfx::VectorLayer> parentLayer,
+                          std::shared_ptr<tgfx::VectorElement> placeholder) {
   if (node == nullptr || target == nullptr) {
     return;
   }
@@ -34,9 +161,21 @@ void TextHolder::addEntry(Text* node, RuntimeTarget* target, const TextGlyphPara
   entry.node = node;
   entry.target = target;
   entry.glyph = glyph;
-  entry.inverseMatrix = inverseMatrix;
-  entry.paddingLeft = paddingLeft;
-  entry.paddingTop = paddingTop;
+  entry.parentGroup = std::move(parentGroup);
+  entry.parentLayer = std::move(parentLayer);
+  entry.placeholder = std::move(placeholder);
+  auto text = target->getObject<tgfx::Text>();
+  if (text == nullptr) {
+    if (glyph.text.empty()) {
+      entry.blobState = TextBlobState::Empty;
+      entry.blobSignature = 0;
+      entry.hasBlobState = true;
+    }
+  } else if (!node->glyphRuns.empty() && !glyph.text.empty() && glyph.text == node->text) {
+    entry.blobState = TextBlobState::Embedded;
+    entry.blobSignature = EmbeddedSignature(glyph.text, tgfx::Matrix::I());
+    entry.hasBlobState = true;
+  }
   entries.push_back(std::move(entry));
 }
 
@@ -49,19 +188,31 @@ TextHolderEntry* TextHolder::findEntry(Text* node) {
   return nullptr;
 }
 
-const TextHolderEntry* TextHolder::findEntry(Text* node) const {
+const TextHolderEntry* TextHolder::findEntry(const Text* node) const {
   for (const auto& entry : entries) {
-    if (entry.node == node) {
+    if (static_cast<const Text*>(entry.node) == node) {
       return &entry;
     }
   }
   return nullptr;
 }
 
-void TextHolder::apply(Text* node, const std::string& channel, const KeyValue& value, float mix) {
+bool TextHolder::getGlyph(const Text* node, TextGlyphParams* out) const {
+  if (out == nullptr) {
+    return false;
+  }
+  const auto* entry = findEntry(node);
+  if (entry == nullptr) {
+    return false;
+  }
+  *out = entry->glyph;
+  return true;
+}
+
+bool TextHolder::apply(Text* node, const std::string& channel, const KeyValue& value, float mix) {
   auto* entry = findEntry(node);
   if (entry == nullptr) {
-    return;
+    return false;
   }
   auto& glyph = entry->glyph;
   // Continuous attributes mix from the current value (the role a tgfx object plays for other
@@ -72,57 +223,91 @@ void TextHolder::apply(Text* node, const std::string& channel, const KeyValue& v
   if (channel == "fontSize") {
     const auto* v = std::get_if<float>(&value);
     if (v == nullptr) {
-      return;
+      return false;
     }
     auto mixed = MixFloat(glyph.fontSize, *v, mix);
     if (mixed == glyph.fontSize) {
-      return;
+      return false;
     }
     glyph.fontSize = mixed;
   } else if (channel == "letterSpacing") {
     const auto* v = std::get_if<float>(&value);
     if (v == nullptr) {
-      return;
+      return false;
     }
     auto mixed = MixFloat(glyph.letterSpacing, *v, mix);
     if (mixed == glyph.letterSpacing) {
-      return;
+      return false;
     }
     glyph.letterSpacing = mixed;
   } else if (channel == "text") {
     const auto* v = std::get_if<std::string>(&value);
     if (v == nullptr || *v == glyph.text) {
-      return;
+      return false;
     }
     glyph.text = *v;
   } else if (channel == "fontFamily") {
     const auto* v = std::get_if<std::string>(&value);
     if (v == nullptr || *v == glyph.fontFamily) {
-      return;
+      return false;
     }
     glyph.fontFamily = *v;
   } else if (channel == "fontStyle") {
     const auto* v = std::get_if<std::string>(&value);
     if (v == nullptr || *v == glyph.fontStyle) {
-      return;
+      return false;
     }
     glyph.fontStyle = *v;
   } else if (channel == "fauxBold") {
     const auto* v = std::get_if<bool>(&value);
     if (v == nullptr || *v == glyph.fauxBold) {
-      return;
+      return false;
     }
     glyph.fauxBold = *v;
   } else if (channel == "fauxItalic") {
     const auto* v = std::get_if<bool>(&value);
     if (v == nullptr || *v == glyph.fauxItalic) {
-      return;
+      return false;
     }
     glyph.fauxItalic = *v;
   } else {
-    return;
+    return false;
   }
   dirty = true;
+  return true;
+}
+
+void TextHolder::applyPendingPosition(Text* node, const std::string& channel, const KeyValue& value,
+                                      float mix) {
+  auto* entry = findEntry(node);
+  if (entry == nullptr) {
+    return;
+  }
+  const auto* v = std::get_if<float>(&value);
+  if (v == nullptr || !std::isfinite(*v)) {
+    return;
+  }
+  if (channel == "x") {
+    entry->pendingX = MixFloat(entry->hasPendingX ? entry->pendingX : 0.0f, *v, mix);
+    entry->hasPendingX = true;
+  } else if (channel == "y") {
+    entry->pendingY = MixFloat(entry->hasPendingY ? entry->pendingY : 0.0f, *v, mix);
+    entry->hasPendingY = true;
+  }
+}
+
+void TextHolder::clearPendingPosition(Text* node, const std::string& channel) {
+  auto* entry = findEntry(node);
+  if (entry == nullptr) {
+    return;
+  }
+  if (channel == "x") {
+    entry->hasPendingX = false;
+    entry->pendingX = 0.0f;
+  } else if (channel == "y") {
+    entry->hasPendingY = false;
+    entry->pendingY = 0.0f;
+  }
 }
 
 bool TextHolder::read(Text* node, const std::string& channel, KeyValue* out) const {
@@ -154,36 +339,127 @@ bool TextHolder::read(Text* node, const std::string& channel, KeyValue* out) con
   return true;
 }
 
-void TextHolder::flush(FontConfig* fontConfig) {
-  if (!dirty) {
+TextLayoutParams TextHolder::currentParams() const {
+  if (box != nullptr) {
+    return MakeTextBoxParams(box);
+  }
+  return !entries.empty() ? MakeStandaloneParams(entries.front().node) : params;
+}
+
+void TextHolder::flush(FontConfig* fontConfig, const LayoutContext* context) {
+  if (context == nullptr && !dirty) {
     return;
   }
   dirty = false;
-  std::vector<TextElement> elements = {};
-  elements.reserve(entries.size());
-  for (const auto& entry : entries) {
-    elements.push_back({entry.node, entry.glyph});
+  if (entries.empty()) {
+    return;
   }
-  LayoutContext context(fontConfig);
-  auto result = TextLayout::Layout(elements, params, &context);
-  for (auto& entry : entries) {
-    auto runs = result.extractLayoutRuns(entry.node);
-    // Bake the container padding offset into the run positions the same way TextBox::updateLayout
-    // does, so a reshaped TextBox child stays aligned with its box inset.
-    ApplyPaddingToRuns(runs, entry.paddingLeft, entry.paddingTop);
-    auto textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, entry.inverseMatrix);
-    if (textBlob == nullptr) {
+  std::vector<std::vector<TextLayoutGlyphRun>> entryRuns(entries.size());
+  std::vector<tgfx::Matrix> entryInverses(entries.size());
+  if (context != nullptr) {
+    // Consume the runs and inverse matrices produced by the current layout solve directly, so a
+    // size-driven reflow never reshapes against the initial build-time box width or group matrix.
+    for (size_t i = 0; i < entries.size(); ++i) {
+      const auto* result = context->readTextResult(entries[i].node);
+      if (result != nullptr) {
+        entryRuns[i] = result->layoutRuns;
+        entryInverses[i] = result->inverseMatrix;
+      }
+    }
+  } else {
+    std::vector<TextElement> elements = {};
+    elements.reserve(entries.size());
+    for (const auto& entry : entries) {
+      elements.push_back({entry.node, entry.glyph});
+    }
+    LayoutContext localContext(fontConfig);
+    auto result = TextLayout::Layout(elements, currentParams(), &localContext);
+    std::vector<Text*> childText = {};
+    std::vector<tgfx::Matrix> matrices = {};
+    if (box != nullptr) {
+      TextLayout::CollectTextElements(box->elements, childText, matrices, nullptr);
+    }
+    float paddingLeft = box != nullptr && !box->padding.isZero() ? box->padding.left : 0.0f;
+    float paddingTop = box != nullptr && !box->padding.isZero() ? box->padding.top : 0.0f;
+    for (size_t i = 0; i < entries.size(); ++i) {
+      entryRuns[i] = result.extractLayoutRuns(entries[i].node);
+      ApplyPaddingToRuns(entryRuns[i], paddingLeft, paddingTop);
+      for (size_t j = 0; j < childText.size(); ++j) {
+        if (childText[j] == entries[i].node) {
+          matrices[j].invert(&entryInverses[i]);
+          break;
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < entries.size(); ++i) {
+    auto& entry = entries[i];
+    auto textObject = entry.target != nullptr ? entry.target->getObject<tgfx::Text>() : nullptr;
+    if (entry.glyph.text.empty()) {
+      if (textObject != nullptr && textObject->textBlob() != nullptr) {
+        textObject->setTextBlob(nullptr);
+      }
+      entry.blobState = TextBlobState::Empty;
+      entry.blobSignature = 0;
+      entry.hasBlobState = true;
       continue;
     }
-    // Reshape in place: replace the existing tgfx::Text's blob rather than building a new object.
-    // The render tree (parent VectorGroup / VectorLayer) and the binding both hold the same Text
-    // object, so an in-place blob swap takes effect on the next draw without any reference sync.
-    // The runtime position set by x / y writers is preserved because the object is not replaced.
-    auto text = entry.target->getObject<tgfx::Text>();
-    if (text == nullptr) {
+    const auto& runs = entryRuns[i];
+    const auto& inverse = entryInverses[i];
+    TextBlobState nextState = TextBlobState::None;
+    uint64_t signature = 0;
+    TextBlobBuildResult built = {};
+    if (!runs.empty()) {
+      nextState = TextBlobState::LayoutRuns;
+      signature = LayoutRunsSignature(entry.glyph, inverse, runs);
+      if (entry.hasBlobState && entry.blobState == nextState &&
+          entry.blobSignature == signature && textObject != nullptr &&
+          textObject->textBlob() != nullptr) {
+        continue;
+      }
+      built =
+          GlyphRunRenderer::BuildTextBlobForText(entry.node, runs, entry.glyph.text, inverse, false);
+    } else if (entry.node != nullptr && !entry.node->glyphRuns.empty()) {
+      if (entry.glyph.text != entry.node->text) {
+        continue;
+      }
+      nextState = TextBlobState::Embedded;
+      signature = EmbeddedSignature(entry.glyph.text, inverse);
+      if (entry.hasBlobState && entry.blobState == nextState &&
+          entry.blobSignature == signature && textObject != nullptr &&
+          textObject->textBlob() != nullptr) {
+        continue;
+      }
+      built =
+          GlyphRunRenderer::BuildTextBlobForText(entry.node, runs, entry.glyph.text, inverse, true);
+    } else {
+      // No layout runs and no matching embedded glyphs: leave the current blob untouched.
       continue;
     }
-    text->setTextBlob(textBlob);
+    if (!built.hasSource || built.blob == nullptr) {
+      continue;
+    }
+    if (textObject == nullptr) {
+      auto created = tgfx::Text::Make(built.blob, built.anchors);
+      if (created == nullptr) {
+        continue;
+      }
+      auto pos = context != nullptr
+                     ? entry.node->renderPosition(context, context->read(*entry.node))
+                     : entry.node->renderPosition();
+      float px = entry.hasPendingX ? entry.pendingX : pos.x;
+      float py = entry.hasPendingY ? entry.pendingY : pos.y;
+      created->setPosition({px, py});
+      entry.target->setObject(created);
+      AttachCreatedText(entry, created);
+      entry.hasPendingX = false;
+      entry.hasPendingY = false;
+    } else {
+      textObject->setTextBlob(built.blob, built.anchors);
+    }
+    entry.blobState = nextState;
+    entry.blobSignature = signature;
+    entry.hasBlobState = true;
   }
 }
 
@@ -194,6 +470,26 @@ bool TextHolder::removeNode(const Node* node) {
   size_t writeIndex = 0;
   for (size_t i = 0; i < entries.size(); ++i) {
     if (static_cast<const Node*>(entries[i].node) == node) {
+      continue;
+    }
+    if (writeIndex != i) {
+      entries[writeIndex] = std::move(entries[i]);
+    }
+    ++writeIndex;
+  }
+  if (writeIndex < entries.size()) {
+    entries.resize(writeIndex);
+  }
+  return entries.empty();
+}
+
+bool TextHolder::removeTarget(RuntimeTarget* target) {
+  if (target == nullptr) {
+    return entries.empty();
+  }
+  size_t writeIndex = 0;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i].target == target) {
       continue;
     }
     if (writeIndex != i) {

@@ -37,6 +37,7 @@ class PAGXDocument;
 class Composition;
 class DataBindRuntime;
 class DataContext;
+class LayoutRuntime;
 class Node;
 class TextHolder;
 class VideoExporterImpl;
@@ -80,6 +81,18 @@ class PAGComposition : public PAGLayer {
    */
   bool isTimelinePlaying(const std::string& id) const;
 
+  // Creates this composition's layout runtime after its binding has reached its final location.
+  // sourceComposition is null for the root composition.
+  void attachLayoutRuntime(const Composition* sourceComposition);
+
+  // Solves pending animated layout sizes across this composition and its child compositions.
+  void flushPendingLayout() const;
+  bool hasPendingLayout() const;
+  bool hasPublishedLayout() const;
+  void clearPublishedLayout();
+  void invalidateLayoutRuntime();
+  void onLayoutTargetsRebuilt();
+
  protected:
   // Returns true when this composition itself spawned any timeline. Used only by PAGScene's
   // whole-tree traversal; the root composition never spawns one.
@@ -115,9 +128,9 @@ class PAGComposition : public PAGLayer {
   // Builds a new runtime PAGLayer or PAGComposition for the given source layer, attaching its
   // tgfx subtree into the parent binding's slots. Shared by syncChildren and
   // refreshPlainContainerChildren so the construction logic stays in one place.
-  static std::shared_ptr<PAGLayer> BuildChildLayer(
-      const Layer* layer, RuntimeBinding* binding, const std::shared_ptr<PAGScene>& scene,
-      std::unordered_set<const Composition*>& visited);
+  static std::shared_ptr<PAGLayer> BuildChildLayer(const Layer* layer, RuntimeBinding* binding,
+                                                   const std::shared_ptr<PAGScene>& scene,
+                                                   std::unordered_set<const Composition*>& visited);
 
   // Builds the persistent per-layer runtime node tree into outChildren. Internal static helper used
   // by BuildChildLayer and buildChildren.
@@ -131,7 +144,8 @@ class PAGComposition : public PAGLayer {
   // compositions themselves. Used by the composition-tree walks (view-model build, data-bind
   // update, view-model advance) so that compositions nested under plain container layers are not
   // skipped.
-  static void CollectChildCompositions(const PAGLayer* layer, std::vector<PAGComposition*>& outChildren);
+  static void CollectChildCompositions(const PAGLayer* layer,
+                                       std::vector<PAGComposition*>& outChildren);
 
   // Refreshes this composition after edits: reconciles its child layer list and refreshes any dirty
   // leaf layers in place, then recurses into child compositions. Called by PAGScene::onNodesChanged.
@@ -182,8 +196,7 @@ class PAGComposition : public PAGLayer {
 
   // Rebuilds children of a plain PAGLayer container whose source node is dirty, and recurses into
   // its descendant plain containers. Called by refreshNodes.
-  void refreshPlainContainerChildren(PAGLayer* container,
-                                     const std::vector<Node*>& dirtyNodes,
+  void refreshPlainContainerChildren(PAGLayer* container, const std::vector<Node*>& dirtyNodes,
                                      std::unordered_set<const Composition*>& visited,
                                      const std::unordered_set<const Node*>& dirtySet);
 
@@ -191,6 +204,7 @@ class PAGComposition : public PAGLayer {
   // sealed external composition this is the layer's externalDoc; otherwise the scene's document.
   PAGXDocument* document = nullptr;
   std::unique_ptr<RuntimeBinding> binding;
+  mutable std::unique_ptr<LayoutRuntime> layoutRuntime;
   std::vector<std::shared_ptr<PAGTimeline>> timelines = {};
   // Timeline ids that are paused. advance() skips these, but apply() still runs so the current
   // frame keeps contributing to the output. Mirrors Rive's NestedSimpleAnimation.isPlaying, which

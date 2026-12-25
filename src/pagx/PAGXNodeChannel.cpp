@@ -21,6 +21,7 @@
 #include <cmath>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include "base/utils/Log.h"
 #include "pagx/PAGXChannelTable.h"
@@ -554,13 +555,20 @@ static bool AccessEnum(Node* node, KeyValue* getOut, const KeyValue* setIn) {
         ChannelValueType::String, nullptr                                                     \
   }
 
+// Layer's absolute width / height are runtime layout inputs; every other LayoutNode-derived type
+// keeps its dimensions as static layout inputs.
+template <typename T>
+constexpr ChannelFlags DimensionFlags = Layout;
+template <>
+constexpr ChannelFlags DimensionFlags<Layer> = AnimLayout;
+
 // The shared LayoutNode constraint fields (layout inputs) appended to every LayoutNode-derived type.
 // T must derive from LayoutNode so the member pointers resolve through the base subobject.
 template <typename T>
 static void AppendLayoutNodeFields(std::vector<ChannelDef>& table) {
   std::vector<ChannelDef> shared = {
-      FIELD_DIMENSION(T, "width", Layout, true),
-      FIELD_DIMENSION(T, "height", Layout, false),
+      FIELD_DIMENSION(T, "width", DimensionFlags<T>, true),
+      FIELD_DIMENSION(T, "height", DimensionFlags<T>, false),
       FIELD_PERCENT(T, "percentWidth", Layout, true),
       FIELD_PERCENT(T, "percentHeight", Layout, false),
       FIELD_FLOAT(T, "left", left, Layout),

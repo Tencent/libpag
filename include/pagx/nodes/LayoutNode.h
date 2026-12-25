@@ -20,6 +20,7 @@
 
 #include <cmath>
 #include <vector>
+#include "pagx/nodes/LayoutResult.h"
 #include "pagx/types/Padding.h"
 #include "pagx/types/Point.h"
 #include "pagx/types/Rect.h"
@@ -35,7 +36,7 @@ class LayoutContext;
  * dimensions (width, height, percentWidth, percentHeight) and manages the two-phase layout
  * process: bottom-up measurement followed by top-down constraint resolution.
  */
-class LayoutNode {
+class LayoutNode : public LayoutResult {
  public:
   /**
    * Offset in pixels from the left edge of the parent container. NaN means not set.
@@ -183,8 +184,8 @@ class LayoutNode {
   static LayoutNode* AsLayoutNode(Element* element);
 
   /** Computes position from container size, actual size, and constraints. */
-  static Rect CalculateConstrainedPosition(float containerW, float containerH, float layoutW,
-                                           float layoutH, const LayoutNode& node);
+  static Rect CalculateConstrainedPosition(float containerW, float containerH,
+                                           const LayoutNode& node, const LayoutResult& result);
 
   /**
    * Computes a uniform scale factor to fit content into target size. Only non-NAN axes contribute.
@@ -213,6 +214,9 @@ class LayoutNode {
    * @param outWidth receives the computed preferred width
    * @param outHeight receives the computed preferred height
    */
+  static void MeasureChildNodes(LayoutContext* context, const std::vector<Element*>& elements,
+                                float explicitWidth, float explicitHeight, float& outWidth,
+                                float& outHeight);
   static void MeasureChildNodes(const std::vector<Element*>& elements, float explicitWidth,
                                 float explicitHeight, float& outWidth, float& outHeight);
 
@@ -229,41 +233,17 @@ class LayoutNode {
   }
 
   /**
-   * Computes the render position by centering contentBounds within layoutBounds after uniform
-   * scaling. Uses the supplied intrinsic size (not preferredSize) so that the node's original
-   * content dimensions — which may differ from preferredSize when an explicit width/height is set
-   * — drive the uniform scale computation.
+   * Computes the render position by centering contentBounds within the supplied result's bounds
+   * after uniform scaling. Uses the supplied intrinsic size (not preferredSize) so that the node's
+   * original content dimensions — which may differ from preferredSize when an explicit width/height
+   * is set — drive the uniform scale computation.
    */
-  Point computeRenderPosition(const Rect& contentBounds, float intrinsicWidth,
-                              float intrinsicHeight) const;
+  Point computeRenderPosition(const LayoutResult& result, const Rect& contentBounds,
+                              float intrinsicWidth, float intrinsicHeight) const;
 
-  /** Computes the uniform scale factor from intrinsic size to layout size. */
-  float computeRenderScale(float intrinsicWidth, float intrinsicHeight) const;
-
- private:
-  // Preferred position and size: the node's own preferred layout output, written by onMeasure
-  // during updateSize(). Preferred size already folds in the authored width/height when present.
-  // Read-only after updateSize().
-  float preferredX = 0;
-  float preferredY = 0;
-  float preferredWidth = NAN;
-  float preferredHeight = NAN;
-
-  // Layout-resolved position and size (written during layout phase, readable via layoutBounds()).
-  float layoutX = NAN;
-  float layoutY = NAN;
-  float layoutWidth = NAN;
-  float layoutHeight = NAN;
-
-  friend class Rectangle;
-  friend class Ellipse;
-  friend class Path;
-  friend class Polystar;
-  friend class Text;
-  friend class TextPath;
-  friend class TextBox;
-  friend class Group;
-  friend class Layer;
+  /** Computes the uniform scale factor from intrinsic size to the supplied result's layout size. */
+  float computeRenderScale(const LayoutResult& result, float intrinsicWidth,
+                           float intrinsicHeight) const;
 };
 
 }  // namespace pagx

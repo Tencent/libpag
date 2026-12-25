@@ -18,7 +18,9 @@
 
 #include "pagx/nodes/Group.h"
 #include <cmath>
+#include "pagx/LayoutContext.h"
 #include "pagx/nodes/LayoutNode.h"
+#include "pagx/nodes/LayoutResult.h"
 
 namespace pagx {
 
@@ -32,32 +34,36 @@ void Group::updateSize(LayoutContext* context) {
   LayoutNode::updateSize(context);
 }
 
-void Group::onMeasure(LayoutContext*) {
-  preferredX = position.x;
-  preferredY = position.y;
+void Group::onMeasure(LayoutContext* context) {
+  auto& result = ResultOf(context, *this);
+  result.preferredX = position.x;
+  result.preferredY = position.y;
   // Preferred size: authored width/height overrides the content-measured size. percentWidth/
   // percentHeight are not consulted here; they are resolved by the parent via
   // PerformConstraintLayout.
-  MeasureChildNodes(elements, width, height, preferredWidth, preferredHeight);
+  MeasureChildNodes(context, elements, width, height, result.preferredWidth,
+                    result.preferredHeight);
   if (!padding.isZero()) {
     if (std::isnan(width)) {
-      preferredWidth += padding.left + padding.right;
+      result.preferredWidth += padding.left + padding.right;
     }
     if (std::isnan(height)) {
-      preferredHeight += padding.top + padding.bottom;
+      result.preferredHeight += padding.top + padding.bottom;
     }
   }
 }
 
 void Group::setLayoutSize(LayoutContext* context, float targetWidth, float targetHeight) {
+  auto& result = ResultOf(context, *this);
   // Mirror Layer::setLayoutSize: keep content-measured axes NaN during pass 1 so percent
   // descendants fall back to their preferred size; refine from children's actual bounds and run
   // updateLayout again so size-dependent descendants pick up the refined container size.
   bool widthFromContent = std::isnan(targetWidth) && std::isnan(this->width);
   bool heightFromContent = std::isnan(targetHeight) && std::isnan(this->height);
-  layoutWidth = widthFromContent ? NAN : (!std::isnan(targetWidth) ? targetWidth : preferredWidth);
-  layoutHeight =
-      heightFromContent ? NAN : (!std::isnan(targetHeight) ? targetHeight : preferredHeight);
+  result.layoutWidth =
+      widthFromContent ? NAN : (!std::isnan(targetWidth) ? targetWidth : result.preferredWidth);
+  result.layoutHeight =
+      heightFromContent ? NAN : (!std::isnan(targetHeight) ? targetHeight : result.preferredHeight);
   updateLayout(context);
   if (!widthFromContent && !heightFromContent) {
     return;
@@ -70,10 +76,11 @@ void Group::setLayoutSize(LayoutContext* context, float targetWidth, float targe
       continue;
     }
     // Match MeasureChildNodes: unconstrained nodes use their preferredX/Y as extent origin.
-    float extX = node->hasConstraints() ? node->constraintExtentX() : node->preferredX;
-    float extY = node->hasConstraints() ? node->constraintExtentY() : node->preferredY;
-    extX += node->layoutBounds().width;
-    extY += node->layoutBounds().height;
+    const auto& childResult = ReadResult(context, *node);
+    float extX = node->hasConstraints() ? node->constraintExtentX() : childResult.preferredX;
+    float extY = node->hasConstraints() ? node->constraintExtentY() : childResult.preferredY;
+    extX += childResult.bounds().width;
+    extY += childResult.bounds().height;
     maxX = std::max(maxX, extX);
     maxY = std::max(maxY, extY);
   }
@@ -81,8 +88,8 @@ void Group::setLayoutSize(LayoutContext* context, float targetWidth, float targe
     maxX += padding.left + padding.right;
     maxY += padding.top + padding.bottom;
   }
-  float prevW = layoutWidth;
-  float prevH = layoutHeight;
+  float prevW = result.layoutWidth;
+  float prevH = result.layoutHeight;
   // Content-measured refinement: `maxX` / `maxY` are measurement results derived from children's
   // actual layout bounds, not sizes allocated by the layout engine. Keep them un-ceiled so the
   // container mirrors the exact extent of its children — rounding here would drift the container
@@ -90,24 +97,30 @@ void Group::setLayoutSize(LayoutContext* context, float targetWidth, float targe
   // (PerformConstraintLayout's targetW/H, Layer flex main/cross computation, TextBox cross-axis
   // re-typesetting).
   if (widthFromContent) {
-    layoutWidth = maxX;
+    result.layoutWidth = maxX;
   }
   if (heightFromContent) {
-    layoutHeight = maxY;
+    result.layoutHeight = maxY;
   }
-  if ((widthFromContent && layoutWidth != prevW) || (heightFromContent && layoutHeight != prevH)) {
+  if ((widthFromContent && result.layoutWidth != prevW) ||
+      (heightFromContent && result.layoutHeight != prevH)) {
     updateLayout(context);
   }
 }
 
 Point Group::renderPosition() const {
-  auto bounds = layoutBounds();
+  return renderPosition(static_cast<const LayoutResult&>(*this));
+}
+
+Point Group::renderPosition(const LayoutResult& result) const {
+  auto bounds = result.bounds();
   return {bounds.x, bounds.y};
 }
 
 void Group::updateLayout(LayoutContext* context) {
+  auto& result = ResultOf(context, *this);
   auto nodes = CollectLayoutNodes(elements, false);
-  PerformConstraintLayout(nodes, layoutWidth, layoutHeight, padding, context);
+  PerformConstraintLayout(nodes, result.layoutWidth, result.layoutHeight, padding, context);
 }
 
 }  // namespace pagx

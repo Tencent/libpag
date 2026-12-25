@@ -591,6 +591,7 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
   if (!scrollRectStr.empty()) {
     layer->scrollRect = GetRectAttribute(node, "scrollRect", {}, doc);
     layer->hasScrollRect = true;
+    layer->scrollRectDerived = false;
   }
   layer->clipToBounds = GetBoolAttribute(node, "clipToBounds", Default<Layer>().clipToBounds, doc);
 

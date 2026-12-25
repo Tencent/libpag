@@ -18,27 +18,23 @@
 
 #include "pagx/nodes/TextBox.h"
 #include <cmath>
+#include "pagx/LayoutContext.h"
 #include "pagx/TextLayout.h"
 #include "pagx/TextLayoutParams.h"
 #include "pagx/nodes/LayoutNode.h"
+#include "pagx/nodes/LayoutResult.h"
+#include "pagx/utils/TextUtils.h"
 
 namespace pagx {
 
-static TextLayoutParams MakeTextLayoutParams(const TextBox* textBox, float boxWidth,
-                                             float boxHeight) {
-  TextLayoutParams params = {};
-  params.boxWidth = boxWidth;
-  params.boxHeight = boxHeight;
-  params.textAlign = textBox->textAlign;
-  params.paragraphAlign = textBox->paragraphAlign;
-  params.writingMode = textBox->writingMode;
-  params.lineHeight = textBox->lineHeight;
-  params.wordWrap = textBox->wordWrap;
-  params.overflow = textBox->overflow;
-  return params;
+static std::vector<TextElement> TextBoxElements(LayoutContext* context,
+                                                const std::vector<Text*>& childText) {
+  return context != nullptr ? context->makeTextElements(childText)
+                            : TextLayout::MakeElements(childText);
 }
 
 void TextBox::onMeasure(LayoutContext* context) {
+  auto& result = ResultOf(context, *this);
   // TextBox keeps width/height as the authored text-box dimensions for shaping. this->width /
   // this->height constrain the shaping box and also become the preferred size when set; otherwise
   // the shaped text bounds drive the preferred size. percentWidth/percentHeight are not consulted
@@ -54,39 +50,41 @@ void TextBox::onMeasure(LayoutContext* context) {
       boxH = std::max(0.0f, boxH - padding.top - padding.bottom);
     }
   }
-  auto params = MakeTextLayoutParams(this, boxW, boxH);
+  auto params = MakeTextBoxParams(this, boxW, boxH, context);
   std::vector<Text*> childText = {};
   TextLayout::CollectTextElements(elements, childText);
-  auto result = TextLayout::Layout(TextLayout::MakeElements(childText), params, context);
-  preferredWidth = std::isnan(width) ? result.bounds.width : width;
-  preferredHeight = std::isnan(height) ? result.bounds.height : height;
+  auto layoutOutput = TextLayout::Layout(TextBoxElements(context, childText), params, context);
+  result.preferredWidth = std::isnan(width) ? layoutOutput.bounds.width : width;
+  result.preferredHeight = std::isnan(height) ? layoutOutput.bounds.height : height;
   if (hasPadding) {
     if (std::isnan(width)) {
-      preferredWidth += padding.left + padding.right;
+      result.preferredWidth += padding.left + padding.right;
     }
     if (std::isnan(height)) {
-      preferredHeight += padding.top + padding.bottom;
+      result.preferredHeight += padding.top + padding.bottom;
     }
   }
 }
 
 void TextBox::setLayoutSize(LayoutContext* context, float targetWidth, float targetHeight) {
+  auto& result = ResultOf(context, *this);
   // Mirror Group::setLayoutSize: keep content-measured axes NaN during pass 1 so percent
   // descendants fall back to their preferred size instead of locking onto a provisional value.
   bool widthFromContent = std::isnan(targetWidth) && std::isnan(this->width);
   bool heightFromContent = std::isnan(targetHeight) && std::isnan(this->height);
-  layoutWidth = widthFromContent ? NAN : (!std::isnan(targetWidth) ? targetWidth : preferredWidth);
-  layoutHeight =
-      heightFromContent ? NAN : (!std::isnan(targetHeight) ? targetHeight : preferredHeight);
+  result.layoutWidth =
+      widthFromContent ? NAN : (!std::isnan(targetWidth) ? targetWidth : result.preferredWidth);
+  result.layoutHeight =
+      heightFromContent ? NAN : (!std::isnan(targetHeight) ? targetHeight : result.preferredHeight);
   updateLayout(context);
   // Settle deferred axes to the preferred size and re-run updateLayout so descendants pick up
   // the numeric container size before the cross-axis re-typesetting below.
   if (widthFromContent || heightFromContent) {
     if (widthFromContent) {
-      layoutWidth = preferredWidth;
+      result.layoutWidth = result.preferredWidth;
     }
     if (heightFromContent) {
-      layoutHeight = preferredHeight;
+      result.layoutHeight = result.preferredHeight;
     }
     updateLayout(context);
   }
@@ -94,31 +92,31 @@ void TextBox::setLayoutSize(LayoutContext* context, float targetWidth, float tar
   // can affect the cross axis measurement. Re-typeset to compute the correct cross-axis size,
   // then re-run updateLayout so non-Text descendants pick up the refined container size.
   bool horizontal = (writingMode == WritingMode::Horizontal);
-  bool wrapAxisChanged = horizontal
-                             ? (!std::isnan(targetWidth) && targetWidth != preferredWidth)
-                             : (!std::isnan(targetHeight) && targetHeight != preferredHeight);
+  bool wrapAxisChanged =
+      horizontal ? (!std::isnan(targetWidth) && targetWidth != result.preferredWidth)
+                 : (!std::isnan(targetHeight) && targetHeight != result.preferredHeight);
   bool crossAxisFromContent = horizontal ? heightFromContent : widthFromContent;
   if (crossAxisFromContent && wrapAxisChanged) {
     bool hasPadding = !padding.isZero();
-    float boxW =
-        hasPadding ? std::max(0.0f, layoutWidth - padding.left - padding.right) : layoutWidth;
-    float boxH =
-        hasPadding ? std::max(0.0f, layoutHeight - padding.top - padding.bottom) : layoutHeight;
-    auto params = MakeTextLayoutParams(this, boxW, boxH);
+    float boxW = hasPadding ? std::max(0.0f, result.layoutWidth - padding.left - padding.right)
+                            : result.layoutWidth;
+    float boxH = hasPadding ? std::max(0.0f, result.layoutHeight - padding.top - padding.bottom)
+                            : result.layoutHeight;
+    auto params = MakeTextBoxParams(this, boxW, boxH, context);
     std::vector<Text*> childText = {};
     TextLayout::CollectTextElements(elements, childText);
-    auto result = TextLayout::Layout(TextLayout::MakeElements(childText), params, context);
+    auto layoutOutput = TextLayout::Layout(TextBoxElements(context, childText), params, context);
     // Measurement result: keep un-rounded so the TextBox mirrors the exact typeset extent.
     // Rounding is reserved for layout-allocation sites (see LayoutNode::setLayoutSize contract).
-    float crossSize = horizontal ? result.bounds.height : result.bounds.width;
+    float crossSize = horizontal ? layoutOutput.bounds.height : layoutOutput.bounds.width;
     if (hasPadding) {
       crossSize += horizontal ? (padding.top + padding.bottom) : (padding.left + padding.right);
     }
-    float prevCross = horizontal ? layoutHeight : layoutWidth;
+    float prevCross = horizontal ? result.layoutHeight : result.layoutWidth;
     if (horizontal) {
-      layoutHeight = crossSize;
+      result.layoutHeight = crossSize;
     } else {
-      layoutWidth = crossSize;
+      result.layoutWidth = crossSize;
     }
     if (crossSize != prevCross) {
       updateLayout(context);
@@ -127,36 +125,42 @@ void TextBox::setLayoutSize(LayoutContext* context, float targetWidth, float tar
 }
 
 void TextBox::updateLayout(LayoutContext* context) {
+  auto& result = ResultOf(context, *this);
   bool hasPadding = !padding.isZero();
-  float cw = hasPadding ? std::max(0.0f, layoutWidth - padding.left - padding.right) : layoutWidth;
-  float ch =
-      hasPadding ? std::max(0.0f, layoutHeight - padding.top - padding.bottom) : layoutHeight;
   // Non-Text elements: constraint layout with padding.
   auto nodes = CollectLayoutNodes(elements, true);
-  PerformConstraintLayout(nodes, layoutWidth, layoutHeight, padding, context);
+  PerformConstraintLayout(nodes, result.layoutWidth, result.layoutHeight, padding, context);
   // Text elements: typeset with inset bounds, then offset positions by padding.
-  auto params = MakeTextLayoutParams(this, cw, ch);
+  auto params = MakeTextBoxParams(this, result.layoutWidth, result.layoutHeight, context);
   std::vector<Text*> childText = {};
-  TextLayout::CollectTextElements(elements, childText);
-  auto result = TextLayout::Layout(TextLayout::MakeElements(childText), params, context);
+  std::vector<tgfx::Matrix> matrices = {};
+  TextLayout::CollectTextElements(elements, childText, matrices, context);
+  auto layoutOutput = TextLayout::Layout(TextBoxElements(context, childText), params, context);
   for (size_t i = 0; i < childText.size(); i++) {
     auto* text = childText[i];
-    text->textBounds = result.getTextBounds(text);
-    text->glyphData->layoutRuns = result.extractLayoutRuns(text);
+    TextOutput out = context != nullptr ? context->textOutput(*text)
+                                        : TextOutput{text->textBounds, text->textScale,
+                                                     text->glyphData->layoutRuns, nullptr};
+    out.bounds = layoutOutput.getTextBounds(text);
+    out.layoutRuns = layoutOutput.extractLayoutRuns(text);
     if (hasPadding) {
-      text->textBounds.x += padding.left;
-      text->textBounds.y += padding.top;
-      ApplyPaddingToRuns(text->glyphData->layoutRuns, padding.left, padding.top);
+      out.bounds.x += padding.left;
+      out.bounds.y += padding.top;
+      ApplyPaddingToRuns(out.layoutRuns, padding.left, padding.top);
     }
-    text->preferredX = text->textBounds.x;
-    text->preferredY = text->textBounds.y;
-    text->preferredWidth = text->textBounds.width;
-    text->preferredHeight = text->textBounds.height;
+    if (out.runtimeResult != nullptr && i < matrices.size()) {
+      matrices[i].invert(&out.runtimeResult->inverseMatrix);
+    }
+    auto& textResult = ResultOf(context, *text);
+    textResult.preferredX = out.bounds.x;
+    textResult.preferredY = out.bounds.y;
+    textResult.preferredWidth = out.bounds.width;
+    textResult.preferredHeight = out.bounds.height;
     // Reset layoutWidth/Height so layoutBounds() falls back to preferred values. This is necessary
     // because Group::updateLayout may have called setLayoutSize(NAN,NAN) on this Text before
     // TextBox re-typesets it, leaving stale layoutWidth/Height from the old preferred size.
-    text->layoutWidth = NAN;
-    text->layoutHeight = NAN;
+    textResult.layoutWidth = NAN;
+    textResult.layoutHeight = NAN;
   }
 }
 

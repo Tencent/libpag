@@ -658,6 +658,7 @@ bool TryConvertRectMaskToScrollRect(Layer* layer, const Layer* parent,
   float top = std::isnan(rect->position.y) ? 0.0f : rect->position.y - h * 0.5f;
   layer->scrollRect = {left, top, w, h};
   layer->hasScrollRect = true;
+  layer->scrollRectDerived = false;
   // scrollRect shifts the contents by (-left, -top); translating the owner by the same amount
   // keeps them where they were while the window moves to the rect.
   layer->x = left;

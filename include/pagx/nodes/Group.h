@@ -20,8 +20,8 @@
 
 #include <cmath>
 #include <vector>
-#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Element.h"
+#include "pagx/nodes/LayoutNode.h"
 #include "pagx/types/Padding.h"
 #include "pagx/types/Point.h"
 #include "pagx/types/Rect.h"
@@ -87,6 +87,7 @@ class Group : public Element, public LayoutNode {
 
   /** Returns the group position adjusted to the layout bounds. */
   Point renderPosition() const;
+  Point renderPosition(const LayoutResult& result) const;
 
  protected:
   Group() = default;

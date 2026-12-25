@@ -124,9 +124,11 @@ void DataBindRuntime::bind(const std::vector<DataBind*>& binds, DataContext* con
       LOGE("DataBind skipped: target '%s' is outside this binding's scope.", db->target.c_str());
       continue;
     }
-    // Full Layer matrices are animation-only; bind x / y / z or the transform components.
-    if (targetNode->nodeType() == NodeType::Layer &&
-        (db->channel == "matrix" || db->channel == "matrix3D")) {
+    // Full Layer matrices and absolute width / height are animation-only; bind x / y / z or the
+    // transform components.
+    if (IsLayerLayoutSizeChannel(targetNode, db->channel) ||
+        (targetNode->nodeType() == NodeType::Layer &&
+         (db->channel == "matrix" || db->channel == "matrix3D"))) {
       LOGE("DataBind skipped: Layer channel '%s' is not data-bindable.", db->channel.c_str());
       continue;
     }
@@ -273,7 +275,7 @@ void DataBindRuntime::applyEntry(BindingEntry& entry, RuntimeBinding* binding, f
   if (entry.source->converter != nullptr) {
     keyValue = DataConverterRegistry::GetInstance().apply(entry.source->converter, keyValue);
   }
-  binding->apply(entry.targetNode, entry.channel, keyValue, mix);
+  binding->apply(entry.targetNode, entry.channel, keyValue, mix, this);
   if (entry.dataBind->direction == DataBindDirection::Once) {
     entry.onceApplied = true;
   }

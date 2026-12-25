@@ -22,10 +22,12 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include "TypefaceHolder.h"
 #include "pagx/FontConfig.h"
+#include "pagx/TextLayout.h"
 
 namespace tgfx {
 class Typeface;
@@ -33,7 +35,43 @@ class Typeface;
 
 namespace pagx {
 
+class Layer;
+class LayoutContext;
 class LayoutNode;
+struct LayoutResult;
+struct RuntimeBinding;
+class Text;
+
+struct LayoutInput {
+  float width = NAN;
+  float height = NAN;
+  // Effective values (override when present, else authored) recorded by the last solve.
+  float solvedWidth = NAN;
+  float solvedHeight = NAN;
+  // Writers currently owning each axis. A null writer marks a direct untracked write.
+  std::unordered_set<const void*> widthSources = {};
+  std::unordered_set<const void*> heightSources = {};
+};
+
+// Text-specific derived state for one solve. In static mode these fields live on the source Text
+// node; in runtime mode they live here so playback never mutates the shared document.
+struct TextResult {
+  bool valid = false;
+  Rect textBounds = {};
+  float textScale = 1.0f;
+  tgfx::Matrix inverseMatrix = {};
+  std::vector<TextLayoutGlyphRun> layoutRuns = {};
+};
+
+struct TextOutput {
+  Rect& bounds;
+  float& scale;
+  std::vector<TextLayoutGlyphRun>& layoutRuns;
+  TextResult* runtimeResult = nullptr;
+};
+
+LayoutResult& ResultOf(LayoutContext* context, LayoutNode& node);
+const LayoutResult& ReadResult(LayoutContext* context, const LayoutNode& node);
 
 /**
  * Internal layout context that provides font lookup capabilities during the layout phase.
@@ -42,6 +80,40 @@ class LayoutNode;
 class LayoutContext {
  public:
   explicit LayoutContext(FontConfig* fontConfig);
+
+  // Switches this context to runtime mode, reading sparse effective axis inputs and writing every
+  // derived layout result into the caller-owned workspace instead of the source document nodes.
+  void beginRuntime(const std::unordered_map<const Layer*, LayoutInput>* inputs,
+                    std::unordered_map<const LayoutNode*, LayoutResult>* results,
+                    std::unordered_map<const Text*, TextResult>* textResults,
+                    const RuntimeBinding* binding);
+
+  void endRuntime();
+
+  bool isRuntime() const {
+    return results != nullptr;
+  }
+
+  // Returns the effective authored or overridden dimension of a Layer on the requested axis.
+  float effectiveSize(const Layer& layer, bool widthAxis) const;
+
+  // Returns the writable result for the current solve. In static mode this is the node's own
+  // embedded result; in runtime mode it is the workspace entry for the source node.
+  LayoutResult& result(LayoutNode& node);
+
+  const LayoutResult& read(const LayoutNode& node) const;
+
+  TextOutput textOutput(Text& node);
+  const Rect& readTextBounds(const Text& node) const;
+  float readTextScale(const Text& node) const;
+  const TextResult* readTextResult(const Text* node) const;
+
+  // Builds TextElement inputs from the active text holders (for runtime glyph overrides) or the
+  // source document fields.
+  std::vector<TextElement> makeTextElements(const std::vector<Text*>& nodes) const;
+
+  // Runs the shared two-phase layout solver for the given root layers.
+  void layoutLayers(const std::vector<Layer*>& layers, float containerW, float containerH);
 
   // Finds a typeface for the given family/style. Searches user-registered fonts first,
   // then falls back to system font lookup via MakeFromName.
@@ -69,10 +141,17 @@ class LayoutContext {
   // only asserting that geometry still matches — which it would even with the memo deleted.
   int layoutMemoHits = 0;
 
+  // Counts TextLayout::Layout calls made against this context. Bookkeeping for tests.
+  int textLayoutCount = 0;
+
  private:
   void ensureSystemFallbacks();
 
   FontConfig* fontConfig = nullptr;
+  const std::unordered_map<const Layer*, LayoutInput>* inputs = nullptr;
+  std::unordered_map<const LayoutNode*, LayoutResult>* results = nullptr;
+  std::unordered_map<const Text*, TextResult>* textResults = nullptr;
+  const RuntimeBinding* binding = nullptr;
   std::vector<TypefaceHolder> systemFallbacks = {};
   bool systemFallbacksLoaded = false;
   // System lookups are cached so that every text that asks for the same family and style shares

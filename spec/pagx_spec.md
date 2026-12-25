@@ -901,7 +901,9 @@ Child Layer constraint attributes determine the child Layer's layout position. T
 
 All layout-related attributes (`width`, `height`, `layout`, `gap`, `padding`, `alignment`, `arrangement`, and constraint attributes `left`, `right`, `top`, `bottom`, `centerX`, `centerY`) do not exist at runtime. The layout engine computes once before the first render, writing results into each element's absolute coordinates (`position`, `size`), after which layout attributes are discarded.
 
-Consequently, animations cannot modify layout attributes. Instead, animations apply visual changes on top of the pre-computed layout results. For example, `transform` and `alpha` can be keyframed and are applied on top of layout results without triggering relayout.
+Consequently, animations on layout attributes are not generally supported. Instead, animations apply visual changes on top of the pre-computed layout results. For example, `transform` and `alpha` can be keyframed and are applied on top of layout results without triggering relayout.
+
+`Layer.width` and `Layer.height` are the two animation-driven layout inputs. An animation write changes only the playback instance's effective size for the authored axis; it never writes the document's author fields or static layout results. The effective size is mixed with the current effective value, non-finite samples are ignored, and the result is clamped to a non-negative number before the shared layout solver runs for that instance. All layout consumers (constraints, percentages, Flex, HUG, alignment, padding, text wrapping, derived clipping, hit testing, and bounds queries) resolve from the same solver pass. Only finite non-negative absolute authored dimensions are valid targets; percentage, HUG, and opposite-edge constrained axes are not directly driveable, though they may respond passively. A document carrying animations cannot declare `targetLayer` / `outputBounds` (see §3).
 
 After layout computation completes, the engine rounds all Layer positions (`x`, `y`) to the nearest integer pixel and ceils content-measured sizes to the next integer pixel, preventing blur from sub-pixel rendering and content clipping at constraint boundaries.
 
@@ -2802,7 +2804,7 @@ The referenced `<StateMachine>` is defined in the `<Animations>` container; see 
 
 If a property is both data-bound (via `DataBind`) and animated, the bound value takes precedence over the animation. You can use this intentionally for state-driven overrides, such as disabling an animated badge through a boolean ViewModel property.
 
-Animations apply on top of layout results. Layout attributes (`width`, `height`, `layout`, `gap`, `padding`, `arrangement`, `alignment`, etc.) are resolved before rendering and cannot be animated. To change a visible size dynamically, animate a specific node's channel such as `Rectangle.size.width` rather than a layout attribute on `Layer`.
+Animations apply on top of layout results, except for `Layer.width` and `Layer.height`, which drive effective size inputs for the playback instance before the shared layout solver runs. Other layout attributes (`layout`, `gap`, `padding`, `arrangement`, `alignment`, etc.) are resolved before rendering and cannot be animated. `Layer.width` / `Layer.height` are not data-bindable: a `DataBind` on either channel is skipped. To change a visible shape size dynamically through data binding, bind a geometry channel such as `Rectangle.size.width`.
 
 ### 8.5 Example
 
@@ -2999,7 +3001,7 @@ Built-in converters:
 
 ### 9.7 Relationship with Animation
 
-When a channel is driven by both a DataBind and an animation, if they fall on the same frame, the animation value is overridden; simultaneous modification should be avoided. Animations apply on top of layout results and cannot modify layout attributes (`width`, `height`, `layout`, `gap`, `padding`, etc.), as those are discarded once layout is complete.
+When a channel is driven by both a DataBind and an animation, if they fall on the same frame, the animation value is overridden; simultaneous modification should be avoided. Animations apply on top of layout results, except `Layer.width` / `Layer.height`, which are animation-only effective size inputs (not data-bindable). Other layout attributes (`layout`, `gap`, `padding`, etc.) cannot be animated.
 
 ### 9.8 Example
 
@@ -3238,6 +3240,8 @@ The following lists all node channels that can be driven via `<Channel>` (animat
 | `blendMode` | enum | Blend mode |
 | `x` ^Layout^ | float | Local X translation |
 | `y` ^Layout^ | float | Local Y translation |
+| `width` ^Layout^ | float | Animation-only effective width input. Valid only for an absolute finite non-negative authored `width`; mixed into the instance's effective size and clamped to non-negative before relayout. Not data-bindable; does not modify the document |
+| `height` ^Layout^ | float | Animation-only effective height input. Same constraints as `width` |
 | `z` | float | Local Z translation |
 | `matrix` | matrix | 2D local transform; animation-only |
 | `matrix3D` | matrix3D | 4×4 local transform; animation-only. Keyframes must be invertible; interpolates by decomposition with quaternion slerp, falling back to element-wise interpolation. Finite singular poses are still published; content with a degenerate planar projection has no drawable area |

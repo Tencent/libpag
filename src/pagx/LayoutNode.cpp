@@ -23,6 +23,7 @@
 #include "pagx/nodes/Element.h"
 #include "pagx/nodes/Ellipse.h"
 #include "pagx/nodes/Group.h"
+#include "pagx/nodes/LayoutResult.h"
 #include "pagx/nodes/Path.h"
 #include "pagx/nodes/Polystar.h"
 #include "pagx/nodes/Rectangle.h"
@@ -42,28 +43,15 @@ void LayoutNode::resetLayout() {
   // Reset only the layout-computed outputs so a subsequent updateSize() re-measures and re-resolves
   // from the current authored fields. The authored inputs (width/height, constraints, percent*) are
   // left untouched.
-  preferredX = 0;
-  preferredY = 0;
-  preferredWidth = NAN;
-  preferredHeight = NAN;
-  layoutX = NAN;
-  layoutY = NAN;
-  layoutWidth = NAN;
-  layoutHeight = NAN;
+  *static_cast<LayoutResult*>(this) = LayoutResult{};
 }
 
 Rect LayoutNode::layoutBounds() const {
-  float x = std::isnan(layoutX) ? preferredX : layoutX;
-  float y = std::isnan(layoutY) ? preferredY : layoutY;
-  float w =
-      std::isnan(layoutWidth) ? (std::isnan(preferredWidth) ? 0 : preferredWidth) : layoutWidth;
-  float h =
-      std::isnan(layoutHeight) ? (std::isnan(preferredHeight) ? 0 : preferredHeight) : layoutHeight;
-  return Rect::MakeXYWH(x, y, w, h);
+  return static_cast<const LayoutResult*>(this)->bounds();
 }
 
 Point LayoutNode::layoutPosition() const {
-  return {layoutX, layoutY};
+  return static_cast<const LayoutResult*>(this)->position();
 }
 
 float LayoutNode::constraintExtentX() const {
@@ -95,8 +83,9 @@ float LayoutNode::constraintExtentY() const {
 }
 
 void LayoutNode::updateSize(LayoutContext* context) {
+  auto& result = ResultOf(context, *this);
   // If both preferred dimensions are already set, skip onMeasure.
-  if (!std::isnan(preferredWidth) && !std::isnan(preferredHeight)) {
+  if (!std::isnan(result.preferredWidth) && !std::isnan(result.preferredHeight)) {
     return;
   }
   onMeasure(context);
@@ -107,18 +96,19 @@ void LayoutNode::setLayoutSize(LayoutContext*, float, float) {
   // layoutWidth/layoutHeight remain NAN (leaf nodes without specific behavior).
 }
 
-void LayoutNode::setLayoutPosition(LayoutContext*, float x, float y) {
+void LayoutNode::setLayoutPosition(LayoutContext* context, float x, float y) {
+  auto& result = ResultOf(context, *this);
   if (!std::isnan(x)) {
-    layoutX = x;
+    result.layoutX = x;
   }
   if (!std::isnan(y)) {
-    layoutY = y;
+    result.layoutY = y;
   }
 }
 
-Point LayoutNode::computeRenderPosition(const Rect& contentBounds, float intrinsicWidth,
-                                        float intrinsicHeight) const {
-  auto bounds = layoutBounds();
+Point LayoutNode::computeRenderPosition(const LayoutResult& result, const Rect& contentBounds,
+                                        float intrinsicWidth, float intrinsicHeight) const {
+  auto bounds = result.bounds();
   float scale = ComputeUniformScale(intrinsicWidth, intrinsicHeight, bounds.width, bounds.height);
   float offsetX = (bounds.width - contentBounds.width * scale) * 0.5f;
   float offsetY = (bounds.height - contentBounds.height * scale) * 0.5f;
@@ -126,8 +116,9 @@ Point LayoutNode::computeRenderPosition(const Rect& contentBounds, float intrins
           bounds.y + offsetY - contentBounds.y * scale};
 }
 
-float LayoutNode::computeRenderScale(float intrinsicWidth, float intrinsicHeight) const {
-  auto bounds = layoutBounds();
+float LayoutNode::computeRenderScale(const LayoutResult& result, float intrinsicWidth,
+                                     float intrinsicHeight) const {
+  auto bounds = result.bounds();
   return ComputeUniformScale(intrinsicWidth, intrinsicHeight, bounds.width, bounds.height);
 }
 
@@ -147,6 +138,7 @@ void LayoutNode::PerformConstraintLayout(const std::vector<LayoutNode*>& nodes, 
           ? NAN
           : (hasPadding ? std::max(0.0f, containerH - padding.top - padding.bottom) : containerH);
   for (auto* child : nodes) {
+    auto& result = ResultOf(context, *child);
     // Phase 1: compute target size from parent-side inputs only.
     //   opposite-edge constraints > percentWidth/Height > NAN (child uses its preferred size)
     // An authored width/height is NOT considered here: the child already folds it into its
@@ -172,8 +164,7 @@ void LayoutNode::PerformConstraintLayout(const std::vector<LayoutNode*>& nodes, 
     // Phase 3: compute position from layoutWidth/layoutHeight. Any axis without a positional
     // constraint defaults to 0 relative to the padding origin, so padding always applies.
     if (child->hasConstraints() || hasPadding) {
-      auto pos =
-          CalculateConstrainedPosition(cw, ch, child->layoutWidth, child->layoutHeight, *child);
+      auto pos = CalculateConstrainedPosition(cw, ch, *child, result);
       float relX = std::isnan(pos.x) ? 0.0f : pos.x;
       float relY = std::isnan(pos.y) ? 0.0f : pos.y;
       float finalX = hasPadding ? std::round(relX + padding.left) : std::round(relX);
@@ -210,8 +201,10 @@ LayoutNode* LayoutNode::AsLayoutNode(Element* element) {
   }
 }
 
-Rect LayoutNode::CalculateConstrainedPosition(float containerW, float containerH, float layoutW,
-                                              float layoutH, const LayoutNode& node) {
+Rect LayoutNode::CalculateConstrainedPosition(float containerW, float containerH,
+                                              const LayoutNode& node, const LayoutResult& result) {
+  float layoutW = result.layoutWidth;
+  float layoutH = result.layoutHeight;
   float x = NAN;
   float y = NAN;
 
@@ -280,8 +273,9 @@ std::vector<LayoutNode*> LayoutNode::CollectLayoutNodes(const std::vector<Elemen
   return result;
 }
 
-void LayoutNode::MeasureChildNodes(const std::vector<Element*>& elements, float explicitWidth,
-                                   float explicitHeight, float& outWidth, float& outHeight) {
+void LayoutNode::MeasureChildNodes(LayoutContext* context, const std::vector<Element*>& elements,
+                                   float explicitWidth, float explicitHeight, float& outWidth,
+                                   float& outHeight) {
   if (!std::isnan(explicitWidth) && !std::isnan(explicitHeight)) {
     outWidth = explicitWidth;
     outHeight = explicitHeight;
@@ -292,13 +286,17 @@ void LayoutNode::MeasureChildNodes(const std::vector<Element*>& elements, float 
   float maxY = 0;
   for (auto* element : elements) {
     auto* node = AsLayoutNode(element);
-    if (node == nullptr || std::isnan(node->preferredWidth) || std::isnan(node->preferredHeight)) {
+    if (node == nullptr) {
       continue;
     }
-    float extX = node->hasConstraints() ? node->constraintExtentX() : node->preferredX;
-    float extY = node->hasConstraints() ? node->constraintExtentY() : node->preferredY;
-    extX += node->preferredWidth;
-    extY += node->preferredHeight;
+    const auto& result = ReadResult(context, *node);
+    if (std::isnan(result.preferredWidth) || std::isnan(result.preferredHeight)) {
+      continue;
+    }
+    float extX = node->hasConstraints() ? node->constraintExtentX() : result.preferredX;
+    float extY = node->hasConstraints() ? node->constraintExtentY() : result.preferredY;
+    extX += result.preferredWidth;
+    extY += result.preferredHeight;
     maxX = std::max(maxX, extX);
     maxY = std::max(maxY, extY);
   }
@@ -307,6 +305,11 @@ void LayoutNode::MeasureChildNodes(const std::vector<Element*>& elements, float 
   float prevH = std::isnan(outHeight) ? 0 : outHeight;
   outWidth = !std::isnan(explicitWidth) ? explicitWidth : std::max(prevW, maxX);
   outHeight = !std::isnan(explicitHeight) ? explicitHeight : std::max(prevH, maxY);
+}
+
+void LayoutNode::MeasureChildNodes(const std::vector<Element*>& elements, float explicitWidth,
+                                   float explicitHeight, float& outWidth, float& outHeight) {
+  MeasureChildNodes(nullptr, elements, explicitWidth, explicitHeight, outWidth, outHeight);
 }
 
 }  // namespace pagx

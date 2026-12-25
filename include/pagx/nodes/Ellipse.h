@@ -18,8 +18,8 @@
 
 #pragma once
 
-#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Element.h"
+#include "pagx/nodes/LayoutNode.h"
 #include "pagx/types/Point.h"
 #include "pagx/types/Rect.h"
 #include "pagx/types/Size.h"
@@ -55,11 +55,13 @@ class Ellipse : public Element, public LayoutNode {
    * Returns the final center position for rendering, computed from layoutBounds.
    */
   Point renderPosition() const;
+  Point renderPosition(const LayoutResult& result) const;
 
   /**
    * Returns the final size for rendering, computed from layoutBounds.
    */
   Size renderSize() const;
+  Size renderSize(const LayoutResult& result) const;
 
  protected:
   void onMeasure(LayoutContext* context) override;

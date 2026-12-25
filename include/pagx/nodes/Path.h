@@ -18,8 +18,8 @@
 
 #pragma once
 
-#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Element.h"
+#include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/PathData.h"
 #include "pagx/types/Point.h"
 #include "pagx/types/Rect.h"
@@ -55,11 +55,13 @@ class Path : public Element, public LayoutNode {
    * Returns the final position offset for rendering, computed from layoutBounds and data bounds.
    */
   Point renderPosition() const;
+  Point renderPosition(const LayoutResult& result) const;
 
   /**
    * Returns the scale factor for rendering, computed from layoutBounds and intrinsic size.
    */
   float renderScale() const;
+  float renderScale(const LayoutResult& result) const;
 
  protected:
   void onMeasure(LayoutContext* context) override;

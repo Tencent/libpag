@@ -18,34 +18,46 @@
 
 #include "pagx/nodes/Rectangle.h"
 #include <cmath>
+#include "pagx/LayoutContext.h"
+#include "pagx/nodes/LayoutResult.h"
 
 namespace pagx {
 
-void Rectangle::onMeasure(LayoutContext*) {
+void Rectangle::onMeasure(LayoutContext* context) {
+  auto& result = ResultOf(context, *this);
   // Preferred size: authored width/height overrides the intrinsic 'size'. percentWidth/Height are
   // not consulted here; they are resolved by the parent via PerformConstraintLayout.
   float w = std::isnan(width) ? size.width : width;
   float h = std::isnan(height) ? size.height : height;
   // position specifies the rectangle center. When position.x/y is NaN, the rectangle's top-left is
   // placed at the origin (0, 0).
-  preferredX = std::isnan(position.x) ? 0 : (position.x - w * 0.5f);
-  preferredY = std::isnan(position.y) ? 0 : (position.y - h * 0.5f);
-  preferredWidth = w;
-  preferredHeight = h;
+  result.preferredX = std::isnan(position.x) ? 0 : (position.x - w * 0.5f);
+  result.preferredY = std::isnan(position.y) ? 0 : (position.y - h * 0.5f);
+  result.preferredWidth = w;
+  result.preferredHeight = h;
 }
 
-void Rectangle::setLayoutSize(LayoutContext*, float targetWidth, float targetHeight) {
-  layoutWidth = !std::isnan(targetWidth) ? targetWidth : preferredWidth;
-  layoutHeight = !std::isnan(targetHeight) ? targetHeight : preferredHeight;
+void Rectangle::setLayoutSize(LayoutContext* context, float targetWidth, float targetHeight) {
+  auto& result = ResultOf(context, *this);
+  result.layoutWidth = !std::isnan(targetWidth) ? targetWidth : result.preferredWidth;
+  result.layoutHeight = !std::isnan(targetHeight) ? targetHeight : result.preferredHeight;
 }
 
 Point Rectangle::renderPosition() const {
-  auto bounds = layoutBounds();
+  return renderPosition(static_cast<const LayoutResult&>(*this));
+}
+
+Point Rectangle::renderPosition(const LayoutResult& result) const {
+  auto bounds = result.bounds();
   return {bounds.x + bounds.width * 0.5f, bounds.y + bounds.height * 0.5f};
 }
 
 Size Rectangle::renderSize() const {
-  auto bounds = layoutBounds();
+  return renderSize(static_cast<const LayoutResult&>(*this));
+}
+
+Size Rectangle::renderSize(const LayoutResult& result) const {
+  auto bounds = result.bounds();
   return {bounds.width, bounds.height};
 }
 

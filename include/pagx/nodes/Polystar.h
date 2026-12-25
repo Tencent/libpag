@@ -93,21 +93,25 @@ class Polystar : public Element, public LayoutNode {
    * Returns the final center position for rendering, computed from layoutBounds and contentBounds.
    */
   Point renderPosition() const;
+  Point renderPosition(const LayoutResult& result) const;
 
   /**
    * Returns the scale factor for rendering, computed from layoutBounds and intrinsic size.
    */
   float renderScale() const;
+  float renderScale(const LayoutResult& result) const;
 
   /**
    * Returns the outer radius for rendering, accounting for layout scaling.
    */
   float renderOuterRadius() const;
+  float renderOuterRadius(const LayoutResult& result) const;
 
   /**
    * Returns the inner radius for rendering, accounting for layout scaling.
    */
   float renderInnerRadius() const;
+  float renderInnerRadius(const LayoutResult& result) const;
 
  protected:
   void onMeasure(LayoutContext* context) override;

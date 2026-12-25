@@ -775,11 +775,13 @@ Layer* SplitForTransformAnimation(Layer* outer, PAGXDocument* document,
 
   inner->scrollRect = outer->scrollRect;
   inner->hasScrollRect = outer->hasScrollRect;
+  inner->scrollRectDerived = outer->scrollRectDerived;
   inner->clipToBounds = outer->clipToBounds;
   inner->mask = outer->mask;
   inner->maskType = outer->maskType;
   outer->scrollRect = {};
   outer->hasScrollRect = false;
+  outer->scrollRectDerived = false;
   outer->clipToBounds = false;
   outer->mask = nullptr;
   outer->maskType = MaskType::Alpha;

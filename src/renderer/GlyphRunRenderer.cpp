@@ -177,7 +177,9 @@ std::shared_ptr<tgfx::Typeface> GlyphRunRenderer::BuildTypefaceFromFont(Font* fo
   return typeface;
 }
 
-void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
+void GlyphRunRenderer::BuildTextBlob(const Text* text, const tgfx::Matrix& inverseMatrix,
+                                     std::shared_ptr<tgfx::TextBlob>& outBlob,
+                                     std::vector<tgfx::Point>& outAnchors) {
   tgfx::TextBlobBuilder builder = {};
   std::vector<tgfx::Point> anchors;
 
@@ -285,8 +287,8 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
     WriteGlyphsWithMode(builder, font, run->glyphs.data(), count, glyphMatrices, mode);
   }
 
-  text->glyphData->textBlob = builder.build();
-  text->glyphData->anchors = std::move(anchors);
+  outBlob = builder.build();
+  outAnchors = std::move(anchors);
 }
 
 std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
@@ -332,6 +334,27 @@ std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
   }
 
   return builder.build();
+}
+
+TextBlobBuildResult GlyphRunRenderer::BuildTextBlobForText(
+    const Text* text, const std::vector<TextLayoutGlyphRun>& layoutRuns,
+    const std::string& effectiveText, const tgfx::Matrix& inverseMatrix,
+    bool requireMatchingText) {
+  TextBlobBuildResult result = {};
+  if (!layoutRuns.empty()) {
+    result.blob = BuildTextBlobFromLayoutRuns(layoutRuns, inverseMatrix);
+    result.hasSource = result.blob != nullptr;
+    return result;
+  }
+  if (text == nullptr || text->glyphRuns.empty()) {
+    return result;
+  }
+  if (requireMatchingText && (effectiveText.empty() || effectiveText != text->text)) {
+    return result;
+  }
+  BuildTextBlob(text, inverseMatrix, result.blob, result.anchors);
+  result.hasSource = result.blob != nullptr;
+  return result;
 }
 
 }  // namespace pagx
