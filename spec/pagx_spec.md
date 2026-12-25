@@ -1621,8 +1621,11 @@ Text is a geometry element that contributes glyphs (rather than a path) to the g
 | `fauxItalic` | bool | false | Faux italic (algorithmically slanted) |
 | `baseline` | TextBaseline | lineBox | Baseline mode for vertical positioning. `lineBox`: position.y is the linebox top (based on font metrics line height); `alphabetic`: position.y is the alphabetic baseline |
 | `textAnchor` | TextAnchor | start | Text anchor alignment relative to the origin (see below). Ignored when a TextBox controls the layout |
+| `emitPdfText` | bool | true | Whether this text contributes to the PDF text layer. `false` marks decorative copy that paints glyph outlines only and produces no copyable text; GlyphRun pre-layout data is still retained when pre-layout is enabled |
 
 Child elements: `CDATA` text, `GlyphRun`*
+
+**PDF Text Metadata**: `emitPdfText` and the GlyphRun metadata fields below survive export to and re-import from PAGX XML without changing visual geometry; older XML without these attributes uses default values or empty metadata. PDF text-layer generation combines trusted static glyph-to-Unicode mappings from the font with this metadata and does not infer missing run-level source text from glyph IDs. Glyphs without an available mapping or trusted metadata keep only their visible outlines and contribute no unverifiable text; copy and search support depends on available mappings and is not guaranteed for every script.
 
 **Text Content**: Typically use the `text` attribute to specify text content. When text contains XML special characters (`<`, `>`, `&`, etc.) or needs to preserve multi-line formatting, use a CDATA child node instead of the `text` attribute. Text does not allow direct plain text child nodes; CDATA wrapping is required.
 
@@ -1692,8 +1695,13 @@ GlyphRun defines pre-layout data for a group of glyphs, each GlyphRun independen
 | `rotations` | string | - | Per-glyph rotation angle (degrees), comma-separated. Rotation is applied around the anchor point. Default 0 |
 | `skews` | string | - | Per-glyph skew angle (degrees), comma-separated. Skewing is applied around the anchor point. Default 0 |
 | `bounds` | string | - | Linebox bounds (x,y,w,h) computed during font embedding. Used for layout measurement when original font metrics are unavailable |
+| `clusterText` | string | "" | Base64-encoded UTF-8 source text for this run, used by the PDF text layer to associate glyphs with original text; absent means unknown |
+| `clusterOffsets` | string | "" | Comma-separated unsigned 32-bit UTF-8 byte offsets parallel to `glyphs`. Each must lie on a code point boundary and be at least 0; glyphs sharing an offset form a contiguous group, and group order is unrestricted. Valid only together with `clusterText`; omitted when unknown |
+| `glyphUnicodeSequences` | string | "" | Comma-separated Base64 UTF-8 tokens parallel to `glyphs`; each token is a static glyph-to-Unicode sequence, and an empty token means unknown or unconfirmed. Used for PDF ToUnicode; delimited full source text must not be placed into the font table |
 
 All attributes are optional and can be combined. When an attribute array is shorter than the glyph count, missing values use defaults.
+
+**PDF Text Metadata**: `clusterText`, `clusterOffsets`, and `glyphUnicodeSequences` are persisted across PAGX XML export and import without changing visual geometry; older XML without them yields empty metadata. PDF text-layer generation combines trusted static glyph-to-Unicode mappings from the font with this metadata and does not infer missing run-level source text from glyph IDs. Glyphs without an available mapping or trusted metadata keep only their visible outlines and contribute no unverifiable text; copy and search support depends on available mappings and is not guaranteed for every script.
 
 **Position Calculation**:
 

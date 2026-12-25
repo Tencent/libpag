@@ -21,6 +21,8 @@
 #include <cmath>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include "UTF8Utils.h"
 #include "base/utils/Log.h"
 #include "base/utils/MathUtil.h"
 #include "pagx/TextLayout.h"
@@ -296,10 +298,116 @@ static std::vector<Text*> CollectAllText(PAGXDocument* document) {
   return allText;
 }
 
+struct RunSourceMetadata {
+  const std::string* sourceText = nullptr;
+  LayoutGlyphSourceIndex sourceIndex = {};
+  std::vector<TextLayoutSourceSpan> allGlyphSpans = {};
+  std::unordered_map<uint64_t, uint32_t> spanGlyphCounts = {};
+  std::unordered_set<uint64_t> ambiguousSpans = {};
+};
+
+static uint64_t SourceSpanKey(uint32_t start, uint32_t end) {
+  return (static_cast<uint64_t>(start) << 32) | static_cast<uint64_t>(end);
+}
+
+static bool CompareSourceSpans(const TextLayoutSourceSpan& a, const TextLayoutSourceSpan& b) {
+  if (a.start != b.start) {
+    return a.start < b.start;
+  }
+  return a.end < b.end;
+}
+
+static void BuildRunSourceMetadata(const std::string& sourceText,
+                                   const std::vector<TextLayoutGlyphRun>& layoutRuns,
+                                   RunSourceMetadata* metadata) {
+  metadata->sourceText = &sourceText;
+  metadata->allGlyphSpans.clear();
+  metadata->spanGlyphCounts.clear();
+  metadata->ambiguousSpans.clear();
+  for (const auto& run : layoutRuns) {
+    if (run.clusterStarts.size() != run.glyphs.size() ||
+        run.clusterEnds.size() != run.glyphs.size()) {
+      continue;
+    }
+    for (size_t i = 0; i < run.glyphs.size(); i++) {
+      metadata->allGlyphSpans.push_back({run.clusterStarts[i], run.clusterEnds[i]});
+    }
+  }
+  metadata->sourceIndex.prepare(sourceText, metadata->allGlyphSpans);
+  std::vector<TextLayoutSourceSpan> sortedSpans = {};
+  for (const auto& span : metadata->allGlyphSpans) {
+    if (span.start >= span.end) {
+      continue;
+    }
+    metadata->spanGlyphCounts[SourceSpanKey(span.start, span.end)]++;
+    sortedSpans.push_back(span);
+  }
+  std::sort(sortedSpans.begin(), sortedSpans.end(), CompareSourceSpans);
+  uint32_t maxEnd = 0;
+  for (size_t i = 0; i < sortedSpans.size(); i++) {
+    const auto& span = sortedSpans[i];
+    bool overlaps = i > 0 && maxEnd > span.start;
+    if (i + 1 < sortedSpans.size() && span.end > sortedSpans[i + 1].start) {
+      overlaps = true;
+    }
+    if (overlaps) {
+      metadata->ambiguousSpans.insert(SourceSpanKey(span.start, span.end));
+    }
+    if (span.end > maxEnd) {
+      maxEnd = span.end;
+    }
+  }
+}
+
+static bool IsValidStaticSequenceSpan(const std::string& sourceText, uint32_t start, uint32_t end) {
+  if (start >= end || end > sourceText.size()) {
+    return false;
+  }
+  if ((static_cast<uint8_t>(sourceText[start]) & 0xC0) == 0x80) {
+    return false;
+  }
+  if (end < sourceText.size() && (static_cast<uint8_t>(sourceText[end]) & 0xC0) == 0x80) {
+    return false;
+  }
+  const char* ptr = sourceText.data() + start;
+  const char* limit = sourceText.data() + end;
+  while (ptr < limit) {
+    int32_t codepoint = 0;
+    const size_t consumed = DecodeUTF8(ptr, static_cast<size_t>(limit - ptr), &codepoint);
+    if (consumed == 0 || (codepoint == 0xFFFD && consumed == 1)) {
+      return false;
+    }
+    ptr += consumed;
+  }
+  return ptr == limit;
+}
+
+static std::string GetStaticUnicodeSequence(const RunSourceMetadata& metadata,
+                                            const TextLayoutGlyphRun& run, size_t glyphIndex) {
+  if (metadata.sourceText == nullptr || run.clusterStarts.size() != run.glyphs.size() ||
+      run.clusterEnds.size() != run.glyphs.size() || glyphIndex >= run.glyphs.size()) {
+    return {};
+  }
+  const auto& sourceText = *metadata.sourceText;
+  const uint32_t start = run.clusterStarts[glyphIndex];
+  const uint32_t end = run.clusterEnds[glyphIndex];
+  if (!IsValidStaticSequenceSpan(sourceText, start, end)) {
+    return {};
+  }
+  const auto key = SourceSpanKey(start, end);
+  auto countIt = metadata.spanGlyphCounts.find(key);
+  if (countIt == metadata.spanGlyphCounts.end() || countIt->second != 1 ||
+      metadata.ambiguousSpans.count(key) > 0) {
+    return {};
+  }
+  return sourceText.substr(start, end - start);
+}
+
 static GlyphRun* CreateGlyphRunFromLayoutRun(
     PAGXDocument* document, const TextLayoutGlyphRun& tlRun, const tgfx::Typeface* typeface,
     const std::vector<size_t>& indices, Font* embeddedFont, float fontSize,
-    const std::unordered_map<GlyphKey, tgfx::GlyphID, GlyphKeyHash>& glyphMapping) {
+    const std::unordered_map<GlyphKey, tgfx::GlyphID, GlyphKeyHash>& glyphMapping,
+    const RunSourceMetadata& sourceMetadata) {
   auto glyphRun = document->makeNode<GlyphRun>();
   glyphRun->font = embeddedFont;
   glyphRun->fontSize = fontSize;
@@ -308,6 +416,31 @@ static GlyphRun* CreateGlyphRunFromLayoutRun(
     GlyphKey key = {typeface, tlRun.glyphs[idx]};
     auto it = glyphMapping.find(key);
     glyphRun->glyphs.push_back(it != glyphMapping.end() ? it->second : 0);
+  }
+  bool hasRunClusterText = false;
+  if (sourceMetadata.sourceText != nullptr) {
+    hasRunClusterText =
+        BuildLayoutGlyphRunClusterText(sourceMetadata.sourceIndex, tlRun, &indices,
+                                       &glyphRun->clusterText, &glyphRun->clusterOffsets);
+  }
+  if (hasRunClusterText) {
+    std::vector<std::string> unicodeSequences = {};
+    unicodeSequences.resize(indices.size());
+    bool hasUnicodeSequence = false;
+    for (size_t i = 0; i < indices.size(); i++) {
+      if (glyphRun->glyphs[i] == 0) {
+        continue;
+      }
+      auto sequence = GetStaticUnicodeSequence(sourceMetadata, tlRun, indices[i]);
+      if (sequence.empty()) {
+        continue;
+      }
+      unicodeSequences[i] = std::move(sequence);
+      hasUnicodeSequence = true;
+    }
+    if (hasUnicodeSequence) {
+      glyphRun->glyphUnicodeSequences = std::move(unicodeSequences);
+    }
   }
   bool hasTransforms = !tlRun.xforms.empty();
   glyphRun->positions.reserve(indices.size());
@@ -569,6 +702,8 @@ bool FontEmbedder::embed(PAGXDocument* document) {
     auto& layoutRuns = text->glyphData->layoutRuns;
 
     if (!layoutRuns.empty()) {
+      RunSourceMetadata sourceMetadata = {};
+      BuildRunSourceMetadata(text->text, layoutRuns, &sourceMetadata);
       // New path: create GlyphRuns directly from TextLayoutGlyphRun.
       for (auto& tlRun : layoutRuns) {
         if (tlRun.glyphs.empty()) {
@@ -597,17 +732,17 @@ bool FontEmbedder::embed(PAGXDocument* document) {
         }
 
         if (!vectorIndices.empty() && vectorBuilder.font != nullptr) {
-          auto glyphRun =
-              CreateGlyphRunFromLayoutRun(document, tlRun, typeface, vectorIndices,
-                                          vectorBuilder.font, fontSize, vectorBuilder.glyphMapping);
+          auto glyphRun = CreateGlyphRunFromLayoutRun(document, tlRun, typeface, vectorIndices,
+                                                      vectorBuilder.font, fontSize,
+                                                      vectorBuilder.glyphMapping, sourceMetadata);
           text->glyphRuns.push_back(glyphRun);
         }
         if (!bitmapIndices.empty()) {
           auto builderIt = bitmapBuilders.find(typeface);
           if (builderIt != bitmapBuilders.end() && builderIt->second.font != nullptr) {
-            auto glyphRun = CreateGlyphRunFromLayoutRun(document, tlRun, typeface, bitmapIndices,
-                                                        builderIt->second.font, fontSize,
-                                                        builderIt->second.glyphMapping);
+            auto glyphRun = CreateGlyphRunFromLayoutRun(
+                document, tlRun, typeface, bitmapIndices, builderIt->second.font, fontSize,
+                builderIt->second.glyphMapping, sourceMetadata);
             text->glyphRuns.push_back(glyphRun);
           }
         }

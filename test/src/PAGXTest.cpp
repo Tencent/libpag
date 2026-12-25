@@ -115,8 +115,10 @@
 #include "pagx/utils/ImportResources.h"
 #include "pagx/utils/StringParser.h"
 #include "renderer/FontEmbedder.h"
+#include "renderer/GlyphRunRenderer.h"
 #include "renderer/ImageEmbedder.h"
 #include "renderer/LayerBuilder.h"
+#include "renderer/TextHolder.h"
 #include "tgfx/core/Data.h"
 #include "tgfx/core/Font.h"
 #include "tgfx/core/Image.h"
@@ -125,6 +127,7 @@
 #include "tgfx/core/Surface.h"
 #include "tgfx/core/TextBlob.h"
 #include "tgfx/core/Typeface.h"
+#include "tgfx/core/UTF.h"
 #include "tgfx/layers/DisplayList.h"
 #include "tgfx/layers/Layer.h"
 #include "tgfx/layers/VectorLayer.h"
@@ -142,8 +145,10 @@
 #include "tgfx/layers/vectors/Gradient.h"
 #include "tgfx/layers/vectors/ImagePattern.h"
 #include "tgfx/layers/vectors/Rectangle.h"
+#include "tgfx/layers/vectors/ShapePath.h"
 #include "tgfx/layers/vectors/SolidColor.h"
 #include "tgfx/layers/vectors/Text.h"
+#include "tgfx/layers/vectors/VectorGroup.h"
 #include "utils/Baseline.h"
 #include "utils/PAGXTestUtils.h"
 #include "utils/PAGXTextureTestUtils.h"
@@ -19657,6 +19662,2928 @@ PAGX_TEST(PAGXTest, ShadowSpreadApproximations) {
   // the glyphs, so only the lower bound is checked until the fallback uses tight glyph bounds.
   ExpectSpreadRegionColor(multipleShadow, SPREAD_BLUE, OutsetSpreadOracleShape(multipleInk, 7, 7),
                           nullptr);
+}
+
+static pagx::Font* MakeEmbeddedTestFont(pagx::PAGXDocument* doc, int glyphCount, int unitsPerEm) {
+  auto* font = doc->makeNode<pagx::Font>();
+  font->unitsPerEm = unitsPerEm;
+  for (int i = 0; i < glyphCount; i++) {
+    auto* glyph = doc->makeNode<pagx::Glyph>();
+    glyph->path = doc->makeNode<pagx::PathData>();
+    *glyph->path = pagx::PathDataFromSVGString("M0 0 L100 0 L100 100 L0 100 Z");
+    glyph->advance = 500;
+    font->glyphs.push_back(glyph);
+  }
+  return font;
+}
+
+static std::vector<pagx::TextLayoutSourceSpan> CollectLayoutGlyphSpans(
+    const std::vector<pagx::TextLayoutGlyphRun>& runs) {
+  std::vector<pagx::TextLayoutSourceSpan> spans = {};
+  for (const auto& run : runs) {
+    const size_t count = std::min(run.clusterStarts.size(), run.clusterEnds.size());
+    for (size_t i = 0; i < count; i++) {
+      spans.push_back({run.clusterStarts[i], run.clusterEnds[i]});
+    }
+  }
+  return spans;
+}
+
+static void ExpectSourceSpans(const std::vector<pagx::TextLayoutSourceSpan>& actual,
+                              const std::vector<pagx::TextLayoutSourceSpan>& expected) {
+  ASSERT_EQ(actual.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); i++) {
+    EXPECT_EQ(actual[i].start, expected[i].start) << "spanIndex=" << i;
+    EXPECT_EQ(actual[i].end, expected[i].end) << "spanIndex=" << i;
+  }
+}
+
+static void ExpectLayoutRunClusterText(const std::string& sourceText,
+                                       const std::vector<pagx::TextLayoutGlyphRun>& runs) {
+  auto allSpans = CollectLayoutGlyphSpans(runs);
+  for (size_t i = 0; i < runs.size(); i++) {
+    std::string expectedText = {};
+    std::vector<uint32_t> expectedOffsets = {};
+    ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(sourceText, allSpans, runs[i], nullptr,
+                                                     &expectedText, &expectedOffsets))
+        << "runIndex=" << i;
+    EXPECT_FALSE(runs[i].clusterText.empty()) << "runIndex=" << i;
+    EXPECT_EQ(runs[i].clusterText, expectedText) << "runIndex=" << i;
+    EXPECT_EQ(runs[i].clusterOffsets, expectedOffsets) << "runIndex=" << i;
+    EXPECT_EQ(runs[i].clusterOffsets.size(), runs[i].glyphs.size()) << "runIndex=" << i;
+  }
+}
+
+static std::string CollectLayoutClusterText(const std::vector<pagx::TextLayoutGlyphRun>& runs) {
+  std::string result = {};
+  for (const auto& run : runs) {
+    result += run.clusterText;
+  }
+  return result;
+}
+
+class TypefaceMapProbe : public tgfx::Typeface {
+ public:
+  static const std::vector<tgfx::Unichar>& GetMap(const tgfx::Typeface& typeface) {
+    return (typeface.*(&TypefaceMapProbe::getGlyphToUnicodeMap))();
+  }
+};
+
+static std::vector<std::vector<tgfx::GlyphID>> CollectBlobRunGlyphs(const tgfx::TextBlob& blob) {
+  std::vector<std::vector<tgfx::GlyphID>> result = {};
+  for (auto glyphRun : blob) {
+    if (glyphRun.glyphCount == 0) {
+      continue;
+    }
+    result.emplace_back(glyphRun.glyphs, glyphRun.glyphs + glyphRun.glyphCount);
+  }
+  return result;
+}
+
+static std::vector<std::vector<tgfx::Unichar>> CollectBlobRunUnicodeMaps(
+    const tgfx::TextBlob& blob) {
+  std::vector<std::vector<tgfx::Unichar>> result = {};
+  for (auto glyphRun : blob) {
+    if (glyphRun.glyphCount == 0) {
+      continue;
+    }
+    auto typeface = glyphRun.font.getTypeface();
+    if (typeface == nullptr) {
+      result.emplace_back();
+    } else {
+      result.push_back(TypefaceMapProbe::GetMap(*typeface));
+    }
+  }
+  return result;
+}
+
+static std::shared_ptr<tgfx::Typeface> GetBlobRunTypeface(const tgfx::TextBlob& blob,
+                                                          size_t runIndex) {
+  size_t index = 0;
+  for (auto glyphRun : blob) {
+    if (glyphRun.glyphCount == 0) {
+      continue;
+    }
+    if (index == runIndex) {
+      return glyphRun.font.getTypeface();
+    }
+    index++;
+  }
+  return nullptr;
+}
+
+static std::vector<tgfx::GlyphID> FlattenBlobGlyphs(const tgfx::TextBlob& blob) {
+  std::vector<tgfx::GlyphID> result = {};
+  for (auto glyphRun : blob) {
+    for (size_t i = 0; i < glyphRun.glyphCount; i++) {
+      result.push_back(glyphRun.glyphs[i]);
+    }
+  }
+  return result;
+}
+
+static std::vector<tgfx::GlyphID> FlattenLayoutRunGlyphs(
+    const std::vector<pagx::TextLayoutGlyphRun>& runs) {
+  std::vector<tgfx::GlyphID> result = {};
+  for (const auto& run : runs) {
+    result.insert(result.end(), run.glyphs.begin(), run.glyphs.end());
+  }
+  return result;
+}
+
+static void ExpectGlyphUnicodeMap(const std::vector<tgfx::Unichar>& map,
+                                  const std::vector<tgfx::Unichar>& expected) {
+  ASSERT_EQ(map.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); i++) {
+    EXPECT_EQ(map[i], expected[i]) << "glyphID=" << i;
+  }
+}
+
+struct BlobRunTextView {
+  std::vector<tgfx::GlyphID> glyphs = {};
+  std::string text = {};
+  std::vector<uint32_t> clusterOffsets = {};
+  const tgfx::RunText* runText = nullptr;
+  std::shared_ptr<tgfx::Typeface> typeface = nullptr;
+};
+
+static std::vector<BlobRunTextView> ReadBlobRunViews(const tgfx::TextBlob& blob) {
+  std::vector<BlobRunTextView> result = {};
+  for (auto run : blob) {
+    if (run.glyphCount == 0) continue;
+    BlobRunTextView view = {};
+    view.glyphs.assign(run.glyphs, run.glyphs + run.glyphCount);
+    view.runText = run.runText;
+    if (run.runText != nullptr) {
+      view.text = run.runText->text;
+      view.clusterOffsets = run.runText->clusters;
+    }
+    view.typeface = run.font.getTypeface();
+    result.push_back(view);
+  }
+  return result;
+}
+
+static void ExpectUnicodeSequence(const std::shared_ptr<tgfx::Typeface>& typeface,
+                                  tgfx::GlyphID glyphID,
+                                  const std::vector<tgfx::Unichar>& expected) {
+  ASSERT_NE(typeface, nullptr);
+  auto sequence = typeface->getGlyphUnicodeSequence(glyphID);
+  ASSERT_EQ(sequence.size, expected.size()) << "glyphID=" << glyphID;
+  for (size_t i = 0; i < expected.size(); i++) {
+    EXPECT_EQ(sequence.data[i], expected[i]) << "glyphID=" << glyphID;
+  }
+}
+
+static void ExpectLayoutRunBlobViews(const tgfx::TextBlob& blob,
+                                     const std::vector<pagx::TextLayoutGlyphRun>& runs) {
+  auto views = ReadBlobRunViews(blob);
+  ASSERT_EQ(views.size(), runs.size());
+  for (size_t i = 0; i < runs.size(); i++) {
+    EXPECT_EQ(views[i].glyphs, runs[i].glyphs) << "runIndex=" << i;
+    EXPECT_EQ(views[i].text, runs[i].clusterText) << "runIndex=" << i;
+    EXPECT_EQ(views[i].clusterOffsets, runs[i].clusterOffsets) << "runIndex=" << i;
+    if (runs[i].clusterText.empty()) {
+      EXPECT_EQ(views[i].runText, nullptr) << "runIndex=" << i;
+    } else {
+      ASSERT_NE(views[i].runText, nullptr) << "runIndex=" << i;
+      EXPECT_EQ(views[i].runText->text, runs[i].clusterText) << "runIndex=" << i;
+      EXPECT_EQ(views[i].runText->clusters, runs[i].clusterOffsets) << "runIndex=" << i;
+    }
+  }
+}
+
+static void CollectVectorElementTexts(const tgfx::VectorElement* element,
+                                      std::vector<const tgfx::Text*>* texts) {
+  if (element == nullptr) {
+    return;
+  }
+  if (element->type() == tgfx::VectorElement::Type::Text) {
+    texts->push_back(static_cast<const tgfx::Text*>(element));
+    return;
+  }
+  if (element->type() == tgfx::VectorElement::Type::VectorGroup) {
+    const auto* group = static_cast<const tgfx::VectorGroup*>(element);
+    for (const auto& child : group->elements()) {
+      CollectVectorElementTexts(child.get(), texts);
+    }
+  }
+}
+
+static std::vector<const tgfx::Text*> CollectVectorLayerTexts(const tgfx::Layer* layer) {
+  std::vector<const tgfx::Text*> texts = {};
+  if (layer == nullptr) {
+    return texts;
+  }
+  if (layer->type() == tgfx::LayerType::Vector) {
+    const auto* vectorLayer = static_cast<const tgfx::VectorLayer*>(layer);
+    for (const auto& content : vectorLayer->contents()) {
+      CollectVectorElementTexts(content.get(), &texts);
+    }
+  }
+  for (const auto& child : layer->children()) {
+    auto childTexts = CollectVectorLayerTexts(child.get());
+    texts.insert(texts.end(), childTexts.begin(), childTexts.end());
+  }
+  return texts;
+}
+
+static void CollectVectorElementShapePaths(const tgfx::VectorElement* element,
+                                           std::vector<const tgfx::ShapePath*>* shapePaths) {
+  if (element == nullptr) {
+    return;
+  }
+  if (element->type() == tgfx::VectorElement::Type::ShapePath) {
+    shapePaths->push_back(static_cast<const tgfx::ShapePath*>(element));
+    return;
+  }
+  if (element->type() == tgfx::VectorElement::Type::VectorGroup) {
+    const auto* group = static_cast<const tgfx::VectorGroup*>(element);
+    for (const auto& child : group->elements()) {
+      CollectVectorElementShapePaths(child.get(), shapePaths);
+    }
+  }
+}
+
+static std::vector<const tgfx::ShapePath*> CollectVectorLayerShapePaths(const tgfx::Layer* layer) {
+  std::vector<const tgfx::ShapePath*> shapePaths = {};
+  if (layer == nullptr) {
+    return shapePaths;
+  }
+  if (layer->type() == tgfx::LayerType::Vector) {
+    const auto* vectorLayer = static_cast<const tgfx::VectorLayer*>(layer);
+    for (const auto& content : vectorLayer->contents()) {
+      CollectVectorElementShapePaths(content.get(), &shapePaths);
+    }
+  }
+  for (const auto& child : layer->children()) {
+    auto childPaths = CollectVectorLayerShapePaths(child.get());
+    shapePaths.insert(shapePaths.end(), childPaths.begin(), childPaths.end());
+  }
+  return shapePaths;
+}
+
+static pagx::GlyphRun* AddTestGlyphRun(pagx::PAGXDocument* doc, pagx::Text* text, pagx::Font* font,
+                                       const std::vector<tgfx::GlyphID>& glyphs) {
+  auto* run = doc->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->fontSize = 20;
+  run->glyphs = glyphs;
+  text->glyphRuns.push_back(run);
+  return run;
+}
+
+static pagx::Text* AddTestLayoutText(pagx::PAGXDocument* doc, pagx::Layer* layer,
+                                     const std::shared_ptr<tgfx::Typeface>& typeface,
+                                     const std::string& text) {
+  auto* node = doc->makeNode<pagx::Text>();
+  node->text = text;
+  node->fontFamily = typeface->fontFamily();
+  node->fontStyle = typeface->fontStyle();
+  node->fontSize = 24;
+  layer->contents.push_back(node);
+  return node;
+}
+
+static pagx::Text* AddStandaloneTestText(pagx::PAGXDocument* doc,
+                                         const std::shared_ptr<tgfx::Typeface>& typeface,
+                                         const std::string& text) {
+  auto* node = doc->makeNode<pagx::Text>();
+  node->text = text;
+  node->fontFamily = typeface->fontFamily();
+  node->fontStyle = typeface->fontStyle();
+  node->fontSize = 24;
+  return node;
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedExplicitMappingFiltersRenderedGlyphs) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* fontA = MakeEmbeddedTestFont(doc.get(), 3, 1000);
+  auto* emptyFont = doc->makeNode<pagx::Font>();
+  emptyFont->unitsPerEm = 1000;
+  auto* fontB = MakeEmbeddedTestFont(doc.get(), 1, 1000);
+
+  auto* text = doc->makeNode<pagx::Text>();
+  // Codepoints: a, U+4E2D, b, U+597D, c, U+6587.
+  text->text =
+      "a\xE4\xB8\xAD"
+      "b\xE5\xA5\xBD"
+      "c\xE6\x96\x87";
+
+  auto* runA = doc->makeNode<pagx::GlyphRun>();
+  runA->font = fontA;
+  runA->fontSize = 20;
+  runA->glyphs = {1, 0, 2};
+  runA->glyphUnicodeSequences = {"a", "", "b"};
+  text->glyphRuns.push_back(runA);
+
+  auto* skippedRun = doc->makeNode<pagx::GlyphRun>();
+  skippedRun->font = emptyFont;
+  skippedRun->fontSize = 20;
+  skippedRun->glyphs = {1, 9};
+  text->glyphRuns.push_back(skippedRun);
+
+  auto* runB = doc->makeNode<pagx::GlyphRun>();
+  runB->font = fontB;
+  runB->fontSize = 20;
+  runB->glyphs = {1};
+  runB->glyphUnicodeSequences = {
+      "\xE6\x96\x87",
+  };
+  text->glyphRuns.push_back(runB);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I());
+  ASSERT_NE(text->glyphData, nullptr);
+  auto blob = text->glyphData->textBlob;
+  ASSERT_NE(blob, nullptr);
+  auto views = ReadBlobRunViews(*blob);
+  ASSERT_EQ(views.size(), 2u);
+  EXPECT_TRUE(views[0].text.empty());
+  EXPECT_TRUE(views[0].clusterOffsets.empty());
+  EXPECT_EQ(views[0].runText, nullptr);
+  EXPECT_TRUE(views[1].text.empty());
+  EXPECT_TRUE(views[1].clusterOffsets.empty());
+  EXPECT_EQ(views[1].runText, nullptr);
+  auto runGlyphs = CollectBlobRunGlyphs(*blob);
+  ASSERT_EQ(runGlyphs.size(), 2u);
+  const std::vector<tgfx::GlyphID> expectedRunA = {1, 0, 2};
+  const std::vector<tgfx::GlyphID> expectedRunB = {1};
+  EXPECT_EQ(runGlyphs[0], expectedRunA);
+  EXPECT_EQ(runGlyphs[1], expectedRunB);
+  auto runMaps = CollectBlobRunUnicodeMaps(*blob);
+  ASSERT_EQ(runMaps.size(), 2u);
+  const std::vector<tgfx::Unichar> expectedMapA = {0, 'a', 'b', 0};
+  const std::vector<tgfx::Unichar> expectedMapB = {0, 0x6587};
+  ExpectGlyphUnicodeMap(runMaps[0], expectedMapA);
+  ExpectGlyphUnicodeMap(runMaps[1], expectedMapB);
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedExplicitMetadataPreservesSeparators) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 3, 1000);
+  ASSERT_NE(font, nullptr);
+  auto* text = doc->makeNode<pagx::Text>();
+  ASSERT_NE(text, nullptr);
+  text->text = "A\tB\nC";
+  auto* run = doc->makeNode<pagx::GlyphRun>();
+  ASSERT_NE(run, nullptr);
+  run->font = font;
+  run->fontSize = 20;
+  run->glyphs = {1, 2, 3};
+  run->clusterText = "A\tB\nC";
+  run->clusterOffsets = {0, 2, 4};
+  run->glyphUnicodeSequences = {"A", "B", "C"};
+  text->glyphRuns.push_back(run);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I());
+  ASSERT_NE(text->glyphData, nullptr);
+  auto blob = text->glyphData->textBlob;
+  ASSERT_NE(blob, nullptr);
+  auto views = ReadBlobRunViews(*blob);
+  ASSERT_EQ(views.size(), 1u);
+  EXPECT_EQ(views[0].text, "A\tB\nC");
+  EXPECT_EQ(views[0].clusterOffsets, (std::vector<uint32_t>{0, 2, 4}));
+  auto runGlyphs = CollectBlobRunGlyphs(*blob);
+  ASSERT_EQ(runGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedGlyphs = {1, 2, 3};
+  EXPECT_EQ(runGlyphs[0], expectedGlyphs);
+  auto runMaps = CollectBlobRunUnicodeMaps(*blob);
+  ASSERT_EQ(runMaps.size(), 1u);
+  const std::vector<tgfx::Unichar> expectedMap = {0, 'A', 'B', 'C'};
+  ExpectGlyphUnicodeMap(runMaps[0], expectedMap);
+
+  auto* newlineFont = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  ASSERT_NE(newlineFont, nullptr);
+  auto* newlineText = doc->makeNode<pagx::Text>();
+  ASSERT_NE(newlineText, nullptr);
+  newlineText->text = "A\nB";
+  auto* newlineRun = doc->makeNode<pagx::GlyphRun>();
+  ASSERT_NE(newlineRun, nullptr);
+  newlineRun->font = newlineFont;
+  newlineRun->fontSize = 20;
+  newlineRun->glyphs = {1, 2};
+  newlineRun->clusterText = "A\nB";
+  newlineRun->clusterOffsets = {0, 2};
+  newlineRun->glyphUnicodeSequences = {"A", "B"};
+  newlineText->glyphRuns.push_back(newlineRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(newlineText, tgfx::Matrix::I());
+  ASSERT_NE(newlineText->glyphData, nullptr);
+  auto newlineBlob = newlineText->glyphData->textBlob;
+  ASSERT_NE(newlineBlob, nullptr);
+  auto newlineViews = ReadBlobRunViews(*newlineBlob);
+  ASSERT_EQ(newlineViews.size(), 1u);
+  EXPECT_EQ(newlineViews[0].text, "A\nB");
+  EXPECT_EQ(newlineViews[0].clusterOffsets, (std::vector<uint32_t>{0, 2}));
+  auto newlineRunGlyphs = CollectBlobRunGlyphs(*newlineBlob);
+  ASSERT_EQ(newlineRunGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedNewlineGlyphs = {1, 2};
+  EXPECT_EQ(newlineRunGlyphs[0], expectedNewlineGlyphs);
+  auto newlineRunMaps = CollectBlobRunUnicodeMaps(*newlineBlob);
+  ASSERT_EQ(newlineRunMaps.size(), 1u);
+  const std::vector<tgfx::Unichar> expectedNewlineMap = {0, 'A', 'B'};
+  ExpectGlyphUnicodeMap(newlineRunMaps[0], expectedNewlineMap);
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedExplicitMetadataPreservesSpaces) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 10, 1000);
+  ASSERT_NE(font, nullptr);
+  auto* text = doc->makeNode<pagx::Text>();
+  ASSERT_NE(text, nullptr);
+  text->text = "Hello PAGX";
+  auto* run = doc->makeNode<pagx::GlyphRun>();
+  ASSERT_NE(run, nullptr);
+  run->font = font;
+  run->fontSize = 20;
+  run->glyphs = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  run->clusterText = "Hello PAGX";
+  run->clusterOffsets = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  run->glyphUnicodeSequences = {"H", "e", "l", "l", "o", " ", "P", "A", "G", "X"};
+  text->glyphRuns.push_back(run);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I());
+  ASSERT_NE(text->glyphData, nullptr);
+  auto blob = text->glyphData->textBlob;
+  ASSERT_NE(blob, nullptr);
+  auto views = ReadBlobRunViews(*blob);
+  ASSERT_EQ(views.size(), 1u);
+  EXPECT_EQ(views[0].text, "Hello PAGX");
+  EXPECT_EQ(views[0].clusterOffsets, (std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+  auto runGlyphs = CollectBlobRunGlyphs(*blob);
+  ASSERT_EQ(runGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedGlyphs = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  EXPECT_EQ(runGlyphs[0], expectedGlyphs);
+  auto runMaps = CollectBlobRunUnicodeMaps(*blob);
+  ASSERT_EQ(runMaps.size(), 1u);
+  const std::vector<tgfx::Unichar> expectedMap = {0,   'H', 'e', 'l', 'l', 'o',
+                                                  ' ', 'P', 'A', 'G', 'X'};
+  ExpectGlyphUnicodeMap(runMaps[0], expectedMap);
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedMismatchedGlyphCountHasNoText) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* ligatureFont = MakeEmbeddedTestFont(doc.get(), 1, 1000);
+  ASSERT_NE(ligatureFont, nullptr);
+  auto* ligatureText = doc->makeNode<pagx::Text>();
+  ASSERT_NE(ligatureText, nullptr);
+  ligatureText->text = "fi";
+  auto* ligatureRun = doc->makeNode<pagx::GlyphRun>();
+  ASSERT_NE(ligatureRun, nullptr);
+  ligatureRun->font = ligatureFont;
+  ligatureRun->fontSize = 20;
+  ligatureRun->glyphs = {1};
+  ligatureText->glyphRuns.push_back(ligatureRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(ligatureText, tgfx::Matrix::I());
+  ASSERT_NE(ligatureText->glyphData, nullptr);
+  auto ligatureBlob = ligatureText->glyphData->textBlob;
+  ASSERT_NE(ligatureBlob, nullptr);
+  auto ligatureViews = ReadBlobRunViews(*ligatureBlob);
+  ASSERT_EQ(ligatureViews.size(), 1u);
+  EXPECT_TRUE(ligatureViews[0].text.empty());
+  EXPECT_TRUE(ligatureViews[0].clusterOffsets.empty());
+  EXPECT_EQ(ligatureViews[0].runText, nullptr);
+  auto ligatureRunGlyphs = CollectBlobRunGlyphs(*ligatureBlob);
+  ASSERT_EQ(ligatureRunGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedLigatureGlyphs = {1};
+  EXPECT_EQ(ligatureRunGlyphs[0], expectedLigatureGlyphs);
+  auto ligatureRunMaps = CollectBlobRunUnicodeMaps(*ligatureBlob);
+  ASSERT_EQ(ligatureRunMaps.size(), 1u);
+  EXPECT_TRUE(ligatureRunMaps[0].empty());
+  auto ligatureCodepointCount = tgfx::UTF::CountUTF8("fi", 2);
+  ASSERT_GT(ligatureCodepointCount, 0);
+  EXPECT_NE(static_cast<size_t>(ligatureCodepointCount), ligatureRun->glyphs.size());
+
+  auto* wrapFont = MakeEmbeddedTestFont(doc.get(), 10, 1000);
+  ASSERT_NE(wrapFont, nullptr);
+  auto* wrapText = doc->makeNode<pagx::Text>();
+  ASSERT_NE(wrapText, nullptr);
+  wrapText->text = "Hello World";
+  auto* wrapRun = doc->makeNode<pagx::GlyphRun>();
+  ASSERT_NE(wrapRun, nullptr);
+  wrapRun->font = wrapFont;
+  wrapRun->fontSize = 20;
+  wrapRun->glyphs = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  wrapText->glyphRuns.push_back(wrapRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(wrapText, tgfx::Matrix::I());
+  ASSERT_NE(wrapText->glyphData, nullptr);
+  auto wrapBlob = wrapText->glyphData->textBlob;
+  ASSERT_NE(wrapBlob, nullptr);
+  auto wrapViews = ReadBlobRunViews(*wrapBlob);
+  ASSERT_EQ(wrapViews.size(), 1u);
+  EXPECT_TRUE(wrapViews[0].text.empty());
+  EXPECT_TRUE(wrapViews[0].clusterOffsets.empty());
+  EXPECT_EQ(wrapViews[0].runText, nullptr);
+  auto wrapRunGlyphs = CollectBlobRunGlyphs(*wrapBlob);
+  ASSERT_EQ(wrapRunGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedWrapGlyphs = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  EXPECT_EQ(wrapRunGlyphs[0], expectedWrapGlyphs);
+  auto wrapRunMaps = CollectBlobRunUnicodeMaps(*wrapBlob);
+  ASSERT_EQ(wrapRunMaps.size(), 1u);
+  EXPECT_TRUE(wrapRunMaps[0].empty());
+  auto wrapCodepointCount = tgfx::UTF::CountUTF8(wrapText->text.data(), wrapText->text.size());
+  ASSERT_GT(wrapCodepointCount, 0);
+  EXPECT_EQ(wrapCodepointCount, 11);
+  EXPECT_NE(static_cast<size_t>(wrapCodepointCount), wrapRun->glyphs.size());
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedWithoutMetadataIgnoresRtlAndCombiningText) {
+  auto doc = pagx::PAGXDocument::Make(240, 120);
+  ASSERT_NE(doc, nullptr);
+
+  const std::string hebrewText = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+  auto* hebrewFont = MakeEmbeddedTestFont(doc.get(), 4, 1000);
+  auto* hebrewTextNode = doc->makeNode<pagx::Text>();
+  hebrewTextNode->text = hebrewText;
+  auto* hebrewRun = doc->makeNode<pagx::GlyphRun>();
+  hebrewRun->font = hebrewFont;
+  hebrewRun->fontSize = 20;
+  hebrewRun->glyphs = {1, 2, 3, 4};
+  hebrewTextNode->glyphRuns.push_back(hebrewRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(hebrewTextNode, tgfx::Matrix::I());
+  ASSERT_NE(hebrewTextNode->glyphData, nullptr);
+  auto hebrewBlob = hebrewTextNode->glyphData->textBlob;
+  ASSERT_NE(hebrewBlob, nullptr);
+  auto hebrewViews = ReadBlobRunViews(*hebrewBlob);
+  ASSERT_EQ(hebrewViews.size(), 1u);
+  EXPECT_TRUE(hebrewViews[0].text.empty());
+  EXPECT_TRUE(hebrewViews[0].clusterOffsets.empty());
+  EXPECT_EQ(hebrewViews[0].runText, nullptr);
+  auto hebrewGlyphs = CollectBlobRunGlyphs(*hebrewBlob);
+  ASSERT_EQ(hebrewGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedHebrewGlyphs = {1, 2, 3, 4};
+  EXPECT_EQ(hebrewGlyphs[0], expectedHebrewGlyphs);
+  auto hebrewMaps = CollectBlobRunUnicodeMaps(*hebrewBlob);
+  ASSERT_EQ(hebrewMaps.size(), 1u);
+  EXPECT_TRUE(hebrewMaps[0].empty());
+
+  const std::string mixedText = "A\xD7\xA9\xD7\x9C";
+  auto* mixedFont = MakeEmbeddedTestFont(doc.get(), 3, 1000);
+  auto* mixedTextNode = doc->makeNode<pagx::Text>();
+  mixedTextNode->text = mixedText;
+  auto* mixedRun = doc->makeNode<pagx::GlyphRun>();
+  mixedRun->font = mixedFont;
+  mixedRun->fontSize = 20;
+  mixedRun->glyphs = {1, 2, 3};
+  mixedTextNode->glyphRuns.push_back(mixedRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(mixedTextNode, tgfx::Matrix::I());
+  ASSERT_NE(mixedTextNode->glyphData, nullptr);
+  auto mixedBlob = mixedTextNode->glyphData->textBlob;
+  ASSERT_NE(mixedBlob, nullptr);
+  auto mixedViews = ReadBlobRunViews(*mixedBlob);
+  ASSERT_EQ(mixedViews.size(), 1u);
+  EXPECT_TRUE(mixedViews[0].text.empty());
+  EXPECT_TRUE(mixedViews[0].clusterOffsets.empty());
+  EXPECT_EQ(mixedViews[0].runText, nullptr);
+  auto mixedGlyphs = CollectBlobRunGlyphs(*mixedBlob);
+  ASSERT_EQ(mixedGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedMixedGlyphs = {1, 2, 3};
+  EXPECT_EQ(mixedGlyphs[0], expectedMixedGlyphs);
+  auto mixedMaps = CollectBlobRunUnicodeMaps(*mixedBlob);
+  ASSERT_EQ(mixedMaps.size(), 1u);
+  EXPECT_TRUE(mixedMaps[0].empty());
+
+  const std::string combiningText = "A\xEF\xB8\x8F";
+  auto* combiningFont = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* combiningTextNode = doc->makeNode<pagx::Text>();
+  combiningTextNode->text = combiningText;
+  auto* combiningRun = doc->makeNode<pagx::GlyphRun>();
+  combiningRun->font = combiningFont;
+  combiningRun->fontSize = 20;
+  combiningRun->glyphs = {1, 2};
+  combiningTextNode->glyphRuns.push_back(combiningRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(combiningTextNode, tgfx::Matrix::I());
+  ASSERT_NE(combiningTextNode->glyphData, nullptr);
+  auto combiningBlob = combiningTextNode->glyphData->textBlob;
+  ASSERT_NE(combiningBlob, nullptr);
+  auto combiningViews = ReadBlobRunViews(*combiningBlob);
+  ASSERT_EQ(combiningViews.size(), 1u);
+  EXPECT_TRUE(combiningViews[0].text.empty());
+  EXPECT_TRUE(combiningViews[0].clusterOffsets.empty());
+  EXPECT_EQ(combiningViews[0].runText, nullptr);
+  auto combiningGlyphs = CollectBlobRunGlyphs(*combiningBlob);
+  ASSERT_EQ(combiningGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedCombiningGlyphs = {1, 2};
+  EXPECT_EQ(combiningGlyphs[0], expectedCombiningGlyphs);
+  auto combiningMaps = CollectBlobRunUnicodeMaps(*combiningBlob);
+  ASSERT_EQ(combiningMaps.size(), 1u);
+  EXPECT_TRUE(combiningMaps[0].empty());
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedRawTextIgnoredAndInvalidSequencesRejected) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+
+  const std::string invalidByte =
+      "A\xFF"
+      "B";
+  auto* invalidFont = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* invalidText = doc->makeNode<pagx::Text>();
+  invalidText->text = invalidByte;
+  auto* invalidRun = doc->makeNode<pagx::GlyphRun>();
+  invalidRun->font = invalidFont;
+  invalidRun->fontSize = 20;
+  invalidRun->glyphs = {1, 2};
+  invalidText->glyphRuns.push_back(invalidRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(invalidText, tgfx::Matrix::I());
+  ASSERT_NE(invalidText->glyphData, nullptr);
+  auto invalidBlob = invalidText->glyphData->textBlob;
+  ASSERT_NE(invalidBlob, nullptr);
+  auto invalidViews = ReadBlobRunViews(*invalidBlob);
+  ASSERT_EQ(invalidViews.size(), 1u);
+  EXPECT_TRUE(invalidViews[0].text.empty());
+  EXPECT_TRUE(invalidViews[0].clusterOffsets.empty());
+  EXPECT_EQ(invalidViews[0].runText, nullptr);
+  auto invalidGlyphs = CollectBlobRunGlyphs(*invalidBlob);
+  ASSERT_EQ(invalidGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedInvalidGlyphs = {1, 2};
+  EXPECT_EQ(invalidGlyphs[0], expectedInvalidGlyphs);
+  auto invalidMaps = CollectBlobRunUnicodeMaps(*invalidBlob);
+  ASSERT_EQ(invalidMaps.size(), 1u);
+  EXPECT_TRUE(invalidMaps[0].empty());
+
+  const std::string overlong = "A\xC0\xAF";
+  auto* overlongFont = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* overlongText = doc->makeNode<pagx::Text>();
+  overlongText->text = overlong;
+  auto* overlongRun = doc->makeNode<pagx::GlyphRun>();
+  overlongRun->font = overlongFont;
+  overlongRun->fontSize = 20;
+  overlongRun->glyphs = {1, 2};
+  overlongText->glyphRuns.push_back(overlongRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(overlongText, tgfx::Matrix::I());
+  ASSERT_NE(overlongText->glyphData, nullptr);
+  auto overlongBlob = overlongText->glyphData->textBlob;
+  ASSERT_NE(overlongBlob, nullptr);
+  auto overlongViews = ReadBlobRunViews(*overlongBlob);
+  ASSERT_EQ(overlongViews.size(), 1u);
+  EXPECT_TRUE(overlongViews[0].text.empty());
+  EXPECT_TRUE(overlongViews[0].clusterOffsets.empty());
+  EXPECT_EQ(overlongViews[0].runText, nullptr);
+  auto overlongGlyphs = CollectBlobRunGlyphs(*overlongBlob);
+  ASSERT_EQ(overlongGlyphs.size(), 1u);
+  EXPECT_EQ(overlongGlyphs[0], expectedInvalidGlyphs);
+  auto overlongMaps = CollectBlobRunUnicodeMaps(*overlongBlob);
+  ASSERT_EQ(overlongMaps.size(), 1u);
+  EXPECT_TRUE(overlongMaps[0].empty());
+
+  const std::string replacementText = "A\xEF\xBF\xBD";
+  auto* replacementFont = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* replacementNode = doc->makeNode<pagx::Text>();
+  replacementNode->text = replacementText;
+  auto* replacementRun = doc->makeNode<pagx::GlyphRun>();
+  replacementRun->font = replacementFont;
+  replacementRun->fontSize = 20;
+  replacementRun->glyphs = {1, 2};
+  replacementNode->glyphRuns.push_back(replacementRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(replacementNode, tgfx::Matrix::I());
+  ASSERT_NE(replacementNode->glyphData, nullptr);
+  auto replacementBlob = replacementNode->glyphData->textBlob;
+  ASSERT_NE(replacementBlob, nullptr);
+  auto replacementViews = ReadBlobRunViews(*replacementBlob);
+  ASSERT_EQ(replacementViews.size(), 1u);
+  EXPECT_TRUE(replacementViews[0].text.empty());
+  EXPECT_TRUE(replacementViews[0].clusterOffsets.empty());
+  EXPECT_EQ(replacementViews[0].runText, nullptr);
+  auto replacementGlyphs = CollectBlobRunGlyphs(*replacementBlob);
+  ASSERT_EQ(replacementGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedReplacementGlyphs = {1, 2};
+  EXPECT_EQ(replacementGlyphs[0], expectedReplacementGlyphs);
+  auto replacementMaps = CollectBlobRunUnicodeMaps(*replacementBlob);
+  ASSERT_EQ(replacementMaps.size(), 1u);
+  EXPECT_TRUE(replacementMaps[0].empty());
+
+  auto* badSequenceFont = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* badSequenceText = doc->makeNode<pagx::Text>();
+  badSequenceText->text = "AB";
+  auto* badSequenceRun = doc->makeNode<pagx::GlyphRun>();
+  badSequenceRun->font = badSequenceFont;
+  badSequenceRun->fontSize = 20;
+  badSequenceRun->glyphs = {1, 2};
+  badSequenceRun->glyphUnicodeSequences = {"A", "\xFF"};
+  badSequenceText->glyphRuns.push_back(badSequenceRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(badSequenceText, tgfx::Matrix::I());
+  ASSERT_NE(badSequenceText->glyphData, nullptr);
+  auto badSequenceBlob = badSequenceText->glyphData->textBlob;
+  ASSERT_NE(badSequenceBlob, nullptr);
+  auto badSequenceViews = ReadBlobRunViews(*badSequenceBlob);
+  ASSERT_EQ(badSequenceViews.size(), 1u);
+  EXPECT_TRUE(badSequenceViews[0].text.empty());
+  EXPECT_TRUE(badSequenceViews[0].clusterOffsets.empty());
+  EXPECT_EQ(badSequenceViews[0].runText, nullptr);
+  ExpectUnicodeSequence(badSequenceViews[0].typeface, 1, {'A'});
+  ExpectUnicodeSequence(badSequenceViews[0].typeface, 2, {});
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedMappingRejectsOutOfBoundsAndConflicts) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+
+  auto* outOfBoundsFont = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* outOfBoundsText = doc->makeNode<pagx::Text>();
+  outOfBoundsText->text = "AB";
+  auto* outOfBoundsRun = doc->makeNode<pagx::GlyphRun>();
+  outOfBoundsRun->font = outOfBoundsFont;
+  outOfBoundsRun->fontSize = 20;
+  outOfBoundsRun->glyphs = {1, 3};
+  outOfBoundsRun->glyphUnicodeSequences = {"A", "B"};
+  outOfBoundsText->glyphRuns.push_back(outOfBoundsRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(outOfBoundsText, tgfx::Matrix::I());
+  ASSERT_NE(outOfBoundsText->glyphData, nullptr);
+  auto outOfBoundsBlob = outOfBoundsText->glyphData->textBlob;
+  ASSERT_NE(outOfBoundsBlob, nullptr);
+  auto outOfBoundsViews = ReadBlobRunViews(*outOfBoundsBlob);
+  ASSERT_EQ(outOfBoundsViews.size(), 1u);
+  EXPECT_TRUE(outOfBoundsViews[0].text.empty());
+  EXPECT_TRUE(outOfBoundsViews[0].clusterOffsets.empty());
+  EXPECT_EQ(outOfBoundsViews[0].runText, nullptr);
+  auto outOfBoundsGlyphs = CollectBlobRunGlyphs(*outOfBoundsBlob);
+  ASSERT_EQ(outOfBoundsGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedOutOfBoundsGlyphs = {1, 3};
+  EXPECT_EQ(outOfBoundsGlyphs[0], expectedOutOfBoundsGlyphs);
+  auto outOfBoundsMaps = CollectBlobRunUnicodeMaps(*outOfBoundsBlob);
+  ASSERT_EQ(outOfBoundsMaps.size(), 1u);
+  EXPECT_TRUE(outOfBoundsMaps[0].empty());
+
+  auto* conflictFont = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* conflictText = doc->makeNode<pagx::Text>();
+  conflictText->text = "AB";
+  auto* firstRun = doc->makeNode<pagx::GlyphRun>();
+  firstRun->font = conflictFont;
+  firstRun->fontSize = 20;
+  firstRun->glyphs = {1};
+  firstRun->glyphUnicodeSequences = {"A"};
+  conflictText->glyphRuns.push_back(firstRun);
+  auto* secondRun = doc->makeNode<pagx::GlyphRun>();
+  secondRun->font = conflictFont;
+  secondRun->fontSize = 20;
+  secondRun->glyphs = {1};
+  secondRun->glyphUnicodeSequences = {"B"};
+  conflictText->glyphRuns.push_back(secondRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(conflictText, tgfx::Matrix::I());
+  ASSERT_NE(conflictText->glyphData, nullptr);
+  auto conflictBlob = conflictText->glyphData->textBlob;
+  ASSERT_NE(conflictBlob, nullptr);
+  auto conflictViews = ReadBlobRunViews(*conflictBlob);
+  ASSERT_EQ(conflictViews.size(), 1u);
+  EXPECT_TRUE(conflictViews[0].text.empty());
+  EXPECT_TRUE(conflictViews[0].clusterOffsets.empty());
+  EXPECT_EQ(conflictViews[0].runText, nullptr);
+  auto conflictGlyphs = CollectBlobRunGlyphs(*conflictBlob);
+  ASSERT_EQ(conflictGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedConflictGlyphs = {1, 1};
+  EXPECT_EQ(conflictGlyphs[0], expectedConflictGlyphs);
+  auto conflictMaps = CollectBlobRunUnicodeMaps(*conflictBlob);
+  ASSERT_EQ(conflictMaps.size(), 1u);
+  EXPECT_TRUE(conflictMaps[0].empty());
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedMappingSharesTypefacePerFontWithinText) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* fontA = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* fontB = MakeEmbeddedTestFont(doc.get(), 1, 1000);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "ABC";
+  auto* runA1 = doc->makeNode<pagx::GlyphRun>();
+  runA1->font = fontA;
+  runA1->fontSize = 20;
+  runA1->glyphs = {1};
+  runA1->glyphUnicodeSequences = {"A"};
+  text->glyphRuns.push_back(runA1);
+  auto* runB = doc->makeNode<pagx::GlyphRun>();
+  runB->font = fontB;
+  runB->fontSize = 20;
+  runB->glyphs = {1};
+  runB->glyphUnicodeSequences = {"B"};
+  text->glyphRuns.push_back(runB);
+  auto* runA2 = doc->makeNode<pagx::GlyphRun>();
+  runA2->font = fontA;
+  runA2->fontSize = 20;
+  runA2->glyphs = {2};
+  runA2->glyphUnicodeSequences = {"C"};
+  text->glyphRuns.push_back(runA2);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I());
+  ASSERT_NE(text->glyphData, nullptr);
+  auto blob = text->glyphData->textBlob;
+  ASSERT_NE(blob, nullptr);
+  auto views = ReadBlobRunViews(*blob);
+  ASSERT_EQ(views.size(), 3u);
+  for (const auto& view : views) {
+    EXPECT_TRUE(view.text.empty());
+    EXPECT_TRUE(view.clusterOffsets.empty());
+    EXPECT_EQ(view.runText, nullptr);
+  }
+  auto runGlyphs = CollectBlobRunGlyphs(*blob);
+  ASSERT_EQ(runGlyphs.size(), 3u);
+  const std::vector<tgfx::GlyphID> glyphOne = {1};
+  const std::vector<tgfx::GlyphID> glyphTwo = {2};
+  EXPECT_EQ(runGlyphs[0], glyphOne);
+  EXPECT_EQ(runGlyphs[1], glyphOne);
+  EXPECT_EQ(runGlyphs[2], glyphTwo);
+  auto runMaps = CollectBlobRunUnicodeMaps(*blob);
+  ASSERT_EQ(runMaps.size(), 3u);
+  const std::vector<tgfx::Unichar> expectedMapA = {0, 'A', 'C'};
+  const std::vector<tgfx::Unichar> expectedMapB = {0, 'B'};
+  ExpectGlyphUnicodeMap(runMaps[0], expectedMapA);
+  ExpectGlyphUnicodeMap(runMaps[1], expectedMapB);
+  ExpectGlyphUnicodeMap(runMaps[2], expectedMapA);
+  auto typefaceA1 = GetBlobRunTypeface(*blob, 0);
+  auto typefaceB = GetBlobRunTypeface(*blob, 1);
+  auto typefaceA2 = GetBlobRunTypeface(*blob, 2);
+  EXPECT_NE(typefaceA1, nullptr);
+  EXPECT_NE(typefaceB, nullptr);
+  EXPECT_EQ(typefaceA1, typefaceA2);
+  EXPECT_NE(typefaceA1, typefaceB);
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedMappingSharesTypefaceAcrossTexts) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 3, 1000);
+  ASSERT_NE(font, nullptr);
+
+  auto* textA = doc->makeNode<pagx::Text>();
+  textA->text = "AB";
+  auto* runA = doc->makeNode<pagx::GlyphRun>();
+  runA->font = font;
+  runA->fontSize = 20;
+  runA->glyphs = {1, 2};
+  runA->glyphUnicodeSequences = {"A", "B"};
+  textA->glyphRuns.push_back(runA);
+
+  auto* textB = doc->makeNode<pagx::Text>();
+  textB->text = "BC";
+  auto* runB = doc->makeNode<pagx::GlyphRun>();
+  runB->font = font;
+  runB->fontSize = 20;
+  runB->glyphs = {2, 3};
+  runB->glyphUnicodeSequences = {"B", "C"};
+  textB->glyphRuns.push_back(runB);
+
+  auto* layerA = doc->makeNode<pagx::Layer>();
+  layerA->width = 200;
+  layerA->height = 100;
+  auto* fillA = doc->makeNode<pagx::Fill>();
+  layerA->contents = {textA, fillA};
+  doc->layers.push_back(layerA);
+
+  auto* layerB = doc->makeNode<pagx::Layer>();
+  layerB->width = 200;
+  layerB->height = 100;
+  auto* fillB = doc->makeNode<pagx::Fill>();
+  layerB->contents = {textB, fillB};
+  doc->layers.push_back(layerB);
+
+  doc->applyLayout();
+  auto layer = pagx::LayerBuilder::Build(doc.get());
+  ASSERT_NE(layer, nullptr);
+  ASSERT_NE(textA->glyphData->textBlob, nullptr);
+  ASSERT_NE(textB->glyphData->textBlob, nullptr);
+  auto viewsA = ReadBlobRunViews(*textA->glyphData->textBlob);
+  auto viewsB = ReadBlobRunViews(*textB->glyphData->textBlob);
+  ASSERT_EQ(viewsA.size(), 1u);
+  ASSERT_EQ(viewsB.size(), 1u);
+  EXPECT_TRUE(viewsA[0].text.empty());
+  EXPECT_TRUE(viewsA[0].clusterOffsets.empty());
+  EXPECT_EQ(viewsA[0].runText, nullptr);
+  EXPECT_TRUE(viewsB[0].text.empty());
+  EXPECT_TRUE(viewsB[0].clusterOffsets.empty());
+  EXPECT_EQ(viewsB[0].runText, nullptr);
+
+  auto runMapsA = CollectBlobRunUnicodeMaps(*textA->glyphData->textBlob);
+  ASSERT_EQ(runMapsA.size(), 1u);
+  const std::vector<tgfx::Unichar> expectedMap = {0, 'A', 'B', 'C'};
+  ExpectGlyphUnicodeMap(runMapsA[0], expectedMap);
+  auto runMapsB = CollectBlobRunUnicodeMaps(*textB->glyphData->textBlob);
+  ASSERT_EQ(runMapsB.size(), 1u);
+  ExpectGlyphUnicodeMap(runMapsB[0], expectedMap);
+
+  auto typefaceA = GetBlobRunTypeface(*textA->glyphData->textBlob, 0);
+  auto typefaceB = GetBlobRunTypeface(*textB->glyphData->textBlob, 0);
+  ASSERT_NE(typefaceA, nullptr);
+  ASSERT_NE(typefaceB, nullptr);
+  EXPECT_EQ(typefaceA, typefaceB);
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererEmbeddedBitmapMappingRequiresMatchingBuilderIds) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  const auto imagePath = ProjectPath::Absolute("resources/apitest/rgbaaa.png");
+
+  auto* validFont = doc->makeNode<pagx::Font>();
+  validFont->unitsPerEm = 1000;
+  for (int i = 0; i < 2; i++) {
+    auto* glyph = doc->makeNode<pagx::Glyph>();
+    glyph->image = doc->makeNode<pagx::Image>();
+    glyph->image->filePath = imagePath;
+    glyph->advance = 500;
+    validFont->glyphs.push_back(glyph);
+  }
+  auto* validText = doc->makeNode<pagx::Text>();
+  validText->text = "AB";
+  auto* validRun = doc->makeNode<pagx::GlyphRun>();
+  validRun->font = validFont;
+  validRun->fontSize = 20;
+  validRun->glyphs = {1, 2};
+  validRun->glyphUnicodeSequences = {"A", "B"};
+  validText->glyphRuns.push_back(validRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(validText, tgfx::Matrix::I());
+  ASSERT_NE(validText->glyphData, nullptr);
+  auto validBlob = validText->glyphData->textBlob;
+  ASSERT_NE(validBlob, nullptr);
+  auto validViews = ReadBlobRunViews(*validBlob);
+  ASSERT_EQ(validViews.size(), 1u);
+  EXPECT_TRUE(validViews[0].text.empty());
+  EXPECT_TRUE(validViews[0].clusterOffsets.empty());
+  EXPECT_EQ(validViews[0].runText, nullptr);
+  auto validGlyphs = CollectBlobRunGlyphs(*validBlob);
+  ASSERT_EQ(validGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedValidGlyphs = {1, 2};
+  EXPECT_EQ(validGlyphs[0], expectedValidGlyphs);
+  auto validMaps = CollectBlobRunUnicodeMaps(*validBlob);
+  ASSERT_EQ(validMaps.size(), 1u);
+  const std::vector<tgfx::Unichar> expectedValidMap = {0, 'A', 'B'};
+  ExpectGlyphUnicodeMap(validMaps[0], expectedValidMap);
+
+  auto* shiftedFont = doc->makeNode<pagx::Font>();
+  shiftedFont->unitsPerEm = 1000;
+  auto* firstGlyph = doc->makeNode<pagx::Glyph>();
+  firstGlyph->image = doc->makeNode<pagx::Image>();
+  firstGlyph->image->filePath = imagePath;
+  firstGlyph->advance = 500;
+  shiftedFont->glyphs.push_back(firstGlyph);
+  auto* skippedGlyph = doc->makeNode<pagx::Glyph>();
+  skippedGlyph->advance = 500;
+  shiftedFont->glyphs.push_back(skippedGlyph);
+  auto* thirdGlyph = doc->makeNode<pagx::Glyph>();
+  thirdGlyph->image = doc->makeNode<pagx::Image>();
+  thirdGlyph->image->filePath = imagePath;
+  thirdGlyph->advance = 500;
+  shiftedFont->glyphs.push_back(thirdGlyph);
+  auto* shiftedText = doc->makeNode<pagx::Text>();
+  shiftedText->text = "AC";
+  auto* shiftedRun = doc->makeNode<pagx::GlyphRun>();
+  shiftedRun->font = shiftedFont;
+  shiftedRun->fontSize = 20;
+  shiftedRun->glyphs = {1, 3};
+  shiftedRun->glyphUnicodeSequences = {"A", "C"};
+  shiftedText->glyphRuns.push_back(shiftedRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(shiftedText, tgfx::Matrix::I());
+  ASSERT_NE(shiftedText->glyphData, nullptr);
+  auto shiftedBlob = shiftedText->glyphData->textBlob;
+  ASSERT_NE(shiftedBlob, nullptr);
+  auto shiftedViews = ReadBlobRunViews(*shiftedBlob);
+  ASSERT_EQ(shiftedViews.size(), 1u);
+  EXPECT_TRUE(shiftedViews[0].text.empty());
+  EXPECT_TRUE(shiftedViews[0].clusterOffsets.empty());
+  EXPECT_EQ(shiftedViews[0].runText, nullptr);
+  auto shiftedGlyphs = CollectBlobRunGlyphs(*shiftedBlob);
+  ASSERT_EQ(shiftedGlyphs.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedShiftedGlyphs = {1, 3};
+  EXPECT_EQ(shiftedGlyphs[0], expectedShiftedGlyphs);
+  auto shiftedMaps = CollectBlobRunUnicodeMaps(*shiftedBlob);
+  ASSERT_EQ(shiftedMaps.size(), 1u);
+  EXPECT_TRUE(shiftedMaps[0].empty());
+
+  auto* invalidFont = doc->makeNode<pagx::Font>();
+  invalidFont->unitsPerEm = 1000;
+  auto* invalidFirstGlyph = doc->makeNode<pagx::Glyph>();
+  invalidFirstGlyph->image = doc->makeNode<pagx::Image>();
+  invalidFirstGlyph->image->filePath = imagePath;
+  invalidFirstGlyph->advance = 500;
+  invalidFont->glyphs.push_back(invalidFirstGlyph);
+  auto* invalidCodecGlyph = doc->makeNode<pagx::Glyph>();
+  invalidCodecGlyph->image = doc->makeNode<pagx::Image>();
+  invalidCodecGlyph->advance = 500;
+  invalidFont->glyphs.push_back(invalidCodecGlyph);
+  auto* invalidThirdGlyph = doc->makeNode<pagx::Glyph>();
+  invalidThirdGlyph->image = doc->makeNode<pagx::Image>();
+  invalidThirdGlyph->image->filePath = imagePath;
+  invalidThirdGlyph->advance = 500;
+  invalidFont->glyphs.push_back(invalidThirdGlyph);
+  auto* invalidText = doc->makeNode<pagx::Text>();
+  invalidText->text = "AC";
+  auto* invalidRun = doc->makeNode<pagx::GlyphRun>();
+  invalidRun->font = invalidFont;
+  invalidRun->fontSize = 20;
+  invalidRun->glyphs = {1, 3};
+  invalidRun->glyphUnicodeSequences = {"A", "C"};
+  invalidText->glyphRuns.push_back(invalidRun);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(invalidText, tgfx::Matrix::I());
+  ASSERT_NE(invalidText->glyphData, nullptr);
+  auto invalidBlob = invalidText->glyphData->textBlob;
+  ASSERT_NE(invalidBlob, nullptr);
+  auto invalidViews = ReadBlobRunViews(*invalidBlob);
+  ASSERT_EQ(invalidViews.size(), 1u);
+  EXPECT_TRUE(invalidViews[0].text.empty());
+  EXPECT_TRUE(invalidViews[0].clusterOffsets.empty());
+  EXPECT_EQ(invalidViews[0].runText, nullptr);
+  auto invalidGlyphs = CollectBlobRunGlyphs(*invalidBlob);
+  ASSERT_EQ(invalidGlyphs.size(), 1u);
+  EXPECT_EQ(invalidGlyphs[0], expectedShiftedGlyphs);
+  auto invalidMaps = CollectBlobRunUnicodeMaps(*invalidBlob);
+  ASSERT_EQ(invalidMaps.size(), 1u);
+  EXPECT_TRUE(invalidMaps[0].empty());
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererLayoutRunsClusterMetadata) {
+  auto typeface =
+      tgfx::Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"));
+  ASSERT_NE(typeface, nullptr);
+  tgfx::Font font(typeface, 20);
+  tgfx::Font otherFont(typeface, 18);
+
+  std::vector<pagx::TextLayoutGlyphRun> runs = {};
+  pagx::TextLayoutGlyphRun run = {};
+  run.font = font;
+  run.glyphs = {1, 2};
+  run.positions = {tgfx::Point::Make(0, 0), tgfx::Point::Make(10, 0)};
+  run.clusterText = "AB";
+  run.clusterOffsets = {0, 1};
+  runs.push_back(run);
+
+  run = pagx::TextLayoutGlyphRun();
+  run.font = font;
+  run.clusterText = "X";
+  run.clusterOffsets = {0};
+  runs.push_back(run);
+
+  run = pagx::TextLayoutGlyphRun();
+  run.font = font;
+  run.glyphs = {3};
+  run.clusterText = "Y";
+  run.clusterOffsets = {0};
+  runs.push_back(run);
+
+  run = pagx::TextLayoutGlyphRun();
+  run.glyphs = {4};
+  run.positions = {tgfx::Point::Make(0, 0)};
+  run.clusterText = "Z";
+  run.clusterOffsets = {0};
+  runs.push_back(run);
+
+  run = pagx::TextLayoutGlyphRun();
+  run.font = otherFont;
+  run.glyphs = {5};
+  run.positions = {tgfx::Point::Make(0, 0)};
+  run.clusterText = "C";
+  run.clusterOffsets = {0};
+  runs.push_back(run);
+
+  auto blob = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, tgfx::Matrix::I());
+  ASSERT_NE(blob, nullptr);
+  auto views = ReadBlobRunViews(*blob);
+  ASSERT_EQ(views.size(), 2u);
+  const std::vector<tgfx::GlyphID> expectedFirstRun = {1, 2};
+  const std::vector<tgfx::GlyphID> expectedSecondRun = {5};
+  EXPECT_EQ(views[0].glyphs, expectedFirstRun);
+  EXPECT_EQ(views[1].glyphs, expectedSecondRun);
+  EXPECT_EQ(views[0].text, "AB");
+  EXPECT_EQ(views[0].clusterOffsets, (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(views[1].text, "C");
+  EXPECT_EQ(views[1].clusterOffsets, (std::vector<uint32_t>{0}));
+  ASSERT_NE(views[0].runText, nullptr);
+  ASSERT_NE(views[1].runText, nullptr);
+  EXPECT_EQ(views[0].runText->text, "AB");
+  EXPECT_EQ(views[0].runText->clusters, (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(views[1].runText->text, "C");
+  EXPECT_EQ(views[1].runText->clusters, (std::vector<uint32_t>{0}));
+
+  std::vector<pagx::TextLayoutGlyphRun> noTextRuns = {};
+  run = pagx::TextLayoutGlyphRun();
+  run.font = font;
+  run.glyphs = {1};
+  run.positions = {tgfx::Point::Make(0, 0)};
+  noTextRuns.push_back(run);
+  run = pagx::TextLayoutGlyphRun();
+  run.font = otherFont;
+  run.glyphs = {2};
+  run.positions = {tgfx::Point::Make(0, 0)};
+  noTextRuns.push_back(run);
+  auto noTextBlob =
+      pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(noTextRuns, tgfx::Matrix::I());
+  ASSERT_NE(noTextBlob, nullptr);
+  auto noTextView = ReadBlobRunViews(*noTextBlob);
+  ASSERT_EQ(noTextView.size(), 2u);
+  const std::vector<tgfx::GlyphID> expectedNoTextFirst = {1};
+  const std::vector<tgfx::GlyphID> expectedNoTextSecond = {2};
+  EXPECT_EQ(noTextView[0].glyphs, expectedNoTextFirst);
+  EXPECT_EQ(noTextView[1].glyphs, expectedNoTextSecond);
+  EXPECT_TRUE(noTextView[0].text.empty());
+  EXPECT_TRUE(noTextView[0].clusterOffsets.empty());
+  EXPECT_EQ(noTextView[0].runText, nullptr);
+  EXPECT_TRUE(noTextView[1].text.empty());
+  EXPECT_TRUE(noTextView[1].clusterOffsets.empty());
+  EXPECT_EQ(noTextView[1].runText, nullptr);
+}
+
+PAGX_TEST(PAGXTest, TextLayoutClusterTextFiltersSpecialGlyphsAndWrappedWhitespace) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath);
+  ASSERT_NE(typeface, nullptr);
+  pagx::FontConfig fontConfig;
+  fontConfig.registerFont(fontPath, 0, typeface->fontFamily(), typeface->fontStyle());
+  pagx::LayoutContext layoutContext(&fontConfig);
+  pagx::TextLayoutParams standaloneParams = {};
+
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "A\tB\nC";
+  text->fontFamily = typeface->fontFamily();
+  text->fontStyle = typeface->fontStyle();
+  text->fontSize = 24;
+  auto result = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({text}), standaloneParams,
+                                         &layoutContext);
+  auto* runs = result.getGlyphRuns(text);
+  ASSERT_NE(runs, nullptr);
+  ASSERT_FALSE(runs->empty());
+  ExpectLayoutRunClusterText(text->text, *runs);
+  EXPECT_EQ(CollectLayoutClusterText(*runs), "A\tB\nC");
+  size_t glyphCount = 0;
+  for (const auto& run : *runs) {
+    glyphCount += run.glyphs.size();
+  }
+  EXPECT_EQ(glyphCount, 3u);
+  auto blob = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(*runs, tgfx::Matrix::I());
+  ASSERT_NE(blob, nullptr);
+  ExpectLayoutRunBlobViews(*blob, *runs);
+  EXPECT_EQ(FlattenBlobGlyphs(*blob), FlattenLayoutRunGlyphs(*runs));
+
+  auto* wrapText = doc->makeNode<pagx::Text>();
+  wrapText->text = "Hello World";
+  wrapText->fontFamily = typeface->fontFamily();
+  wrapText->fontStyle = typeface->fontStyle();
+  wrapText->fontSize = 24;
+  auto fullResult = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({wrapText}),
+                                             standaloneParams, &layoutContext);
+  ASSERT_GT(fullResult.bounds.width, 0.0f);
+  pagx::TextLayoutParams wrapParams = {};
+  wrapParams.boxWidth = fullResult.bounds.width * 0.7f;
+  wrapParams.lineHeight = 30.0f;
+  auto wrappedResult = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({wrapText}),
+                                                wrapParams, &layoutContext);
+  auto* wrappedRuns = wrappedResult.getGlyphRuns(wrapText);
+  ASSERT_NE(wrappedRuns, nullptr);
+  ASSERT_FALSE(wrappedRuns->empty());
+  ExpectLayoutRunClusterText(wrapText->text, *wrappedRuns);
+  EXPECT_EQ(CollectLayoutClusterText(*wrappedRuns), "Hello World");
+  auto* lines = wrappedResult.getTextLines(wrapText);
+  ASSERT_NE(lines, nullptr);
+  EXPECT_GE(lines->size(), 2u);
+  auto wrappedBlob =
+      pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(*wrappedRuns, tgfx::Matrix::I());
+  ASSERT_NE(wrappedBlob, nullptr);
+  ExpectLayoutRunBlobViews(*wrappedBlob, *wrappedRuns);
+  EXPECT_EQ(FlattenBlobGlyphs(*wrappedBlob), FlattenLayoutRunGlyphs(*wrappedRuns));
+
+  auto* hiddenText = doc->makeNode<pagx::Text>();
+  hiddenText->text = "A\nB\nC";
+  hiddenText->fontFamily = typeface->fontFamily();
+  hiddenText->fontStyle = typeface->fontStyle();
+  hiddenText->fontSize = 24;
+  pagx::TextLayoutParams hiddenParams = {};
+  hiddenParams.boxWidth = 200.0f;
+  hiddenParams.boxHeight = 45.0f;
+  hiddenParams.lineHeight = 30.0f;
+  hiddenParams.overflow = pagx::Overflow::Hidden;
+  auto hiddenResult = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({hiddenText}),
+                                               hiddenParams, &layoutContext);
+  auto* hiddenRuns = hiddenResult.getGlyphRuns(hiddenText);
+  ASSERT_NE(hiddenRuns, nullptr);
+  ASSERT_FALSE(hiddenRuns->empty());
+  ExpectLayoutRunClusterText(hiddenText->text, *hiddenRuns);
+  EXPECT_EQ(CollectLayoutClusterText(*hiddenRuns), "A");
+  auto hiddenBlob =
+      pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(*hiddenRuns, tgfx::Matrix::I());
+  ASSERT_NE(hiddenBlob, nullptr);
+  ExpectLayoutRunBlobViews(*hiddenBlob, *hiddenRuns);
+  EXPECT_EQ(FlattenBlobGlyphs(*hiddenBlob), FlattenLayoutRunGlyphs(*hiddenRuns));
+}
+
+PAGX_TEST(PAGXTest, TextBoxLayoutRunsCarryClusterText) {
+  auto doc = pagx::PAGXDocument::Make(300, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  doc->layers.push_back(layer);
+  layer->width = 300;
+  layer->height = 200;
+
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath);
+  ASSERT_NE(typeface, nullptr);
+
+  auto* textBox = doc->makeNode<pagx::TextBox>();
+  textBox->width = 200;
+  textBox->height = 100;
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "A\tB\nC";
+  text->fontFamily = typeface->fontFamily();
+  text->fontStyle = typeface->fontStyle();
+  text->fontSize = 20;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  textBox->elements = {text, fill};
+  layer->contents = {textBox};
+
+  pagx::FontConfig fontConfig;
+  fontConfig.registerFont(fontPath, 0, typeface->fontFamily(), typeface->fontStyle());
+  doc->applyLayout(&fontConfig);
+
+  ASSERT_NE(text->glyphData, nullptr);
+  const auto& runs = text->glyphData->layoutRuns;
+  ASSERT_FALSE(runs.empty());
+  ExpectLayoutRunClusterText(text->text, runs);
+  EXPECT_EQ(CollectLayoutClusterText(runs), "A\tB\nC");
+  auto blob = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, tgfx::Matrix::I());
+  ASSERT_NE(blob, nullptr);
+  ExpectLayoutRunBlobViews(*blob, runs);
+  EXPECT_EQ(FlattenBlobGlyphs(*blob), FlattenLayoutRunGlyphs(runs));
+}
+
+PAGX_TEST(PAGXTest, VerticalTextLayoutRunsCarryClusterText) {
+  auto doc = pagx::PAGXDocument::Make(200, 300);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  doc->layers.push_back(layer);
+  layer->width = 200;
+  layer->height = 300;
+
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath);
+  ASSERT_NE(typeface, nullptr);
+
+  auto* textBox = doc->makeNode<pagx::TextBox>();
+  textBox->width = 150;
+  textBox->height = 250;
+  textBox->writingMode = pagx::WritingMode::Vertical;
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text =
+      "A\xE4\xB8\xAD"
+      "\tB\nC";
+  text->fontFamily = typeface->fontFamily();
+  text->fontStyle = typeface->fontStyle();
+  text->fontSize = 30;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  textBox->elements = {text, fill};
+  layer->contents = {textBox};
+
+  pagx::FontConfig fontConfig;
+  fontConfig.registerFont(fontPath, 0, typeface->fontFamily(), typeface->fontStyle());
+  doc->applyLayout(&fontConfig);
+
+  ASSERT_NE(text->glyphData, nullptr);
+  const auto& runs = text->glyphData->layoutRuns;
+  ASSERT_FALSE(runs.empty());
+  ExpectLayoutRunClusterText(text->text, runs);
+  EXPECT_EQ(CollectLayoutClusterText(runs), "A\xE4\xB8\xAD\tB\nC");
+  auto blob = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, tgfx::Matrix::I());
+  ASSERT_NE(blob, nullptr);
+  ExpectLayoutRunBlobViews(*blob, runs);
+  auto runGlyphs = CollectBlobRunGlyphs(*blob);
+  ASSERT_EQ(runGlyphs.size(), runs.size());
+  for (size_t i = 0; i < runs.size(); i++) {
+    EXPECT_EQ(runGlyphs[i], runs[i].glyphs);
+  }
+  EXPECT_EQ(FlattenBlobGlyphs(*blob), FlattenLayoutRunGlyphs(runs));
+}
+
+PAGX_TEST(PAGXTest, TextLayoutMixedFontRunsClusterTextConcatenatesInOrder) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto primaryPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto primary = tgfx::Typeface::MakeFromPath(primaryPath);
+  ASSERT_NE(primary, nullptr);
+  pagx::FontConfig fontConfig;
+  fontConfig.registerFont(primaryPath, 0, primary->fontFamily(), primary->fontStyle());
+  fontConfig.addFallbackFont(ProjectPath::Absolute("resources/font/NotoColorEmoji.ttf"), 0);
+
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "A\U0001F600B";
+  text->fontFamily = primary->fontFamily();
+  text->fontStyle = primary->fontStyle();
+  text->fontSize = 24;
+
+  pagx::LayoutContext layoutContext(&fontConfig);
+  pagx::TextLayoutParams params = {};
+  auto result =
+      pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({text}), params, &layoutContext);
+  auto* runs = result.getGlyphRuns(text);
+  ASSERT_NE(runs, nullptr);
+  EXPECT_GE(runs->size(), 2u);
+  ExpectLayoutRunClusterText(text->text, *runs);
+  EXPECT_EQ(CollectLayoutClusterText(*runs), "A\U0001F600B");
+  auto blob = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(*runs, tgfx::Matrix::I());
+  ASSERT_NE(blob, nullptr);
+  ExpectLayoutRunBlobViews(*blob, *runs);
+  auto runGlyphs = CollectBlobRunGlyphs(*blob);
+  ASSERT_EQ(runGlyphs.size(), runs->size());
+  for (size_t i = 0; i < runGlyphs.size(); i++) {
+    EXPECT_EQ(runGlyphs[i], (*runs)[i].glyphs);
+  }
+  EXPECT_EQ(FlattenBlobGlyphs(*blob), FlattenLayoutRunGlyphs(*runs));
+}
+
+PAGX_TEST(PAGXTest, TextLayoutMissingGlyphGapsFollowVisibleClusters) {
+  auto doc = pagx::PAGXDocument::Make(240, 120);
+  ASSERT_NE(doc, nullptr);
+  const auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath);
+  ASSERT_NE(typeface, nullptr);
+  pagx::FontConfig fontConfig = {};
+  fontConfig.registerFont(fontPath, 0, typeface->fontFamily(), typeface->fontStyle());
+  pagx::LayoutContext layoutContext(&fontConfig);
+  pagx::TextLayoutParams params = {};
+  const std::string missing = "\xCD\xB8";
+
+  const std::string middleSource = "A\xE4\xB8\xAD" + missing + "B";
+  auto* middleText = AddStandaloneTestText(doc.get(), typeface, middleSource);
+  auto middleResult = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({middleText}), params,
+                                               &layoutContext);
+  auto* middleRuns = middleResult.getGlyphRuns(middleText);
+  ASSERT_NE(middleRuns, nullptr);
+  ASSERT_EQ(middleRuns->size(), 1u);
+  const auto& middleRun = (*middleRuns)[0];
+  ASSERT_EQ(middleRun.glyphs.size(), 3u);
+  EXPECT_EQ(middleRun.clusterStarts, (std::vector<uint32_t>{0, 1, 6}));
+  EXPECT_EQ(middleRun.clusterEnds, (std::vector<uint32_t>{1, 4, 7}));
+  ExpectSourceSpans(middleRun.gapSpans, {{4, 6}});
+  EXPECT_EQ(middleRun.clusterText, middleSource);
+  EXPECT_EQ(middleRun.clusterOffsets, (std::vector<uint32_t>{0, 1, 4}));
+  auto middleBlob =
+      pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(*middleRuns, tgfx::Matrix::I());
+  ASSERT_NE(middleBlob, nullptr);
+  ExpectLayoutRunBlobViews(*middleBlob, *middleRuns);
+
+  const std::string prefixSource = missing + "A";
+  auto* prefixText = AddStandaloneTestText(doc.get(), typeface, prefixSource);
+  auto prefixResult = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({prefixText}), params,
+                                               &layoutContext);
+  auto* prefixRuns = prefixResult.getGlyphRuns(prefixText);
+  ASSERT_NE(prefixRuns, nullptr);
+  ASSERT_EQ(prefixRuns->size(), 1u);
+  EXPECT_EQ((*prefixRuns)[0].clusterStarts, (std::vector<uint32_t>{2}));
+  EXPECT_EQ((*prefixRuns)[0].clusterEnds, (std::vector<uint32_t>{3}));
+  ExpectSourceSpans((*prefixRuns)[0].gapSpans, {{0, 2}});
+  EXPECT_EQ((*prefixRuns)[0].clusterText, prefixSource);
+  EXPECT_EQ((*prefixRuns)[0].clusterOffsets, (std::vector<uint32_t>{0}));
+
+  const std::string tailSource = "A" + missing;
+  auto* tailText = AddStandaloneTestText(doc.get(), typeface, tailSource);
+  auto tailResult =
+      pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({tailText}), params, &layoutContext);
+  auto* tailRuns = tailResult.getGlyphRuns(tailText);
+  ASSERT_NE(tailRuns, nullptr);
+  ASSERT_EQ(tailRuns->size(), 1u);
+  EXPECT_EQ((*tailRuns)[0].clusterStarts, (std::vector<uint32_t>{0}));
+  EXPECT_EQ((*tailRuns)[0].clusterEnds, (std::vector<uint32_t>{1}));
+  ExpectSourceSpans((*tailRuns)[0].gapSpans, {{1, 3}});
+  EXPECT_EQ((*tailRuns)[0].clusterText, tailSource);
+  EXPECT_EQ((*tailRuns)[0].clusterOffsets, (std::vector<uint32_t>{0}));
+
+  const std::string missingOnlySource = missing + missing;
+  auto* missingOnlyText = AddStandaloneTestText(doc.get(), typeface, missingOnlySource);
+  auto missingOnlyResult = pagx::TextLayout::Layout(
+      pagx::TextLayout::MakeElements({missingOnlyText}), params, &layoutContext);
+  EXPECT_EQ(missingOnlyResult.getGlyphRuns(missingOnlyText), nullptr);
+}
+
+PAGX_TEST(PAGXTest, TextLayoutMissingGlyphGapsRespectOverflowHiddenBoundary) {
+  auto doc = pagx::PAGXDocument::Make(240, 120);
+  ASSERT_NE(doc, nullptr);
+  const auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath);
+  ASSERT_NE(typeface, nullptr);
+  pagx::FontConfig fontConfig = {};
+  fontConfig.registerFont(fontPath, 0, typeface->fontFamily(), typeface->fontStyle());
+  pagx::LayoutContext layoutContext(&fontConfig);
+  pagx::TextLayoutParams params = {};
+  params.boxWidth = 200.0f;
+  params.boxHeight = 45.0f;
+  params.lineHeight = 30.0f;
+  params.overflow = pagx::Overflow::Hidden;
+  const std::string missing = "\xCD\xB8";
+
+  const std::string visibleLineSource = "A" + missing + "\nB";
+  auto* visibleLineText = AddStandaloneTestText(doc.get(), typeface, visibleLineSource);
+  auto visibleLineResult = pagx::TextLayout::Layout(
+      pagx::TextLayout::MakeElements({visibleLineText}), params, &layoutContext);
+  auto* visibleLineRuns = visibleLineResult.getGlyphRuns(visibleLineText);
+  ASSERT_NE(visibleLineRuns, nullptr);
+  ASSERT_EQ(visibleLineRuns->size(), 1u);
+  ASSERT_EQ((*visibleLineRuns)[0].glyphs.size(), 1u);
+  ExpectSourceSpans((*visibleLineRuns)[0].gapSpans, {{1, 3}});
+  EXPECT_EQ((*visibleLineRuns)[0].clusterText, "A" + missing);
+
+  const std::string hiddenLineSource = "A\n" + missing + "B";
+  auto* hiddenLineText = AddStandaloneTestText(doc.get(), typeface, hiddenLineSource);
+  auto hiddenLineResult = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({hiddenLineText}),
+                                                   params, &layoutContext);
+  auto* hiddenLineRuns = hiddenLineResult.getGlyphRuns(hiddenLineText);
+  ASSERT_NE(hiddenLineRuns, nullptr);
+  ASSERT_EQ(hiddenLineRuns->size(), 1u);
+  ASSERT_EQ((*hiddenLineRuns)[0].glyphs.size(), 1u);
+  EXPECT_TRUE((*hiddenLineRuns)[0].gapSpans.empty());
+  EXPECT_EQ((*hiddenLineRuns)[0].clusterText, "A");
+
+  const std::string hiddenTailSource = "A\n" + missing;
+  auto* hiddenTailText = AddStandaloneTestText(doc.get(), typeface, hiddenTailSource);
+  auto hiddenTailResult = pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({hiddenTailText}),
+                                                   params, &layoutContext);
+  auto* hiddenTailRuns = hiddenTailResult.getGlyphRuns(hiddenTailText);
+  ASSERT_NE(hiddenTailRuns, nullptr);
+  ASSERT_EQ(hiddenTailRuns->size(), 1u);
+  ASSERT_EQ((*hiddenTailRuns)[0].glyphs.size(), 1u);
+  EXPECT_TRUE((*hiddenTailRuns)[0].gapSpans.empty());
+  EXPECT_EQ((*hiddenTailRuns)[0].clusterText, "A");
+
+  pagx::TextLayoutParams wrapParams = params;
+  wrapParams.boxWidth = 20.0f;
+  const std::string wrappedHiddenSource = "A " + missing + "B";
+  auto* wrappedHiddenText = AddStandaloneTestText(doc.get(), typeface, wrappedHiddenSource);
+  auto wrappedHiddenResult = pagx::TextLayout::Layout(
+      pagx::TextLayout::MakeElements({wrappedHiddenText}), wrapParams, &layoutContext);
+  auto* wrappedHiddenRuns = wrappedHiddenResult.getGlyphRuns(wrappedHiddenText);
+  ASSERT_NE(wrappedHiddenRuns, nullptr);
+  ASSERT_FALSE(wrappedHiddenRuns->empty());
+  for (const auto& run : *wrappedHiddenRuns) {
+    EXPECT_TRUE(run.gapSpans.empty());
+  }
+  EXPECT_EQ(CollectLayoutClusterText(*wrappedHiddenRuns).find(missing), std::string::npos);
+}
+
+PAGX_TEST(PAGXTest, BuildLayoutGlyphRunClusterTextOrderingAndFiltering) {
+  pagx::TextLayoutGlyphRun run = {};
+  std::string clusterText = {};
+  std::vector<uint32_t> clusterOffsets = {};
+
+  run.glyphs = {1};
+  run.clusterStarts = {0};
+  run.clusterEnds = {2};
+  ASSERT_TRUE(
+      pagx::BuildLayoutGlyphRunClusterText("fi", {}, run, nullptr, &clusterText, &clusterOffsets));
+  EXPECT_EQ(clusterText, "fi");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0}));
+
+  const std::string combining = "e\xCC\x81";
+  run.glyphs = {1, 2};
+  run.clusterStarts = {0, 0};
+  run.clusterEnds = {3, 3};
+  EXPECT_TRUE(pagx::BuildLayoutGlyphRunClusterText(combining, {}, run, nullptr, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, combining);
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0, 0}));
+
+  run.glyphs = {1, 2, 3};
+  run.clusterStarts = {2, 1, 0};
+  run.clusterEnds = {3, 2, 1};
+  EXPECT_TRUE(
+      pagx::BuildLayoutGlyphRunClusterText("ABC", {}, run, nullptr, &clusterText, &clusterOffsets));
+  EXPECT_EQ(clusterText, "ABC");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{2, 1, 0}));
+
+  const std::string gapSource = "A\xE4\xB8\xAD\t B\nC";
+  run.glyphs = {1, 2, 3};
+  run.clusterStarts = {0, 6, 8};
+  run.clusterEnds = {1, 7, 9};
+  EXPECT_TRUE(pagx::BuildLayoutGlyphRunClusterText(gapSource, {}, run, nullptr, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, "A\t B\nC");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0, 1, 4}));
+
+  run.glyphs = {1};
+  run.clusterStarts = {1};
+  run.clusterEnds = {3};
+  EXPECT_TRUE(pagx::BuildLayoutGlyphRunClusterText(" AB ", {}, run, nullptr, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, "AB");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0}));
+
+  run.glyphs = {1, 2, 3};
+  run.clusterStarts = {2, 0, 1};
+  run.clusterEnds = {3, 1, 2};
+  clusterText = "stale";
+  clusterOffsets = {9};
+  EXPECT_FALSE(
+      pagx::BuildLayoutGlyphRunClusterText("ABC", {}, run, nullptr, &clusterText, &clusterOffsets));
+  EXPECT_TRUE(clusterText.empty());
+  EXPECT_TRUE(clusterOffsets.empty());
+
+  run.glyphs = {1, 2, 3, 4};
+  run.clusterStarts = {1, 50, 2, 2};
+  run.clusterEnds = {99, 60, 2, 1};
+  clusterText = "stale";
+  clusterOffsets = {9};
+  EXPECT_FALSE(
+      pagx::BuildLayoutGlyphRunClusterText("AB", {}, run, nullptr, &clusterText, &clusterOffsets));
+  EXPECT_TRUE(clusterText.empty());
+  EXPECT_TRUE(clusterOffsets.empty());
+
+  run = pagx::TextLayoutGlyphRun();
+  clusterText = "stale";
+  clusterOffsets = {9};
+  EXPECT_FALSE(
+      pagx::BuildLayoutGlyphRunClusterText("AB", {}, run, nullptr, &clusterText, &clusterOffsets));
+  EXPECT_TRUE(clusterText.empty());
+  EXPECT_TRUE(clusterOffsets.empty());
+
+  run.glyphs = {1};
+  run.clusterStarts = {0};
+  run.clusterEnds = {1};
+  clusterText = "stale";
+  clusterOffsets = {9};
+  EXPECT_TRUE(
+      pagx::BuildLayoutGlyphRunClusterText("AB", {}, run, nullptr, &clusterText, &clusterOffsets));
+  EXPECT_EQ(clusterText, "A");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0}));
+  EXPECT_TRUE(pagx::BuildLayoutGlyphRunClusterText("AB", {}, run, nullptr, nullptr, nullptr));
+}
+
+PAGX_TEST(PAGXTest, BuildLayoutGlyphRunClusterTextExplicitGapEvidence) {
+  const std::string source =
+      "A\xCD\xB8"
+      "B";
+  std::vector<pagx::TextLayoutSourceSpan> allSpans = {{0, 1}, {3, 4}};
+  pagx::TextLayoutGlyphRun run = {};
+  run.glyphs = {1, 2};
+  run.clusterStarts = {0, 3};
+  run.clusterEnds = {1, 4};
+  run.gapSpans = {{1, 3}};
+  std::string clusterText = {};
+  std::vector<uint32_t> clusterOffsets = {};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(source, allSpans, run, nullptr, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, source);
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0, 1}));
+
+  run.gapSpans.clear();
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(source, allSpans, run, nullptr, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, "AB");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0, 1}));
+
+  const std::string prefixSource =
+      "\xCD\xB8"
+      "A";
+  pagx::TextLayoutGlyphRun prefixRun = {};
+  prefixRun.glyphs = {1};
+  prefixRun.clusterStarts = {2};
+  prefixRun.clusterEnds = {3};
+  prefixRun.gapSpans = {{0, 2}};
+  std::vector<pagx::TextLayoutSourceSpan> prefixSpans = {{2, 3}};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(prefixSource, prefixSpans, prefixRun, nullptr,
+                                                   &clusterText, &clusterOffsets));
+  EXPECT_EQ(clusterText, prefixSource);
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0}));
+
+  const std::string tailSource = "A\xCD\xB8";
+  pagx::TextLayoutGlyphRun tailRun = {};
+  tailRun.glyphs = {1};
+  tailRun.clusterStarts = {0};
+  tailRun.clusterEnds = {1};
+  tailRun.gapSpans = {{1, 3}};
+  std::vector<pagx::TextLayoutSourceSpan> tailSpans = {{0, 1}};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(tailSource, tailSpans, tailRun, nullptr,
+                                                   &clusterText, &clusterOffsets));
+  EXPECT_EQ(clusterText, tailSource);
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0}));
+}
+
+PAGX_TEST(PAGXTest, BuildLayoutGlyphRunClusterTextExplicitGapSplitting) {
+  const std::string source =
+      "A\xCD\xB8"
+      "B";
+  std::vector<pagx::TextLayoutSourceSpan> allSpans = {{0, 1}, {3, 4}};
+  pagx::TextLayoutGlyphRun run = {};
+  run.glyphs = {1, 2};
+  run.clusterStarts = {0, 3};
+  run.clusterEnds = {1, 4};
+  run.gapSpans = {{1, 3}};
+  std::string clusterText = {};
+  std::vector<uint32_t> clusterOffsets = {};
+  std::vector<size_t> firstGlyph = {0};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(source, allSpans, run, &firstGlyph, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, "A");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0}));
+  std::vector<size_t> secondGlyph = {1};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(source, allSpans, run, &secondGlyph,
+                                                   &clusterText, &clusterOffsets));
+  EXPECT_EQ(clusterText,
+            "\xCD\xB8"
+            "B");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0}));
+
+  std::vector<size_t> duplicateGlyph = {0, 0};
+  clusterText = "stale";
+  clusterOffsets = {9};
+  EXPECT_FALSE(pagx::BuildLayoutGlyphRunClusterText(source, allSpans, run, &duplicateGlyph,
+                                                    &clusterText, &clusterOffsets));
+  EXPECT_TRUE(clusterText.empty());
+  EXPECT_TRUE(clusterOffsets.empty());
+}
+
+PAGX_TEST(PAGXTest, LayoutGlyphSourceIndexPreparedRunsAvoidDuplicateGaps) {
+  const std::string source =
+      "A\xCD\xB8"
+      "B";
+  const std::vector<pagx::TextLayoutSourceSpan> allSpans = {{0, 1}, {3, 4}};
+  pagx::LayoutGlyphSourceIndex sourceIndex = {};
+  ASSERT_TRUE(sourceIndex.prepare(source, allSpans));
+  EXPECT_TRUE(sourceIndex.isValid());
+  EXPECT_EQ(std::string(sourceIndex.getSourceText()), source);
+  ExpectSourceSpans(sourceIndex.getGlobalSpans(), allSpans);
+
+  pagx::LayoutGlyphSourceIndex invalidIndex = {};
+  ASSERT_TRUE(invalidIndex.prepare("AB", {}));
+  EXPECT_TRUE(invalidIndex.isValid());
+  EXPECT_TRUE(invalidIndex.getGlobalSpans().empty());
+  EXPECT_FALSE(invalidIndex.prepare("", {}));
+  EXPECT_FALSE(invalidIndex.isValid());
+  EXPECT_TRUE(invalidIndex.getSourceText().empty());
+  EXPECT_TRUE(invalidIndex.getGlobalSpans().empty());
+  EXPECT_FALSE(invalidIndex.prepare("AB", {{0, 2}, {1, 2}}));
+  EXPECT_FALSE(invalidIndex.isValid());
+  EXPECT_TRUE(invalidIndex.getGlobalSpans().empty());
+  const std::string multibyte = "A\xE4\xB8\xAD";
+  EXPECT_FALSE(invalidIndex.prepare(multibyte, {{2, 4}}));
+  EXPECT_FALSE(invalidIndex.isValid());
+  EXPECT_TRUE(invalidIndex.getGlobalSpans().empty());
+
+  pagx::LayoutGlyphSourceIndex derivedIndex = {};
+  ASSERT_TRUE(derivedIndex.prepare("AB", {}));
+  EXPECT_TRUE(derivedIndex.isValid());
+  EXPECT_TRUE(derivedIndex.getGlobalSpans().empty());
+  pagx::TextLayoutGlyphRun derivedRun = {};
+  derivedRun.glyphs = {1, 2};
+  derivedRun.clusterStarts = {0, 1};
+  derivedRun.clusterEnds = {1, 2};
+  std::string clusterText = {};
+  std::vector<uint32_t> clusterOffsets = {};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(derivedIndex, derivedRun, nullptr, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, "AB");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0, 1}));
+
+  pagx::TextLayoutGlyphRun run = {};
+  run.glyphs = {1, 2};
+  run.clusterStarts = {0, 3};
+  run.clusterEnds = {1, 4};
+  run.gapSpans = {{1, 3}};
+  clusterText = "stale";
+  clusterOffsets = {9};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(sourceIndex, run, nullptr, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, source);
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0, 1}));
+
+  run.gapSpans = {{1, 3}, {1, 3}};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(sourceIndex, run, nullptr, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, source);
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0, 1}));
+
+  std::vector<size_t> firstGlyph = {0};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(sourceIndex, run, &firstGlyph, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, "A");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0}));
+  const std::string firstText = clusterText;
+  std::vector<size_t> secondGlyph = {1};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(sourceIndex, run, &secondGlyph, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText,
+            "\xCD\xB8"
+            "B");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0}));
+  EXPECT_EQ(firstText + clusterText, source);
+
+  pagx::TextLayoutGlyphRun firstRun = {};
+  firstRun.glyphs = {1};
+  firstRun.clusterStarts = {0};
+  firstRun.clusterEnds = {1};
+  firstRun.gapSpans = {{1, 3}};
+  pagx::TextLayoutGlyphRun secondRun = {};
+  secondRun.glyphs = {2};
+  secondRun.clusterStarts = {3};
+  secondRun.clusterEnds = {4};
+  secondRun.gapSpans = {{1, 3}};
+  std::string firstRunText = {};
+  std::vector<uint32_t> firstRunOffsets = {};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(sourceIndex, firstRun, nullptr, &firstRunText,
+                                                   &firstRunOffsets));
+  EXPECT_EQ(firstRunText, "A");
+  EXPECT_EQ(firstRunOffsets, (std::vector<uint32_t>{0}));
+  std::string secondRunText = {};
+  std::vector<uint32_t> secondRunOffsets = {};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(sourceIndex, secondRun, nullptr, &secondRunText,
+                                                   &secondRunOffsets));
+  EXPECT_EQ(secondRunText,
+            "\xCD\xB8"
+            "B");
+  EXPECT_EQ(secondRunOffsets, (std::vector<uint32_t>{0}));
+  EXPECT_EQ(firstRunText + secondRunText, source);
+
+  run.gapSpans.clear();
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(sourceIndex, run, nullptr, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, "AB");
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{0, 1}));
+
+  pagx::TextLayoutGlyphRun reverseRun = {};
+  reverseRun.glyphs = {1, 2};
+  reverseRun.clusterStarts = {3, 0};
+  reverseRun.clusterEnds = {4, 1};
+  reverseRun.gapSpans = {{1, 3}};
+  ASSERT_TRUE(pagx::BuildLayoutGlyphRunClusterText(sourceIndex, reverseRun, nullptr, &clusterText,
+                                                   &clusterOffsets));
+  EXPECT_EQ(clusterText, source);
+  EXPECT_EQ(clusterOffsets, (std::vector<uint32_t>{1, 0}));
+
+  clusterText = "stale";
+  clusterOffsets = {9};
+  EXPECT_FALSE(pagx::BuildLayoutGlyphRunClusterText(invalidIndex, run, nullptr, &clusterText,
+                                                    &clusterOffsets));
+  EXPECT_TRUE(clusterText.empty());
+  EXPECT_TRUE(clusterOffsets.empty());
+}
+
+PAGX_TEST(PAGXTest, TextLayoutHebrewUsesLogicalClusterText) {
+  auto doc = pagx::PAGXDocument::Make(240, 120);
+  ASSERT_NE(doc, nullptr);
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansHebrew-Regular.ttf");
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath);
+  ASSERT_NE(typeface, nullptr);
+  pagx::FontConfig fontConfig;
+  fontConfig.registerFont(fontPath, 0, typeface->fontFamily(), typeface->fontStyle());
+  pagx::LayoutContext layoutContext(&fontConfig);
+  pagx::TextLayoutParams params = {};
+
+  const std::string hebrewText = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+  auto* text = doc->makeNode<pagx::Text>();
+  ASSERT_NE(text, nullptr);
+  text->text = hebrewText;
+  text->fontFamily = typeface->fontFamily();
+  text->fontStyle = typeface->fontStyle();
+  text->fontSize = 24;
+  auto result =
+      pagx::TextLayout::Layout(pagx::TextLayout::MakeElements({text}), params, &layoutContext);
+  auto* runs = result.getGlyphRuns(text);
+  ASSERT_NE(runs, nullptr);
+  ASSERT_EQ(runs->size(), 1u);
+  ExpectLayoutRunClusterText(hebrewText, *runs);
+  EXPECT_EQ((*runs)[0].clusterText, hebrewText);
+  EXPECT_EQ((*runs)[0].clusterOffsets, (std::vector<uint32_t>{6, 4, 2, 0}));
+}
+
+PAGX_TEST(PAGXTest, TextLayoutHebrewLatinMixedRunsPreserveOffsetsAndSource) {
+  auto doc = pagx::PAGXDocument::Make(300, 120);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 300;
+  layer->height = 120;
+  doc->layers.push_back(layer);
+
+  const auto latinPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  const auto hebrewPath = ProjectPath::Absolute("resources/font/NotoSansHebrew-Regular.ttf");
+  auto latinTypeface = tgfx::Typeface::MakeFromPath(latinPath);
+  auto hebrewTypeface = tgfx::Typeface::MakeFromPath(hebrewPath);
+  ASSERT_NE(latinTypeface, nullptr);
+  ASSERT_NE(hebrewTypeface, nullptr);
+  pagx::FontConfig fontConfig = {};
+  fontConfig.registerFont(latinPath, 0, latinTypeface->fontFamily(), latinTypeface->fontStyle());
+  fontConfig.addFallbackFont(hebrewPath, 0);
+
+  const std::string mixedSource = "AB\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+  auto* text = AddTestLayoutText(doc.get(), layer, latinTypeface, mixedSource);
+  doc->applyLayout(&fontConfig);
+  ASSERT_NE(text->glyphData, nullptr);
+  const auto& runs = text->glyphData->layoutRuns;
+  ASSERT_EQ(runs.size(), 2u);
+  ExpectLayoutRunClusterText(mixedSource, runs);
+  EXPECT_EQ(CollectLayoutClusterText(runs), mixedSource);
+  EXPECT_EQ(runs[0].clusterStarts, (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(runs[0].clusterEnds, (std::vector<uint32_t>{1, 2}));
+  EXPECT_EQ(runs[0].clusterText, "AB");
+  EXPECT_EQ(runs[0].clusterOffsets, (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(runs[1].clusterStarts, (std::vector<uint32_t>{8, 6, 4, 2}));
+  EXPECT_EQ(runs[1].clusterEnds, (std::vector<uint32_t>{10, 8, 6, 4}));
+  EXPECT_EQ(runs[1].clusterText, "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D");
+  EXPECT_EQ(runs[1].clusterOffsets, (std::vector<uint32_t>{6, 4, 2, 0}));
+
+  std::vector<pagx::TextLayoutSourceSpan> allSpans = {};
+  for (const auto& run : runs) {
+    for (size_t i = 0; i < run.clusterStarts.size(); i++) {
+      allSpans.push_back({run.clusterStarts[i], run.clusterEnds[i]});
+    }
+  }
+  pagx::LayoutGlyphSourceIndex sourceIndex = {};
+  ASSERT_TRUE(sourceIndex.prepare(mixedSource, allSpans));
+  for (size_t i = 0; i < runs.size(); i++) {
+    std::string runText = {};
+    std::vector<uint32_t> runOffsets = {};
+    ASSERT_TRUE(
+        pagx::BuildLayoutGlyphRunClusterText(sourceIndex, runs[i], nullptr, &runText, &runOffsets))
+        << "runIndex=" << i;
+    EXPECT_EQ(runText, runs[i].clusterText) << "runIndex=" << i;
+    EXPECT_EQ(runOffsets, runs[i].clusterOffsets) << "runIndex=" << i;
+  }
+
+  auto layoutBlob = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, tgfx::Matrix::I());
+  ASSERT_NE(layoutBlob, nullptr);
+  ExpectLayoutRunBlobViews(*layoutBlob, runs);
+
+  ASSERT_TRUE(pagx::FontEmbedder().embed(doc.get()));
+  ASSERT_EQ(text->glyphRuns.size(), 2u);
+  ASSERT_NE(text->glyphRuns[0], nullptr);
+  ASSERT_NE(text->glyphRuns[1], nullptr);
+  EXPECT_EQ(text->glyphRuns[0]->clusterText, "AB");
+  EXPECT_EQ(text->glyphRuns[0]->clusterOffsets, (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(text->glyphRuns[0]->glyphUnicodeSequences, (std::vector<std::string>{"A", "B"}));
+  EXPECT_EQ(text->glyphRuns[1]->clusterText, "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D");
+  EXPECT_EQ(text->glyphRuns[1]->clusterOffsets, (std::vector<uint32_t>{6, 4, 2, 0}));
+  EXPECT_EQ(text->glyphRuns[1]->glyphUnicodeSequences,
+            (std::vector<std::string>{"\xD7\x9D", "\xD7\x95", "\xD7\x9C", "\xD7\xA9"}));
+
+  auto mappingTable = pagx::GlyphRunRenderer::BuildMappingTable(*doc);
+  ASSERT_NE(mappingTable, nullptr);
+  pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I(), mappingTable.get());
+  ASSERT_NE(text->glyphData->textBlob, nullptr);
+  auto views = ReadBlobRunViews(*text->glyphData->textBlob);
+  ASSERT_EQ(views.size(), 2u);
+  EXPECT_EQ(views[0].text, "AB");
+  EXPECT_EQ(views[0].clusterOffsets, (std::vector<uint32_t>{0, 1}));
+  ASSERT_NE(views[0].runText, nullptr);
+  EXPECT_EQ(views[0].runText->text, "AB");
+  EXPECT_EQ(views[0].runText->clusters, (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(views[1].text, "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D");
+  EXPECT_EQ(views[1].clusterOffsets, (std::vector<uint32_t>{6, 4, 2, 0}));
+  ASSERT_NE(views[1].runText, nullptr);
+  EXPECT_EQ(views[1].runText->text, "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D");
+  EXPECT_EQ(views[1].runText->clusters, (std::vector<uint32_t>{6, 4, 2, 0}));
+}
+
+PAGX_TEST(PAGXTest, NotifyChangeReshapeUpdatesLayoutClusterText) {
+  auto doc = pagx::PAGXDocument::Make(240, 140);
+  auto* textLayer = MakeTextLayer(doc.get(), "Hello", 20, {0, 0, 0, 1});
+  doc->layers.push_back(textLayer);
+
+  pagx::FontConfig fontConfig;
+  for (const auto& fontPath : GetFallbackFontPaths()) {
+    fontConfig.addFallbackFont(fontPath, 0);
+  }
+  doc->applyLayout(&fontConfig);
+
+  pagx::Text* text = nullptr;
+  for (auto* element : textLayer->contents) {
+    if (element->nodeType() == pagx::NodeType::Group) {
+      for (auto* child : static_cast<pagx::Group*>(element)->elements) {
+        if (child->nodeType() == pagx::NodeType::Text) {
+          text = static_cast<pagx::Text*>(child);
+        }
+      }
+    }
+  }
+  ASSERT_NE(text, nullptr);
+  ASSERT_NE(text->glyphData, nullptr);
+  ExpectLayoutRunClusterText(text->text, text->glyphData->layoutRuns);
+  EXPECT_EQ(CollectLayoutClusterText(text->glyphData->layoutRuns), "Hello");
+
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_NE(text->glyphData->textBlob, nullptr);
+  auto helloViews = ReadBlobRunViews(*text->glyphData->textBlob);
+  ASSERT_EQ(helloViews.size(), 1u);
+  EXPECT_EQ(helloViews[0].text, "Hello");
+  EXPECT_EQ(helloViews[0].clusterOffsets, (std::vector<uint32_t>{0, 1, 2, 3, 4}));
+  EXPECT_EQ(helloViews[0].glyphs, FlattenLayoutRunGlyphs(text->glyphData->layoutRuns));
+  ASSERT_NE(helloViews[0].runText, nullptr);
+
+  text->text = "A\tB\nC";
+  doc->notifyChange({text}, true);
+  ASSERT_FALSE(text->glyphData->layoutRuns.empty());
+  ExpectLayoutRunClusterText(text->text, text->glyphData->layoutRuns);
+  EXPECT_EQ(CollectLayoutClusterText(text->glyphData->layoutRuns), "A\tB\nC");
+  ASSERT_NE(text->glyphData->textBlob, nullptr);
+  auto updatedViews = ReadBlobRunViews(*text->glyphData->textBlob);
+  ASSERT_EQ(updatedViews.size(), 1u);
+  EXPECT_EQ(updatedViews[0].text, "A\tB\nC");
+  EXPECT_EQ(updatedViews[0].clusterOffsets, (std::vector<uint32_t>{0, 1, 3}));
+  EXPECT_EQ(updatedViews[0].glyphs, FlattenLayoutRunGlyphs(text->glyphData->layoutRuns));
+}
+
+PAGX_TEST(PAGXTest, TextHolderClusterTextUpdatesAndClearsWhenLayoutEmpty) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath);
+  ASSERT_NE(typeface, nullptr);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "Hi";
+  text->fontFamily = typeface->fontFamily();
+  text->fontStyle = typeface->fontStyle();
+  text->fontSize = 24;
+
+  pagx::FontConfig fontConfig;
+  fontConfig.registerFont(fontPath, 0, typeface->fontFamily(), typeface->fontStyle());
+
+  tgfx::Font font(typeface, 12);
+  auto initialBlob = tgfx::TextBlob::MakeFrom("old", font);
+  ASSERT_NE(initialBlob, nullptr);
+  auto runtimeText = tgfx::Text::Make(initialBlob);
+  ASSERT_NE(runtimeText, nullptr);
+
+  pagx::RuntimeTarget target;
+  target.setObject(runtimeText);
+  pagx::TextGlyphParams glyph = {};
+  glyph.text = text->text;
+  glyph.fontFamily = text->fontFamily;
+  glyph.fontStyle = text->fontStyle;
+  glyph.fontSize = text->fontSize;
+  pagx::TextLayoutParams holderParams = {};
+  pagx::TextHolder holder(holderParams);
+  holder.addEntry(text, &target, glyph, tgfx::Matrix::I(), 0.0f, 0.0f);
+
+  holder.apply(text, "text", pagx::KeyValue{std::string("A\tB\nC")}, 1.0f);
+  EXPECT_TRUE(holder.isDirty());
+  holder.flush(&fontConfig);
+  ASSERT_NE(runtimeText->textBlob(), nullptr);
+  auto updatedViews = ReadBlobRunViews(*runtimeText->textBlob());
+  ASSERT_EQ(updatedViews.size(), 1u);
+  EXPECT_EQ(updatedViews[0].text, "A\tB\nC");
+  EXPECT_EQ(updatedViews[0].clusterOffsets, (std::vector<uint32_t>{0, 1, 3}));
+  EXPECT_EQ(updatedViews[0].glyphs.size(), 3u);
+  ASSERT_NE(updatedViews[0].runText, nullptr);
+  std::vector<tgfx::Point> threeAnchors = {tgfx::Point::Make(1, 2), tgfx::Point::Make(3, 4),
+                                           tgfx::Point::Make(5, 6)};
+  runtimeText->setTextBlob(runtimeText->textBlob(), threeAnchors);
+  ASSERT_EQ(runtimeText->anchors().size(), 3u);
+
+  holder.apply(text, "text", pagx::KeyValue{std::string("Next")}, 1.0f);
+  holder.flush(&fontConfig);
+  ASSERT_NE(runtimeText->textBlob(), nullptr);
+  auto nextViews = ReadBlobRunViews(*runtimeText->textBlob());
+  ASSERT_EQ(nextViews.size(), 1u);
+  EXPECT_EQ(nextViews[0].text, "Next");
+  EXPECT_EQ(nextViews[0].clusterOffsets, (std::vector<uint32_t>{0, 1, 2, 3}));
+  EXPECT_EQ(nextViews[0].glyphs.size(), 4u);
+  ASSERT_NE(nextViews[0].runText, nullptr);
+  std::vector<tgfx::Point> fourAnchors = {tgfx::Point::Make(1, 2), tgfx::Point::Make(3, 4),
+                                          tgfx::Point::Make(5, 6), tgfx::Point::Make(7, 8)};
+  runtimeText->setTextBlob(runtimeText->textBlob(), fourAnchors);
+  ASSERT_EQ(runtimeText->anchors().size(), 4u);
+
+  holder.apply(text, "text", pagx::KeyValue{std::string("")}, 1.0f);
+  holder.flush(&fontConfig);
+  EXPECT_EQ(runtimeText->textBlob(), nullptr);
+  EXPECT_TRUE(runtimeText->anchors().empty());
+}
+
+PAGX_TEST(PAGXTest, PAGSceneViewModelReshapeUpdatesAndClearsClusterText) {
+  auto doc = pagx::PAGXImporter::FromXML(
+      R"(<pagx version="1.0" width="300" height="120" viewModel="@MainVM">
+  <Resources>
+    <ViewModel id="MainVM">
+      <Property id="title" name="title" type="String" default="Hello"/>
+    </ViewModel>
+  </Resources>
+  <Layer width="300" height="120">
+    <Text id="vmText" text="Hello" fontFamily="NotoSansSC" fontSize="24" position="10,60"/>
+    <Fill color="#000000"/>
+  </Layer>
+  <DataBind source="$vm.title" target="@vmText" channel="text"/>
+</pagx>)");
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  auto* text = doc->findNode<pagx::Text>("vmText");
+  ASSERT_NE(text, nullptr);
+  pagx::FontConfig fontConfig;
+  fontConfig.addFallbackFont(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"), 0);
+  doc->applyLayout(&fontConfig);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(300, 120);
+  ASSERT_NE(surface, nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+
+  auto* binding = scene->mutableBinding();
+  ASSERT_NE(binding, nullptr);
+  auto runtimeText = binding->get<tgfx::Text>(text);
+  ASSERT_NE(runtimeText, nullptr);
+  ASSERT_NE(runtimeText->textBlob(), nullptr);
+  auto helloViews = ReadBlobRunViews(*runtimeText->textBlob());
+  ASSERT_EQ(helloViews.size(), 1u);
+  EXPECT_EQ(helloViews[0].text, "Hello");
+  EXPECT_EQ(helloViews[0].clusterOffsets, (std::vector<uint32_t>{0, 1, 2, 3, 4}));
+  EXPECT_EQ(helloViews[0].glyphs.size(), 5u);
+  ASSERT_NE(helloViews[0].runText, nullptr);
+
+  scene->viewModel()->propertyString("title")->value("A B");
+  ASSERT_TRUE(scene->draw(surface));
+  ASSERT_NE(runtimeText->textBlob(), nullptr);
+  auto updatedViews = ReadBlobRunViews(*runtimeText->textBlob());
+  ASSERT_EQ(updatedViews.size(), 1u);
+  EXPECT_EQ(updatedViews[0].text, "A B");
+  EXPECT_EQ(updatedViews[0].clusterOffsets, (std::vector<uint32_t>{0, 1, 2}));
+  EXPECT_EQ(updatedViews[0].glyphs.size(), 3u);
+  ASSERT_NE(updatedViews[0].runText, nullptr);
+
+  scene->viewModel()->propertyString("title")->value("");
+  ASSERT_TRUE(scene->draw(surface));
+  EXPECT_EQ(runtimeText->textBlob(), nullptr);
+}
+
+PAGX_TEST(PAGXTest, TextBlobCacheDistinguishesSameGeometryDifferentTrustedSource) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+
+  auto* textA = doc->makeNode<pagx::Text>();
+  textA->text = "AB";
+  auto* runA = AddTestGlyphRun(doc.get(), textA, font, {1, 2});
+  runA->clusterText = "AB";
+  runA->clusterOffsets = {0, 1};
+  runA->glyphUnicodeSequences = {"A", "B"};
+
+  auto* textB = doc->makeNode<pagx::Text>();
+  textB->text = "CD";
+  auto* runB = AddTestGlyphRun(doc.get(), textB, font, {1, 2});
+  runB->clusterText = "CD";
+  runB->clusterOffsets = {0, 1};
+  runB->glyphUnicodeSequences = {"C", "D"};
+
+  auto* textC = doc->makeNode<pagx::Text>();
+  textC->text = "RAW";
+  auto* runC = AddTestGlyphRun(doc.get(), textC, font, {1, 2});
+  runC->clusterText = "AB";
+  runC->clusterOffsets = {0, 1};
+  runC->glyphUnicodeSequences = {"A", "B"};
+
+  auto* layerA = doc->makeNode<pagx::Layer>();
+  layerA->width = 200;
+  layerA->height = 100;
+  auto* fillA = doc->makeNode<pagx::Fill>();
+  layerA->contents = {textA, textC, fillA};
+  doc->layers.push_back(layerA);
+
+  auto* layerB = doc->makeNode<pagx::Layer>();
+  layerB->width = 200;
+  layerB->height = 100;
+  auto* fillB = doc->makeNode<pagx::Fill>();
+  layerB->contents = {textB, fillB};
+  doc->layers.push_back(layerB);
+
+  doc->applyLayout();
+  auto layer = pagx::LayerBuilder::Build(doc.get());
+  ASSERT_NE(layer, nullptr);
+  ASSERT_NE(textA->glyphData->textBlob, nullptr);
+  ASSERT_NE(textB->glyphData->textBlob, nullptr);
+  ASSERT_NE(textC->glyphData->textBlob, nullptr);
+  auto viewsA = ReadBlobRunViews(*textA->glyphData->textBlob);
+  auto viewsB = ReadBlobRunViews(*textB->glyphData->textBlob);
+  auto viewsC = ReadBlobRunViews(*textC->glyphData->textBlob);
+  ASSERT_EQ(viewsA.size(), 1u);
+  ASSERT_EQ(viewsB.size(), 1u);
+  ASSERT_EQ(viewsC.size(), 1u);
+  const std::vector<tgfx::GlyphID> expectedGlyphs = {1, 2};
+  EXPECT_EQ(viewsA[0].glyphs, expectedGlyphs);
+  EXPECT_EQ(viewsA[0].text, "AB");
+  EXPECT_EQ(viewsA[0].clusterOffsets, (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(viewsB[0].glyphs, expectedGlyphs);
+  EXPECT_EQ(viewsB[0].text, "CD");
+  EXPECT_EQ(viewsB[0].clusterOffsets, (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(viewsC[0].glyphs, expectedGlyphs);
+  EXPECT_EQ(viewsC[0].text, "AB");
+  EXPECT_EQ(viewsC[0].clusterOffsets, (std::vector<uint32_t>{0, 1}));
+  auto runMapsA = CollectBlobRunUnicodeMaps(*textA->glyphData->textBlob);
+  ASSERT_EQ(runMapsA.size(), 1u);
+  const std::vector<tgfx::Unichar> expectedMapA = {0, 'A', 'B'};
+  ExpectGlyphUnicodeMap(runMapsA[0], expectedMapA);
+  auto runMapsB = CollectBlobRunUnicodeMaps(*textB->glyphData->textBlob);
+  ASSERT_EQ(runMapsB.size(), 1u);
+  const std::vector<tgfx::Unichar> expectedMapB = {0, 'C', 'D'};
+  ExpectGlyphUnicodeMap(runMapsB[0], expectedMapB);
+  auto typefaceA = GetBlobRunTypeface(*textA->glyphData->textBlob, 0);
+  auto typefaceB = GetBlobRunTypeface(*textB->glyphData->textBlob, 0);
+  ASSERT_NE(typefaceA, nullptr);
+  ASSERT_NE(typefaceB, nullptr);
+  EXPECT_NE(typefaceA, typefaceB);
+  EXPECT_NE(textA->glyphData->textBlob, textB->glyphData->textBlob);
+  EXPECT_EQ(textA->glyphData->textBlob, textC->glyphData->textBlob);
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererNonMonotonicClusterMetadataValidation) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 3, 1000);
+
+  auto* orderedText = doc->makeNode<pagx::Text>();
+  auto* orderedRun = AddTestGlyphRun(doc.get(), orderedText, font, {1, 2, 3});
+  orderedRun->clusterText = "ABC";
+  orderedRun->clusterOffsets = {0, 2, 1};
+
+  auto* baselineText = doc->makeNode<pagx::Text>();
+  AddTestGlyphRun(doc.get(), baselineText, font, {1, 2, 3});
+
+  auto* monotonicText = doc->makeNode<pagx::Text>();
+  auto* monotonicRun = AddTestGlyphRun(doc.get(), monotonicText, font, {1, 2, 3});
+  monotonicRun->clusterText = "ABC";
+  monotonicRun->clusterOffsets = {0, 2, 1};
+
+  auto* disconnectedText = doc->makeNode<pagx::Text>();
+  auto* disconnectedRun = AddTestGlyphRun(doc.get(), disconnectedText, font, {1, 2, 3});
+  disconnectedRun->clusterText = "ABC";
+  disconnectedRun->clusterOffsets = {0, 1, 0};
+
+  auto* missingOffsetsText = doc->makeNode<pagx::Text>();
+  auto* missingOffsetsRun = AddTestGlyphRun(doc.get(), missingOffsetsText, font, {1, 2, 3});
+  missingOffsetsRun->clusterText = "ABC";
+
+  auto* unmarkedText = doc->makeNode<pagx::Text>();
+  AddTestGlyphRun(doc.get(), unmarkedText, font, {1, 2, 3});
+
+  pagx::GlyphRunRenderer::BuildTextBlob(orderedText, tgfx::Matrix::I());
+  pagx::GlyphRunRenderer::BuildTextBlob(baselineText, tgfx::Matrix::I());
+  pagx::GlyphRunRenderer::BuildTextBlob(monotonicText, tgfx::Matrix::I());
+  pagx::GlyphRunRenderer::BuildTextBlob(disconnectedText, tgfx::Matrix::I());
+  pagx::GlyphRunRenderer::BuildTextBlob(missingOffsetsText, tgfx::Matrix::I());
+  pagx::GlyphRunRenderer::BuildTextBlob(unmarkedText, tgfx::Matrix::I());
+
+  ASSERT_NE(baselineText->glyphData, nullptr);
+  ASSERT_NE(baselineText->glyphData->textBlob, nullptr);
+  auto baselineBounds = baselineText->glyphData->textBlob->getBounds();
+  const std::vector<tgfx::GlyphID> expectedGlyphs = {1, 2, 3};
+  const std::vector<pagx::Text*> runTextTexts = {orderedText, monotonicText};
+  for (auto* text : runTextTexts) {
+    ASSERT_NE(text->glyphData, nullptr);
+    ASSERT_NE(text->glyphData->textBlob, nullptr);
+    EXPECT_EQ(text->glyphData->textBlob->getBounds(), baselineBounds);
+    auto views = ReadBlobRunViews(*text->glyphData->textBlob);
+    ASSERT_EQ(views.size(), 1u);
+    EXPECT_EQ(views[0].glyphs, expectedGlyphs);
+    EXPECT_EQ(views[0].text, "ABC");
+    EXPECT_EQ(views[0].clusterOffsets, (std::vector<uint32_t>{0, 2, 1}));
+    ASSERT_NE(views[0].runText, nullptr);
+    EXPECT_EQ(views[0].runText->text, "ABC");
+    EXPECT_EQ(views[0].runText->clusters, (std::vector<uint32_t>{0, 2, 1}));
+  }
+
+  const std::vector<pagx::Text*> noRunTextTexts = {baselineText, disconnectedText,
+                                                   missingOffsetsText, unmarkedText};
+  for (auto* text : noRunTextTexts) {
+    ASSERT_NE(text->glyphData, nullptr);
+    ASSERT_NE(text->glyphData->textBlob, nullptr);
+    EXPECT_EQ(text->glyphData->textBlob->getBounds(), baselineBounds);
+    auto views = ReadBlobRunViews(*text->glyphData->textBlob);
+    ASSERT_EQ(views.size(), 1u);
+    EXPECT_EQ(views[0].glyphs, expectedGlyphs);
+    EXPECT_TRUE(views[0].text.empty());
+    EXPECT_TRUE(views[0].clusterOffsets.empty());
+    EXPECT_EQ(views[0].runText, nullptr);
+  }
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererHandlesAbnormalUnitsPerEm) {
+  const int unitsValues[3] = {0, 1, -16};
+  float widths[3] = {0, 0, 0};
+  for (size_t i = 0; i < 3; i++) {
+    auto doc = pagx::PAGXDocument::Make(100, 100);
+    auto* font = MakeEmbeddedTestFont(doc.get(), 1, unitsValues[i]);
+    auto* text = doc->makeNode<pagx::Text>();
+    text->text = "A";
+    auto* run = doc->makeNode<pagx::GlyphRun>();
+    run->font = font;
+    run->fontSize = 20;
+    run->glyphs = {1};
+    text->glyphRuns.push_back(run);
+
+    pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I());
+    ASSERT_NE(text->glyphData->textBlob, nullptr) << "unitsPerEm=" << unitsValues[i];
+    auto views = ReadBlobRunViews(*text->glyphData->textBlob);
+    ASSERT_EQ(views.size(), 1u);
+    EXPECT_TRUE(views[0].text.empty());
+    EXPECT_TRUE(views[0].clusterOffsets.empty());
+    EXPECT_EQ(views[0].runText, nullptr);
+    auto runGlyphs = CollectBlobRunGlyphs(*text->glyphData->textBlob);
+    ASSERT_EQ(runGlyphs.size(), 1u);
+    const std::vector<tgfx::GlyphID> expectedGlyphs = {1};
+    EXPECT_EQ(runGlyphs[0], expectedGlyphs);
+    auto runMaps = CollectBlobRunUnicodeMaps(*text->glyphData->textBlob);
+    ASSERT_EQ(runMaps.size(), 1u);
+    EXPECT_TRUE(runMaps[0].empty());
+    auto bounds = text->glyphData->textBlob->getBounds();
+    EXPECT_TRUE(std::isfinite(bounds.width()));
+    EXPECT_TRUE(std::isfinite(bounds.height()));
+    EXPECT_GT(bounds.width(), 0.0f);
+    EXPECT_GT(bounds.height(), 0.0f);
+    widths[i] = bounds.width();
+  }
+  EXPECT_FLOAT_EQ(widths[0], widths[1]);
+  EXPECT_FLOAT_EQ(widths[2], widths[1]);
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererExplicitClusterRunViewMatchesUtf8Offsets) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 4, 1000);
+  auto* text = doc->makeNode<pagx::Text>();
+  auto* cjkRun = AddTestGlyphRun(doc.get(), text, font, {1, 2});
+  cjkRun->clusterText =
+      "\xE4\xB8\xAD"
+      "A";
+  cjkRun->clusterOffsets = {0, 3};
+  auto* sharedRun = AddTestGlyphRun(doc.get(), text, font, {3, 4});
+  sharedRun->clusterText = "e\xCC\x81";
+  sharedRun->clusterOffsets = {0, 0};
+  pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I());
+  ASSERT_NE(text->glyphData, nullptr);
+  ASSERT_NE(text->glyphData->textBlob, nullptr);
+  auto views = ReadBlobRunViews(*text->glyphData->textBlob);
+  ASSERT_EQ(views.size(), 2u);
+  EXPECT_EQ(views[0].glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_EQ(views[0].text,
+            "\xE4\xB8\xAD"
+            "A");
+  EXPECT_EQ(views[0].clusterOffsets, (std::vector<uint32_t>{0, 3}));
+  EXPECT_NE(views[0].typeface, nullptr);
+  ASSERT_NE(views[0].runText, nullptr);
+  EXPECT_EQ(views[0].runText->text,
+            "\xE4\xB8\xAD"
+            "A");
+  EXPECT_EQ(views[0].runText->clusters, (std::vector<uint32_t>{0, 3}));
+  EXPECT_EQ(views[1].text, "e\xCC\x81");
+  EXPECT_EQ(views[1].clusterOffsets, (std::vector<uint32_t>{0, 0}));
+  EXPECT_NE(views[1].typeface, nullptr);
+  ASSERT_NE(views[1].runText, nullptr);
+  EXPECT_EQ(views[1].runText->text, "e\xCC\x81");
+  EXPECT_EQ(views[1].runText->clusters, (std::vector<uint32_t>{0, 0}));
+
+  pagx::TextLayoutGlyphRun run = {};
+  auto typeface =
+      tgfx::Typeface::MakeFromPath(ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf"));
+  ASSERT_NE(typeface, nullptr);
+  run.font = tgfx::Font(typeface, 20);
+  run.glyphs = {1, 2};
+  run.positions = {tgfx::Point::Make(0, 0), tgfx::Point::Make(10, 0)};
+  run.clusterText =
+      "\xE4\xB8\xAD"
+      "A";
+  run.clusterOffsets = {0, 3};
+  auto blob = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns({run}, tgfx::Matrix::I());
+  ASSERT_NE(blob, nullptr);
+  auto layoutViews = ReadBlobRunViews(*blob);
+  ASSERT_EQ(layoutViews.size(), 1u);
+  EXPECT_EQ(layoutViews[0].glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_EQ(layoutViews[0].text,
+            "\xE4\xB8\xAD"
+            "A");
+  EXPECT_EQ(layoutViews[0].clusterOffsets, (std::vector<uint32_t>{0, 3}));
+}
+
+PAGX_TEST(PAGXTest, FontEmbedderSplitRunsPreserveClusterMetadataAndStaticSequences) {
+  auto doc = pagx::PAGXDocument::Make(300, 160);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 300;
+  layer->height = 160;
+  doc->layers.push_back(layer);
+  const auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath);
+  ASSERT_NE(typeface, nullptr);
+  pagx::FontConfig fontConfig = {};
+  fontConfig.registerFont(fontPath, 0, typeface->fontFamily(), typeface->fontStyle());
+  fontConfig.addFallbackFont(ProjectPath::Absolute("resources/font/NotoColorEmoji.ttf"), 0);
+  const std::string mixedSource =
+      "A\xF0\x9F\x98\x80"
+      "B";
+  auto* mixedText = AddTestLayoutText(doc.get(), layer, typeface, mixedSource);
+  const std::string ligatureSource = "fi";
+  auto* ligatureText = AddTestLayoutText(doc.get(), layer, typeface, ligatureSource);
+  const std::string combiningSource = "\xE4\xB8\xAD\xCC\x81";
+  auto* combiningText = AddTestLayoutText(doc.get(), layer, typeface, combiningSource);
+  doc->applyLayout(&fontConfig);
+  ASSERT_TRUE(pagx::FontEmbedder().embed(doc.get()));
+  auto mappingTable = pagx::GlyphRunRenderer::BuildMappingTable(*doc);
+  ASSERT_NE(mappingTable, nullptr);
+  ASSERT_EQ(mixedText->glyphRuns.size(), 3u);
+  for (auto* run : mixedText->glyphRuns) {
+    EXPECT_EQ(run->clusterOffsets, (std::vector<uint32_t>{0}));
+    EXPECT_EQ(run->glyphUnicodeSequences, (std::vector<std::string>{run->clusterText}));
+  }
+  pagx::GlyphRunRenderer::BuildTextBlob(mixedText, tgfx::Matrix::I(), mappingTable.get());
+  ASSERT_NE(mixedText->glyphData->textBlob, nullptr);
+  auto mixedViews = ReadBlobRunViews(*mixedText->glyphData->textBlob);
+  ASSERT_EQ(mixedViews.size(), 3u);
+  EXPECT_EQ(mixedViews[0].text, "A");
+  EXPECT_EQ(mixedViews[1].text, "\xF0\x9F\x98\x80");
+  EXPECT_EQ(mixedViews[2].text, "B");
+
+  ASSERT_EQ(ligatureText->glyphRuns.size(), 1u);
+  ASSERT_EQ(ligatureText->glyphRuns[0]->glyphs.size(), 1u);
+  ASSERT_EQ(ligatureText->glyphRuns[0]->glyphUnicodeSequences,
+            (std::vector<std::string>{ligatureSource}));
+  pagx::GlyphRunRenderer::BuildTextBlob(ligatureText, tgfx::Matrix::I(), mappingTable.get());
+  ASSERT_NE(ligatureText->glyphData->textBlob, nullptr);
+  auto ligatureViews = ReadBlobRunViews(*ligatureText->glyphData->textBlob);
+  ASSERT_EQ(ligatureViews.size(), 1u);
+  EXPECT_EQ(ligatureViews[0].text, ligatureSource);
+  EXPECT_EQ(ligatureViews[0].clusterOffsets, (std::vector<uint32_t>{0}));
+  ExpectUnicodeSequence(ligatureViews[0].typeface, ligatureViews[0].glyphs[0], {'f', 'i'});
+
+  ASSERT_EQ(combiningText->glyphRuns.size(), 1u);
+  auto* combiningRun = combiningText->glyphRuns[0];
+  ASSERT_EQ(combiningRun->glyphs.size(), 2u);
+  EXPECT_EQ(combiningRun->clusterText, combiningSource);
+  EXPECT_EQ(combiningRun->clusterOffsets, (std::vector<uint32_t>{0, 0}));
+  EXPECT_TRUE(combiningRun->glyphUnicodeSequences.empty());
+  ASSERT_EQ(combiningText->glyphData->layoutRuns.size(), 1u);
+  std::vector<size_t> subsetIndices = {0};
+  EXPECT_FALSE(pagx::BuildLayoutGlyphRunClusterText(combiningSource, {},
+                                                    combiningText->glyphData->layoutRuns[0],
+                                                    &subsetIndices, nullptr, nullptr));
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererSharedFontSequenceConflictDoesNotOverwrite) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* textA = doc->makeNode<pagx::Text>();
+  AddTestGlyphRun(doc.get(), textA, font, {1, 2})->glyphUnicodeSequences = {"A", "B"};
+  auto* textB = doc->makeNode<pagx::Text>();
+  AddTestGlyphRun(doc.get(), textB, font, {1, 2})->glyphUnicodeSequences = {"A", "C"};
+  auto* textA2 = doc->makeNode<pagx::Text>();
+  AddTestGlyphRun(doc.get(), textA2, font, {1, 2})->glyphUnicodeSequences = {"A", "B"};
+  auto* textUnmapped = doc->makeNode<pagx::Text>();
+  AddTestGlyphRun(doc.get(), textUnmapped, font, {1, 2});
+  pagx::GlyphRunRenderer::BuildTextBlob(textUnmapped, tgfx::Matrix::I());
+  ASSERT_NE(textUnmapped->glyphData->textBlob, nullptr);
+  auto unmappedTypefaceBefore = GetBlobRunTypeface(*textUnmapped->glyphData->textBlob, 0);
+  ASSERT_NE(unmappedTypefaceBefore, nullptr);
+  ExpectUnicodeSequence(unmappedTypefaceBefore, 1, {});
+  ExpectUnicodeSequence(unmappedTypefaceBefore, 2, {});
+  auto mappingTable = pagx::GlyphRunRenderer::BuildMappingTable(*doc);
+  ASSERT_NE(mappingTable, nullptr);
+  EXPECT_TRUE(mappingTable->fonts.find(font) == mappingTable->fonts.end());
+  pagx::GlyphRunRenderer::BuildTextBlob(textA, tgfx::Matrix::I(), mappingTable.get());
+  pagx::GlyphRunRenderer::BuildTextBlob(textB, tgfx::Matrix::I(), mappingTable.get());
+  pagx::GlyphRunRenderer::BuildTextBlob(textA2, tgfx::Matrix::I(), mappingTable.get());
+  pagx::GlyphRunRenderer::BuildTextBlob(textUnmapped, tgfx::Matrix::I(), mappingTable.get());
+  EXPECT_TRUE(mappingTable->fonts.find(font) == mappingTable->fonts.end());
+  ASSERT_NE(textA->glyphData->textBlob, nullptr);
+  ASSERT_NE(textB->glyphData->textBlob, nullptr);
+  ASSERT_NE(textA2->glyphData->textBlob, nullptr);
+  ASSERT_NE(textUnmapped->glyphData->textBlob, nullptr);
+  auto typefaceA = GetBlobRunTypeface(*textA->glyphData->textBlob, 0);
+  auto typefaceB = GetBlobRunTypeface(*textB->glyphData->textBlob, 0);
+  auto typefaceA2 = GetBlobRunTypeface(*textA2->glyphData->textBlob, 0);
+  auto typefaceUnmapped = GetBlobRunTypeface(*textUnmapped->glyphData->textBlob, 0);
+  ASSERT_NE(typefaceA, nullptr);
+  ASSERT_NE(typefaceB, nullptr);
+  ASSERT_NE(typefaceA2, nullptr);
+  ASSERT_NE(typefaceUnmapped, nullptr);
+  EXPECT_NE(typefaceA, typefaceB);
+  EXPECT_EQ(typefaceA, typefaceA2);
+  EXPECT_EQ(typefaceUnmapped, unmappedTypefaceBefore);
+  EXPECT_NE(typefaceUnmapped, typefaceA);
+  EXPECT_NE(typefaceUnmapped, typefaceB);
+  ExpectUnicodeSequence(typefaceA, 1, {'A'});
+  ExpectUnicodeSequence(typefaceA, 2, {'B'});
+  ExpectUnicodeSequence(typefaceB, 1, {'A'});
+  ExpectUnicodeSequence(typefaceB, 2, {'C'});
+  ExpectUnicodeSequence(typefaceA2, 1, {'A'});
+  ExpectUnicodeSequence(typefaceA2, 2, {'B'});
+  ExpectUnicodeSequence(typefaceUnmapped, 1, {});
+  ExpectUnicodeSequence(typefaceUnmapped, 2, {});
+  auto unmappedViews = ReadBlobRunViews(*textUnmapped->glyphData->textBlob);
+  ASSERT_EQ(unmappedViews.size(), 1u);
+  EXPECT_EQ(unmappedViews[0].glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+}
+
+PAGX_TEST(PAGXTest, LayerBuilderTextBlobCacheUpdatesWhenClusterMetadataChanges) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 100;
+  doc->layers.push_back(layer);
+  auto* clusterFont = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* textA = doc->makeNode<pagx::Text>();
+  auto* runA = AddTestGlyphRun(doc.get(), textA, clusterFont, {1, 2});
+  runA->clusterText = "A\tB";
+  runA->clusterOffsets = {0, 2};
+  auto* textB = doc->makeNode<pagx::Text>();
+  auto* runB = AddTestGlyphRun(doc.get(), textB, clusterFont, {1, 2});
+  runB->clusterText = "AB";
+  runB->clusterOffsets = {0, 1};
+  auto* sequenceFont = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* textC = doc->makeNode<pagx::Text>();
+  AddTestGlyphRun(doc.get(), textC, sequenceFont, {1, 2})->glyphUnicodeSequences = {"fi", "B"};
+  auto* textD = doc->makeNode<pagx::Text>();
+  AddTestGlyphRun(doc.get(), textD, sequenceFont, {1, 2})->glyphUnicodeSequences = {"fi", "C"};
+  layer->contents = {textA, textB, textC, textD};
+  doc->applyLayout();
+  pagx::LayerBuilder::Build(doc.get());
+  ASSERT_NE(textA->glyphData->textBlob, nullptr);
+  ASSERT_NE(textB->glyphData->textBlob, nullptr);
+  auto viewsA = ReadBlobRunViews(*textA->glyphData->textBlob);
+  auto viewsB = ReadBlobRunViews(*textB->glyphData->textBlob);
+  ASSERT_EQ(viewsA.size(), 1u);
+  ASSERT_EQ(viewsB.size(), 1u);
+  EXPECT_EQ(viewsA[0].glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_EQ(viewsB[0].glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_EQ(viewsA[0].text, "A\tB");
+  EXPECT_EQ(viewsA[0].clusterOffsets, (std::vector<uint32_t>{0, 2}));
+  EXPECT_EQ(viewsB[0].text, "AB");
+  EXPECT_EQ(viewsB[0].clusterOffsets, (std::vector<uint32_t>{0, 1}));
+  ASSERT_NE(textC->glyphData->textBlob, nullptr);
+  ASSERT_NE(textD->glyphData->textBlob, nullptr);
+  auto typefaceC = GetBlobRunTypeface(*textC->glyphData->textBlob, 0);
+  auto typefaceD = GetBlobRunTypeface(*textD->glyphData->textBlob, 0);
+  ExpectUnicodeSequence(typefaceC, 2, {'B'});
+  ExpectUnicodeSequence(typefaceD, 2, {'C'});
+}
+
+PAGX_TEST(PAGXTest, LegacyGlyphRunFixtureKeepsEmptyClusterViewAndNoMapping) {
+  auto doc = pagx::PAGXImporter::FromFile(ProjectPath::Absolute("spec/samples/glyph_run.pagx"));
+  ASSERT_NE(doc, nullptr);
+  doc->applyLayout();
+  auto built = pagx::LayerBuilder::Build(doc.get());
+  ASSERT_NE(built, nullptr);
+  size_t checkedTextCount = 0;
+  bool checkedGlyphRun = false;
+  for (auto& node : doc->nodes) {
+    if (node->nodeType() != pagx::NodeType::Text) continue;
+    auto* text = static_cast<pagx::Text*>(node.get());
+    if (text->glyphRuns.empty()) continue;
+    checkedTextCount++;
+    ASSERT_NE(text->glyphData, nullptr);
+    ASSERT_NE(text->glyphData->textBlob, nullptr);
+    auto views = ReadBlobRunViews(*text->glyphData->textBlob);
+    ASSERT_EQ(views.size(), text->glyphRuns.size());
+    for (const auto& view : views) {
+      EXPECT_TRUE(view.text.empty());
+      EXPECT_TRUE(view.clusterOffsets.empty());
+      EXPECT_EQ(view.runText, nullptr);
+    }
+    if (text->text == "GlyphRun") {
+      ASSERT_EQ(views.size(), 1u);
+      EXPECT_EQ(views[0].glyphs, (std::vector<tgfx::GlyphID>{14, 15, 16, 17, 18, 19, 20, 21}));
+      ExpectUnicodeSequence(views[0].typeface, 14, {});
+      ExpectUnicodeSequence(views[0].typeface, 21, {});
+      checkedGlyphRun = true;
+    }
+  }
+  EXPECT_EQ(checkedTextCount, 3u);
+  EXPECT_TRUE(checkedGlyphRun);
+}
+
+PAGX_TEST(PAGXTest, FullyHiddenTextKeepsEmptyBlobAndNoMapping) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 100;
+  doc->layers.push_back(layer);
+  const auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath);
+  ASSERT_NE(typeface, nullptr);
+  pagx::FontConfig fontConfig = {};
+  fontConfig.registerFont(fontPath, 0, typeface->fontFamily(), typeface->fontStyle());
+  auto* textBox = doc->makeNode<pagx::TextBox>();
+  textBox->width = 160;
+  textBox->height = 10;
+  textBox->overflow = pagx::Overflow::Hidden;
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "A\nB\nC";
+  text->fontFamily = typeface->fontFamily();
+  text->fontStyle = typeface->fontStyle();
+  text->fontSize = 24;
+  textBox->elements = {text};
+  layer->contents = {textBox};
+  doc->applyLayout(&fontConfig);
+  ASSERT_NE(text->glyphData, nullptr);
+  EXPECT_TRUE(text->glyphData->layoutRuns.empty());
+  ASSERT_TRUE(pagx::FontEmbedder().embed(doc.get()));
+  EXPECT_TRUE(text->glyphRuns.empty());
+  auto blob = pagx::GlyphRunRenderer::BuildTextBlobFromLayoutRuns(text->glyphData->layoutRuns,
+                                                                  tgfx::Matrix::I());
+  EXPECT_EQ(blob, nullptr);
+  pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I());
+  EXPECT_EQ(text->glyphData->textBlob, nullptr);
+}
+
+PAGX_TEST(PAGXTest, TextBlobCacheReusesBlobAcrossEmitPdfTextModes) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 100;
+  doc->layers.push_back(layer);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+
+  auto* mainText = doc->makeNode<pagx::Text>();
+  mainText->text = "AB";
+  mainText->emitPdfText = true;
+  AddTestGlyphRun(doc.get(), mainText, font, {1, 2});
+  auto* copyText = doc->makeNode<pagx::Text>();
+  copyText->text = "AB";
+  copyText->emitPdfText = false;
+  AddTestGlyphRun(doc.get(), copyText, font, {1, 2});
+  layer->contents = {mainText, copyText};
+
+  doc->applyLayout();
+  auto built = pagx::LayerBuilder::Build(doc.get());
+  ASSERT_NE(built, nullptr);
+  ASSERT_NE(mainText->glyphData, nullptr);
+  ASSERT_NE(copyText->glyphData, nullptr);
+  auto mainBlob = mainText->glyphData->textBlob;
+  auto copyBlob = copyText->glyphData->textBlob;
+  ASSERT_NE(mainBlob, nullptr);
+  ASSERT_NE(copyBlob, nullptr);
+  EXPECT_EQ(mainBlob, copyBlob);
+  auto mainViews = ReadBlobRunViews(*mainBlob);
+  auto copyViews = ReadBlobRunViews(*copyBlob);
+  ASSERT_EQ(mainViews.size(), 1u);
+  ASSERT_EQ(copyViews.size(), 1u);
+  EXPECT_TRUE(mainViews[0].text.empty());
+  EXPECT_TRUE(mainViews[0].clusterOffsets.empty());
+  EXPECT_EQ(mainViews[0].runText, nullptr);
+  EXPECT_TRUE(copyViews[0].text.empty());
+  EXPECT_TRUE(copyViews[0].clusterOffsets.empty());
+  EXPECT_EQ(copyViews[0].runText, nullptr);
+  auto mainTypeface = GetBlobRunTypeface(*mainBlob, 0);
+  auto copyTypeface = GetBlobRunTypeface(*copyBlob, 0);
+  ASSERT_NE(mainTypeface, nullptr);
+  ASSERT_NE(copyTypeface, nullptr);
+  EXPECT_EQ(mainTypeface, copyTypeface);
+
+  auto texts = CollectVectorLayerTexts(built.get());
+  ASSERT_EQ(texts.size(), 1u);
+  ASSERT_NE(texts[0], nullptr);
+  EXPECT_EQ(texts[0]->textBlob(), mainBlob);
+  auto shapePaths = CollectVectorLayerShapePaths(built.get());
+  ASSERT_EQ(shapePaths.size(), 1u);
+  ASSERT_NE(shapePaths[0], nullptr);
+  EXPECT_FALSE(shapePaths[0]->path().isEmpty());
+}
+
+PAGX_TEST(PAGXTest, TextEmitPdfTextXmlRoundTripPreservesFalse) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 100;
+  auto* font = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  font->id = "font1";
+  auto* text = doc->makeNode<pagx::Text>("text1");
+  text->text = "AB";
+  text->fontFamily = "TestFont";
+  text->fontSize = 20;
+  text->emitPdfText = false;
+  AddTestGlyphRun(doc.get(), text, font, {1, 2});
+  layer->contents = {text};
+  doc->layers.push_back(layer);
+
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(xml.empty());
+  EXPECT_NE(xml.find("emitPdfText=\"false\""), std::string::npos);
+
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(reloaded, nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto* reloadedText = reloaded->findNode<pagx::Text>("text1");
+  ASSERT_NE(reloadedText, nullptr);
+  EXPECT_FALSE(reloadedText->emitPdfText);
+
+  reloaded->applyLayout();
+  auto built = pagx::LayerBuilder::Build(reloaded.get());
+  ASSERT_NE(built, nullptr);
+  ASSERT_NE(reloadedText->glyphData, nullptr);
+  ASSERT_NE(reloadedText->glyphData->textBlob, nullptr);
+  auto texts = CollectVectorLayerTexts(built.get());
+  EXPECT_TRUE(texts.empty());
+  auto shapePaths = CollectVectorLayerShapePaths(built.get());
+  ASSERT_EQ(shapePaths.size(), 1u);
+  ASSERT_NE(shapePaths[0], nullptr);
+  EXPECT_FALSE(shapePaths[0]->path().isEmpty());
+}
+
+PAGX_TEST(PAGXTest, TextEmitPdfTextXmlRoundTripKeepsDefaultTrue) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 100;
+  auto* font = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  font->id = "font1";
+  auto* text = doc->makeNode<pagx::Text>("text1");
+  text->text = "AB";
+  text->fontFamily = "TestFont";
+  text->fontSize = 20;
+  AddTestGlyphRun(doc.get(), text, font, {1, 2});
+  layer->contents = {text};
+  doc->layers.push_back(layer);
+
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(xml.empty());
+  EXPECT_EQ(xml.find("emitPdfText"), std::string::npos);
+
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(reloaded, nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto* reloadedText = reloaded->findNode<pagx::Text>("text1");
+  ASSERT_NE(reloadedText, nullptr);
+  EXPECT_TRUE(reloadedText->emitPdfText);
+
+  reloaded->applyLayout();
+  auto built = pagx::LayerBuilder::Build(reloaded.get());
+  ASSERT_NE(built, nullptr);
+  ASSERT_NE(reloadedText->glyphData, nullptr);
+  ASSERT_NE(reloadedText->glyphData->textBlob, nullptr);
+  auto texts = CollectVectorLayerTexts(built.get());
+  ASSERT_EQ(texts.size(), 1u);
+  ASSERT_NE(texts[0], nullptr);
+  EXPECT_EQ(texts[0]->textBlob(), reloadedText->glyphData->textBlob);
+  auto shapePaths = CollectVectorLayerShapePaths(built.get());
+  EXPECT_TRUE(shapePaths.empty());
+}
+
+PAGX_TEST(PAGXTest, LayerBuilderLayoutRunsRespectEmitPdfTextFalse) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 100;
+  doc->layers.push_back(layer);
+  const auto fontPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  auto typeface = tgfx::Typeface::MakeFromPath(fontPath);
+  ASSERT_NE(typeface, nullptr);
+  pagx::FontConfig fontConfig = {};
+  fontConfig.registerFont(fontPath, 0, typeface->fontFamily(), typeface->fontStyle());
+  auto* text = AddTestLayoutText(doc.get(), layer, typeface, "AB");
+  text->emitPdfText = false;
+  doc->applyLayout(&fontConfig);
+  ASSERT_NE(text->glyphData, nullptr);
+  ASSERT_FALSE(text->glyphData->layoutRuns.empty());
+  auto built = pagx::LayerBuilder::Build(doc.get());
+  ASSERT_NE(built, nullptr);
+  ASSERT_NE(text->glyphData->textBlob, nullptr);
+  auto texts = CollectVectorLayerTexts(built.get());
+  EXPECT_TRUE(texts.empty());
+  auto shapePaths = CollectVectorLayerShapePaths(built.get());
+  ASSERT_EQ(shapePaths.size(), 1u);
+  ASSERT_NE(shapePaths[0], nullptr);
+  EXPECT_FALSE(shapePaths[0]->path().isEmpty());
+  auto views = ReadBlobRunViews(*text->glyphData->textBlob);
+  ASSERT_EQ(views.size(), 1u);
+  EXPECT_EQ(views[0].text, "AB");
+  EXPECT_EQ(views[0].clusterOffsets, (std::vector<uint32_t>{0, 1}));
+  ASSERT_NE(views[0].runText, nullptr);
+  EXPECT_EQ(views[0].runText->text, "AB");
+  EXPECT_EQ(views[0].runText->clusters, (std::vector<uint32_t>{0, 1}));
+}
+
+PAGX_TEST(PAGXTest, EmbeddedGlyphRunsWithoutMetadataIgnoreRawTextAndCache) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 100;
+  doc->layers.push_back(layer);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* textA = doc->makeNode<pagx::Text>();
+  textA->text = "AB";
+  AddTestGlyphRun(doc.get(), textA, font, {1, 2});
+  auto* textB = doc->makeNode<pagx::Text>();
+  textB->text = "CD";
+  AddTestGlyphRun(doc.get(), textB, font, {1, 2});
+  layer->contents = {textA, textB};
+  doc->applyLayout();
+  auto built = pagx::LayerBuilder::Build(doc.get());
+  ASSERT_NE(built, nullptr);
+  ASSERT_NE(textA->glyphData, nullptr);
+  ASSERT_NE(textB->glyphData, nullptr);
+  auto blobA = textA->glyphData->textBlob;
+  auto blobB = textB->glyphData->textBlob;
+  ASSERT_NE(blobA, nullptr);
+  ASSERT_NE(blobB, nullptr);
+  EXPECT_EQ(blobA, blobB);
+  auto viewsA = ReadBlobRunViews(*blobA);
+  ASSERT_EQ(viewsA.size(), 1u);
+  EXPECT_EQ(viewsA[0].glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_TRUE(viewsA[0].text.empty());
+  EXPECT_TRUE(viewsA[0].clusterOffsets.empty());
+  EXPECT_EQ(viewsA[0].runText, nullptr);
+  ExpectUnicodeSequence(viewsA[0].typeface, 1, {});
+  ExpectUnicodeSequence(viewsA[0].typeface, 2, {});
+}
+
+PAGX_TEST(PAGXTest, GlyphRunRendererKeepsExplicitRunMetadata) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* font = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  auto* text = doc->makeNode<pagx::Text>();
+  text->text = "AB";
+  auto* run = AddTestGlyphRun(doc.get(), text, font, {1, 2});
+  run->clusterText = "AB";
+  run->clusterOffsets = {0, 1};
+  run->glyphUnicodeSequences = {"A", "B"};
+  pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I());
+  ASSERT_NE(text->glyphData, nullptr);
+  ASSERT_NE(text->glyphData->textBlob, nullptr);
+  auto views = ReadBlobRunViews(*text->glyphData->textBlob);
+  ASSERT_EQ(views.size(), 1u);
+  EXPECT_EQ(views[0].text, "AB");
+  EXPECT_EQ(views[0].clusterOffsets, (std::vector<uint32_t>{0, 1}));
+  ASSERT_NE(views[0].runText, nullptr);
+  EXPECT_EQ(views[0].runText->text, "AB");
+  EXPECT_EQ(views[0].runText->clusters, (std::vector<uint32_t>{0, 1}));
+  ExpectUnicodeSequence(views[0].typeface, 1, {'A'});
+  ExpectUnicodeSequence(views[0].typeface, 2, {'B'});
+}
+
+PAGX_TEST(PAGXTest, GlyphRunClusterMetadataXmlRoundTripPreservesMetadata) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 100;
+  doc->layers.push_back(layer);
+  const std::string sourceText = "A\t\xE4\xB8\xAD\nC";
+  const std::string cjkText = "\xE4\xB8\xAD";
+  auto* font = MakeEmbeddedTestFont(doc.get(), 3, 1000);
+  font->id = "font1";
+  auto* text = doc->makeNode<pagx::Text>("text1");
+  text->text = sourceText;
+  text->fontFamily = "TestFont";
+  text->fontSize = 20;
+  auto* run = AddTestGlyphRun(doc.get(), text, font, {1, 2, 3});
+  run->clusterText = sourceText;
+  run->clusterOffsets = {0, 2, 6};
+  run->glyphUnicodeSequences = {"A", cjkText, "C"};
+  layer->contents = {text};
+
+  auto* ligatureFont = MakeEmbeddedTestFont(doc.get(), 3, 1000);
+  ligatureFont->id = "font2";
+  auto* ligatureRun = AddTestGlyphRun(doc.get(), text, ligatureFont, {1, 2, 3});
+  ligatureRun->clusterText = "fi";
+  ligatureRun->clusterOffsets = {0, 1, 1};
+  ligatureRun->glyphUnicodeSequences = {"fi", "", "i"};
+
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(xml.empty());
+  EXPECT_NE(xml.find("clusterText=\"QQnkuK0KQw==\""), std::string::npos);
+  EXPECT_NE(xml.find("clusterOffsets=\"0,2,6\""), std::string::npos);
+  EXPECT_NE(xml.find("glyphUnicodeSequences=\"QQ==,5Lit,Qw==\""), std::string::npos);
+  EXPECT_NE(xml.find("clusterText=\"Zmk=\""), std::string::npos);
+  EXPECT_NE(xml.find("clusterOffsets=\"0,1,1\""), std::string::npos);
+  EXPECT_NE(xml.find("glyphUnicodeSequences=\"Zmk=,,aQ==\""), std::string::npos);
+
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(reloaded, nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto* reloadedText = reloaded->findNode<pagx::Text>("text1");
+  ASSERT_NE(reloadedText, nullptr);
+  EXPECT_EQ(reloadedText->text, sourceText);
+  ASSERT_EQ(reloadedText->glyphRuns.size(), 2u);
+  auto* reloadedRun = reloadedText->glyphRuns[0];
+  ASSERT_NE(reloadedRun, nullptr);
+  EXPECT_EQ(reloadedRun->glyphs, (std::vector<tgfx::GlyphID>{1, 2, 3}));
+  EXPECT_EQ(reloadedRun->clusterText, sourceText);
+  EXPECT_EQ(reloadedRun->clusterOffsets, (std::vector<uint32_t>{0, 2, 6}));
+  EXPECT_EQ(reloadedRun->glyphUnicodeSequences, (std::vector<std::string>{"A", cjkText, "C"}));
+  auto* reloadedLigatureRun = reloadedText->glyphRuns[1];
+  ASSERT_NE(reloadedLigatureRun, nullptr);
+  EXPECT_EQ(reloadedLigatureRun->glyphs, (std::vector<tgfx::GlyphID>{1, 2, 3}));
+  EXPECT_EQ(reloadedLigatureRun->clusterText, "fi");
+  EXPECT_EQ(reloadedLigatureRun->clusterOffsets, (std::vector<uint32_t>{0, 1, 1}));
+  EXPECT_EQ(reloadedLigatureRun->glyphUnicodeSequences, (std::vector<std::string>{"fi", "", "i"}));
+
+  pagx::GlyphRunRenderer::BuildTextBlob(reloadedText, tgfx::Matrix::I());
+  ASSERT_NE(reloadedText->glyphData, nullptr);
+  ASSERT_NE(reloadedText->glyphData->textBlob, nullptr);
+  auto views = ReadBlobRunViews(*reloadedText->glyphData->textBlob);
+  ASSERT_EQ(views.size(), 2u);
+  EXPECT_EQ(views[0].glyphs, (std::vector<tgfx::GlyphID>{1, 2, 3}));
+  EXPECT_EQ(views[0].text, sourceText);
+  EXPECT_EQ(views[0].clusterOffsets, (std::vector<uint32_t>{0, 2, 6}));
+  ASSERT_NE(views[0].runText, nullptr);
+  EXPECT_EQ(views[0].runText->text, sourceText);
+  EXPECT_EQ(views[0].runText->clusters, (std::vector<uint32_t>{0, 2, 6}));
+  ExpectUnicodeSequence(views[0].typeface, 1, {'A'});
+  ExpectUnicodeSequence(views[0].typeface, 2, {0x4E2D});
+  ExpectUnicodeSequence(views[0].typeface, 3, {'C'});
+  EXPECT_EQ(views[1].glyphs, (std::vector<tgfx::GlyphID>{1, 2, 3}));
+  EXPECT_EQ(views[1].text, "fi");
+  EXPECT_EQ(views[1].clusterOffsets, (std::vector<uint32_t>{0, 1, 1}));
+  ASSERT_NE(views[1].runText, nullptr);
+  EXPECT_EQ(views[1].runText->text, "fi");
+  EXPECT_EQ(views[1].runText->clusters, (std::vector<uint32_t>{0, 1, 1}));
+  ExpectUnicodeSequence(views[1].typeface, 1, {'f', 'i'});
+  ExpectUnicodeSequence(views[1].typeface, 2, {});
+  ExpectUnicodeSequence(views[1].typeface, 3, {'i'});
+}
+
+PAGX_TEST(PAGXTest, LegacyPdfTextMetadataXmlUsesDefaults) {
+  const char* xml = R"(<pagx width="200" height="100">
+  <Layer>
+    <Text id="text1" text="AB" fontFamily="TestFont" fontSize="20">
+      <GlyphRun font="@font1" fontSize="20" glyphs="1,2"/>
+    </Text>
+  </Layer>
+  <Resources>
+    <Font id="font1" unitsPerEm="1000">
+      <Glyph path="M0 0 L100 0 L100 100 L0 100 Z" advance="500"/>
+      <Glyph path="M0 0 L100 0 L100 100 L0 100 Z" advance="500"/>
+    </Font>
+  </Resources>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  auto* text = doc->findNode<pagx::Text>("text1");
+  ASSERT_NE(text, nullptr);
+  EXPECT_TRUE(text->emitPdfText);
+  ASSERT_EQ(text->glyphRuns.size(), 1u);
+  auto* run = text->glyphRuns[0];
+  ASSERT_NE(run, nullptr);
+  EXPECT_EQ(run->glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_TRUE(run->clusterText.empty());
+  EXPECT_TRUE(run->clusterOffsets.empty());
+  EXPECT_TRUE(run->glyphUnicodeSequences.empty());
+
+  auto exported = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(exported.empty());
+  EXPECT_EQ(exported.find("emitPdfText"), std::string::npos);
+  EXPECT_EQ(exported.find("clusterText"), std::string::npos);
+  EXPECT_EQ(exported.find("clusterOffsets"), std::string::npos);
+  EXPECT_EQ(exported.find("glyphUnicodeSequences"), std::string::npos);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I());
+  ASSERT_NE(text->glyphData, nullptr);
+  ASSERT_NE(text->glyphData->textBlob, nullptr);
+  auto views = ReadBlobRunViews(*text->glyphData->textBlob);
+  ASSERT_EQ(views.size(), 1u);
+  EXPECT_EQ(views[0].glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_TRUE(views[0].text.empty());
+  EXPECT_TRUE(views[0].clusterOffsets.empty());
+  EXPECT_EQ(views[0].runText, nullptr);
+  ExpectUnicodeSequence(views[0].typeface, 1, {});
+  ExpectUnicodeSequence(views[0].typeface, 2, {});
+}
+
+PAGX_TEST(PAGXTest, MalformedGlyphRunMetadataXmlReportsErrorsWithoutCorruptingFields) {
+  const char* xml = R"(<pagx width="200" height="100">
+  <Layer>
+    <Text id="badBase64" text="AB" fontFamily="TestFont" fontSize="20">
+      <GlyphRun font="@font1" fontSize="20" glyphs="1,2" clusterText="****"/>
+    </Text>
+    <Text id="badOffsets" text="AB" fontFamily="TestFont" fontSize="20">
+      <GlyphRun font="@font1" fontSize="20" glyphs="1,2" clusterText="QQ==" clusterOffsets="0,-1"/>
+    </Text>
+  </Layer>
+  <Resources>
+    <Font id="font1" unitsPerEm="1000">
+      <Glyph path="M0 0 L100 0 L100 100 L0 100 Z" advance="500"/>
+      <Glyph path="M0 0 L100 0 L100 100 L0 100 Z" advance="500"/>
+    </Font>
+  </Resources>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_FALSE(doc->errors.empty());
+
+  auto* badBase64Text = doc->findNode<pagx::Text>("badBase64");
+  ASSERT_NE(badBase64Text, nullptr);
+  ASSERT_EQ(badBase64Text->glyphRuns.size(), 1u);
+  auto* badBase64Run = badBase64Text->glyphRuns[0];
+  ASSERT_NE(badBase64Run, nullptr);
+  EXPECT_EQ(badBase64Run->glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_TRUE(badBase64Run->clusterText.empty());
+  EXPECT_TRUE(badBase64Run->clusterOffsets.empty());
+  EXPECT_TRUE(badBase64Run->glyphUnicodeSequences.empty());
+
+  auto* badOffsetsText = doc->findNode<pagx::Text>("badOffsets");
+  ASSERT_NE(badOffsetsText, nullptr);
+  ASSERT_EQ(badOffsetsText->glyphRuns.size(), 1u);
+  auto* badOffsetsRun = badOffsetsText->glyphRuns[0];
+  ASSERT_NE(badOffsetsRun, nullptr);
+  EXPECT_EQ(badOffsetsRun->glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_TRUE(badOffsetsRun->clusterOffsets.empty());
+  EXPECT_TRUE(badOffsetsRun->glyphUnicodeSequences.empty());
 }
 
 // Canonical scene render test: Composition-wrapped layer with animation via scene.

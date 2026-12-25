@@ -1612,8 +1612,11 @@ Text 是一种几何元素，向几何列表贡献字形（而非路径）。与
 | `fauxItalic` | bool | false | 仿斜体效果 |
 | `baseline` | TextBaseline | lineBox | 垂直定位基线模式。`lineBox`：position.y 是 linebox 顶部（基于字体指标行高）；`alphabetic`：position.y 是字母基线 |
 | `textAnchor` | TextAnchor | start | 文本锚点对齐——控制文本相对原点的位置（见下方）。有 TextBox 排版时忽略 |
+| `emitPdfText` | bool | true | 是否向 PDF 文本层贡献文字。`false` 表示装饰性文案，只绘制字形轮廓、不生成可复制文字；启用预排版时仍保留 GlyphRun 预排版数据 |
 
 子元素：`CDATA` 文本、`GlyphRun`*
+
+**PDF 文本元数据**：`emitPdfText` 与下方 GlyphRun 元数据字段随 PAGX XML 导出导入往返持久化，不改变视觉几何；旧 XML 缺少这些属性时使用默认值或空元数据。PDF 文本层组合使用字体中可信的字形到 Unicode 静态映射与这些元数据，不从字形 ID 推断缺失的 run 级原文。缺少某个映射或可信元数据时，相应字形仅保留可见轮廓、不写入不可验证的文字；复制与搜索能力取决于可用映射，不保证覆盖所有脚本。
 
 **文本内容**：通常使用 `text` 属性指定文本内容。当文本包含 XML 特殊字符（`<`、`>`、`&` 等）或需要保留多行格式时，可使用 CDATA 子节点替代 `text` 属性。Text 不允许直接包含纯文本子节点，必须用 CDATA 包裹。
 
@@ -1683,8 +1686,13 @@ GlyphRun 定义一组字形的预排版数据，每个 GlyphRun 独立引用一�
 | `rotations` | string | - | 每字形旋转角度（度），逗号分隔。旋转围绕锚点进行。默认 0 |
 | `skews` | string | - | 每字形斜切角度（度），逗号分隔。斜切围绕锚点进行。默认 0 |
 | `bounds` | string | - | 行框边界（x,y,w,h），在字体嵌入时计算。用于原始字体指标不可用时的布局测量 |
+| `clusterText` | string | "" | Base64 编码的 UTF-8 源文本，供 PDF 文字层将字形关联到原文；缺失表示未知 |
+| `clusterOffsets` | string | "" | 与 `glyphs` 平行的逗号分隔无符号 32 位 UTF-8 字节偏移，每项须位于码点边界且最小为 0；相同 offset 的字形构成连续组，组顺序不限。仅与 `clusterText` 成对有效，未知时不写 |
+| `glyphUnicodeSequences` | string | "" | 与 `glyphs` 平行的逗号分隔 Base64 UTF-8 token，每项为静态 glyph→Unicode 序列，空 token 表示未知或未确认。用于 PDF ToUnicode，不得将带分隔符的整段原文填入字体表 |
 
 所有属性均为可选，可任意组合使用。当属性数组长度小于字形数量时，缺失的值使用默认值。
+
+**PDF 文本元数据**：`clusterText`、`clusterOffsets` 与 `glyphUnicodeSequences` 随 PAGX XML 导出导入往返持久化，不改变视觉几何；旧 XML 缺少这些属性时为空元数据。PDF 文本层组合使用字体中可信的字形到 Unicode 静态映射与这些元数据，不从字形 ID 推断缺失的 run 级原文。缺少某个映射或可信元数据时，相应字形仅保留可见轮廓、不写入不可验证的文字；复制与搜索能力取决于可用映射，不保证覆盖所有脚本。
 
 **位置计算**：
 

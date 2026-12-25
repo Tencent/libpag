@@ -101,6 +101,13 @@ class Text : public Element, public LayoutNode {
    */
   TextBaseline baseline = TextBaseline::LineBox;
 
+  /**
+   * Whether glyphs enter the PDF text layer; false for decorative copies, which are excluded from
+   * the PDF text layer. Serialized as the emitPdfText XML attribute, with a default of true and
+   * written only when false.
+   */
+  bool emitPdfText = true;
+
   ~Text() override;
 
   /** Returns the text position adjusted to the layout bounds. */

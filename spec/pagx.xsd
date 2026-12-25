@@ -128,6 +128,13 @@
     </xs:restriction>
   </xs:simpleType>
 
+  <!-- Comma-separated list of unsigned integers (for clusterOffsets) -->
+  <xs:simpleType name="UIntListType">
+    <xs:restriction base="xs:string">
+      <xs:pattern value="[0-9]+(,[0-9]+)*"/>
+    </xs:restriction>
+  </xs:simpleType>
+
   <!-- Semicolon-separated list of points (for positions, anchors, scales) -->
   <xs:simpleType name="PointListType">
     <xs:restriction base="xs:string">
@@ -555,6 +562,11 @@
     <xs:attribute name="rotations" type="FloatListType"/>
     <xs:attribute name="skews" type="FloatListType"/>
     <xs:attribute name="bounds" type="FloatListType"/>
+    <!-- clusterText: Base64 UTF-8 run source; clusterOffsets: comma-separated decimal UTF-8 byte
+         offsets; glyphUnicodeSequences: comma-separated Base64 UTF-8 tokens, empty token = unknown -->
+    <xs:attribute name="clusterText" type="xs:string"/>
+    <xs:attribute name="clusterOffsets" type="UIntListType"/>
+    <xs:attribute name="glyphUnicodeSequences" type="xs:string"/>
   </xs:complexType>
 
   <!-- ========================= Geometry Elements ========================= -->
@@ -619,6 +631,7 @@
     <xs:attribute name="fauxBold" type="BoolType" default="false"/>
     <xs:attribute name="fauxItalic" type="BoolType" default="false"/>
     <xs:attribute name="textAnchor" type="TextAnchorType" default="start"/>
+    <xs:attribute name="emitPdfText" type="BoolType" default="true"/>
   </xs:complexType>
 
   <!-- ========================= Painters ========================= -->
