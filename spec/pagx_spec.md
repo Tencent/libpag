@@ -3268,7 +3268,7 @@ The `anchor` channels drive the pivot itself, which is kept apart from the pose:
 
 > Path's `position.x/y` can only be modified through document editing; animation is not supported.
 >
-> The Rectangle per-corner channels (`topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius`) cannot be mixed with the uniform `roundness` channel on the same target (including across timelines), and a Rectangle with static per-corner radius attributes cannot animate the uniform `roundness` channel. Static `roundness` may be combined with per-corner channels.
+> The Rectangle per-corner channels (`topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius`) cannot be mixed with the uniform `roundness` channel on the same target (including across timelines, multiple Animations, and DataBind targets), and a Rectangle with static per-corner radius attributes cannot animate or data-bind the uniform `roundness` channel. Static `roundness` may be combined with per-corner channels.
 
 ### D.3 Text / TextBox
 
