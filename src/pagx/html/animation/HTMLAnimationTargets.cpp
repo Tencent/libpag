@@ -316,10 +316,25 @@ void PrepareGeometryTarget(TargetResolver& resolver, Node* targetNode, const Ani
   if (nType == NodeType::Rectangle || nType == NodeType::Ellipse || nType == NodeType::Polystar) {
     bool hasGeometryChannel = false;
     for (auto* channel : obj->channels) {
-      if (channel != nullptr &&
-          LookupChannelRole(nType, channel->name) != TargetChannelRole::Unknown) {
+      if (channel == nullptr) {
+        continue;
+      }
+      auto role = LookupChannelRole(nType, channel->name);
+      if (role != TargetChannelRole::Unknown) {
         hasGeometryChannel = true;
-        break;
+      }
+      if (nType == NodeType::Rectangle && (role == TargetChannelRole::RectangleRoundness ||
+                                           role == TargetChannelRole::RectangleTopLeftRadius ||
+                                           role == TargetChannelRole::RectangleTopRightRadius ||
+                                           role == TargetChannelRole::RectangleBottomRightRadius ||
+                                           role == TargetChannelRole::RectangleBottomLeftRadius)) {
+        resolver.ctx.animation.radiusAnimatedShapes.insert(targetNode);
+      }
+      if (nType == NodeType::Rectangle && (role == TargetChannelRole::RectangleTopLeftRadius ||
+                                           role == TargetChannelRole::RectangleTopRightRadius ||
+                                           role == TargetChannelRole::RectangleBottomRightRadius ||
+                                           role == TargetChannelRole::RectangleBottomLeftRadius)) {
+        resolver.ctx.animation.perCornerAnimatedShapes.insert(targetNode);
       }
     }
     if (hasGeometryChannel && resolver.ctx.animation.elementIds.find(targetNode) ==

@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <array>
 #include "pagx/nodes/LayoutNode.h"
 #include "pagx/nodes/Element.h"
 #include "pagx/types/Point.h"
@@ -27,7 +28,8 @@
 namespace pagx {
 
 /**
- * Rectangle represents a rectangle shape with optional rounded corners.
+ * Rectangle represents a rectangle shape with optional rounded corners and a shared corner
+ * smoothness.
  */
 class Rectangle : public Element, public LayoutNode {
  public:
@@ -52,9 +54,58 @@ class Rectangle : public Element, public LayoutNode {
    */
   bool reversed = false;
 
+  /**
+   * The optional top-left corner radius in pixels. NaN means the corner inherits `roundness`;
+   * an explicit 0 produces a sharp corner. Negative values render as a sharp corner. The default
+   * value is NaN.
+   */
+  float topLeftRadius = NAN;
+
+  /**
+   * The optional top-right corner radius in pixels. NaN means the corner inherits `roundness`;
+   * an explicit 0 produces a sharp corner. Negative values render as a sharp corner. The default
+   * value is NaN.
+   */
+  float topRightRadius = NAN;
+
+  /**
+   * The optional bottom-right corner radius in pixels. NaN means the corner inherits `roundness`;
+   * an explicit 0 produces a sharp corner. Negative values render as a sharp corner. The default
+   * value is NaN.
+   */
+  float bottomRightRadius = NAN;
+
+  /**
+   * The optional bottom-left corner radius in pixels. NaN means the corner inherits `roundness`;
+   * an explicit 0 produces a sharp corner. Negative values render as a sharp corner. The default
+   * value is NaN.
+   */
+  float bottomLeftRadius = NAN;
+
+  /**
+   * The corner smoothness shared by all four corners. It is a dimensionless ratio where 0 produces
+   * ordinary rounded corners and 1 produces the smoothest corners the edges allow. Corners with a
+   * radius of 0 stay sharp. Smoothness does not change the bounds, center, constraint size or path
+   * direction. Values are clamped to [0, 1] and non-finite values resolve to 0. The default value
+   * is 0.
+   */
+  float smoothness = 0.0f;
+
   NodeType nodeType() const override {
     return NodeType::Rectangle;
   }
+
+  /**
+   * Returns the four effective corner radii in [top-left, top-right, bottom-right, bottom-left]
+   * order before any size-based constraint. Unset corners inherit `roundness`; non-finite values
+   * and negative values resolve to 0.
+   */
+  std::array<float, 4> resolvedRoundness() const;
+
+  /**
+   * Returns the normalized corner smoothness in [0, 1]. Non-finite values resolve to 0.
+   */
+  float resolvedSmoothness() const;
 
   /**
    * Returns the final center position for rendering, computed from layoutBounds.

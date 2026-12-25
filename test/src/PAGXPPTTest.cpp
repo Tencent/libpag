@@ -7287,6 +7287,120 @@ PAGX_TEST(PAGXPPTTest, ZeroSizedDocumentUsesMinimumSlideSize) {
   EXPECT_NE(presentation.find("<p:sldSz cx=\"914400\" cy=\"914400\"/>"), std::string::npos);
 }
 
+PAGX_TEST(PAGXPPTTest, RectangleCornerRadiiUseCustomGeometry) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="150">
+    <Layer id="L" width="200" height="150">
+      <Rectangle id="R" position="100,75" size="160,100" roundness="10"
+                 topLeftRadius="0" topRightRadius="30" bottomRightRadius="10" bottomLeftRadius="20"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_TRUE(doc->errors.empty());
+  auto data = pagx::PPTExporter::ToData({doc.get()});
+  ASSERT_NE(data, nullptr);
+  std::unordered_map<std::string, std::string> entries;
+  std::string error;
+  ASSERT_TRUE(ExtractZipEntries(data.get(), &entries, &error)) << error;
+  const auto& slide = entries.at("ppt/slides/slide1.xml");
+  EXPECT_NE(slide.find("<a:custGeom>"), std::string::npos) << slide;
+  EXPECT_EQ(slide.find("prst=\"roundRect\""), std::string::npos) << slide;
+}
+
+PAGX_TEST(PAGXPPTTest, RectangleSmoothnessUsesCustomGeometry) {
+  auto uniform = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="150">
+    <Layer id="L" width="200" height="150">
+      <Rectangle id="R" position="100,75" size="160,100" roundness="16" smoothness="0.6"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(uniform, nullptr);
+  ASSERT_TRUE(uniform->errors.empty());
+  auto uniformData = pagx::PPTExporter::ToData({uniform.get()});
+  ASSERT_NE(uniformData, nullptr);
+  std::unordered_map<std::string, std::string> entries;
+  std::string error;
+  ASSERT_TRUE(ExtractZipEntries(uniformData.get(), &entries, &error)) << error;
+  const auto& uniformSlide = entries.at("ppt/slides/slide1.xml");
+  EXPECT_NE(uniformSlide.find("<a:custGeom>"), std::string::npos) << uniformSlide;
+  EXPECT_EQ(uniformSlide.find("prst=\"roundRect\""), std::string::npos) << uniformSlide;
+  EXPECT_EQ(uniformSlide.find("prst=\"rect\""), std::string::npos) << uniformSlide;
+
+  auto perCorner = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="150">
+    <Layer id="L" width="200" height="150" rotationZ="15">
+      <Rectangle id="R" position="100,75" size="160,100" roundness="10"
+                 topLeftRadius="0" topRightRadius="30" bottomRightRadius="10" bottomLeftRadius="20"
+                 smoothness="0.5"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(perCorner, nullptr);
+  ASSERT_TRUE(perCorner->errors.empty());
+  auto cornerData = pagx::PPTExporter::ToData({perCorner.get()});
+  ASSERT_NE(cornerData, nullptr);
+  entries.clear();
+  ASSERT_TRUE(ExtractZipEntries(cornerData.get(), &entries, &error)) << error;
+  const auto& cornerSlide = entries.at("ppt/slides/slide1.xml");
+  EXPECT_NE(cornerSlide.find("<a:custGeom>"), std::string::npos) << cornerSlide;
+  EXPECT_EQ(cornerSlide.find("prst=\"roundRect\""), std::string::npos) << cornerSlide;
+  EXPECT_NE(cornerSlide.find("rot=\""), std::string::npos) << cornerSlide;
+
+  auto sharp = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="150">
+    <Layer id="L" width="200" height="150">
+      <Rectangle id="R" position="100,75" size="160,100" roundness="16" smoothness="0"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(sharp, nullptr);
+  ASSERT_TRUE(sharp->errors.empty());
+  auto sharpData = pagx::PPTExporter::ToData({sharp.get()});
+  ASSERT_NE(sharpData, nullptr);
+  entries.clear();
+  ASSERT_TRUE(ExtractZipEntries(sharpData.get(), &entries, &error)) << error;
+  const auto& sharpSlide = entries.at("ppt/slides/slide1.xml");
+  EXPECT_NE(sharpSlide.find("prst=\"roundRect\""), std::string::npos) << sharpSlide;
+}
+
+PAGX_TEST(PAGXPPTTest, RectangleSmoothnessImagePatternKeepsShapeClip) {
+  auto doc = pagx::PAGXDocument::Make(200, 150);
+  auto* layer = doc->makeNode<pagx::Layer>("L");
+  layer->width = 200;
+  layer->height = 150;
+  auto* rect = doc->makeNode<pagx::Rectangle>("R");
+  rect->position = {100, 75};
+  rect->size = {160, 100};
+  rect->roundness = 30;
+  rect->smoothness = 0.6f;
+  auto* image = MakeTestPNGImage(doc.get());
+  auto* pattern = doc->makeNode<pagx::ImagePattern>();
+  pattern->image = image;
+  pattern->matrix = {8.0f, 0.0f, 0.0f, 8.0f, 0.0f, 0.0f};
+  auto* fill = doc->makeNode<pagx::Fill>();
+  fill->color = pattern;
+  layer->contents = {rect, fill};
+  doc->layers = {layer};
+
+  auto data = pagx::PPTExporter::ToData({doc.get()});
+  ASSERT_NE(data, nullptr);
+  std::unordered_map<std::string, std::string> entries;
+  std::string error;
+  ASSERT_TRUE(ExtractZipEntries(data.get(), &entries, &error)) << error;
+  const auto& slide = entries.at("ppt/slides/slide1.xml");
+  EXPECT_NE(slide.find("<a:custGeom>"), std::string::npos) << slide;
+  EXPECT_NE(slide.find("<a:blipFill>"), std::string::npos) << slide;
+  EXPECT_EQ(slide.find("<p:pic>"), std::string::npos) << slide;
+  EXPECT_EQ(slide.find("prst=\"roundRect\""), std::string::npos) << slide;
+  EXPECT_NE(entries.find("ppt/media/image1.png"), entries.end());
+
+  rect->smoothness = 0.0f;
+  auto sharpData = pagx::PPTExporter::ToData({doc.get()});
+  ASSERT_NE(sharpData, nullptr);
+  entries.clear();
+  ASSERT_TRUE(ExtractZipEntries(sharpData.get(), &entries, &error)) << error;
+  const auto& sharpSlide = entries.at("ppt/slides/slide1.xml");
+  EXPECT_EQ(sharpSlide.find("<a:custGeom>"), std::string::npos) << sharpSlide;
+}
+
 }  // namespace pag
 
 #endif

@@ -28,6 +28,7 @@
 #include "pagx/PAGStateMachineRegion.h"
 #include "pagx/PAGSurface.h"
 #include "pagx/PAGViewModel.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/PropertyData.h"
 #include "pagx/nodes/Animation.h"
@@ -65,6 +66,34 @@ struct TimelineReplayAccess {
   ResolvedTargets PAGAnimation::*targets;
   CollectChildCompositionsFunction collectChildren;
 };
+
+// A document may back many composition slots. Validate each document once per batch before
+// syncChildren or an in-place refresh can change any runtime binding.
+bool ValidateSceneChannels(const PAGXDocument* root) {
+  std::vector<const PAGXDocument*> pending = {root};
+  std::unordered_set<const PAGXDocument*> visited;
+  while (!pending.empty()) {
+    auto* document = pending.back();
+    pending.pop_back();
+    if (!visited.insert(document).second) {
+      continue;
+    }
+    std::vector<std::string> errors;
+    if (!ValidateNodeChannels(*document, &errors, nullptr)) {
+      LOGE("PAGScene: %s", errors.empty() ? "conflicting node channels" : errors.front().c_str());
+      return false;
+    }
+    for (const auto& node : document->nodes) {
+      if (node->nodeType() == NodeType::Layer) {
+        auto* layer = static_cast<const Layer*>(node.get());
+        if (layer->externalDoc != nullptr) {
+          pending.push_back(layer->externalDoc.get());
+        }
+      }
+    }
+  }
+  return true;
+}
 
 void UnregisterCompositionDocuments(PAGComposition* root, PAGScene* scene,
                                     PAGXDocument* PAGComposition::*documentMember,
@@ -247,6 +276,9 @@ std::shared_ptr<PAGScene> PAGScene::Make(std::shared_ptr<PAGXDocument> document)
     LOGE("PAGScene::Make() aborted: layout failed or an active import remains unresolved.");
     return nullptr;
   }
+  if (!ValidateSceneChannels(document.get())) {
+    return nullptr;
+  }
   // A cyclic external composition reference leaves the document partially laid out: applyLayout()
   // aborts the offending subtree but the rest of the tree looks valid. Building a scene on top of
   // that inconsistent state would render a malformed tree, so refuse construction when a cycle was
@@ -275,11 +307,11 @@ std::shared_ptr<PAGScene> PAGScene::Make(std::shared_ptr<PAGXDocument> document)
   scene->outputViewError = std::move(outputViewError);
   scene->displayList = std::make_unique<tgfx::DisplayList>();
   scene->displayOptions = std::unique_ptr<PAGDisplayOptions>(new PAGDisplayOptions(scene.get()));
-  scene->buildRuntimeTree(true);
+  scene->buildRuntimeTree(true, false);
   return scene;
 }
 
-void PAGScene::buildRuntimeTree(bool preResolvedOutputView) {
+void PAGScene::buildRuntimeTree(bool preResolvedOutputView, bool validateChannels) {
   // A rebuild destroys the runtime tree the wrapper was inserted into. Restore the original tree
   // and drop the prepared state before removing the old root or replacing the binding.
   outputTargetState.reset();
@@ -292,7 +324,10 @@ void PAGScene::buildRuntimeTree(bool preResolvedOutputView) {
     LOGE("PAGScene runtime rebuild aborted: document layout failed.");
     return;
   }
-  auto buildResult = LayerBuilder::BuildForRuntime(document.get());
+  if (validateChannels && !ValidateSceneChannels(document.get())) {
+    return;
+  }
+  auto buildResult = LayerBuilder::BuildForRuntime(document.get(), false);
   if (buildResult.root == nullptr) {
     return;
   }
@@ -1235,6 +1270,10 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
   // the foreign rebuild branch.
   if (HasDocumentDirtyNode(dirtyNodes)) {
     buildRuntimeTree(false);
+    return;
+  }
+  if (!dirtyNodes.empty() && _rootComposition != nullptr &&
+      !ValidateSceneChannels(document.get())) {
     return;
   }
   // Channel and AnimationObject edits only change animation data or references, so they skip the

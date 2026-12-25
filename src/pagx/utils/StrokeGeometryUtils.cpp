@@ -37,22 +37,47 @@ float StrokeAlignInset(const Stroke* stroke) {
   }
 }
 
-void ApplyStrokeBoxInset(const Stroke* stroke, float& x, float& y, float& w, float& h,
-                         float* roundness) {
+static float ClampedBoxInset(const Stroke* stroke, float w, float h) {
   float inset = StrokeAlignInset(stroke);
   if (inset == 0.0f) {
-    return;
+    return 0.0f;
   }
   float maxInset = std::min(w, h) / 2.0f;
   if (inset > maxInset) {
     inset = maxInset;
+  }
+  return inset;
+}
+
+void ApplyStrokeBoxInset(const Stroke* stroke, float& x, float& y, float& w, float& h,
+                         float* roundness) {
+  float inset = ClampedBoxInset(stroke, w, h);
+  if (inset == 0.0f) {
+    return;
   }
   x += inset;
   y += inset;
   w -= inset * 2.0f;
   h -= inset * 2.0f;
   if (roundness) {
-    *roundness = std::max(0.0f, *roundness - inset);
+    *roundness = *roundness > 0.0f ? std::max(0.0f, *roundness - inset) : 0.0f;
+  }
+}
+
+void ApplyStrokeBoxInsetRadii(const Stroke* stroke, float& x, float& y, float& w, float& h,
+                              std::array<float, 4>* roundness) {
+  float inset = ClampedBoxInset(stroke, w, h);
+  if (inset == 0.0f) {
+    return;
+  }
+  x += inset;
+  y += inset;
+  w -= inset * 2.0f;
+  h -= inset * 2.0f;
+  if (roundness) {
+    for (auto& radius : *roundness) {
+      radius = radius > 0.0f ? std::max(0.0f, radius - inset) : 0.0f;
+    }
   }
 }
 

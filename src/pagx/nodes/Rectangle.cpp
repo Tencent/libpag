@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/nodes/Rectangle.h"
+#include <algorithm>
 #include <cmath>
 
 namespace pagx {
@@ -47,6 +48,26 @@ Point Rectangle::renderPosition() const {
 Size Rectangle::renderSize() const {
   auto bounds = layoutBounds();
   return {bounds.width, bounds.height};
+}
+
+std::array<float, 4> Rectangle::resolvedRoundness() const {
+  const float overrides[4] = {topLeftRadius, topRightRadius, bottomRightRadius, bottomLeftRadius};
+  std::array<float, 4> radii = {};
+  for (int index = 0; index < 4; index++) {
+    float value = std::isnan(overrides[index]) ? roundness : overrides[index];
+    if (!std::isfinite(value) || value < 0.0f) {
+      value = 0.0f;
+    }
+    radii[static_cast<size_t>(index)] = value;
+  }
+  return radii;
+}
+
+float Rectangle::resolvedSmoothness() const {
+  if (!std::isfinite(smoothness)) {
+    return 0.0f;
+  }
+  return std::clamp(smoothness, 0.0f, 1.0f);
 }
 
 }  // namespace pagx

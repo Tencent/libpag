@@ -22,9 +22,13 @@
 #include "base/utils/MathUtil.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/nodes/PathData.h"
+#include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/utils/TextureFilterUtils.h"
+#include "tgfx/core/Path.h"
+#include "tgfx/core/RRect.h"
 #include "tgfx/layers/filters/TextureFilter.h"
 
 namespace pagx {
@@ -253,6 +257,321 @@ void CollectMaskReferenceLayers(const PAGXDocument& document,
     }
     CollectMaskReferences(static_cast<const Layer*>(node.get()), layers, &visited);
   }
+}
+
+static float NormalizedSmoothness(float smoothness) {
+  if (!std::isfinite(smoothness)) {
+    return 0.0f;
+  }
+  return std::clamp(smoothness, 0.0f, 1.0f);
+}
+
+RectangleCornerMetrics ResolveRectangleCorners(const std::array<float, 4>& radii, float smoothness,
+                                               float width, float height) {
+  RectangleCornerMetrics metrics = {};
+  if (width <= 0.0f || height <= 0.0f) {
+    return metrics;
+  }
+  auto clamped = NormalizedRectangleRadii(radii);
+  const std::array<tgfx::Point, 4> points = {{
+      {clamped[0], clamped[0]},
+      {clamped[1], clamped[1]},
+      {clamped[2], clamped[2]},
+      {clamped[3], clamped[3]},
+  }};
+  const auto rRect = tgfx::RRect::MakeRectRadii(tgfx::Rect::MakeXYWH(0.0f, 0.0f, width, height),
+                                                points, NormalizedSmoothness(smoothness));
+  const auto& scaled = rRect.radii();
+  metrics.radii = {scaled[0].x, scaled[1].x, scaled[2].x, scaled[3].x};
+  metrics.smoothness = rRect.smoothness();
+  return metrics;
+}
+
+RectangleCornerMetrics ResolveRectangleCorners(const Rectangle* rect, float width, float height) {
+  if (rect == nullptr) {
+    return {};
+  }
+  return ResolveRectangleCorners(rect->resolvedRoundness(), rect->resolvedSmoothness(), width,
+                                 height);
+}
+
+std::array<float, 4> ScaledRectangleRadii(const std::array<float, 4>& radii, float width,
+                                          float height) {
+  return ResolveRectangleCorners(radii, 0.0f, width, height).radii;
+}
+
+std::array<float, 4> NormalizedRectangleRadii(const std::array<float, 4>& radii) {
+  std::array<float, 4> normalized = {};
+  for (size_t index = 0; index < normalized.size(); index++) {
+    normalized[index] = (std::isfinite(radii[index]) && radii[index] > 0.0f) ? radii[index] : 0.0f;
+  }
+  return normalized;
+}
+
+std::array<float, 4> ScaledRectangleRadii(const Rectangle* rect, float width, float height) {
+  if (rect == nullptr) {
+    return {0.0f, 0.0f, 0.0f, 0.0f};
+  }
+  return ResolveRectangleCorners(rect, width, height).radii;
+}
+
+bool HasVisibleRoundness(const std::array<float, 4>& radii) {
+  return radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f;
+}
+
+bool IsUniformRoundness(const std::array<float, 4>& radii) {
+  return radii[0] == radii[1] && radii[1] == radii[2] && radii[2] == radii[3];
+}
+
+void AppendPathDataFromTGFX(PathData* path, const tgfx::Path& source) {
+  if (path == nullptr) {
+    return;
+  }
+  for (auto& seg : source) {
+    switch (seg.verb) {
+      case tgfx::PathVerb::Move:
+        path->moveTo(seg.points[0].x, seg.points[0].y);
+        break;
+      case tgfx::PathVerb::Line:
+        path->lineTo(seg.points[1].x, seg.points[1].y);
+        break;
+      case tgfx::PathVerb::Quad:
+        path->quadTo(seg.points[1].x, seg.points[1].y, seg.points[2].x, seg.points[2].y);
+        break;
+      case tgfx::PathVerb::Conic: {
+        // PathData has no conic verb; flatten to a small fan of quads.
+        auto quads = tgfx::Path::ConvertConicToQuads(seg.points[0], seg.points[1], seg.points[2],
+                                                     seg.conicWeight, 1);
+        for (size_t i = 1; i + 1 < quads.size(); i += 2) {
+          path->quadTo(quads[i].x, quads[i].y, quads[i + 1].x, quads[i + 1].y);
+        }
+        break;
+      }
+      case tgfx::PathVerb::Cubic:
+        path->cubicTo(seg.points[1].x, seg.points[1].y, seg.points[2].x, seg.points[2].y,
+                      seg.points[3].x, seg.points[3].y);
+        break;
+      case tgfx::PathVerb::Close:
+        path->close();
+        break;
+      case tgfx::PathVerb::Done:
+        break;
+    }
+  }
+}
+
+namespace {
+
+void AppendLegacyRoundedRectPath(PathData* path, const Rect& rect,
+                                 const std::array<float, 4>& radii, bool reversed,
+                                 bool forceCurves) {
+  const float left = rect.x;
+  const float top = rect.y;
+  const float right = left + rect.width;
+  const float bottom = top + rect.height;
+  const auto scaled = ScaledRectangleRadii(radii, rect.width, rect.height);
+  const float tl = scaled[0];
+  const float tr = scaled[1];
+  const float br = scaled[2];
+  const float bl = scaled[3];
+  if (tl == 0.0f && tr == 0.0f && br == 0.0f && bl == 0.0f && !forceCurves) {
+    path->moveTo(right, top);
+    if (reversed) {
+      path->lineTo(left, top);
+      path->lineTo(left, bottom);
+      path->lineTo(right, bottom);
+    } else {
+      path->lineTo(right, bottom);
+      path->lineTo(left, bottom);
+      path->lineTo(left, top);
+    }
+    path->close();
+    return;
+  }
+  struct RoundedCorner {
+    Point start;
+    Point end;
+    Point corner;
+    float radius;
+  };
+  const std::array<RoundedCorner, 4> clockwiseCorners = {{
+      {{right, bottom - br}, {right - br, bottom}, {right, bottom}, br},
+      {{left + bl, bottom}, {left, bottom - bl}, {left, bottom}, bl},
+      {{left, top + tl}, {left + tl, top}, {left, top}, tl},
+      {{right - tr, top}, {right, top + tr}, {right, top}, tr},
+  }};
+  path->moveTo(right, top + tr);
+  for (size_t index = 0; index < clockwiseCorners.size(); index++) {
+    const auto& source =
+        reversed ? clockwiseCorners[clockwiseCorners.size() - 1 - index] : clockwiseCorners[index];
+    const Point start = reversed ? source.end : source.start;
+    const Point end = reversed ? source.start : source.end;
+    if (!reversed || index > 0) {
+      path->lineTo(start.x, start.y);
+    }
+    if (source.radius > 0.0f || forceCurves) {
+      const Point control1 = {start.x + (source.corner.x - start.x) * BEZIER_KAPPA,
+                              start.y + (source.corner.y - start.y) * BEZIER_KAPPA};
+      const Point control2 = {end.x + (source.corner.x - end.x) * BEZIER_KAPPA,
+                              end.y + (source.corner.y - end.y) * BEZIER_KAPPA};
+      path->cubicTo(control1.x, control1.y, control2.x, control2.y, end.x, end.y);
+    }
+  }
+  path->close();
+}
+
+void AppendCanonicalFlatCorner(PathData* path, const Point& entry, const Point& exit,
+                               const Point& vertex, bool reversed) {
+  if (!reversed) {
+    path->cubicTo(entry.x, entry.y, entry.x, entry.y, entry.x, entry.y);
+    const Point control1 = {entry.x + (vertex.x - entry.x) * BEZIER_KAPPA,
+                            entry.y + (vertex.y - entry.y) * BEZIER_KAPPA};
+    const Point control2 = {exit.x + (vertex.x - exit.x) * BEZIER_KAPPA,
+                            exit.y + (vertex.y - exit.y) * BEZIER_KAPPA};
+    path->cubicTo(control1.x, control1.y, control2.x, control2.y, exit.x, exit.y);
+    path->cubicTo(exit.x, exit.y, exit.x, exit.y, exit.x, exit.y);
+    return;
+  }
+  path->cubicTo(exit.x, exit.y, exit.x, exit.y, exit.x, exit.y);
+  const Point control1 = {exit.x + (vertex.x - exit.x) * BEZIER_KAPPA,
+                          exit.y + (vertex.y - exit.y) * BEZIER_KAPPA};
+  const Point control2 = {entry.x + (vertex.x - entry.x) * BEZIER_KAPPA,
+                          entry.y + (vertex.y - entry.y) * BEZIER_KAPPA};
+  path->cubicTo(control1.x, control1.y, control2.x, control2.y, entry.x, entry.y);
+  path->cubicTo(entry.x, entry.y, entry.x, entry.y, entry.x, entry.y);
+}
+
+void AppendCanonicalFlatRoundedRectPath(PathData* path, const tgfx::Rect& bounds,
+                                        const std::array<tgfx::Point, 4>& scaledRadii,
+                                        bool reversed) {
+  const float left = bounds.left;
+  const float top = bounds.top;
+  const float right = bounds.right;
+  const float bottom = bounds.bottom;
+  const float tl = scaledRadii[0].x;
+  const float tr = scaledRadii[1].x;
+  const float br = scaledRadii[2].x;
+  const float bl = scaledRadii[3].x;
+  struct Corner {
+    Point entry;
+    Point exit;
+    Point vertex;
+  };
+  const std::array<Corner, 4> corners = {{
+      {{right, bottom - br}, {right - br, bottom}, {right, bottom}},
+      {{left + bl, bottom}, {left, bottom - bl}, {left, bottom}},
+      {{left, top + tl}, {left + tl, top}, {left, top}},
+      {{right - tr, top}, {right, top + tr}, {right, top}},
+  }};
+  path->moveTo(right, top + tr);
+  if (!reversed) {
+    for (const auto& corner : corners) {
+      path->lineTo(corner.entry.x, corner.entry.y);
+      AppendCanonicalFlatCorner(path, corner.entry, corner.exit, corner.vertex, false);
+    }
+    path->close();
+    return;
+  }
+  static constexpr size_t ORDER[4] = {3, 2, 1, 0};
+  for (size_t index = 0; index < 4; index++) {
+    const auto& corner = corners[ORDER[index]];
+    AppendCanonicalFlatCorner(path, corner.entry, corner.exit, corner.vertex, true);
+    const auto& next = corners[ORDER[(index + 1) % 4]];
+    path->lineTo(next.exit.x, next.exit.y);
+  }
+  path->close();
+}
+
+void AppendCanonicalSmoothRectPath(PathData* path, const tgfx::RRect& rRect, bool reversed) {
+  tgfx::Path tgfxPath;
+  tgfxPath.addRRect(rRect, reversed, 2);
+  const bool hasArc = rRect.smoothness() < 1.0f;
+  int cubicCount = 0;
+  for (auto& seg : tgfxPath) {
+    switch (seg.verb) {
+      case tgfx::PathVerb::Move:
+        path->moveTo(seg.points[0].x, seg.points[0].y);
+        cubicCount = 0;
+        break;
+      case tgfx::PathVerb::Line:
+        path->lineTo(seg.points[1].x, seg.points[1].y);
+        cubicCount = 0;
+        break;
+      case tgfx::PathVerb::Cubic: {
+        if (!hasArc && cubicCount == 1) {
+          const Point anchor = {seg.points[0].x, seg.points[0].y};
+          path->cubicTo(anchor.x, anchor.y, anchor.x, anchor.y, anchor.x, anchor.y);
+        }
+        path->cubicTo(seg.points[1].x, seg.points[1].y, seg.points[2].x, seg.points[2].y,
+                      seg.points[3].x, seg.points[3].y);
+        cubicCount++;
+        break;
+      }
+      case tgfx::PathVerb::Close:
+        path->close();
+        cubicCount = 0;
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+}  // namespace
+
+void AppendRoundedRectPath(PathData* path, const Rect& rect, const std::array<float, 4>& radii,
+                           bool reversed, bool forceCurves) {
+  RoundedRectPath outline = {};
+  outline.bounds = rect;
+  outline.radii = radii;
+  outline.reversed = reversed;
+  outline.forceCurves = forceCurves;
+  AppendRoundedRectPath(path, outline);
+}
+
+void AppendRoundedRectPath(PathData* path, const RoundedRectPath& outline) {
+  if (path == nullptr) {
+    return;
+  }
+  const float smoothness = NormalizedSmoothness(outline.smoothness);
+  const auto& bounds = outline.bounds;
+  if (smoothness <= 0.0f || bounds.width <= 0 || bounds.height <= 0) {
+    if (smoothness > 0.0f && outline.forceCurves) {
+      // Keep three cubics per corner even at a collapsed keyframe.
+      auto box = tgfx::Rect::MakeXYWH(bounds.x, bounds.y, bounds.width, bounds.height);
+      AppendCanonicalFlatRoundedRectPath(path, box, {}, outline.reversed);
+      return;
+    }
+    AppendLegacyRoundedRectPath(path, outline.bounds, outline.radii, outline.reversed,
+                                outline.forceCurves);
+    return;
+  }
+  const auto clamped = NormalizedRectangleRadii(outline.radii);
+  const std::array<tgfx::Point, 4> points = {{
+      {clamped[0], clamped[0]},
+      {clamped[1], clamped[1]},
+      {clamped[2], clamped[2]},
+      {clamped[3], clamped[3]},
+  }};
+  const auto rRect =
+      tgfx::RRect::MakeRectRadii(tgfx::Rect::MakeXYWH(outline.bounds.x, outline.bounds.y,
+                                                      outline.bounds.width, outline.bounds.height),
+                                 points, smoothness);
+  if (rRect.smoothness() <= 0.0f) {
+    if (outline.forceCurves) {
+      AppendCanonicalFlatRoundedRectPath(path, rRect.rect(), rRect.radii(), outline.reversed);
+    } else {
+      AppendLegacyRoundedRectPath(path, outline.bounds, outline.radii, outline.reversed, false);
+    }
+    return;
+  }
+  if (!outline.forceCurves) {
+    tgfx::Path tgfxPath;
+    tgfxPath.addRRect(rRect, outline.reversed, 2);
+    AppendPathDataFromTGFX(path, tgfxPath);
+    return;
+  }
+  AppendCanonicalSmoothRectPath(path, rRect, outline.reversed);
 }
 
 }  // namespace pagx

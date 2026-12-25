@@ -103,6 +103,8 @@ std::shared_ptr<PAGComposition> PAGComposition::MakeChild(
       return nullptr;
     }
   }
+  auto* externalDoc = ownerLayer->externalDoc.get();
+  auto* document = externalDoc != nullptr ? externalDoc : parentScene->document.get();
   auto buildResult = LayerBuilder::BuildCompositionSubtree(ownerLayer->composition);
   auto composition = std::shared_ptr<PAGComposition>(
       new PAGComposition(ownerLayer, std::move(buildResult.root), parentScene));
@@ -110,8 +112,7 @@ std::shared_ptr<PAGComposition> PAGComposition::MakeChild(
   // When the composition is not yet loaded (composition == nullptr), BuildCompositionSubtree
   // returns an empty root. Build a minimal tgfx slot layer so the PAGComposition has a valid
   // runtimeLayer for syncChildren to attach children into later.
-  auto* externalDoc = ownerLayer->externalDoc.get();
-  composition->document = externalDoc != nullptr ? externalDoc : parentScene->document.get();
+  composition->document = document;
   if (composition->runtimeLayer == nullptr) {
     composition->runtimeLayer =
         LayerBuilder::BuildLayerInto(ownerLayer, composition->binding.get(), composition->document);

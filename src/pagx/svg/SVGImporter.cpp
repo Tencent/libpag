@@ -3307,11 +3307,17 @@ Image* SVGParserContext::registerImageResource(const std::string& imageSource) {
 
   return imageNode;
 }
+
 std::string SVGParserContext::registerPathDataResource(PathData* pathData) {
   std::string pathId = generateUniqueId("path");
   pathData->id = pathId;
   return pathId;
 }
+
+static bool SameOptionalRadius(float a, float b) {
+  return (std::isnan(a) && std::isnan(b)) || a == b;
+}
+
 // Helper function to check if two VectorElement nodes are the same geometry.
 static bool isSameGeometry(const Element* a, const Element* b) {
   if (!a || !b || a->nodeType() != b->nodeType()) {
@@ -3324,7 +3330,11 @@ static bool isSameGeometry(const Element* a, const Element* b) {
       auto rectB = static_cast<const Rectangle*>(b);
       return rectA->position.x == rectB->position.x && rectA->position.y == rectB->position.y &&
              rectA->size.width == rectB->size.width && rectA->size.height == rectB->size.height &&
-             rectA->roundness == rectB->roundness;
+             rectA->roundness == rectB->roundness && rectA->smoothness == rectB->smoothness &&
+             SameOptionalRadius(rectA->topLeftRadius, rectB->topLeftRadius) &&
+             SameOptionalRadius(rectA->topRightRadius, rectB->topRightRadius) &&
+             SameOptionalRadius(rectA->bottomRightRadius, rectB->bottomRightRadius) &&
+             SameOptionalRadius(rectA->bottomLeftRadius, rectB->bottomLeftRadius);
     }
     case NodeType::Ellipse: {
       auto ellipseA = static_cast<const Ellipse*>(a);

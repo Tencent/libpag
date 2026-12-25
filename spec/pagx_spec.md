@@ -1459,20 +1459,31 @@ Geometry elements provide renderable geometry (shapes and text). All geometry el
 
 #### 6.2.1 Rectangle
 
-Rectangles are defined from center point with uniform corner rounding support.
+Rectangles are defined from center point with uniform corner rounding, optional per-corner radii and a shared corner smoothness.
 
 ```xml
 <Rectangle width="200" height="150" roundness="10" reversed="false"/>
+<Rectangle width="200" height="140"
+           topLeftRadius="8" topRightRadius="16"
+           bottomRightRadius="22" bottomLeftRadius="12"/>
+<Rectangle position="140,60" size="216,72"
+           roundness="12" topLeftRadius="24" bottomRightRadius="0"
+           smoothness="0.6"/>
 ```
 
 | Attribute | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `position` | Point | (center of bounding box) | Center point coordinate; animatable. Computed from constraint attributes when set. When not set, defaults to `(size.width/2, size.height/2)`, placing the top-left corner at the origin. Prefer constraint attributes for static layout |
 | `size` | Size | 0,0 | Dimensions "width,height"; animatable. Prefer `width`/`height` attributes for static layout |
-| `roundness` | float | 0 | Corner radius |
+| `roundness` | float | 0 | Uniform corner radius; used by any corner without an individual radius |
+| `topLeftRadius` | float | unset (inherits `roundness`) | Optional top-left corner radius, same unit as `roundness` |
+| `topRightRadius` | float | unset (inherits `roundness`) | Optional top-right corner radius, same unit as `roundness` |
+| `bottomRightRadius` | float | unset (inherits `roundness`) | Optional bottom-right corner radius, same unit as `roundness` |
+| `bottomLeftRadius` | float | unset (inherits `roundness`) | Optional bottom-left corner radius, same unit as `roundness` |
+| `smoothness` | float | 0 | Shared corner smoothness in [0, 1]; 0 is an ordinary rounded corner and 1 is the smoothest corners the edges allow. Static attribute, not an animatable channel |
 | `reversed` | bool | false | Reverse path direction |
 
-Rectangle supports all constraint attributes (see §4.3).
+Rectangle supports all constraint attributes (see §4.3). The per-corner order is fixed as top-left, top-right, bottom-right, bottom-left; an explicit 0 produces a sharp corner, an unset corner inherits `roundness`, and negative values render as 0. For backward compatibility, the XML importer reads the numeric prefix of `roundness` (for example, `10px` yields 10). The four per-corner XML attributes require finite decimals. Surrounding whitespace is ignored, while non-finite values and unit suffixes such as `px` are rejected. `smoothness` uses the same strict decimal parsing: finite values outside [0, 1] are clamped to 0 or 1, malformed or non-finite XML values report a diagnostic and fall back to 0, and direct C++ assignments are normalized (non-finite to 0, finite out-of-range clamped) before consumption or export. A Rectangle with nonzero smoothness but zero effective radii still renders a plain rectangle; the authored smoothness is preserved because later radius animation may make it visible.
 
 **Calculation Rules**:
 ```
@@ -1483,8 +1494,20 @@ rect.bottom = position.y + size.height / 2
 ```
 
 **Corner Rounding**:
-- `roundness` value is automatically limited to `min(roundness, size.width/2, size.height/2)`
-- When `roundness >= min(size.width, size.height) / 2`, the shorter dimension becomes semicircular
+- Let the four effective radii be `TL, TR, BR, BL` (unset corners take `roundness`; negative values resolve to 0), with `W = size.width` and `H = size.height`.
+- The legacy `roundness` behavior is equivalent to all four corners taking `roundness`: after scaling, each corner is limited to `min(W/2, H/2)`.
+- Non-negative radii share one uniform scale factor, ignoring terms with a zero denominator:
+  `q = min(W/(TL+TR), H/(TR+BR), W/(BR+BL), H/(BL+TL))` (terms with a zero denominator are ignored)
+- `smoothness` is shared by all four corners. With `s = smoothness` and at least one nonzero radius, the effective smoothness is `max(0, min(s, q - 1))`, and the four radii are multiplied by `min(1, q)`. Smoothness is reduced before the radii are scaled. Corners with a zero radius remain sharp. This matches `tgfx::RRect::MakeRectRadii`; the effective values are computed only while building the current outline and are never written back to the authored radii or smoothness.
+- Smoothness does not change the rectangle bounds, center, constraint-resolved size, or path direction.
+- When all four corners are scaled to `min(W/2, H/2)`, the shorter dimension becomes semicircular. Example: `200×140` with `[100,0,0,0]` keeps `100`; shrinking and restoring the height restores the radius as well.
+
+**Corner Animation Constraints**:
+- A Rectangle target selects one corner animation mode: the uniform `roundness` channel or the per-corner channels `topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius`. DataBind targets use the same channel set and conflict rules.
+- Mixing the uniform `roundness` channel with any per-corner channel is rejected (including across timelines/animations and DataBind targets). Animating or data-binding the uniform `roundness` channel on a Rectangle with static per-corner radius attributes is also rejected; validation reports the target and conflicting channels.
+- Static `roundness` with per-corner channels is allowed; corners without a bound channel keep their static resolved radius. Per-corner channels alone, with no independent static attributes, also take effect.
+- The runtime interpolates raw radii and size separately, then computes the outline at the current frame size. All four corner channels are animatable `float` channels obeying their own keyframe timing, interpolation and easing; `reversed` affects only path direction. `smoothness` is a static attribute: it is exposed as a reflection channel for document editing and DataBind (clamped to [0, 1] on write, non-finite rejected) but is not an animatable runtime channel and is not part of the uniform/per-corner conflict set.
+- Older consumers do not recognize the new attributes or channels; producers should keep choosing the `Path` fallback for backward compatibility.
 
 **Path Start Point**: Rectangle path starts from the **top-right corner**, drawn clockwise (`reversed="false"`).
 
@@ -3260,7 +3283,12 @@ The `anchor` channels drive the pivot itself, which is kept apart from the pose:
 | `position.y` ^Layout^ | float | Rectangle, Ellipse, Polystar | Geometry Y position |
 | `size.width` ^Layout^ | float | Rectangle, Ellipse, Polystar | Visual width |
 | `size.height` ^Layout^ | float | Rectangle, Ellipse, Polystar | Visual height |
-| `roundness` | float | Rectangle | Corner radius |
+| `roundness` | float | Rectangle | Uniform corner radius |
+| `topLeftRadius` | float | Rectangle | Top-left corner radius (inherits `roundness` when unset) |
+| `topRightRadius` | float | Rectangle | Top-right corner radius (inherits `roundness` when unset) |
+| `bottomRightRadius` | float | Rectangle | Bottom-right corner radius (inherits `roundness` when unset) |
+| `bottomLeftRadius` | float | Rectangle | Bottom-left corner radius (inherits `roundness` when unset) |
+| `smoothness` | float | Rectangle | Shared corner smoothness in [0, 1] (static attribute; not animatable) |
 | `pointCount` ^Layout^ | float | Polystar | Point/corner count |
 | `type` ^Layout^ | enum | Polystar | Polygon/star type (`star` / `polygon`) |
 | `outerRadius` ^Layout^ | float | Polystar | Outer radius |
@@ -3270,6 +3298,8 @@ The `anchor` channels drive the pivot itself, which is kept apart from the pose:
 | `innerRoundness` | float | Polystar | Inner roundness |
 
 > Path's `position.x/y` can only be modified through document editing; animation is not supported.
+>
+> The Rectangle per-corner channels (`topLeftRadius` / `topRightRadius` / `bottomRightRadius` / `bottomLeftRadius`) cannot be mixed with the uniform `roundness` channel on the same target (including across timelines, multiple Animations, and DataBind targets), and a Rectangle with static per-corner radius attributes cannot animate or data-bind the uniform `roundness` channel. Static `roundness` may be combined with per-corner channels.
 
 ### D.3 Text / TextBox
 
@@ -3398,4 +3428,3 @@ The `spread` channel exists only on `DropShadowStyle` and `InnerShadowStyle`. It
 | `shadowOnly` | boolean | Show shadow only (DropShadowFilter, InnerShadowFilter) |
 | `sizeX`, `sizeY` | float | Texture cell size (TextureFilter) |
 | `radius` | float | Texture displacement radius (TextureFilter) |
-

@@ -29,6 +29,7 @@
 #include <optional>
 #include <vector>
 #include "base/utils/Log.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/SpringEasingParser.h"
 #include "pagx/SpringEasingRawMetadata.h"
@@ -133,6 +134,8 @@ static const std::string& GetAttribute(const DOMNode* node, const std::string& n
                                        const std::string& defaultValue = EmptyString());
 static float GetFloatAttribute(const DOMNode* node, const std::string& name, float defaultValue = 0,
                                PAGXDocument* doc = nullptr);
+static float GetRadiusAttribute(const DOMNode* node, const std::string& name, float defaultValue,
+                                PAGXDocument* doc);
 static int GetIntAttribute(const DOMNode* node, const std::string& name, int defaultValue = 0,
                            PAGXDocument* doc = nullptr);
 static int64_t GetInt64Attribute(const DOMNode* node, const std::string& name,
@@ -941,6 +944,16 @@ static Rectangle* ParseRectangle(const DOMNode* node, PAGXDocument* doc) {
   rect->size = GetSizeAttribute(node, "size", {0, 0}, doc);
   rect->position = GetPointAttribute(node, "position", Default<Rectangle>().position, doc);
   rect->roundness = GetFloatAttribute(node, "roundness", Default<Rectangle>().roundness, doc);
+  rect->topLeftRadius =
+      GetRadiusAttribute(node, "topLeftRadius", Default<Rectangle>().topLeftRadius, doc);
+  rect->topRightRadius =
+      GetRadiusAttribute(node, "topRightRadius", Default<Rectangle>().topRightRadius, doc);
+  rect->bottomRightRadius =
+      GetRadiusAttribute(node, "bottomRightRadius", Default<Rectangle>().bottomRightRadius, doc);
+  rect->bottomLeftRadius =
+      GetRadiusAttribute(node, "bottomLeftRadius", Default<Rectangle>().bottomLeftRadius, doc);
+  rect->smoothness = GetRadiusAttribute(node, "smoothness", Default<Rectangle>().smoothness, doc);
+  rect->smoothness = rect->resolvedSmoothness();
   rect->reversed = GetBoolAttribute(node, "reversed", Default<Rectangle>().reversed, doc);
   rect->left = GetFloatAttributeOrNaN(node, "left", doc);
   rect->right = GetFloatAttributeOrNaN(node, "right", doc);
@@ -2846,6 +2859,22 @@ static float GetFloatAttribute(const DOMNode* node, const std::string& name, flo
   return value;
 }
 
+static float GetRadiusAttribute(const DOMNode* node, const std::string& name, float defaultValue,
+                                PAGXDocument* doc) {
+  auto* str = node->findAttribute(name);
+  if (!str || str->empty()) {
+    return defaultValue;
+  }
+  float value = 0;
+  if (!ParseStrictFloat(TrimAsciiWhitespace(*str), &value)) {
+    if (doc) {
+      ReportError(doc, node, "Invalid value '" + *str + "' for '" + name + "' attribute.");
+    }
+    return defaultValue;
+  }
+  return value;
+}
+
 static int GetIntAttribute(const DOMNode* node, const std::string& name, int defaultValue,
                            PAGXDocument* doc) {
   auto* str = node->findAttribute(name);
@@ -3107,6 +3136,7 @@ std::shared_ptr<PAGXDocument> PAGXImporter::ParseXML(const uint8_t* data, size_t
   }
   auto doc = std::shared_ptr<PAGXDocument>(new PAGXDocument());
   ParseDocument(root.get(), doc.get());
+  ValidateNodeChannels(*doc, &doc->errors, &doc->diagnostics);
   std::unordered_set<std::string> compositionIds = {};
   for (const auto& node : doc->nodes) {
     if (node->nodeType() == NodeType::Composition && !node->id.empty()) {

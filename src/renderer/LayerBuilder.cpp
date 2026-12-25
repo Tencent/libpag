@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include "ToTGFX.h"
 #include "base/utils/Log.h"
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/TextLayout.h"
 #include "pagx/nodes/BackgroundBlurStyle.h"
@@ -1664,7 +1665,7 @@ class LayerBuilderContext {
     return true;
   }
 
-  // Rectangle roundness: the PAGX node carries a single float but tgfx exposes a 4-corner array, so
+  // The uniform roundness channel supplies one float but tgfx exposes a 4-corner array, so
   // this cannot use WriteMixedFloat. Mix against the first corner and apply uniformly.
   static void WriteRectangleRoundness(void* object, const KeyValue& value, float mix) {
     const auto* v = std::get_if<float>(&value);
@@ -1681,12 +1682,31 @@ class LayerBuilderContext {
     return true;
   }
 
+  template <size_t Corner>
+  static void WriteRectangleCorner(void* object, const KeyValue& value, float mix) {
+    const auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    auto* rect = static_cast<tgfx::Rectangle*>(object);
+    auto roundness = rect->roundness();
+    roundness[Corner] = MixFloat(roundness[Corner], *v, mix);
+    rect->setRoundness(roundness);
+  }
+
+  template <size_t Corner>
+  static bool ReadRectangleCorner(const void* object, KeyValue* out) {
+    *out = KeyValue{static_cast<const tgfx::Rectangle*>(object)->roundness()[Corner]};
+    return true;
+  }
+
   std::shared_ptr<tgfx::Rectangle> convertRectangle(const Rectangle* node) {
     auto rect = tgfx::Rectangle::Make();
     rect->setPosition(ToTGFX(node->renderPosition()));
     auto size = node->renderSize();
     rect->setSize({size.width, size.height});
-    rect->setRoundness(node->roundness);
+    rect->setRoundness(node->resolvedRoundness());
+    rect->setSmoothness(node->resolvedSmoothness());
     rect->setReversed(node->reversed);
     _result.binding.set(node, rect);
     _result.binding.setAccessor(
@@ -1706,6 +1726,14 @@ class LayerBuilderContext {
                                                &tgfx::Rectangle::setPosition, false>,
                                 ReadPointAxis<tgfx::Rectangle, &tgfx::Rectangle::position, false>);
     _result.binding.setAccessor(node, "roundness", WriteRectangleRoundness, ReadRectangleRoundness);
+    _result.binding.setAccessor(node, "topLeftRadius", WriteRectangleCorner<0>,
+                                ReadRectangleCorner<0>);
+    _result.binding.setAccessor(node, "topRightRadius", WriteRectangleCorner<1>,
+                                ReadRectangleCorner<1>);
+    _result.binding.setAccessor(node, "bottomRightRadius", WriteRectangleCorner<2>,
+                                ReadRectangleCorner<2>);
+    _result.binding.setAccessor(node, "bottomLeftRadius", WriteRectangleCorner<3>,
+                                ReadRectangleCorner<3>);
     return rect;
   }
 
@@ -3531,6 +3559,24 @@ class RuntimeLayerBuilderContext : public LayerBuilderContext {
   const TextBoxConvertContext* _textBoxContext = nullptr;
 };
 
+namespace {
+
+bool ValidateDocumentChannels(const PAGXDocument* document) {
+  if (document == nullptr) {
+    return true;
+  }
+  std::vector<std::string> errors = {};
+  if (!ValidateNodeChannels(*document, &errors, nullptr)) {
+    if (!errors.empty()) {
+      LOGE("%s", errors.front().c_str());
+    }
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 // Public API implementation
 
 std::shared_ptr<tgfx::Layer> LayerBuilder::Build(PAGXDocument* document) {
@@ -3540,6 +3586,9 @@ std::shared_ptr<tgfx::Layer> LayerBuilder::Build(PAGXDocument* document) {
   if (!document->isLayoutApplied()) {
     LOGE("LayerBuilder::Build() called before applyLayout(). Call document->applyLayout() first.");
     DEBUG_ASSERT(false);
+    return nullptr;
+  }
+  if (!ValidateDocumentChannels(document)) {
     return nullptr;
   }
 
@@ -3558,12 +3607,15 @@ LayerBuildResult LayerBuilder::BuildWithMap(PAGXDocument* document) {
     DEBUG_ASSERT(false);
     return {};
   }
+  if (!ValidateDocumentChannels(document)) {
+    return {};
+  }
 
   LayerBuilderContext context;
   return context.buildWithMap(*document);
 }
 
-LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document) {
+LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document, bool validateChannels) {
   if (document == nullptr) {
     return {};
   }
@@ -3572,6 +3624,9 @@ LayerBuildResult LayerBuilder::BuildForRuntime(PAGXDocument* document) {
         "LayerBuilder::BuildForRuntime() called before applyLayout(). Call "
         "document->applyLayout() first.");
     DEBUG_ASSERT(false);
+    return {};
+  }
+  if (validateChannels && !ValidateDocumentChannels(document)) {
     return {};
   }
   RuntimeLayerBuilderContext context;

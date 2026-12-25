@@ -17,6 +17,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/PAGXNodeChannel.h"
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <optional>
@@ -28,6 +29,7 @@
 #include "pagx/nodes/BackgroundBlurStyle.h"
 #include "pagx/nodes/BlendFilter.h"
 #include "pagx/nodes/BlurFilter.h"
+#include "pagx/nodes/Channel.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/ConicGradient.h"
 #include "pagx/nodes/DiamondGradient.h"
@@ -102,6 +104,49 @@ static bool AccessFloat(Node* node, KeyValue* getOut, const KeyValue* setIn) {
     return false;
   }
   self->*Field = *value;
+  return true;
+}
+
+template <typename T, float T::*Member>
+static bool AccessRectangleCorner(Node* node, KeyValue* getOut, const KeyValue* setIn) {
+  auto* self = static_cast<T*>(node);
+  if (getOut == nullptr && setIn == nullptr) {
+    self->*Member = Default<T>().*Member;
+    return true;
+  }
+  if (getOut != nullptr) {
+    const float value = self->*Member;
+    if (!std::isfinite(value)) {
+      return false;
+    }
+    *getOut = value;
+    return true;
+  }
+  const auto* value = std::get_if<float>(setIn);
+  if (value == nullptr || !std::isfinite(*value)) {
+    return false;
+  }
+  self->*Member = *value;
+  return true;
+}
+
+template <typename T, float T::*Member>
+static bool AccessRectangleSmoothness(Node* node, KeyValue* getOut, const KeyValue* setIn) {
+  auto* self = static_cast<T*>(node);
+  if (getOut == nullptr && setIn == nullptr) {
+    self->*Member = Default<T>().*Member;
+    return true;
+  }
+  if (getOut != nullptr) {
+    *getOut = self->resolvedSmoothness();
+    return true;
+  }
+  const auto* value = std::get_if<float>(setIn);
+  if (value == nullptr || !std::isfinite(*value)) {
+    return false;
+  }
+  self->*Member = *value;
+  self->*Member = self->resolvedSmoothness();
   return true;
 }
 
@@ -536,6 +581,10 @@ static bool AccessEnum(Node* node, KeyValue* getOut, const KeyValue* setIn) {
   { name, cls, &AccessOptionalFloat<T, &T::member>, ChannelValueType::Float, nullptr }
 #define FIELD_OPT_COLOR(T, name, member, cls) \
   { name, cls, &AccessOptionalColor<T, &T::member>, ChannelValueType::Color, nullptr }
+#define FIELD_RECTANGLE_CORNER(T, name, member, cls) \
+  { name, cls, &AccessRectangleCorner<T, &T::member>, ChannelValueType::Float, nullptr }
+#define FIELD_RECTANGLE_SMOOTHNESS(T, name, member, cls) \
+  { name, cls, &AccessRectangleSmoothness<T, &T::member>, ChannelValueType::Float, nullptr }
 // The width/height dimension channels and their percent siblings. Both accessors cross-clear the
 // two members (see AccessDimensionAxis), so writing one clears the other: a stale percent would
 // keep overriding a freshly written absolute value, and vice versa. Only the absolute channel
@@ -623,7 +672,14 @@ static std::vector<ChannelDef> BuildRectangleFields() {
       FIELD_POINT_Y(Rectangle, "position.y", position, AnimLayout),
       FIELD_SIZE_W(Rectangle, "size.width", size, AnimLayout),
       FIELD_SIZE_H(Rectangle, "size.height", size, AnimLayout),
-      FIELD_FLOAT(Rectangle, "roundness", roundness, Anim),
+      FIELD_FLOAT(Rectangle, RECTANGLE_ROUNDNESS_CHANNEL, roundness, Anim),
+      FIELD_RECTANGLE_CORNER(Rectangle, RECTANGLE_TOP_LEFT_RADIUS_CHANNEL, topLeftRadius, Anim),
+      FIELD_RECTANGLE_CORNER(Rectangle, RECTANGLE_TOP_RIGHT_RADIUS_CHANNEL, topRightRadius, Anim),
+      FIELD_RECTANGLE_CORNER(Rectangle, RECTANGLE_BOTTOM_RIGHT_RADIUS_CHANNEL, bottomRightRadius,
+                             Anim),
+      FIELD_RECTANGLE_CORNER(Rectangle, RECTANGLE_BOTTOM_LEFT_RADIUS_CHANNEL, bottomLeftRadius,
+                             Anim),
+      FIELD_RECTANGLE_SMOOTHNESS(Rectangle, "smoothness", smoothness, NoFlags),
       FIELD_BOOL(Rectangle, "reversed", reversed, NoFlags),
   };
   AppendLayoutNodeFields<Rectangle>(table);

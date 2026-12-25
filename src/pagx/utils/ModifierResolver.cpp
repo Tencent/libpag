@@ -18,6 +18,7 @@
 
 #include "pagx/utils/ModifierResolver.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <unordered_map>
 #include <vector>
@@ -33,12 +34,14 @@
 #include "pagx/nodes/RoundCorner.h"
 #include "pagx/nodes/TrimPath.h"
 #include "pagx/types/MergePathMode.h"
+#include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/NodeLimits.h"
 #include "renderer/ToTGFX.h"
 #include "tgfx/core/Path.h"
 #include "tgfx/core/PathEffect.h"
 #include "tgfx/core/PathMeasure.h"
 #include "tgfx/core/PathTypes.h"
+#include "tgfx/core/RRect.h"
 
 namespace pagx {
 
@@ -55,40 +58,6 @@ static float SignedPow(float base, float exp) {
 // Geometry helpers: build pagx::PathData from primitive shapes and from a
 // resolved tgfx::Path round-trip.
 //==============================================================================
-
-static void AppendPathDataFromTGFX(PathData* out, const tgfx::Path& tp) {
-  for (auto& seg : tp) {
-    switch (seg.verb) {
-      case tgfx::PathVerb::Move:
-        out->moveTo(seg.points[0].x, seg.points[0].y);
-        break;
-      case tgfx::PathVerb::Line:
-        out->lineTo(seg.points[1].x, seg.points[1].y);
-        break;
-      case tgfx::PathVerb::Quad:
-        out->quadTo(seg.points[1].x, seg.points[1].y, seg.points[2].x, seg.points[2].y);
-        break;
-      case tgfx::PathVerb::Conic: {
-        // PathData has no conic verb; flatten to a small fan of quads.
-        auto quads = tgfx::Path::ConvertConicToQuads(seg.points[0], seg.points[1], seg.points[2],
-                                                     seg.conicWeight, 1);
-        for (size_t i = 1; i + 1 < quads.size(); i += 2) {
-          out->quadTo(quads[i].x, quads[i].y, quads[i + 1].x, quads[i + 1].y);
-        }
-        break;
-      }
-      case tgfx::PathVerb::Cubic:
-        out->cubicTo(seg.points[1].x, seg.points[1].y, seg.points[2].x, seg.points[2].y,
-                     seg.points[3].x, seg.points[3].y);
-        break;
-      case tgfx::PathVerb::Close:
-        out->close();
-        break;
-      case tgfx::PathVerb::Done:
-        break;
-    }
-  }
-}
 
 static PathData* MakePathDataFromTGFX(PAGXDocument* doc, const tgfx::Path& tp) {
   auto* pd = doc->makeNode<PathData>();
@@ -288,17 +257,20 @@ static tgfx::Path PrimitiveToTGFXPath(const Element* el) {
     float halfH = renderSize.height * 0.5f;
     tgfx::Rect rect = tgfx::Rect::MakeLTRB(renderPos.x - halfW, renderPos.y - halfH,
                                            renderPos.x + halfW, renderPos.y + halfH);
-    float rad = std::min({r->roundness, halfW, halfH});
-    if (rad < 0.0f) {
-      rad = 0.0f;
-    }
+    auto radii = r->resolvedRoundness();
+    const std::array<tgfx::Point, 4> cornerRadii = {{
+        {radii[0], radii[0]},
+        {radii[1], radii[1]},
+        {radii[2], radii[2]},
+        {radii[3], radii[3]},
+    }};
     // Mirror the tgfx renderer (Rectangle::apply): always go through
-    // addRoundRect with startIndex=2 so a TrimPath / RoundCorner downstream
-    // sees the same vertex order. Using addRect (default startIndex=0) starts
-    // the contour at the top-left corner instead of mid-right, which made
-    // trimmed rectangles render at a different position than the tgfx
-    // baseline.
-    tp.addRoundRect(rect, rad, rad, r->reversed, 2);
+    // addRRect with startIndex=2 so a TrimPath / RoundCorner downstream
+    // sees the same vertex order. MakeRectRadii applies the same per-corner
+    // negative clamping, shared smoothness reduction, and proportional radius
+    // scaling as tgfx.
+    const auto rRect = tgfx::RRect::MakeRectRadii(rect, cornerRadii, r->resolvedSmoothness());
+    tp.addRRect(rRect, r->reversed, 2);
     return tp;
   }
   if (type == NodeType::Ellipse) {

@@ -16,6 +16,7 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -2383,6 +2384,31 @@ PAGX_TEST(PAGXUtilsTest, ApplyStrokeBoxInset_ClampsToHalfBox) {
   EXPECT_FLOAT_EQ(w, 0.0f);
   EXPECT_FLOAT_EQ(h, 10.0f);
   EXPECT_FLOAT_EQ(roundness, 0.0f);
+}
+
+PAGX_TEST(PAGXUtilsTest, ApplyStrokeBoxInset_OutsideKeepsSharpCorners) {
+  auto doc = pagx::PAGXDocument::Make(100, 100);
+  auto stroke = doc->makeNode<pagx::Stroke>();
+  stroke->width = 20.0f;
+  stroke->align = pagx::StrokeAlign::Outside;
+  float x = 0, y = 0, w = 100, h = 100;
+  float roundness = 0.0f;
+  pagx::ApplyStrokeBoxInset(stroke, x, y, w, h, &roundness);
+  EXPECT_FLOAT_EQ(roundness, 0.0f);
+  roundness = -5.0f;
+  x = 0;
+  y = 0;
+  w = 100;
+  h = 100;
+  pagx::ApplyStrokeBoxInset(stroke, x, y, w, h, &roundness);
+  EXPECT_FLOAT_EQ(roundness, 0.0f);
+  std::array<float, 4> radii = {0.0f, -5.0f, 10.0f, 0.0f};
+  x = 0;
+  y = 0;
+  w = 100;
+  h = 100;
+  pagx::ApplyStrokeBoxInsetRadii(stroke, x, y, w, h, &radii);
+  EXPECT_EQ(radii, (std::array<float, 4>{0.0f, 0.0f, 20.0f, 0.0f}));
 }
 
 // ---------------------------------------------------------------------------

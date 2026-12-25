@@ -40,6 +40,7 @@
 #include "cli/LayoutUtils.h"
 #include "pagx/FontConfig.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/PAGXOptimizerOptions.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -263,7 +264,8 @@ static void DetectFullCanvasClipMask(const Layer* layer, float canvasWidth, floa
   }
   auto* rect = static_cast<Rectangle*>(maskLayer->contents[0]);
   auto* fill = static_cast<Fill*>(maskLayer->contents[1]);
-  if (rect->roundness != 0 || rect->reversed || fill->alpha != 1 || fill->color == nullptr ||
+  auto radii = rect->resolvedRoundness();
+  if (HasVisibleRoundness(radii) || rect->reversed || fill->alpha != 1 || fill->color == nullptr ||
       fill->color->nodeType() != NodeType::SolidColor ||
       static_cast<const SolidColor*>(fill->color)->color.alpha != 1) {
     return;
@@ -1108,10 +1110,9 @@ static void DetectPathToPrimitives(const Path* path, std::vector<VerifyDiagnosti
       // Verify control points match the kappa ratio for circular arcs.
       // kappa ~ 0.5522847 -- control point offset from on-curve point for a quarter circle.
       if (isEllipse) {
-        static constexpr float KAPPA = 0.5522847f;
         static constexpr float CP_TOLERANCE = 2.0f;
-        float expectedCpOffsetX = rx * KAPPA;
-        float expectedCpOffsetY = ry * KAPPA;
+        float expectedCpOffsetX = rx * BEZIER_KAPPA;
+        float expectedCpOffsetY = ry * BEZIER_KAPPA;
         for (int seg = 0; seg < 4 && isEllipse; seg++) {
           Point cp1 = pts[1 + seg * 3];
           Point cp2 = pts[2 + seg * 3];
@@ -1758,7 +1759,8 @@ static void DetectRectangularMask(const Layer* layer, const LayerMatrixMap& matr
   auto* rect = static_cast<Rectangle*>(maskLayer->contents[0]);
   // A rounded or reversed rectangle is NOT clip-equivalent to a plain rectangular bounds clip,
   // so suggesting scrollRect/clipToBounds would change the rendered output.
-  if (rect->roundness != 0 || rect->reversed) {
+  auto radii = rect->resolvedRoundness();
+  if (HasVisibleRoundness(radii) || rect->reversed) {
     return;
   }
   auto* fill = static_cast<Fill*>(maskLayer->contents[1]);
@@ -1850,10 +1852,25 @@ static void RunStaticDetectionOnElements(const std::vector<Element*>& elements,
 static void RunStaticDetectionOnLayer(const Layer* layer, float canvasWidth, float canvasHeight,
                                       bool parentHasLayout, const LineNodeMap& lineNodeMap,
                                       const LayerMatrixMap& matrices,
+                                      const std::unordered_set<std::string>& animatedTargets,
                                       std::vector<VerifyDiagnostic>& diagnostics,
                                       bool isMaskLayer = false) {
   DetectEmptyLayer(layer, parentHasLayout, diagnostics);
-  DetectFullCanvasClipMask(layer, canvasWidth, canvasHeight, matrices, diagnostics);
+  auto* mask = layer->mask;
+  if (mask != nullptr && animatedTargets.count(mask->id) == 0 &&
+      std::none_of(mask->contents.begin(), mask->contents.end(), [&](const Element* element) {
+        if (animatedTargets.count(element->id) != 0) {
+          return true;
+        }
+        if (element->nodeType() != NodeType::Fill) {
+          return false;
+        }
+        const auto* color = static_cast<const Fill*>(element)->color;
+        return color != nullptr && animatedTargets.count(color->id) != 0;
+      })) {
+    DetectFullCanvasClipMask(layer, canvasWidth, canvasHeight, matrices, diagnostics);
+    DetectRectangularMask(layer, matrices, diagnostics);
+  }
   // A mask layer is a synthetic, layout-excluded construct attached to its owner; its
   // `includeInLayout="false"` is required regardless of the owner's layout mode, so the
   // "ineffective layout attr" lint does not apply to it.
@@ -1868,7 +1885,6 @@ static void RunStaticDetectionOnLayer(const Layer* layer, float canvasWidth, flo
   DetectMergeableAdjacentLayers(layer->children, layer->layout != LayoutMode::None,
                                 dedupWithDowngrade, diagnostics);
   DetectLowOpacityHighCost(layer, diagnostics);
-  DetectRectangularMask(layer, matrices, diagnostics);
 
   for (auto* filter : layer->filters) {
     if (filter->nodeType() == NodeType::BlurFilter) {
@@ -1891,7 +1907,8 @@ static void RunStaticDetectionOnLayer(const Layer* layer, float canvasWidth, flo
   bool thisHasLayout = layer->layout != LayoutMode::None;
   for (auto* child : layer->children) {
     RunStaticDetectionOnLayer(child, canvasWidth, canvasHeight, thisHasLayout, lineNodeMap,
-                              matrices, diagnostics, /*isMaskLayer=*/child == layer->mask);
+                              matrices, animatedTargets, diagnostics,
+                              /*isMaskLayer=*/child == layer->mask);
   }
 }
 
@@ -1938,6 +1955,8 @@ static void WarnUnsupportedImageFormats(const PAGXDocument* doc) {
 static void RunStaticDetection(const PAGXDocument* doc, const LineNodeMap& lineNodeMap,
                                std::vector<VerifyDiagnostic>& diagnostics,
                                const Layer* targetLayer = nullptr) {
+  std::unordered_set<std::string> animatedTargets;
+  CollectAnimatedTargets(doc, animatedTargets);
   LayerMatrixMap matrices;
   CollectLayerMatrices(doc->layers, Matrix::Identity(), matrices);
   if (targetLayer == nullptr) {
@@ -1951,11 +1970,11 @@ static void RunStaticDetection(const PAGXDocument* doc, const LineNodeMap& lineN
     DetectMergeableAdjacentLayers(doc->layers, false, false, diagnostics);
     for (auto* layer : doc->layers) {
       RunStaticDetectionOnLayer(layer, doc->width, doc->height, false, lineNodeMap, matrices,
-                                diagnostics);
+                                animatedTargets, diagnostics);
     }
   } else {
     RunStaticDetectionOnLayer(targetLayer, doc->width, doc->height, false, lineNodeMap, matrices,
-                              diagnostics);
+                              animatedTargets, diagnostics);
   }
 
   constexpr char kWarningPrefix[] = "warning: ";
