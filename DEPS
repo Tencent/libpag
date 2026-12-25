@@ -12,7 +12,7 @@
       },
       {
         "url": "${PAG_GROUP}/tgfx.git",
-        "commit": "be95a749e31a9c2023e353f4b29170c1ee8e1820",
+        "commit": "e20a0364eadfd47c1be1bba91ef42cf7ea12a5d3",
         "dir": "third_party/tgfx"
       },
       {
