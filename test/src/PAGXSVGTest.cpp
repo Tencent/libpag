@@ -2693,8 +2693,8 @@ static size_t CountPathMoves(const std::string& svg) {
 }
 
 /**
- * StrokeAlign::Inside: the prepared chain emits the exact inner band as an even-odd ring, so the
- * outer contour keeps the authored extent and the hole is inset by the stroke width.
+ * StrokeAlign::Inside doubles the stroke and clips it to the authored outline, so the visible band
+ * is the inner half of the stroke and the authored 100x100 extent is preserved by the clip.
  */
 PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignInside) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
@@ -2715,15 +2715,17 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignInside) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
-  EXPECT_EQ(CountPathMoves(svg), 2u) << svg;
-  auto bounds = FirstEmittedPathBounds(svg);
-  EXPECT_FLOAT_EQ(bounds.width, 100.0f) << svg;
-  EXPECT_FLOAT_EQ(bounds.height, 100.0f) << svg;
+  EXPECT_EQ(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<mask"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("clip-path=\"url(#clip"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke-width=\"40\""), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "x=\"50\" y=\"50\" width=\"100\" height=\"100\""), 2u) << svg;
   SaveFile(svg, "PAGXSVGTest/svg_export_stroke_align_inside.svg");
 }
 
-// A non-centred stroke shifts only the stroke geometry; a sibling fill keeps the authored extent.
+// A non-centred stroke shifts only the stroke geometry; a sibling fill keeps the authored extent
+// and the inside stroke doubles its width under the authored outline clip.
 PAGX_TEST(PAGXSVGTest, SVGExport_FillKeepsExtentWithInsideStroke) {
   auto doc = pagx::PAGXDocument::Make(200, 200);
   auto* layer = doc->makeNode<pagx::Layer>();
@@ -2746,10 +2748,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FillKeepsExtentWithInsideStroke) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  // The fill keeps the authored 100x100 extent; the inside stroke is the exact ring inside it.
-  EXPECT_NE(svg.find("width=\"100\""), std::string::npos);
-  EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos);
-  EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos);
+  // The fill keeps the authored 100x100 extent; the inside stroke is a doubled stroke clipped to
+  // that same outline.
+  EXPECT_EQ(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("x=\"50\" y=\"50\" width=\"100\" height=\"100\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("clip-path=\"url(#clip"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke-width=\"40\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos) << svg;
 }
 
 /**
@@ -4682,11 +4688,16 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignOutside) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  // Outside stroke grows the visible band by stroke->width on every side; the ring is the exact
-  // prepared contour, so its outer bounds grow by 2 * stroke width.
-  auto bounds = FirstEmittedPathBounds(svg);
-  EXPECT_FLOAT_EQ(bounds.width, 120.0f) << svg;
-  EXPECT_FLOAT_EQ(bounds.height, 120.0f) << svg;
+  // Outside stroke doubles its width and masks out the authored interior; the mask window grows
+  // beyond the 100x100 geometry to cover the doubled stroke reach.
+  EXPECT_EQ(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("clip-path="), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<mask"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("mask=\"url(#mask"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill=\"#FFFFFF\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill=\"#000000\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke-width=\"20\""), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "x=\"50\" y=\"50\" width=\"100\" height=\"100\""), 2u) << svg;
 }
 
 // An adaptive dash stretches the pattern per segment, which a dasharray cannot express. The
@@ -5431,8 +5442,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_EmbedFontsAsWoff2_Disabled) {
   SaveFile(svg, "PAGXSVGTest/svg_export_embed_fonts_woff2_disabled.svg");
 }
 
-// A glyph inside/outside stroke is baked to its exact band contour by the prepared draw; the band
-// is an even-odd fill instead of a clipped or masked vector stroke.
+// A glyph inside/outside stroke uses the doubled stroke width clipped to the glyph outline
+// (inside) or masked by it (outside), matching animated aligned glyph strokes.
 PAGX_TEST(PAGXSVGTest, SVGExport_GlyphStrokeAlignmentBakesBand) {
   auto doc = MakeVectorGlyphRunDocSVG();
   auto* group = static_cast<pagx::Group*>(doc->layers[0]->contents[0]);
@@ -5447,15 +5458,19 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GlyphStrokeAlignmentBakesBand) {
   pagx::SVGExporter::Options opts;
   opts.embedFontsAsWoff2 = false;
   auto inside = pagx::SVGExporter::ToSVG(*doc, opts);
-  EXPECT_NE(inside.find("fill-rule=\"evenodd\""), std::string::npos) << inside;
-  EXPECT_EQ(inside.find("stroke-width="), std::string::npos) << inside;
-  EXPECT_EQ(inside.find("clip-path="), std::string::npos) << inside;
+  EXPECT_EQ(inside.find("fill-rule=\"evenodd\""), std::string::npos) << inside;
+  EXPECT_EQ(inside.find("<mask"), std::string::npos) << inside;
+  EXPECT_NE(inside.find("<clipPath"), std::string::npos) << inside;
+  EXPECT_NE(inside.find("clip-path=\"url(#clip"), std::string::npos) << inside;
+  EXPECT_NE(inside.find("stroke-width=\"6\""), std::string::npos) << inside;
 
   stroke->align = pagx::StrokeAlign::Outside;
   auto outside = pagx::SVGExporter::ToSVG(*doc, opts);
-  EXPECT_NE(outside.find("fill-rule=\"evenodd\""), std::string::npos) << outside;
-  EXPECT_EQ(outside.find("stroke-width="), std::string::npos) << outside;
-  EXPECT_EQ(outside.find("mask=\""), std::string::npos) << outside;
+  EXPECT_EQ(outside.find("fill-rule=\"evenodd\""), std::string::npos) << outside;
+  EXPECT_EQ(outside.find("clip-path="), std::string::npos) << outside;
+  EXPECT_NE(outside.find("<mask"), std::string::npos) << outside;
+  EXPECT_NE(outside.find("mask=\"url(#mask"), std::string::npos) << outside;
+  EXPECT_NE(outside.find("stroke-width=\"6\""), std::string::npos) << outside;
 }
 
 /**
@@ -15791,8 +15806,8 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SingularGroupKeepsFillAndStroke) {
   EXPECT_NE(svg.find("stroke=\"#0000FF\""), std::string::npos);
 }
 
-// ST11: SVG has no stroke-alignment property. Inside strokes are doubled and clipped to the fill
-// region so only the inner half is painted.
+// ST11: SVG has no stroke-alignment property. An inside stroke doubles its width and clips to
+// the authored path so only the inner half is painted.
 PAGX_TEST(PAGXSVGTest, SVGExport_PathInsideStrokeBakesContour) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
   auto* layer = doc->makeNode<pagx::Layer>();
@@ -15808,9 +15823,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_PathInsideStrokeBakesContour) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  // The inside band is the exact stroke contour: an outer and an inner subpath, filled even-odd.
-  EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
-  EXPECT_EQ(CountPathMoves(svg), 2u) << svg;
+  // The clipPath and the stroke both keep the authored single contour; the stroke width doubles
+  // so the clip leaves the exact inner band.
+  EXPECT_EQ(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("mask=\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("clip-path=\"url(#clip"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << svg;
+  EXPECT_EQ(CountPathMoves(svg), 1u) << svg;
   auto bounds = FirstEmittedPathBounds(svg);
   EXPECT_FLOAT_EQ(bounds.width, 80.0f) << svg;
   EXPECT_FLOAT_EQ(bounds.height, 80.0f) << svg;
@@ -15910,12 +15930,24 @@ PAGX_TEST(PAGXSVGTest, SVGExport_PathOutsideStrokeBakesContour) {
   doc->layers.push_back(layer);
 
   auto svg = pagx::SVGExporter::ToSVG(*doc);
-  // The outside band is the exact contour outside the closed path, so its bounds grow by the
-  // stroke width on every side while the interior stays transparent.
-  EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+  // The outside stroke doubles its width and masks out the authored path interior; the mask
+  // window covers the 80x80 geometry plus the doubled stroke miter reach.
+  EXPECT_EQ(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("clip-path="), std::string::npos) << svg;
+  auto maskTag = FindSvgOpenTag(svg, "mask", "id=");
+  ASSERT_FALSE(maskTag.empty()) << svg;
+  EXPECT_NE(maskTag.find("maskUnits=\"userSpaceOnUse\""), std::string::npos) << maskTag;
+  auto whiteTag = FindSvgOpenTag(svg, "rect", "fill=\"#FFFFFF\"");
+  ASSERT_FALSE(whiteTag.empty()) << svg;
+  EXPECT_GE(std::stof(SvgOpenTagAttribute(whiteTag, "width")), 96.0f) << svg;
+  EXPECT_GE(std::stof(SvgOpenTagAttribute(whiteTag, "height")), 96.0f) << svg;
+  auto blackTag = FindSvgOpenTag(svg, "path", "fill=\"#000000\"");
+  ASSERT_FALSE(blackTag.empty()) << svg;
+  EXPECT_NE(svg.find("mask=\"url(#"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << svg;
   auto bounds = FirstEmittedPathBounds(svg);
-  EXPECT_FLOAT_EQ(bounds.width, 84.0f) << svg;
-  EXPECT_FLOAT_EQ(bounds.height, 84.0f) << svg;
+  EXPECT_FLOAT_EQ(bounds.width, 80.0f) << svg;
+  EXPECT_FLOAT_EQ(bounds.height, 80.0f) << svg;
 }
 
 // ST8: an embedded TextBox run nested in a translated Group keeps that Group transform on the
@@ -16376,9 +16408,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_RepeaterOuterGradientFitsEachCopy) {
   EXPECT_TRUE(hasFit(30.0f, 18.0f, 45.0f, 21.0f)) << svg;
 }
 
-// T04: every align x cap x join combination keeps the authored stroke style. Rectangles express
-// inside/outside alignment with the equivalent inset box, while paths, ellipses and glyph
-// geometry use the doubled stroke plus clip/mask.
+// T04: every align x cap x join combination keeps the authored stroke style. Inside/outside
+// alignment doubles the stroke width on every shape and glyph and reuses the authored outline as
+// the clipPath (inside) or inverted mask (outside).
 PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignCapJoinMatrix) {
   const pagx::StrokeAlign aligns[] = {pagx::StrokeAlign::Center, pagx::StrokeAlign::Inside,
                                       pagx::StrokeAlign::Outside};
@@ -16448,51 +16480,45 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignCapJoinMatrix) {
           auto context = "kind=" + std::to_string(kind) + " align=" + std::to_string(ai) +
                          " cap=" + std::to_string(ci) + " join=" + std::to_string(ji);
           bool aligned = aligns[ai] != pagx::StrokeAlign::Center;
-          // An aligned stroke becomes the exact band contour on shapes and glyphs alike, so the
-          // stroke attributes are baked into the outline instead of being re-emitted. Every
-          // centred stroke keeps its element attributes.
-          if (!aligned) {
-            // The prepared route spells out butt/miter, the authored route relies on the SVG
-            // defaults; either way the effective value must match the authored one.
-            if (capNames[ci][0] == '\0') {
-              EXPECT_EQ(svg.find("stroke-linecap=\"round\""), std::string::npos) << context;
-              EXPECT_EQ(svg.find("stroke-linecap=\"square\""), std::string::npos) << context;
-            } else {
-              EXPECT_NE(svg.find(std::string("stroke-linecap=\"") + capNames[ci] + "\""),
-                        std::string::npos)
-                  << context;
-            }
-            if (joinNames[ji][0] == '\0') {
-              EXPECT_EQ(svg.find("stroke-linejoin=\"round\""), std::string::npos) << context;
-              EXPECT_EQ(svg.find("stroke-linejoin=\"bevel\""), std::string::npos) << context;
-            } else {
-              EXPECT_NE(svg.find(std::string("stroke-linejoin=\"") + joinNames[ji] + "\""),
-                        std::string::npos)
-                  << context;
-            }
-            if (!aligned) {
-              EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << context;
-              EXPECT_EQ(svg.find("clip-path="), std::string::npos) << context;
-              EXPECT_EQ(svg.find("mask=\""), std::string::npos) << context;
-              if (kind == 0) {
-                EXPECT_NE(svg.find("x=\"40\" y=\"40\" width=\"40\" height=\"40\""),
-                          std::string::npos)
-                    << context << "\n"
-                    << svg;
-              }
-            } else {
-              EXPECT_NE(svg.find("stroke-width=\"8\""), std::string::npos) << context;
-              if (aligns[ai] == pagx::StrokeAlign::Inside) {
-                EXPECT_NE(svg.find("clip-path="), std::string::npos) << context;
-              } else {
-                EXPECT_NE(svg.find("mask=\""), std::string::npos) << context;
-              }
-            }
+          // The effective cap/join must match the authored value; butt and miter are SVG
+          // defaults and may be omitted.
+          if (capNames[ci][0] == '\0') {
+            EXPECT_EQ(svg.find("stroke-linecap=\"round\""), std::string::npos) << context;
+            EXPECT_EQ(svg.find("stroke-linecap=\"square\""), std::string::npos) << context;
           } else {
-            EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << context;
-            EXPECT_EQ(svg.find("stroke-width="), std::string::npos) << context;
-            EXPECT_EQ(svg.find("stroke-linecap="), std::string::npos) << context;
-            EXPECT_EQ(svg.find("stroke-linejoin="), std::string::npos) << context;
+            EXPECT_NE(svg.find(std::string("stroke-linecap=\"") + capNames[ci] + "\""),
+                      std::string::npos)
+                << context;
+          }
+          if (joinNames[ji][0] == '\0') {
+            EXPECT_EQ(svg.find("stroke-linejoin=\"round\""), std::string::npos) << context;
+            EXPECT_EQ(svg.find("stroke-linejoin=\"bevel\""), std::string::npos) << context;
+          } else {
+            EXPECT_NE(svg.find(std::string("stroke-linejoin=\"") + joinNames[ji] + "\""),
+                      std::string::npos)
+                << context;
+          }
+          if (!aligned) {
+            EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << context;
+            EXPECT_EQ(svg.find("clip-path="), std::string::npos) << context;
+            EXPECT_EQ(svg.find("mask=\""), std::string::npos) << context;
+          } else {
+            EXPECT_NE(svg.find("stroke-width=\"8\""), std::string::npos) << context;
+            EXPECT_EQ(svg.find("fill-rule=\"evenodd\""), std::string::npos) << context;
+            if (aligns[ai] == pagx::StrokeAlign::Inside) {
+              EXPECT_NE(svg.find("<clipPath"), std::string::npos) << context;
+              EXPECT_NE(svg.find("clip-path=\"url(#clip"), std::string::npos) << context;
+              EXPECT_EQ(svg.find("mask=\""), std::string::npos) << context;
+            } else {
+              EXPECT_NE(svg.find("<mask"), std::string::npos) << context;
+              EXPECT_NE(svg.find("mask=\"url(#mask"), std::string::npos) << context;
+              EXPECT_EQ(svg.find("clip-path="), std::string::npos) << context;
+            }
+          }
+          if (kind == 0) {
+            EXPECT_NE(svg.find("x=\"40\" y=\"40\" width=\"40\" height=\"40\""), std::string::npos)
+                << context << "\n"
+                << svg;
           }
         }
       }
@@ -25358,8 +25384,14 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedDashPatternKeepsNativeDashArray) {
     options.diagnostics = &diagnostics;
     auto svg = pagx::SVGExporter::ToSVG(*doc, options, &warnings);
     ASSERT_FALSE(svg.empty()) << svg;
+    // Square-cap gaps normalize into a solid stroke; the aligned stroke still uses doubled
+    // stroke width with a clipPath rather than a materialized band.
     EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
-    EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("clip-path=\"url(#clip"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << svg;
     EXPECT_TRUE(warnings.empty());
     EXPECT_TRUE(diagnostics.empty());
   }
@@ -25403,12 +25435,18 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedDashPatternMaterializesWithSharedRules) {
     auto adaptiveSvg = pagx::SVGExporter::ToSVG(*adaptiveDoc);
     ASSERT_FALSE(fixedSvg.empty()) << fixedSvg;
     ASSERT_FALSE(adaptiveSvg.empty()) << adaptiveSvg;
-    EXPECT_EQ(fixedSvg.find("stroke-dasharray"), std::string::npos) << fixedSvg;
-    auto fixedData = FirstSvgAttributeValue(fixedSvg, "d");
+    // Fixed aligned dashes stay native with doubled width clipped to the outline; the adaptive
+    // pattern must still materialize per-segment spacing as path geometry.
+    EXPECT_EQ(fixedSvg.find("fill-rule=\"evenodd\""), std::string::npos) << fixedSvg;
+    EXPECT_EQ(FirstSvgAttributeValue(fixedSvg, "stroke-dasharray"), "10,5") << fixedSvg;
+    EXPECT_NE(fixedSvg.find("<clipPath"), std::string::npos) << fixedSvg;
+    EXPECT_NE(fixedSvg.find("clip-path=\"url(#clip"), std::string::npos) << fixedSvg;
+    EXPECT_NE(fixedSvg.find("stroke-width=\"4\""), std::string::npos) << fixedSvg;
+    EXPECT_EQ(adaptiveSvg.find("stroke-dasharray"), std::string::npos) << adaptiveSvg;
+    EXPECT_EQ(adaptiveSvg.find("clip-path="), std::string::npos) << adaptiveSvg;
     auto adaptiveData = FirstSvgAttributeValue(adaptiveSvg, "d");
-    EXPECT_FALSE(fixedData.empty());
-    EXPECT_FALSE(adaptiveData.empty());
-    EXPECT_NE(fixedData, adaptiveData);
+    EXPECT_FALSE(adaptiveData.empty()) << adaptiveSvg;
+    EXPECT_NE(adaptiveSvg.find("fill=\"#FF0000\""), std::string::npos) << adaptiveSvg;
   }
   {
     auto denseDoc = MakeDashedRectDocument({4.0f, 1.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square,
@@ -25427,8 +25465,17 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedDashPatternMaterializesWithSharedRules) {
     ASSERT_FALSE(mergedSvg.empty()) << mergedSvg;
     ASSERT_FALSE(keptSvg.empty()) << keptSvg;
     ASSERT_FALSE(mergedPairSvg.empty()) << mergedPairSvg;
-    EXPECT_EQ(FirstSvgAttributeValue(denseSvg, "d"), FirstSvgAttributeValue(mergedSvg, "d"));
-    EXPECT_NE(FirstSvgAttributeValue(keptSvg, "d"), FirstSvgAttributeValue(mergedPairSvg, "d"));
+    // Fixed aligned patterns normalize at the authored width and keep native dasharrays.
+    EXPECT_EQ(FirstSvgAttributeValue(denseSvg, "stroke-dasharray"),
+              FirstSvgAttributeValue(mergedSvg, "stroke-dasharray"))
+        << denseSvg << mergedSvg;
+    EXPECT_EQ(FirstSvgAttributeValue(denseSvg, "stroke-dasharray"), "9,5") << denseSvg;
+    EXPECT_EQ(FirstSvgAttributeValue(keptSvg, "stroke-dasharray"), "4,3,4,5") << keptSvg;
+    EXPECT_EQ(FirstSvgAttributeValue(mergedPairSvg, "stroke-dasharray"), "11,5") << mergedPairSvg;
+    EXPECT_NE(FirstSvgAttributeValue(keptSvg, "stroke-dasharray"),
+              FirstSvgAttributeValue(mergedPairSvg, "stroke-dasharray"))
+        << keptSvg << mergedPairSvg;
+    EXPECT_NE(keptSvg.find("<clipPath"), std::string::npos) << keptSvg;
   }
 }
 
@@ -25734,25 +25781,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FixedSquareDashUnprovableWidthRejectsOrFreezes)
   }
 }
 
-static pagx::Rect FirstEvenOddPathBounds(const std::string& svg) {
-  size_t position = 0;
-  while ((position = svg.find("<path", position)) != std::string::npos) {
-    auto end = svg.find('>', position);
-    if (end == std::string::npos) {
-      break;
-    }
-    auto tag = svg.substr(position, end - position + 1);
-    if (tag.find("fill-rule=\"evenodd\"") != std::string::npos) {
-      auto data = SvgOpenTagAttribute(tag, "d");
-      if (!data.empty()) {
-        return pagx::PathDataFromSVGString(data).getBounds();
-      }
-    }
-    position = end + 1;
-  }
-  return {};
-}
-
 static std::string SvgElementContaining(const std::string& svg, const std::string& openTag,
                                         const std::string& closeTag) {
   auto start = svg.find(openTag);
@@ -25823,13 +25851,41 @@ PAGX_TEST(PAGXSVGTest, SVGExport_StrokeAlignmentExactTwoPixelBand) {
         }
         continue;
       }
-      EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
-      EXPECT_EQ(svg.find("stroke-width="), std::string::npos) << svg;
-      auto bounds = FirstEmittedPathBounds(svg);
-      const float expected = align == pagx::StrokeAlign::Inside ? 100.0f : 104.0f;
-      const float tolerance = shape == 1 ? 0.05f : 1e-3f;
-      EXPECT_NEAR(bounds.width, expected, tolerance) << svg;
-      EXPECT_NEAR(bounds.height, expected, tolerance) << svg;
+      // Inside clips the doubled stroke to the authored outline; Outside masks the authored
+      // interior out and its mask window covers the full doubled stroke reach.
+      EXPECT_EQ(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+      EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << svg;
+      const char* ownerAttr =
+          align == pagx::StrokeAlign::Inside ? "clip-path=\"url(#" : "mask=\"url(#";
+      if (align == pagx::StrokeAlign::Inside) {
+        EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+        EXPECT_EQ(svg.find("<mask"), std::string::npos) << svg;
+      } else {
+        EXPECT_NE(svg.find("<mask"), std::string::npos) << svg;
+        EXPECT_EQ(svg.find("<clipPath"), std::string::npos) << svg;
+        auto mask = SvgElementContaining(svg, "<mask ", "</mask>");
+        ASSERT_FALSE(mask.empty()) << svg;
+        auto whiteTag = FindSvgOpenTag(mask, "rect", "fill=\"#FFFFFF\"");
+        ASSERT_FALSE(whiteTag.empty()) << svg;
+        EXPECT_GE(std::stof(SvgOpenTagAttribute(whiteTag, "width")), 104.0f) << svg;
+        EXPECT_GE(std::stof(SvgOpenTagAttribute(whiteTag, "height")), 104.0f) << svg;
+      }
+      if (shape == 0) {
+        auto tag = FindSvgOpenTag(svg, "rect", ownerAttr);
+        ASSERT_FALSE(tag.empty()) << svg;
+        EXPECT_EQ(SvgOpenTagAttribute(tag, "width"), "100") << svg;
+        EXPECT_EQ(SvgOpenTagAttribute(tag, "height"), "100") << svg;
+      } else if (shape == 1) {
+        auto tag = FindSvgOpenTag(svg, "circle", ownerAttr);
+        ASSERT_FALSE(tag.empty()) << svg;
+        EXPECT_EQ(SvgOpenTagAttribute(tag, "r"), "50") << svg;
+      } else {
+        auto tag = FindSvgOpenTag(svg, "path", ownerAttr);
+        ASSERT_FALSE(tag.empty()) << svg;
+        auto bounds = pagx::PathDataFromSVGString(SvgOpenTagAttribute(tag, "d")).getBounds();
+        EXPECT_NEAR(bounds.width, 100.0f, 1e-3f) << svg;
+        EXPECT_NEAR(bounds.height, 100.0f, 1e-3f) << svg;
+      }
     }
   }
 }
@@ -25849,9 +25905,18 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GlyphStrokeAlignmentTwoPixelBand) {
   opts.embedFontsAsWoff2 = false;
   auto insideSvg = pagx::SVGExporter::ToSVG(*insideDoc, opts);
   ASSERT_FALSE(insideSvg.empty()) << insideSvg;
-  EXPECT_NE(insideSvg.find("fill-rule=\"evenodd\""), std::string::npos) << insideSvg;
-  auto insideBounds = FirstEvenOddPathBounds(insideSvg);
-  ASSERT_FALSE(insideBounds.isEmpty()) << insideSvg;
+  EXPECT_EQ(insideSvg.find("fill-rule=\"evenodd\""), std::string::npos) << insideSvg;
+  EXPECT_EQ(insideSvg.find("mask=\""), std::string::npos) << insideSvg;
+  EXPECT_NE(insideSvg.find("<clipPath"), std::string::npos) << insideSvg;
+  EXPECT_NE(insideSvg.find("clip-path=\"url(#clip"), std::string::npos) << insideSvg;
+  EXPECT_NE(insideSvg.find("stroke-width=\"4\""), std::string::npos) << insideSvg;
+  auto clip = SvgElementContaining(insideSvg, "<clipPath", "</clipPath>");
+  ASSERT_FALSE(clip.empty()) << insideSvg;
+  auto clipGlyphTag = FindSvgOpenTag(clip, "path", "d=");
+  ASSERT_FALSE(clipGlyphTag.empty()) << insideSvg;
+  auto glyphBounds =
+      pagx::PathDataFromSVGString(SvgOpenTagAttribute(clipGlyphTag, "d")).getBounds();
+  ASSERT_FALSE(glyphBounds.isEmpty()) << insideSvg;
 
   auto outsideDoc = MakeVectorGlyphRunDocSVG();
   auto* outsideGroup = static_cast<pagx::Group*>(outsideDoc->layers[0]->contents[0]);
@@ -25865,11 +25930,23 @@ PAGX_TEST(PAGXSVGTest, SVGExport_GlyphStrokeAlignmentTwoPixelBand) {
   outsideGroup->elements.push_back(outsideStroke);
   auto outsideSvg = pagx::SVGExporter::ToSVG(*outsideDoc, opts);
   ASSERT_FALSE(outsideSvg.empty()) << outsideSvg;
-  EXPECT_NE(outsideSvg.find("fill-rule=\"evenodd\""), std::string::npos) << outsideSvg;
-  auto outsideBounds = FirstEvenOddPathBounds(outsideSvg);
-  ASSERT_FALSE(outsideBounds.isEmpty()) << outsideSvg;
-  EXPECT_NEAR(outsideBounds.width - insideBounds.width, 4.0f, 0.05f) << insideSvg << outsideSvg;
-  EXPECT_NEAR(outsideBounds.height - insideBounds.height, 4.0f, 0.05f) << insideSvg << outsideSvg;
+  EXPECT_EQ(outsideSvg.find("fill-rule=\"evenodd\""), std::string::npos) << outsideSvg;
+  EXPECT_EQ(outsideSvg.find("clip-path="), std::string::npos) << outsideSvg;
+  EXPECT_NE(outsideSvg.find("<mask"), std::string::npos) << outsideSvg;
+  EXPECT_NE(outsideSvg.find("mask=\"url(#mask"), std::string::npos) << outsideSvg;
+  EXPECT_NE(outsideSvg.find("stroke-width=\"4\""), std::string::npos) << outsideSvg;
+  auto mask = SvgElementContaining(outsideSvg, "<mask ", "</mask>");
+  ASSERT_FALSE(mask.empty()) << outsideSvg;
+  auto whiteTag = FindSvgOpenTag(mask, "rect", "fill=\"#FFFFFF\"");
+  ASSERT_FALSE(whiteTag.empty()) << outsideSvg;
+  EXPECT_GE(std::stof(SvgOpenTagAttribute(whiteTag, "width")), glyphBounds.width + 4.0f)
+      << outsideSvg;
+  EXPECT_GE(std::stof(SvgOpenTagAttribute(whiteTag, "height")), glyphBounds.height + 4.0f)
+      << outsideSvg;
+  auto maskGlyphTag = FindSvgOpenTag(mask, "path", "fill=\"#000000\"");
+  ASSERT_FALSE(maskGlyphTag.empty()) << outsideSvg;
+  EXPECT_EQ(SvgOpenTagAttribute(maskGlyphTag, "d"), SvgOpenTagAttribute(clipGlyphTag, "d"))
+      << outsideSvg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AlignedFixedDashNormalizesAtAuthorWidth) {
@@ -25881,11 +25958,18 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AlignedFixedDashNormalizesAtAuthorWidth) {
   auto mergedSvg = pagx::SVGExporter::ToSVG(*mergedDoc);
   ASSERT_FALSE(keptSvg.empty()) << keptSvg;
   ASSERT_FALSE(mergedSvg.empty()) << mergedSvg;
-  EXPECT_EQ(keptSvg.find("stroke-dasharray"), std::string::npos) << keptSvg;
-  auto keptData = FirstSvgAttributeValue(keptSvg, "d");
-  auto mergedData = FirstSvgAttributeValue(mergedSvg, "d");
-  EXPECT_FALSE(keptData.empty());
-  EXPECT_NE(keptData, mergedData);
+  // Aligned fixed dashes stay native with doubled stroke width clipped to the outline;
+  // normalization still runs at the authored width, so width 4 must not merge {4,3,4,5}.
+  EXPECT_EQ(keptSvg.find("fill-rule=\"evenodd\""), std::string::npos) << keptSvg;
+  EXPECT_EQ(mergedSvg.find("fill-rule=\"evenodd\""), std::string::npos) << mergedSvg;
+  EXPECT_EQ(FirstSvgAttributeValue(keptSvg, "stroke-dasharray"), "4,3,4,5") << keptSvg;
+  EXPECT_EQ(FirstSvgAttributeValue(mergedSvg, "stroke-dasharray"), "11,5") << mergedSvg;
+  EXPECT_EQ(keptSvg.find("stroke-dasharray=\"8,5\""), std::string::npos) << keptSvg;
+  EXPECT_NE(keptSvg.find("<clipPath"), std::string::npos) << keptSvg;
+  EXPECT_NE(keptSvg.find("clip-path=\"url(#clip"), std::string::npos) << keptSvg;
+  EXPECT_NE(keptSvg.find("stroke-width=\"4\""), std::string::npos) << keptSvg;
+  EXPECT_NE(mergedSvg.find("stroke-width=\"4\""), std::string::npos) << mergedSvg;
+  EXPECT_NE(keptSvg.find("stroke-linecap=\"square\""), std::string::npos) << keptSvg;
 
   auto doc = MakeDashedRectDocument({4.0f, 3.0f, 4.0f, 5.0f}, 2.0f, pagx::LineCap::Square, false,
                                     0.0f, pagx::StrokeAlign::Inside);
@@ -25907,6 +25991,27 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AlignedFixedDashNormalizesAtAuthorWidth) {
   EXPECT_NE(svg.find("clip-path=\"url(#"), std::string::npos) << svg;
   EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << svg;
   EXPECT_NE(svg.find("attributeName=\"stroke-dashoffset\""), std::string::npos) << svg;
+}
+
+// A square-cap gap shorter than the stroke width that wraps the period boundary leaves the whole
+// authored period intact; the non-zero dash offset keeps every repeated period in phase.
+PAGX_TEST(PAGXSVGTest, SVGExport_SquareCapWrappedDashKeepsFullPeriod) {
+  auto doc =
+      MakeDashedRectDocument({4.0f, 5.0f, 4.0f, 1.0f}, 2.0f, pagx::LineCap::Square, false, 3.0f);
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto pathTag = FindSvgOpenTag(svg, "path", "stroke-dasharray=");
+  ASSERT_FALSE(pathTag.empty()) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(pathTag, "stroke-dasharray"), "4,5,4,1") << svg;
+  EXPECT_EQ(svg.find("stroke-dasharray=\"4,5\""), std::string::npos) << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(pathTag, "stroke-dashoffset"), "3") << svg;
+
+  // When square caps cover every gap the stroke stays solid without a dasharray.
+  auto solidDoc = MakeDashedRectDocument({4.0f, 1.0f}, 2.0f, pagx::LineCap::Square, false, 3.0f);
+  auto solidSvg = pagx::SVGExporter::ToSVG(*solidDoc);
+  ASSERT_FALSE(solidSvg.empty()) << solidSvg;
+  EXPECT_EQ(solidSvg.find("stroke-dasharray"), std::string::npos) << solidSvg;
+  EXPECT_NE(solidSvg.find("stroke=\"#FF0000\""), std::string::npos) << solidSvg;
 }
 
 PAGX_TEST(PAGXSVGTest, SVGExport_AlignedFixedDashOffsetAnimationUsesNativeClipMask) {
@@ -26267,10 +26372,19 @@ PAGX_TEST(PAGXSVGTest, SVGExport_DegenerateAlignedShapesAndEmptyAdaptiveStroke) 
     doc->layers.push_back(layer);
     auto svg = pagx::SVGExporter::ToSVG(*doc);
     ASSERT_FALSE(svg.empty()) << svg;
-    EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
-    auto bounds = FirstEmittedPathBounds(svg);
-    EXPECT_NEAR(bounds.width, 0.005f, 1e-4f) << svg;
-    EXPECT_NEAR(bounds.height, 0.005f, 1e-4f) << svg;
+    EXPECT_EQ(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("clip-path=\"url(#clip"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << svg;
+    auto clip = SvgElementContaining(svg, "<clipPath", "</clipPath>");
+    ASSERT_FALSE(clip.empty()) << svg;
+    auto clipRect = FindSvgOpenTag(clip, "rect", "width=");
+    ASSERT_FALSE(clipRect.empty()) << svg;
+    EXPECT_NEAR(std::stof(SvgOpenTagAttribute(clipRect, "width")), 0.005f, 1e-4f) << svg;
+    EXPECT_NEAR(std::stof(SvgOpenTagAttribute(clipRect, "height")), 0.005f, 1e-4f) << svg;
+    auto strokeRect = FindSvgOpenTag(svg, "rect", "clip-path=\"url(#");
+    ASSERT_FALSE(strokeRect.empty()) << svg;
+    EXPECT_NEAR(std::stof(SvgOpenTagAttribute(strokeRect, "width")), 0.005f, 1e-4f) << svg;
   }
   {
     auto doc = pagx::PAGXDocument::Make(100, 100);
@@ -26288,11 +26402,24 @@ PAGX_TEST(PAGXSVGTest, SVGExport_DegenerateAlignedShapesAndEmptyAdaptiveStroke) 
     doc->layers.push_back(layer);
     auto svg = pagx::SVGExporter::ToSVG(*doc);
     ASSERT_FALSE(svg.empty()) << svg;
-    EXPECT_NE(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
-    EXPECT_EQ(svg.find("stroke-width="), std::string::npos) << svg;
-    auto bounds = FirstEmittedPathBounds(svg);
-    EXPECT_NEAR(bounds.width, 4.005f, 0.05f) << svg;
-    EXPECT_NEAR(bounds.height, 4.005f, 0.05f) << svg;
+    EXPECT_EQ(svg.find("fill-rule=\"evenodd\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("clip-path="), std::string::npos) << svg;
+    EXPECT_NE(svg.find("<mask"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("mask=\"url(#mask"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("stroke-width=\"4\""), std::string::npos) << svg;
+    auto mask = SvgElementContaining(svg, "<mask ", "</mask>");
+    ASSERT_FALSE(mask.empty()) << svg;
+    auto whiteTag = FindSvgOpenTag(mask, "rect", "fill=\"#FFFFFF\"");
+    ASSERT_FALSE(whiteTag.empty()) << svg;
+    EXPECT_GE(std::stof(SvgOpenTagAttribute(whiteTag, "width")), 4.005f) << svg;
+    EXPECT_GE(std::stof(SvgOpenTagAttribute(whiteTag, "height")), 4.005f) << svg;
+    auto blackTag = FindSvgOpenTag(mask, "ellipse", "fill=\"#000000\"");
+    ASSERT_FALSE(blackTag.empty()) << svg;
+    EXPECT_NEAR(std::stof(SvgOpenTagAttribute(blackTag, "rx")), 0.0025f, 1e-4f) << svg;
+    EXPECT_NEAR(std::stof(SvgOpenTagAttribute(blackTag, "ry")), 0.0025f, 1e-4f) << svg;
+    auto strokeCircle = FindSvgOpenTag(svg, "circle", "mask=\"url(#");
+    ASSERT_FALSE(strokeCircle.empty()) << svg;
+    EXPECT_NEAR(std::stof(SvgOpenTagAttribute(strokeCircle, "r")), 0.0025f, 1e-4f) << svg;
   }
   {
     auto doc = pagx::PAGXDocument::Make(100, 100);
@@ -26791,7 +26918,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashAlignedRectTranslationComposesGroup
 
   const auto* bandPath = FindSvgDomElement(elements, "path", "fill", "#FF0000");
   ASSERT_NE(bandPath, nullptr) << svg;
-  ExpectDomAttributeValue(*bandPath, "fill-rule", "evenodd", svg);
+  // The materialized band carries the fill rule of its own path, so either SVG fill rule is
+  // valid here.
+  const auto* bandFillRule = bandPath->findAttribute("fill-rule");
+  ASSERT_NE(bandFillRule, nullptr) << svg;
+  EXPECT_TRUE(*bandFillRule == "evenodd" || *bandFillRule == "nonzero") << svg;
   const auto* bandData = bandPath->findAttribute("d");
   ASSERT_NE(bandData, nullptr) << svg;
   EXPECT_GE(CountPathDataMoves(*bandData), 2u) << svg;
@@ -26845,7 +26976,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_AdaptiveDashAlignedEllipseTranslationStaysStric
 
   const auto* bandPath = FindSvgDomElement(elements, "path", "fill", "#FF0000");
   ASSERT_NE(bandPath, nullptr) << svg;
-  ExpectDomAttributeValue(*bandPath, "fill-rule", "evenodd", svg);
+  // The materialized band carries the fill rule of its own path, so either SVG fill rule is
+  // valid here.
+  const auto* bandFillRule = bandPath->findAttribute("fill-rule");
+  ASSERT_NE(bandFillRule, nullptr) << svg;
+  EXPECT_TRUE(*bandFillRule == "evenodd" || *bandFillRule == "nonzero") << svg;
   const auto* bandData = bandPath->findAttribute("d");
   ASSERT_NE(bandData, nullptr) << svg;
   EXPECT_GE(CountPathDataMoves(*bandData), 2u) << svg;
@@ -27456,6 +27591,588 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorFlatScopeRejectsBudget) {
   repeater->position = {0, 0};
   repeater->scale = {1, 1};
   layer->contents = {star, fill, trim, repeater};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  EXPECT_TRUE(svg.empty());
+  ASSERT_FALSE(diagnostics.empty());
+  EXPECT_EQ(diagnostics.front().reasonCode, "budget-exceeded");
+  EXPECT_NE(diagnostics.front().message.find("maxGeneratedElements"), std::string::npos);
+}
+
+static pagx::Stroke* MakeSolidStrokeSVG(pagx::PAGXDocument* doc, float r, float g, float b,
+                                        float width) {
+  auto* stroke = doc->makeNode<pagx::Stroke>();
+  auto* color = doc->makeNode<pagx::SolidColor>();
+  color->color = {r, g, b, 1.0f};
+  stroke->color = color;
+  stroke->width = width;
+  return stroke;
+}
+
+static bool HasBudgetExceededDiagnostic(const std::vector<pagx::SVGDiagnostic>& diagnostics) {
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.reasonCode == "budget-exceeded") {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Rectangle / Fill / TrimPath / Stroke shares one trimmed outline across both painters in order.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorRectangleFillTrimStroke) {
+  auto doc = pagx::PAGXDocument::Make(400, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {80, 80};
+  auto* fill = MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f);
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->type = pagx::TrimType::Separate;
+  trim->start = 0.0f;
+  trim->end = 0.5f;
+  auto* stroke = MakeSolidStrokeSVG(doc.get(), 0.0f, 0.0f, 1.0f, 4.0f);
+  stroke->cap = pagx::LineCap::Round;
+  stroke->join = pagx::LineJoin::Round;
+  layer->contents = {rect, fill, trim, stroke};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto fills = FindSvgDomElements(parsed.elements, "path", "fill", "#FF0000");
+  auto strokes = FindSvgDomElements(parsed.elements, "path", "stroke", "#0000FF");
+  ASSERT_EQ(fills.size(), 1u) << svg;
+  ASSERT_EQ(strokes.size(), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 2u) << svg;
+  EXPECT_EQ(svg.find("<rect"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<ellipse"), std::string::npos) << svg;
+  const auto fillData = SvgDomAttribute(*fills[0], "d");
+  const auto strokeData = SvgDomAttribute(*strokes[0], "d");
+  ASSERT_FALSE(fillData.empty()) << svg;
+  EXPECT_EQ(fillData, strokeData) << svg;
+  EXPECT_NE(fillData.find('M'), std::string::npos) << svg;
+  EXPECT_EQ(fillData.find('Z'), std::string::npos) << svg;
+  ExpectDomAttributeValue(*strokes[0], "fill", "none", svg);
+  ExpectDomAttributeValue(*strokes[0], "stroke-width", "4", svg);
+  ExpectDomAttributeValue(*strokes[0], "stroke-linecap", "round", svg);
+  ExpectDomAttributeValue(*strokes[0], "stroke-linejoin", "round", svg);
+}
+
+// Ellipse / Stroke / Fill / Repeater repeats both painters per copy as native ellipse elements.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorEllipseStrokeFillRepeater) {
+  auto doc = pagx::PAGXDocument::Make(500, 250);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* ellipse = doc->makeNode<pagx::Ellipse>();
+  ellipse->position = {100, 100};
+  ellipse->size = {80, 40};
+  auto* stroke = MakeSolidStrokeSVG(doc.get(), 0.0f, 0.0f, 1.0f, 4.0f);
+  auto* fill = MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f);
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 2;
+  repeater->position = {120, 0};
+  repeater->scale = {1, 1};
+  layer->contents = {ellipse, stroke, fill, repeater};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto fills = FindSvgDomElements(parsed.elements, "ellipse", "fill", "#FF0000");
+  auto strokes = FindSvgDomElements(parsed.elements, "ellipse", "stroke", "#0000FF");
+  ASSERT_EQ(fills.size(), 2u) << svg;
+  ASSERT_EQ(strokes.size(), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<ellipse"), 4u) << svg;
+  EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<circle"), std::string::npos) << svg;
+  for (const auto* element : fills) {
+    ExpectDomAttributeValue(*element, "cx", "100", svg);
+    ExpectDomAttributeValue(*element, "cy", "100", svg);
+    ExpectDomAttributeValue(*element, "rx", "40", svg);
+    ExpectDomAttributeValue(*element, "ry", "20", svg);
+  }
+  for (const auto* element : strokes) {
+    ExpectDomAttributeValue(*element, "fill", "none", svg);
+    ExpectDomAttributeValue(*element, "stroke-width", "4", svg);
+    ExpectDomAttributeValue(*element, "cx", "100", svg);
+    ExpectDomAttributeValue(*element, "cy", "100", svg);
+    ExpectDomAttributeValue(*element, "rx", "40", svg);
+    ExpectDomAttributeValue(*element, "ry", "20", svg);
+  }
+  int originCount = 0;
+  int shiftedCount = 0;
+  for (const auto* element : parsed.elements) {
+    if (element->name != "ellipse") {
+      continue;
+    }
+    const auto matrix = pagx::MatrixFromSVGTransform(SvgDomAttribute(*element, "transform"));
+    if (std::fabs(matrix.tx) < 1e-3f) {
+      ++originCount;
+    } else if (std::fabs(matrix.tx - 120.0f) < 1e-3f) {
+      ++shiftedCount;
+    }
+  }
+  EXPECT_EQ(originCount, 2) << svg;
+  EXPECT_EQ(shiftedCount, 2) << svg;
+}
+
+// A TrimPath in the same Ellipse / Stroke / Fill / Repeater scope switches every copy to Path.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorEllipseTrimStrokeFillRepeater) {
+  auto doc = pagx::PAGXDocument::Make(500, 250);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* ellipse = doc->makeNode<pagx::Ellipse>();
+  ellipse->position = {100, 100};
+  ellipse->size = {80, 40};
+  auto* stroke = MakeSolidStrokeSVG(doc.get(), 0.0f, 0.0f, 1.0f, 4.0f);
+  auto* fill = MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f);
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->type = pagx::TrimType::Separate;
+  trim->start = 0.0f;
+  trim->end = 0.5f;
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 2;
+  repeater->position = {120, 0};
+  repeater->scale = {1, 1};
+  layer->contents = {ellipse, trim, stroke, fill, repeater};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto fills = FindSvgDomElements(parsed.elements, "path", "fill", "#FF0000");
+  auto strokes = FindSvgDomElements(parsed.elements, "path", "stroke", "#0000FF");
+  ASSERT_EQ(fills.size(), 2u) << svg;
+  ASSERT_EQ(strokes.size(), 2u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 4u) << svg;
+  EXPECT_EQ(svg.find("<ellipse"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<circle"), std::string::npos) << svg;
+  const auto expectedData = SvgDomAttribute(*fills[0], "d");
+  ASSERT_FALSE(expectedData.empty()) << svg;
+  EXPECT_NE(expectedData.find('M'), std::string::npos) << svg;
+  for (const auto* path : fills) {
+    EXPECT_EQ(SvgDomAttribute(*path, "d"), expectedData) << svg;
+  }
+  for (const auto* path : strokes) {
+    EXPECT_EQ(SvgDomAttribute(*path, "d"), expectedData) << svg;
+    ExpectDomAttributeValue(*path, "stroke-width", "4", svg);
+  }
+  int originCount = 0;
+  int shiftedCount = 0;
+  for (const auto* element : parsed.elements) {
+    if (element->name != "path") {
+      continue;
+    }
+    const auto matrix = pagx::MatrixFromSVGTransform(SvgDomAttribute(*element, "transform"));
+    if (std::fabs(matrix.tx) < 1e-3f) {
+      ++originCount;
+    } else if (std::fabs(matrix.tx - 120.0f) < 1e-3f) {
+      ++shiftedCount;
+    }
+  }
+  EXPECT_EQ(originCount, 2) << svg;
+  EXPECT_EQ(shiftedCount, 2) << svg;
+}
+
+// Freeform Path / TrimPath / Fill emits the trimmed open contour as a single fill path.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorPathTrimFill) {
+  auto doc = pagx::PAGXDocument::Make(260, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* path = doc->makeNode<pagx::Path>();
+  auto* data = doc->makeNode<pagx::PathData>();
+  *data = pagx::PathDataFromSVGString("M20 100 L240 100 L240 180 L20 180 Z");
+  path->data = data;
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->start = 0.0f;
+  trim->end = 0.5f;
+  auto* fill = MakeSolidFillSVG(doc.get(), 0.0f, 1.0f, 0.0f);
+  layer->contents = {path, trim, fill};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto fills = FindSvgDomElements(parsed.elements, "path", "fill", "#00FF00");
+  ASSERT_EQ(fills.size(), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 1u) << svg;
+  EXPECT_EQ(svg.find("<rect"), std::string::npos) << svg;
+  const auto pathData = SvgDomAttribute(*fills[0], "d");
+  ASSERT_FALSE(pathData.empty()) << svg;
+  EXPECT_NE(pathData.find('M'), std::string::npos) << svg;
+  EXPECT_EQ(pathData.find('Z'), std::string::npos) << svg;
+}
+
+// Nested static Groups compose their matrices and alphas onto the shared Rectangle / Polystar
+// results; the TrimPath modifier forces both shapes onto converted Path nodes instead of rect /
+// ellipse elements.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorNestedGroupScope) {
+  auto doc = pagx::PAGXDocument::Make(400, 300);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* outer = doc->makeNode<pagx::Group>();
+  outer->position = {30, 20};
+  outer->alpha = 0.5f;
+  auto* inner = doc->makeNode<pagx::Group>();
+  inner->position = {10, 5};
+  inner->scale = {2, 2};
+  inner->alpha = 0.5f;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {20, 20};
+  rect->size = {40, 30};
+  auto* star = doc->makeNode<pagx::Polystar>();
+  star->type = pagx::PolystarType::Star;
+  star->position = {50, 50};
+  star->pointCount = 5;
+  star->outerRadius = 20;
+  star->innerRadius = 10;
+  auto* fill = MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f);
+  auto* trim = doc->makeNode<pagx::TrimPath>();
+  trim->type = pagx::TrimType::Separate;
+  trim->start = 0.0f;
+  trim->end = 0.75f;
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 2;
+  repeater->position = {50, 0};
+  repeater->scale = {1, 1};
+  repeater->startAlpha = 1.0f;
+  repeater->endAlpha = 1.0f;
+  inner->elements = {rect, star, fill, trim, repeater};
+  outer->elements = {inner};
+  layer->contents = {outer};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto paths = FindSvgDomElements(parsed.elements, "path", "fill", "#FF0000");
+  ASSERT_EQ(paths.size(), 4u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<rect"), 0u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<ellipse"), 0u) << svg;
+  const auto firstData = SvgDomAttribute(*paths[0], "d");
+  const auto secondData = SvgDomAttribute(*paths[1], "d");
+  ASSERT_FALSE(firstData.empty()) << svg;
+  ASSERT_FALSE(secondData.empty()) << svg;
+  EXPECT_NE(firstData, secondData) << svg;
+  int originCount = 0;
+  int shiftedCount = 0;
+  for (const auto* path : paths) {
+    ExpectDomAttributeValue(*path, "fill-opacity", "0.25", svg);
+    const auto matrix = pagx::MatrixFromSVGTransform(SvgDomAttribute(*path, "transform"));
+    EXPECT_NEAR(matrix.a, 2.0f, 1e-4f) << svg;
+    EXPECT_NEAR(matrix.b, 0.0f, 1e-4f) << svg;
+    EXPECT_NEAR(matrix.c, 0.0f, 1e-4f) << svg;
+    EXPECT_NEAR(matrix.d, 2.0f, 1e-4f) << svg;
+    EXPECT_NEAR(matrix.ty, 25.0f, 1e-4f) << svg;
+    if (std::fabs(matrix.tx - 40.0f) < 1e-3f) {
+      ++originCount;
+    } else if (std::fabs(matrix.tx - 140.0f) < 1e-3f) {
+      ++shiftedCount;
+    }
+  }
+  EXPECT_EQ(originCount, 2) << svg;
+  EXPECT_EQ(shiftedCount, 2) << svg;
+}
+
+// Pure Rectangle / Ellipse scopes take the shared branch and keep native rect / ellipse output;
+// a TrimPath in the scope switches the shared output to Path elements, and a zero-radius
+// RoundCorner rejects the scope and falls back to the fallback rect emitter.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorPureShapePathsAndFallbackControl) {
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {100, 100};
+    rect->size = {80, 60};
+    layer->contents = {rect, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f)};
+    doc->layers.push_back(layer);
+
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    auto parsed = ParseSvgDom(svg);
+    ASSERT_NE(parsed.dom, nullptr) << svg;
+    auto rects = FindSvgDomElements(parsed.elements, "rect", "fill", "#FF0000");
+    ASSERT_EQ(rects.size(), 1u) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<rect"), 1u) << svg;
+    EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
+    ExpectDomAttributeValue(*rects[0], "x", "60", svg);
+    ExpectDomAttributeValue(*rects[0], "y", "70", svg);
+    ExpectDomAttributeValue(*rects[0], "width", "80", svg);
+    ExpectDomAttributeValue(*rects[0], "height", "60", svg);
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* ellipse = doc->makeNode<pagx::Ellipse>();
+    ellipse->position = {100, 100};
+    ellipse->size = {80, 40};
+    layer->contents = {ellipse, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f)};
+    doc->layers.push_back(layer);
+
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    auto parsed = ParseSvgDom(svg);
+    ASSERT_NE(parsed.dom, nullptr) << svg;
+    auto ellipses = FindSvgDomElements(parsed.elements, "ellipse", "fill", "#0000FF");
+    ASSERT_EQ(ellipses.size(), 1u) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<ellipse"), 1u) << svg;
+    EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("<circle"), std::string::npos) << svg;
+    ExpectDomAttributeValue(*ellipses[0], "cx", "100", svg);
+    ExpectDomAttributeValue(*ellipses[0], "cy", "100", svg);
+    ExpectDomAttributeValue(*ellipses[0], "rx", "40", svg);
+    ExpectDomAttributeValue(*ellipses[0], "ry", "20", svg);
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {100, 100};
+    rect->size = {80, 60};
+    auto* trim = doc->makeNode<pagx::TrimPath>();
+    trim->type = pagx::TrimType::Separate;
+    trim->start = 0.0f;
+    trim->end = 1.0f;
+    layer->contents = {rect, trim, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f)};
+    doc->layers.push_back(layer);
+
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    auto parsed = ParseSvgDom(svg);
+    ASSERT_NE(parsed.dom, nullptr) << svg;
+    auto paths = FindSvgDomElements(parsed.elements, "path", "fill", "#FF0000");
+    ASSERT_EQ(paths.size(), 1u) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<path"), 1u) << svg;
+    EXPECT_EQ(svg.find("<rect"), std::string::npos) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* ellipse = doc->makeNode<pagx::Ellipse>();
+    ellipse->position = {100, 100};
+    ellipse->size = {80, 40};
+    auto* trim = doc->makeNode<pagx::TrimPath>();
+    trim->type = pagx::TrimType::Separate;
+    trim->start = 0.0f;
+    trim->end = 0.5f;
+    layer->contents = {ellipse, trim, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f)};
+    doc->layers.push_back(layer);
+
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    auto parsed = ParseSvgDom(svg);
+    ASSERT_NE(parsed.dom, nullptr) << svg;
+    auto paths = FindSvgDomElements(parsed.elements, "path", "fill", "#0000FF");
+    ASSERT_EQ(paths.size(), 1u) << svg;
+    EXPECT_EQ(CountOccurrences(svg, "<path"), 1u) << svg;
+    EXPECT_EQ(svg.find("<ellipse"), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("<circle"), std::string::npos) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {100, 100};
+    rect->size = {80, 60};
+    auto* corner = doc->makeNode<pagx::RoundCorner>();
+    corner->radius = 0.0f;
+    layer->contents = {rect, corner, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f)};
+    doc->layers.push_back(layer);
+
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    auto parsed = ParseSvgDom(svg);
+    ASSERT_NE(parsed.dom, nullptr) << svg;
+    ASSERT_EQ(FindSvgDomElements(parsed.elements, "rect", "fill", "#FF0000").size(), 1u) << svg;
+    EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  }
+}
+
+// RoundCorner, MergePath and Text scopes stay on the legacy emitter path without shared budget
+// diagnostics.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorUnsupportedNodesFallback) {
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {100, 100};
+    rect->size = {80, 60};
+    auto* corner = doc->makeNode<pagx::RoundCorner>();
+    corner->radius = 0.0f;
+    layer->contents = {rect, corner, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f)};
+    doc->layers.push_back(layer);
+
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(300, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* first = doc->makeNode<pagx::Rectangle>();
+    first->position = {120, 100};
+    first->size = {80, 80};
+    auto* second = doc->makeNode<pagx::Rectangle>();
+    second->position = {180, 100};
+    second->size = {80, 80};
+    auto* merge = doc->makeNode<pagx::MergePath>();
+    merge->mode = pagx::MergePathMode::Union;
+    layer->contents = {first, second, merge, MakeSolidFillSVG(doc.get(), 0.1f, 0.4f, 0.9f)};
+    doc->layers.push_back(layer);
+
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(100, 100);
+    auto* font = MakeSquareGlyphFont(doc.get());
+    auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+    auto* layer = doc->makeNode<pagx::Layer>();
+    layer->contents = {text, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f)};
+    doc->layers.push_back(layer);
+
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("<svg"), std::string::npos) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  }
+}
+
+// Animation bindings on any scope node keep the scope on the legacy emitter path.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorAnimatedScopeFallback) {
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {100, 100};
+    rect->size = {80, 60};
+    auto* fill = doc->makeNode<pagx::Fill>("fill");
+    auto* solid = doc->makeNode<pagx::SolidColor>();
+    solid->color = {1.0f, 0.0f, 0.0f, 1.0f};
+    fill->color = solid;
+    auto* stroke = MakeSolidStrokeSVG(doc.get(), 0.0f, 0.0f, 1.0f, 4.0f);
+    layer->contents = {rect, fill, stroke};
+    doc->layers.push_back(layer);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "fill");
+    auto* channel = MakeChannel<float>(doc.get(), object, "alpha");
+    channel->keyframes.push_back({0, 1.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    channel->keyframes.push_back({60, 0.5f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(layer, "anim");
+
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("attributeName=\"fill-opacity\""), std::string::npos) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+    rect->position = {100, 100};
+    rect->size = {80, 60};
+    layer->contents = {rect, MakeSolidFillSVG(doc.get(), 0.0f, 1.0f, 0.0f)};
+    doc->layers.push_back(layer);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "rect");
+    auto* channel = MakeChannel<float>(doc.get(), object, "position.x");
+    channel->keyframes.push_back({0, 100.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    channel->keyframes.push_back({60, 140.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(layer, "anim");
+
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  }
+}
+
+// A static Rectangle / Fill / Repeater scope reuses the authored Rectangle and keeps native rect
+// copies with repeater-copy transforms.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorRectangleRepeaterNativeRect) {
+  auto doc = pagx::PAGXDocument::Make(400, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {50, 100};
+  rect->size = {40, 40};
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 3;
+  repeater->position = {80, 0};
+  repeater->scale = {1, 1};
+  layer->contents = {rect, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f), repeater};
+  doc->layers.push_back(layer);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto rects = FindSvgDomElements(parsed.elements, "rect", "fill", "#FF0000");
+  ASSERT_EQ(rects.size(), 3u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<rect"), 3u) << svg;
+  EXPECT_EQ(svg.find("<path"), std::string::npos) << svg;
+  std::vector<float> translations = {};
+  for (const auto* element : parsed.elements) {
+    if (element->name != "rect") {
+      continue;
+    }
+    ExpectDomAttributeValue(*element, "x", "30", svg);
+    ExpectDomAttributeValue(*element, "y", "80", svg);
+    ExpectDomAttributeValue(*element, "width", "40", svg);
+    ExpectDomAttributeValue(*element, "height", "40", svg);
+    const auto matrix = pagx::MatrixFromSVGTransform(SvgDomAttribute(*element, "transform"));
+    EXPECT_NEAR(matrix.ty, 0.0f, 1e-3f) << svg;
+    translations.push_back(matrix.tx);
+  }
+  ASSERT_EQ(translations.size(), 3u) << svg;
+  std::sort(translations.begin(), translations.end());
+  EXPECT_NEAR(translations[0], 0.0f, 1e-3f) << svg;
+  EXPECT_NEAR(translations[1], 80.0f, 1e-3f) << svg;
+  EXPECT_NEAR(translations[2], 160.0f, 1e-3f) << svg;
+}
+
+// A supported mixed Rectangle / Stroke / Fill / Repeater scope still reports the shared budget
+// contract when the repeater copy count exceeds maxGeneratedElements.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorMixedScopeRejectsBudget) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {100, 100};
+  rect->size = {80, 80};
+  auto* stroke = MakeSolidStrokeSVG(doc.get(), 0.1f, 0.1f, 0.1f, 4.0f);
+  auto* fill = MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f);
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 1000000.0f;
+  repeater->position = {0, 0};
+  repeater->scale = {1, 1};
+  layer->contents = {rect, stroke, fill, repeater};
   doc->layers.push_back(layer);
 
   pagx::SVGExportOptions options = {};

@@ -376,9 +376,9 @@ class SVGDocumentEmitter {
   void writeAlignedStrokeBand(XMLBuilder& out, const tgfx::Path& geometry, const Stroke* stroke,
                               const Matrix& m, const FillStrokeInfo& fs, float alpha,
                               const Node* shapeSource = nullptr);
-  void writeAnimatedAlignedStrokeHost(XMLBuilder& out, const Rect& localRect, float roundness,
-                                      const Matrix& m, const FillStrokeInfo& fs, float alpha,
-                                      bool isEllipse);
+  void writeAlignedStrokeHost(XMLBuilder& out, const Rect& localRect, float roundness,
+                              const Matrix& m, const FillStrokeInfo& fs, float alpha,
+                              bool isEllipse);
 
   void writeGradientStops(const std::vector<ColorStop*>& stops, bool allowAnimations);
   void finishGradientDef(const Node* gradient, const Matrix& matrix,

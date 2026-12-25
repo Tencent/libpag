@@ -885,6 +885,10 @@ bool ResolveStrokeAlignmentPlan(const Stroke* stroke, tgfx::StrokeAlignmentPlan*
   return tgfx::PlanStrokeAlignment(stroke->width, ToTGFXStrokeAlign(stroke->align), outPlan);
 }
 
+bool IsEvenOddFillType(tgfx::PathFillType fillType) {
+  return fillType == tgfx::PathFillType::EvenOdd || fillType == tgfx::PathFillType::InverseEvenOdd;
+}
+
 enum class AlignedBandStatus : uint8_t {
   Built,
   Empty,
@@ -2245,8 +2249,13 @@ tgfx::evaluation::RepeaterCopyValues SharedVectorRepeaterValues(const Repeater* 
 }
 
 tgfx::evaluation::FillRule SharedVectorFillRule(const Fill* fill) {
-  if (fill != nullptr && fill->fillRule == FillRule::EvenOdd) {
-    return tgfx::evaluation::FillRule::EvenOdd;
+  if (fill != nullptr) {
+    switch (fill->fillRule) {
+      case FillRule::EvenOdd:
+        return tgfx::evaluation::FillRule::EvenOdd;
+      case FillRule::Winding:
+        return tgfx::evaluation::FillRule::Winding;
+    }
   }
   return tgfx::evaluation::FillRule::Winding;
 }
@@ -2269,33 +2278,292 @@ tgfx::evaluation::PolystarGeometry SharedVectorPolystarGeometry(const Polystar* 
   return geometry;
 }
 
-bool SharedVectorScopeMatches(const std::vector<Element*>& elements,
-                              const SVGAnimationWriter* animator) {
-  if (elements.size() != 4) {
+bool SharedVectorPolystarSupported(const Polystar* polystar) {
+  if (polystar == nullptr) {
     return false;
   }
-  const NodeType expected[] = {NodeType::Polystar, NodeType::Fill, NodeType::TrimPath,
-                               NodeType::Repeater};
-  for (size_t index = 0; index < elements.size(); ++index) {
-    auto* element = elements[index];
-    if (element == nullptr || element->nodeType() != expected[index]) {
+  const tgfx::evaluation::PolystarGeometry geometry = SharedVectorPolystarGeometry(polystar);
+  return tgfx::evaluation::ValidatePolystarGeometry(geometry) &&
+         tgfx::evaluation::ValidatePolystarDerivedGeometry(geometry);
+}
+
+bool SharedVectorRectanglePathGeometry(const Rectangle* rect,
+                                       tgfx::evaluation::PathGeometry* outGeometry) {
+  if (rect == nullptr || outGeometry == nullptr) {
+    return false;
+  }
+  const Point renderPos = rect->renderPosition();
+  const Size renderSize = rect->renderSize();
+  if (!std::isfinite(renderPos.x) || !std::isfinite(renderPos.y) ||
+      !std::isfinite(renderSize.width) || !std::isfinite(renderSize.height) ||
+      !std::isfinite(rect->roundness)) {
+    return false;
+  }
+  constexpr float kMicroExtent = 5e-3f;
+  if (renderSize.width < kMicroExtent || renderSize.height < kMicroExtent) {
+    return false;
+  }
+  const float x = renderPos.x - renderSize.width * 0.5f;
+  const float y = renderPos.y - renderSize.height * 0.5f;
+  const tgfx::Path outline = BuildRectangleOutlinePath(x, y, renderSize.width, renderSize.height,
+                                                       rect->roundness, rect->reversed);
+  if (outline.isEmpty()) {
+    return false;
+  }
+  return tgfx::MakeVectorGeometryFromPath(outline, outGeometry);
+}
+
+bool SharedVectorEllipsePathGeometry(const Ellipse* ellipse,
+                                     tgfx::evaluation::PathGeometry* outGeometry) {
+  if (ellipse == nullptr || outGeometry == nullptr) {
+    return false;
+  }
+  const Point renderPos = ellipse->renderPosition();
+  const Size renderSize = ellipse->renderSize();
+  if (!std::isfinite(renderPos.x) || !std::isfinite(renderPos.y) ||
+      !std::isfinite(renderSize.width) || !std::isfinite(renderSize.height)) {
+    return false;
+  }
+  tgfx::Size extent = {};
+  if (!tgfx::ResolveEllipseExtent(tgfx::Size::Make(renderSize.width, renderSize.height), &extent)) {
+    return false;
+  }
+  if (extent.width != renderSize.width || extent.height != renderSize.height) {
+    return false;
+  }
+  tgfx::Path outline = {};
+  if (!tgfx::MakeEllipseOutline(tgfx::Point::Make(renderPos.x, renderPos.y),
+                                tgfx::Size::Make(extent.width, extent.height), ellipse->reversed,
+                                &outline) ||
+      outline.isEmpty()) {
+    return false;
+  }
+  return tgfx::MakeVectorGeometryFromPath(outline, outGeometry);
+}
+
+bool SharedVectorPathPathGeometry(const Path* path, tgfx::evaluation::PathGeometry* outGeometry) {
+  if (path == nullptr || path->data == nullptr || path->data->isEmpty() || outGeometry == nullptr) {
+    return false;
+  }
+  const Point renderPos = path->renderPosition();
+  const float scale = path->renderScale();
+  if (!std::isfinite(renderPos.x) || !std::isfinite(renderPos.y) || !std::isfinite(scale)) {
+    return false;
+  }
+  const bool needsBaking = renderPos.x != 0.0f || renderPos.y != 0.0f || scale != 1.0f;
+  PathData baked = PathDataFromSVGString("");
+  if (needsBaking) {
+    baked = *path->data;
+    const Matrix bakeMatrix =
+        Matrix::Translate(renderPos.x, renderPos.y) * Matrix::Scale(scale, scale);
+    baked.transform(bakeMatrix);
+  }
+  tgfx::Path outline = ToTGFX(needsBaking ? baked : *path->data);
+  if (path->reversed) {
+    outline.reverse();
+  }
+  if (outline.isEmpty()) {
+    return false;
+  }
+  return tgfx::MakeVectorGeometryFromPath(outline, outGeometry);
+}
+
+bool SharedVectorShapePathGeometry(const Element* element,
+                                   tgfx::evaluation::PathGeometry* outGeometry) {
+  if (element == nullptr || outGeometry == nullptr) {
+    return false;
+  }
+  switch (element->nodeType()) {
+    case NodeType::Rectangle:
+      return SharedVectorRectanglePathGeometry(static_cast<const Rectangle*>(element), outGeometry);
+    case NodeType::Ellipse:
+      return SharedVectorEllipsePathGeometry(static_cast<const Ellipse*>(element), outGeometry);
+    case NodeType::Path:
+      return SharedVectorPathPathGeometry(static_cast<const Path*>(element), outGeometry);
+    default:
       return false;
+  }
+}
+
+bool SharedVectorFillSupported(const Fill* fill) {
+  return fill != nullptr && std::isfinite(fill->alpha);
+}
+
+bool SharedVectorStrokeAlign(StrokeAlign align, tgfx::evaluation::StrokeAlignMode* outAlign) {
+  if (outAlign == nullptr) {
+    return false;
+  }
+  switch (align) {
+    case StrokeAlign::Center:
+      *outAlign = tgfx::evaluation::StrokeAlignMode::Center;
+      return true;
+    case StrokeAlign::Inside:
+      *outAlign = tgfx::evaluation::StrokeAlignMode::Inside;
+      return true;
+    case StrokeAlign::Outside:
+      *outAlign = tgfx::evaluation::StrokeAlignMode::Outside;
+      return true;
+  }
+  return false;
+}
+
+// A non-positive or non-finite width emits explicit stroke="none" or rejects the plan in the
+// SVG writer; omitting its token would drop that painter state, so it stays on the fallback.
+bool SharedVectorStrokeSupported(const Stroke* stroke) {
+  if (stroke == nullptr || !std::isfinite(stroke->alpha) || !std::isfinite(stroke->width) ||
+      !(stroke->width > 0.0f)) {
+    return false;
+  }
+  tgfx::evaluation::StrokeAlignMode align = {};
+  return SharedVectorStrokeAlign(stroke->align, &align);
+}
+
+bool SharedVectorTrimKind(TrimType type, tgfx::vector::TrimKind* outKind) {
+  if (outKind == nullptr) {
+    return false;
+  }
+  switch (type) {
+    case TrimType::Separate:
+      *outKind = tgfx::vector::TrimKind::Separate;
+      return true;
+    case TrimType::Continuous:
+      *outKind = tgfx::vector::TrimKind::Continuous;
+      return true;
+  }
+  return false;
+}
+
+bool SharedVectorTrimSupported(const TrimPath* trim, tgfx::vector::TrimKind* outKind) {
+  if (trim == nullptr || outKind == nullptr || !SharedVectorTrimKind(trim->type, outKind)) {
+    return false;
+  }
+  const float offset = trim->offset / 360.0f;
+  const float start = trim->start + offset;
+  const float end = trim->end + offset;
+  if (!std::isfinite(offset) || !std::isfinite(start) || !std::isfinite(end)) {
+    return false;
+  }
+  return std::isfinite(end - start);
+}
+
+bool SharedVectorRepeaterOrder(RepeaterOrder order, tgfx::evaluation::RepeaterOrder* outOrder) {
+  if (outOrder == nullptr) {
+    return false;
+  }
+  switch (order) {
+    case RepeaterOrder::BelowOriginal:
+      *outOrder = tgfx::evaluation::RepeaterOrder::BelowOriginal;
+      return true;
+    case RepeaterOrder::AboveOriginal:
+      *outOrder = tgfx::evaluation::RepeaterOrder::AboveOriginal;
+      return true;
+  }
+  return false;
+}
+
+bool SharedVectorRepeaterSupported(const Repeater* repeater) {
+  if (repeater == nullptr) {
+    return false;
+  }
+  tgfx::evaluation::RepeaterOrder order = {};
+  if (!SharedVectorRepeaterOrder(repeater->order, &order)) {
+    return false;
+  }
+  return tgfx::evaluation::RepeaterCopyValuesAreFinite(SharedVectorRepeaterValues(repeater));
+}
+
+bool SharedVectorGroupTransform(const Group* group, Matrix* outMatrix) {
+  if (group == nullptr || outMatrix == nullptr || !std::isfinite(group->alpha)) {
+    return false;
+  }
+  const Matrix matrix = BuildGroupMatrix(group);
+  if (!SharedVectorIsFinitePAGXMatrix(matrix)) {
+    return false;
+  }
+  *outMatrix = matrix;
+  return true;
+}
+
+bool SharedVectorNodeHasBindings(const Element* element, const SVGAnimationWriter* animator) {
+  if (animator == nullptr) {
+    return false;
+  }
+  const auto* bindings = animator->BindingsFor(element);
+  return bindings != nullptr && !bindings->empty();
+}
+
+bool SharedVectorElementsMatch(const std::vector<Element*>& elements,
+                               const SVGAnimationWriter* animator, size_t depth);
+
+bool SharedVectorElementMatch(const Element* element, const SVGAnimationWriter* animator,
+                              size_t depth) {
+  if (element == nullptr || SharedVectorNodeHasBindings(element, animator)) {
+    return false;
+  }
+  switch (element->nodeType()) {
+    case NodeType::Polystar:
+      return SharedVectorPolystarSupported(static_cast<const Polystar*>(element));
+    case NodeType::Rectangle:
+    case NodeType::Ellipse:
+    case NodeType::Path: {
+      tgfx::evaluation::PathGeometry geometry = {};
+      return SharedVectorShapePathGeometry(element, &geometry);
     }
-    if (animator != nullptr) {
-      const auto* bindings = animator->BindingsFor(element);
-      if (bindings != nullptr && !bindings->empty()) {
+    case NodeType::Fill:
+      return SharedVectorFillSupported(static_cast<const Fill*>(element));
+    case NodeType::Stroke:
+      return SharedVectorStrokeSupported(static_cast<const Stroke*>(element));
+    case NodeType::TrimPath: {
+      tgfx::vector::TrimKind kind = {};
+      return SharedVectorTrimSupported(static_cast<const TrimPath*>(element), &kind);
+    }
+    case NodeType::Repeater:
+      return SharedVectorRepeaterSupported(static_cast<const Repeater*>(element));
+    case NodeType::Group: {
+      // The root scope already owns one VectorContext group frame, so nested groups stay below
+      // MaxVectorScopeDepth total open frames.
+      if (depth + 1 >= tgfx::evaluation::MaxVectorScopeDepth) {
         return false;
       }
+      const auto* group = static_cast<const Group*>(element);
+      Matrix matrix = {};
+      if (!SharedVectorGroupTransform(group, &matrix)) {
+        return false;
+      }
+      return SharedVectorElementsMatch(group->elements, animator, depth + 1);
+    }
+    default:
+      return false;
+  }
+}
+
+// Supported scope: static geometry (Polystar, Rectangle, Ellipse, Path), static painters (Fill,
+// Stroke), static TrimPath/Repeater modifiers and nested static Groups. Degenerate shapes, empty
+// Paths and every other node type stay on the emitter fallback.
+bool SharedVectorElementsMatch(const std::vector<Element*>& elements,
+                               const SVGAnimationWriter* animator, size_t depth) {
+  for (const auto* element : elements) {
+    if (!SharedVectorElementMatch(element, animator, depth)) {
+      return false;
     }
   }
-  return std::isfinite(static_cast<const Fill*>(elements[1])->alpha);
+  return true;
+}
+
+bool SharedVectorScopeMatches(const std::vector<Element*>& elements,
+                              const SVGAnimationWriter* animator) {
+  return SharedVectorElementsMatch(elements, animator, 0);
 }
 
 struct SharedVectorScopeBuilder {
   tgfx::vector::VectorContext* context = nullptr;
+  const SVGAnimationWriter* animator = nullptr;
   LayerPlacement targetPlacement = LayerPlacement::Background;
   uint64_t nextId = 1;
   bool failed = false;
+  bool unsupported = false;
+  // Any TrimPath in the scope emits converted Path elements instead of native shape elements.
+  bool hasTrimModifier = false;
   std::unordered_map<uint64_t, const Element*> elementsById = {};
   std::unordered_map<uint64_t, const Element*> shapesById = {};
 
@@ -2316,13 +2584,54 @@ struct SharedVectorScopeBuilder {
     if (status == tgfx::vector::VectorStatus::Ok) {
       return true;
     }
-    failed = true;
+    if (status == tgfx::vector::VectorStatus::InvalidInput ||
+        status == tgfx::vector::VectorStatus::GroupDepthExceeded) {
+      unsupported = true;
+    } else {
+      failed = true;
+    }
     return false;
   }
 
+  bool BuildPolystar(const Polystar* polystar) {
+    if (!SharedVectorPolystarSupported(polystar)) {
+      unsupported = true;
+      return false;
+    }
+    const tgfx::evaluation::PolystarGeometry geometry = SharedVectorPolystarGeometry(polystar);
+    const uint64_t id = NextId(polystar);
+    if (failed) {
+      return false;
+    }
+    const tgfx::vector::Matrix identity = {};
+    if (!RecordStatus(context->addPolystar(geometry, identity, id))) {
+      return false;
+    }
+    shapesById[id] = polystar;
+    return true;
+  }
+
+  bool BuildShapeGeometry(const Element* element) {
+    tgfx::evaluation::PathGeometry geometry = {};
+    if (element == nullptr || !SharedVectorShapePathGeometry(element, &geometry)) {
+      unsupported = true;
+      return false;
+    }
+    const uint64_t id = NextId(element);
+    if (failed) {
+      return false;
+    }
+    const tgfx::vector::Matrix identity = {};
+    if (!RecordStatus(context->addGeometry(std::move(geometry), identity, id))) {
+      return false;
+    }
+    shapesById[id] = element;
+    return true;
+  }
+
   bool BuildFill(const Fill* fill) {
-    if (fill == nullptr) {
-      failed = true;
+    if (!SharedVectorFillSupported(fill)) {
+      unsupported = true;
       return false;
     }
     if (fill->placement != targetPlacement) {
@@ -2341,64 +2650,128 @@ struct SharedVectorScopeBuilder {
     return RecordStatus(context->addFill(token));
   }
 
-  bool BuildElements(const std::vector<Element*>& elements) {
+  bool BuildStroke(const Stroke* stroke) {
+    if (!SharedVectorStrokeSupported(stroke)) {
+      unsupported = true;
+      return false;
+    }
+    if (stroke->placement != targetPlacement) {
+      return true;
+    }
+    tgfx::evaluation::StrokeAlignMode align = {};
+    if (!SharedVectorStrokeAlign(stroke->align, &align)) {
+      unsupported = true;
+      return false;
+    }
+    tgfx::vector::PaintToken token = {};
+    token.sourceId = NextId(stroke);
+    if (failed) {
+      return false;
+    }
+    token.kind = tgfx::vector::PaintKind::Stroke;
+    token.alpha = 1.0f;
+    token.strokeWidth = stroke->width;
+    token.strokeAlign = align;
+    token.fillRule = tgfx::evaluation::FillRule::Winding;
+    return RecordStatus(context->addFill(token));
+  }
+
+  bool BuildTrim(const TrimPath* trim) {
+    tgfx::vector::TrimKind kind = {};
+    if (trim == nullptr || !SharedVectorTrimSupported(trim, &kind)) {
+      unsupported = true;
+      return false;
+    }
+    hasTrimModifier = true;
+    const uint64_t id = NextId(trim);
+    if (failed) {
+      return false;
+    }
+    return RecordStatus(context->trimPath(trim->start, trim->end, trim->offset, kind, id));
+  }
+
+  bool BuildRepeater(const Repeater* repeater) {
+    if (!SharedVectorRepeaterSupported(repeater)) {
+      unsupported = true;
+      return false;
+    }
+    tgfx::evaluation::RepeaterOrder order = {};
+    if (!SharedVectorRepeaterOrder(repeater->order, &order)) {
+      unsupported = true;
+      return false;
+    }
+    const uint64_t id = NextId(repeater);
+    if (failed) {
+      return false;
+    }
+    const tgfx::evaluation::RepeaterCopyValues values = SharedVectorRepeaterValues(repeater);
+    return RecordStatus(context->repeat(values, order, id));
+  }
+
+  bool BuildElements(const std::vector<Element*>& elements, size_t depth) {
     for (auto* element : elements) {
-      if (element == nullptr) {
-        continue;
+      if (element == nullptr || SharedVectorNodeHasBindings(element, animator)) {
+        unsupported = true;
+        return false;
       }
       switch (element->nodeType()) {
-        case NodeType::Polystar: {
-          const auto* polystar = static_cast<const Polystar*>(element);
-          const uint64_t id = NextId(polystar);
-          if (failed) {
+        case NodeType::Polystar:
+          if (!BuildPolystar(static_cast<const Polystar*>(element))) {
             return false;
           }
-          const tgfx::evaluation::PolystarGeometry geometry =
-              SharedVectorPolystarGeometry(polystar);
-          const tgfx::vector::Matrix identity = {};
-          if (!RecordStatus(context->addPolystar(geometry, identity, id))) {
-            return false;
-          }
-          shapesById[id] = polystar;
           break;
-        }
+        case NodeType::Rectangle:
+        case NodeType::Ellipse:
+        case NodeType::Path:
+          if (!BuildShapeGeometry(element)) {
+            return false;
+          }
+          break;
         case NodeType::Fill:
           if (!BuildFill(static_cast<const Fill*>(element))) {
             return false;
           }
           break;
-        case NodeType::TrimPath: {
-          const auto* trim = static_cast<const TrimPath*>(element);
-          const uint64_t id = NextId(trim);
-          if (failed) {
-            return false;
-          }
-          const tgfx::vector::TrimKind kind = trim->type == TrimType::Continuous
-                                                  ? tgfx::vector::TrimKind::Continuous
-                                                  : tgfx::vector::TrimKind::Separate;
-          if (!RecordStatus(context->trimPath(trim->start, trim->end, trim->offset, kind, id))) {
+        case NodeType::Stroke:
+          if (!BuildStroke(static_cast<const Stroke*>(element))) {
             return false;
           }
           break;
-        }
-        case NodeType::Repeater: {
-          const auto* repeater = static_cast<const Repeater*>(element);
-          const uint64_t id = NextId(repeater);
-          if (failed) {
+        case NodeType::TrimPath:
+          if (!BuildTrim(static_cast<const TrimPath*>(element))) {
             return false;
           }
-          const tgfx::evaluation::RepeaterCopyValues values = SharedVectorRepeaterValues(repeater);
-          const tgfx::evaluation::RepeaterOrder order =
-              repeater->order == RepeaterOrder::AboveOriginal
-                  ? tgfx::evaluation::RepeaterOrder::AboveOriginal
-                  : tgfx::evaluation::RepeaterOrder::BelowOriginal;
-          if (!RecordStatus(context->repeat(values, order, id))) {
+          break;
+        case NodeType::Repeater:
+          if (!BuildRepeater(static_cast<const Repeater*>(element))) {
+            return false;
+          }
+          break;
+        case NodeType::Group: {
+          if (depth + 1 >= tgfx::evaluation::MaxVectorScopeDepth) {
+            unsupported = true;
+            return false;
+          }
+          const auto* group = static_cast<const Group*>(element);
+          Matrix groupMatrix = {};
+          if (!SharedVectorGroupTransform(group, &groupMatrix)) {
+            unsupported = true;
+            return false;
+          }
+          if (!RecordStatus(
+                  context->beginGroup(SharedVectorToVectorMatrix(groupMatrix), group->alpha))) {
+            return false;
+          }
+          if (!BuildElements(group->elements, depth + 1)) {
+            return false;
+          }
+          if (!RecordStatus(context->endGroup())) {
             return false;
           }
           break;
         }
         default:
-          failed = true;
+          unsupported = true;
           return false;
       }
     }
@@ -2500,9 +2873,13 @@ bool SVGDocumentEmitter::writeSharedVectorScope(XMLBuilder& out,
   tgfx::vector::VectorContext context(budget);
   SharedVectorScopeBuilder builder = {};
   builder.context = &context;
+  builder.animator = _animator;
   builder.targetPlacement = targetPlacement;
   if (!builder.RecordStatus(context.beginGroup(SharedVectorToVectorMatrix(transform), alpha)) ||
-      !builder.BuildElements(elements) || !builder.RecordStatus(context.endGroup())) {
+      !builder.BuildElements(elements, 0) || !builder.RecordStatus(context.endGroup())) {
+    if (!builder.failed && builder.unsupported) {
+      return false;
+    }
     reportSharedVectorScopeFailure();
     return true;
   }
@@ -2559,18 +2936,31 @@ bool SVGDocumentEmitter::writeSharedVectorScope(XMLBuilder& out,
   pendingOutputs.reserve(result.paints.size());
   bool emissionFailed = false;
   for (const auto& paint : result.paints) {
-    if (paint.paint.kind != tgfx::vector::PaintKind::Fill) {
-      emissionFailed = true;
-      break;
-    }
     const auto paintElementIt = builder.elementsById.find(paint.paint.sourceId);
-    if (paintElementIt == builder.elementsById.end() || paintElementIt->second == nullptr ||
-        paintElementIt->second->nodeType() != NodeType::Fill) {
+    if (paintElementIt == builder.elementsById.end() || paintElementIt->second == nullptr) {
       emissionFailed = true;
       break;
     }
     FillStrokeInfo fs = {};
-    fs.fill = static_cast<const Fill*>(paintElementIt->second);
+    switch (paint.paint.kind) {
+      case tgfx::vector::PaintKind::Fill:
+        if (paintElementIt->second->nodeType() != NodeType::Fill) {
+          emissionFailed = true;
+          break;
+        }
+        fs.fill = static_cast<const Fill*>(paintElementIt->second);
+        break;
+      case tgfx::vector::PaintKind::Stroke:
+        if (paintElementIt->second->nodeType() != NodeType::Stroke) {
+          emissionFailed = true;
+          break;
+        }
+        fs.stroke = static_cast<const Stroke*>(paintElementIt->second);
+        break;
+    }
+    if (emissionFailed) {
+      break;
+    }
     const size_t begin = accumulator.size();
     for (const auto& binding : paint.bindings) {
       const auto geometryIt = geometryIndex.find(binding.slotId);
@@ -2601,6 +2991,14 @@ bool SVGDocumentEmitter::writeSharedVectorScope(XMLBuilder& out,
       entry.transform = SharedVectorFromVectorMatrix(binding.finalMatrix);
       entry.alpha = alpha;
       entry.outerAlpha = outerAlpha;
+      const auto* shape = shapeIt->second;
+      const auto shapeType = shape->nodeType();
+      // Untrimmed Rectangle / Ellipse / Path sources reuse the authored node so SVG keeps its
+      // native rect / ellipse / path output. Scopes containing TrimPath or a trimmed slot, and
+      // Polystar sources, emit the converted internal Path node instead.
+      const bool nativeShape = !builder.hasTrimModifier && geometry->trimIds().empty() &&
+                               (shapeType == NodeType::Rectangle ||
+                                shapeType == NodeType::Ellipse || shapeType == NodeType::Path);
       const auto cacheIt = pathCache.find(geometry);
       SharedVectorPathCache cache = {};
       if (cacheIt != pathCache.end()) {
@@ -2622,7 +3020,8 @@ bool SVGDocumentEmitter::writeSharedVectorScope(XMLBuilder& out,
             emissionFailed = true;
             break;
           }
-          if (!tgfxPath.isEmpty()) {
+          if (!tgfxPath.isEmpty() && !nativeShape) {
+            // Native shapes validate the outline and consume point budget without a Path node.
             if (storage == nullptr) {
               storage = PAGXDocument::Make(_document->width, _document->height);
             }
@@ -2650,10 +3049,16 @@ bool SVGDocumentEmitter::writeSharedVectorScope(XMLBuilder& out,
         cache.converted = true;
         pathCache[geometry] = cache;
       }
-      if (!cache.converted || cache.path == nullptr) {
+      if (!cache.converted) {
         continue;
       }
-      entry.element = cache.path;
+      if (nativeShape) {
+        entry.element = shape;
+      } else if (cache.path != nullptr) {
+        entry.element = cache.path;
+      } else {
+        continue;
+      }
       accumulator.push_back(std::move(entry));
     }
     if (emissionFailed) {
@@ -3887,7 +4292,7 @@ void SVGDocumentEmitter::writeAlignedStrokeBand(XMLBuilder& out, const tgfx::Pat
       out.addAttribute("transform", transform);
     }
     out.addAttribute("d", data);
-    out.addAttribute("fill-rule", "evenodd");
+    out.addAttribute("fill-rule", IsEvenOddFillType(band.getFillType()) ? "evenodd" : "nonzero");
     std::string p3Style = {};
     applyPaintColor(out, "fill", stroke->color, stroke->alpha, stroke->blendMode,
                     FromTGFX(band.getBounds()), alpha, &p3Style);
@@ -3973,12 +4378,13 @@ bool SVGDocumentEmitter::resolveAlignedStrokeMaskWindow(const Rect* geometryBoun
   return MakeOutwardRect(left - pad, top - pad, right + pad, bottom + pad, outWindow);
 }
 
-void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const Rect& localRect,
-                                                        float roundness, const Matrix& m,
-                                                        const FillStrokeInfo& fs, float alpha,
-                                                        bool isEllipse) {
+// Inside clips the doubled stroke to the authored outline; Outside masks its interior out.
+void SVGDocumentEmitter::writeAlignedStrokeHost(XMLBuilder& out, const Rect& localRect,
+                                                float roundness, const Matrix& m,
+                                                const FillStrokeInfo& fs, float alpha,
+                                                bool isEllipse) {
   const Element* source = _currentEntry == nullptr ? nullptr : _currentEntry->source;
-  if (source == nullptr || fs.stroke == nullptr || _animator == nullptr) {
+  if (fs.stroke == nullptr) {
     return;
   }
   tgfx::StrokeAlignmentPlan plan = {};
@@ -4022,11 +4428,13 @@ void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const R
     }
   }
   const bool useMask = plan.clipMode == tgfx::StrokeClipMode::ClipInverseOriginal;
+  const bool shapeGeometryAnimated =
+      source != nullptr && _animator != nullptr && _animator->HasShapeGeometryAnimates(source);
   Rect maskWindow = {};
   if (useMask) {
     Rect geometryBounds = localRect;
     bool geometryProved = IsFiniteRectBounds(localRect);
-    if (geometryProved && _animator->HasShapeGeometryAnimates(source)) {
+    if (geometryProved && shapeGeometryAnimated) {
       Rect shapeBounds = {};
       if (_animator->ShapeAnimationBounds(source, &shapeBounds)) {
         geometryBounds = UnionFiniteRects(geometryBounds, shapeBounds);
@@ -4092,9 +4500,13 @@ void SVGDocumentEmitter::writeAnimatedAlignedStrokeHost(XMLBuilder& out, const R
       _defs->addAttribute("fill", "#000000");
     }
   }
-  _defs->closeElementStart();
-  _animator->WriteShapeGeometryAnimates(*_defs, source, nullptr);
-  _defs->closeElement();
+  if (_animator != nullptr) {
+    _defs->closeElementStart();
+    _animator->WriteShapeGeometryAnimates(*_defs, source, nullptr);
+    _defs->closeElement();
+  } else {
+    _defs->closeElementSelfClosing();
+  }
   _defs->closeElement();
   FillStrokeInfo strokeOnly = {};
   strokeOnly.stroke = fs.stroke;
@@ -4278,20 +4690,7 @@ void SVGDocumentEmitter::writeRectangle(XMLBuilder& out, const Rectangle* rect,
       }
       return;
     }
-    if (_currentShapeGeometryAnimated || strokeAnimated) {
-      writeAnimatedAlignedStrokeHost(out, Rect::MakeXYWH(x, y, w, h), roundness, m, fs, alpha,
-                                     false);
-      return;
-    }
-    if (fs.fill != nullptr) {
-      FillStrokeInfo fillOnly = {};
-      fillOnly.fill = fs.fill;
-      writeRectangleElement(out, x, y, w, h, roundness, m, fillOnly, alpha, false, rect->reversed);
-    }
-    tgfx::Path geometry = BuildRectangleOutlinePath(x, y, w, h, roundness, rect->reversed);
-    if (!geometry.isEmpty()) {
-      writeAlignedStrokeBand(out, geometry, fs.stroke, m, fs, alpha);
-    }
+    writeAlignedStrokeHost(out, Rect::MakeXYWH(x, y, w, h), roundness, m, fs, alpha, false);
     return;
   }
 
@@ -4641,20 +5040,7 @@ void SVGDocumentEmitter::writeEllipse(XMLBuilder& out, const Ellipse* ellipse,
       }
       return;
     }
-    if (_currentShapeGeometryAnimated || strokeAnimated) {
-      writeAnimatedAlignedStrokeHost(out, Rect::MakeXYWH(x, y, w, h), 0.0f, m, fs, alpha, true);
-      return;
-    }
-    if (fs.fill != nullptr) {
-      FillStrokeInfo fillOnly = {};
-      fillOnly.fill = fs.fill;
-      writeEllipseElement(out, cx, cy, rx, ry, x, y, w, h, m, fillOnly, alpha);
-    }
-    tgfx::Path oval = {};
-    if (tgfx::MakeEllipseOutline(tgfx::Point::Make(cx, cy), tgfx::Size::Make(w, h),
-                                 ellipse->reversed, &oval)) {
-      writeAlignedStrokeBand(out, oval, fs.stroke, m, fs, alpha);
-    }
+    writeAlignedStrokeHost(out, Rect::MakeXYWH(x, y, w, h), 0.0f, m, fs, alpha, true);
     return;
   }
   writeEllipseElement(out, cx, cy, rx, ry, x, y, w, h, m, fs, alpha, dashPathHost,
@@ -5317,7 +5703,7 @@ void SVGDocumentEmitter::writePath(XMLBuilder& out, const Path* path, const Fill
     writeAlignedStrokeBand(out, geometry, fs.stroke, m, fs, alpha);
     return;
   }
-  const bool nativeAligned = alignedStroke && !adaptiveDash && (dataAnimated || strokeAnimated);
+  const bool nativeAligned = alignedStroke && !adaptiveDash;
   if (alignedStroke && !nativeAligned) {
     if (fs.fill != nullptr) {
       writePathFillElement(out, originalPathData, pathBounds, m, fs, alpha, source, false,
@@ -6983,7 +7369,7 @@ bool SVGDocumentEmitter::writeGlyphDrawItems(XMLBuilder& out, const Text* text,
       }
     }
   }
-  const bool nativeGlyph = strokeAligned && strokeAnimated && !adaptiveGlyphDash;
+  const bool nativeGlyph = strokeAligned && !adaptiveGlyphDash;
   tgfx::StrokeAlignmentPlan glyphPlan = {};
   if (nativeGlyph &&
       (!ResolveStrokeAlignmentPlan(fs.stroke, &glyphPlan) ||
@@ -7109,7 +7495,7 @@ bool SVGDocumentEmitter::writeGlyphDrawItems(XMLBuilder& out, const Text* text,
       applyElementIdentity(out, _currentEntry == nullptr ? nullptr : _currentEntry->source, fs,
                            item.glyphIndex, true);
       out.addAttribute("d", bandData);
-      out.addAttribute("fill-rule", "evenodd");
+      out.addAttribute("fill-rule", IsEvenOddFillType(band.getFillType()) ? "evenodd" : "nonzero");
       std::string p3 = {};
       applyPaintColor(out, "fill", fs.stroke->color, fs.stroke->alpha, fs.stroke->blendMode,
                       FromTGFX(band.getBounds()), alpha, &p3);
