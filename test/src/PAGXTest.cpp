@@ -11664,50 +11664,9 @@ PAGX_TEST(PAGXTest, NotifyChangeKeepsTimelineWhenNoTimelineNodeDirty) {
 }
 
 /**
- * Test case: editing a timeline node (a Channel keyframe) resets the scene's timelines so the new
- * keyframe value takes effect on the next apply.
- */
-PAGX_TEST(PAGXTest, NotifyChangeResetsTimelinesOnChannelEdit) {
-  auto doc = pagx::PAGXDocument::Make(100, 100);
-  auto layer = doc->makeNode<pagx::Layer>("L");
-  layer->width = 50;
-  layer->height = 50;
-  doc->layers.push_back(layer);
-  auto anim = doc->makeNode<pagx::Animation>("anim");
-  anim->duration = 60;
-  anim->frameRate = 60;
-  doc->animations.push_back(anim);
-  auto* object = doc->makeNode<pagx::AnimationObject>();
-  object->target = "L";
-  anim->objects.push_back(object);
-  auto* alphaChannel = doc->makeNode<pagx::TypedChannel<float>>();
-  alphaChannel->name = "alpha";
-  alphaChannel->keyframes.push_back({0, 0.5f, pagx::KeyframeInterpolationType::Hold, {}, {}});
-  object->channels.push_back(alphaChannel);
-
-  auto scene = pagx::PAGScene::Make(doc);
-  ASSERT_TRUE(scene != nullptr);
-  auto tgfxLayer = scene->mutableBinding()->get<tgfx::Layer>(layer);
-  ASSERT_TRUE(tgfxLayer != nullptr);
-  scene->getDefaultTimeline()->apply(1.0f);
-  EXPECT_FLOAT_EQ(tgfxLayer->alpha(), 0.5f);
-
-  // Edit the keyframe value and mark the Channel node dirty: timelines are rebuilt.
-  alphaChannel->keyframes[0].value = 0.25f;
-  doc->notifyChange({alphaChannel}, true);
-
-  // A freshly rebuilt timeline applies the new value.
-  auto rebuilt = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
-  ASSERT_TRUE(rebuilt != nullptr);
-  tgfxLayer->setAlpha(1.0f);
-  rebuilt->apply(1.0f);
-  EXPECT_FLOAT_EQ(tgfxLayer->alpha(), 0.25f);
-}
-
-/**
  * Test case: a reference edit (repointing AnimationObject.target to a different node) takes effect
- * when the caller marks the referencing timeline node dirty, since the timeline is rebuilt and
- * re-resolves its targets. Demonstrates the "mark every node on the reference chain dirty" rule.
+ * when the caller marks the referencing timeline node dirty. The instantiated timeline survives the
+ * edit and re-resolves its targets on the next apply.
  */
 PAGX_TEST(PAGXTest, NotifyChangeRetargetAnimationObject) {
   auto doc = pagx::PAGXDocument::Make(100, 100);
@@ -11738,16 +11697,22 @@ PAGX_TEST(PAGXTest, NotifyChangeRetargetAnimationObject) {
   auto tgfxB = binding->get<tgfx::Layer>(layerB);
   ASSERT_TRUE(tgfxA != nullptr);
   ASSERT_TRUE(tgfxB != nullptr);
-  scene->getDefaultTimeline()->apply(1.0f);
+  auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
+  ASSERT_TRUE(timeline != nullptr);
+  timeline->advance(500'000);
+  timeline->apply(1.0f);
   EXPECT_FLOAT_EQ(tgfxA->alpha(), 0.5f);
+  auto timeBeforeRetarget = timeline->currentTime();
 
-  // Repoint the target from A to B and mark the referencing AnimationObject dirty: the timeline is
-  // rebuilt and re-resolves to B.
+  // Repoint the target from A to B and mark the referencing AnimationObject dirty: the timeline
+  // survives, re-resolves to B, and keeps its playback time.
   object->target = "B";
   tgfxA->setAlpha(1.0f);
   tgfxB->setAlpha(1.0f);
   doc->notifyChange({object}, true);
-  scene->getDefaultTimeline()->apply(1.0f);
+  EXPECT_EQ(scene->getDefaultTimeline().get(), timeline.get());
+  EXPECT_EQ(timeline->currentTime(), timeBeforeRetarget);
+  timeline->apply(1.0f);
   EXPECT_FLOAT_EQ(tgfxB->alpha(), 0.5f);
   EXPECT_FLOAT_EQ(tgfxA->alpha(), 1.0f);
 }

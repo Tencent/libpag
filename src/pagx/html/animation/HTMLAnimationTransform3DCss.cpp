@@ -40,7 +40,7 @@ void Append3DAnchor(std::string& tf, float x, float y, float z) {
 
 void AppendProjection(std::string& tf, const BundleChannelSet& chSet, const Layer* hostLayer,
                       Frame t) {
-  float persist = EvalFloatChannel(chSet.layerPerspectiveCh, t, hostLayer->perspective);
+  float persist = EvalFloatChannel(chSet, chSet.layerPerspectiveCh, t, hostLayer->perspective);
   if (persist > 0.0f) {
     AppendTransformPart(tf, "perspective(" + CssFloatToString(persist) + "px)");
   }
@@ -48,7 +48,7 @@ void AppendProjection(std::string& tf, const BundleChannelSet& chSet, const Laye
 
 void AppendSlotTranslation(std::string& tf, const DomTargetBundle& bundle,
                            const BundleChannelSet& chSet, const Layer* hostLayer, Frame t) {
-  float z = EvalFloatChannel(chSet.layerZCh, t, hostLayer->z);
+  float z = EvalFloatChannel(chSet, chSet.layerZCh, t, hostLayer->z);
   // The in-plane position is a channel like any other: taking the authored x/y here dropped a
   // slide the moment the same layer also rotated in 3D (x 0->100 with rotation.y 0->30 exported as
   // `rotateY(...)` alone, so the layer never moved).
@@ -76,8 +76,8 @@ void AppendSlotTranslation(std::string& tf, const DomTargetBundle& bundle,
   auto layoutPos = hostLayer->layoutPosition();
   float slotX = placedByFlex || std::isnan(layoutPos.x) ? 0.0f : layoutPos.x;
   float slotY = placedByFlex || std::isnan(layoutPos.y) ? 0.0f : layoutPos.y;
-  float px = slotX + EvalFloatChannel(xCh, t, hostLayer->x);
-  float py = slotY + EvalFloatChannel(yCh, t, hostLayer->y);
+  float px = slotX + EvalFloatChannel(chSet, xCh, t, hostLayer->x);
+  float py = slotY + EvalFloatChannel(chSet, yCh, t, hostLayer->y);
   if (!FloatNearlyZero(px) || !FloatNearlyZero(py) || !FloatNearlyZero(z) ||
       chSet.layerZCh != nullptr || xCh != nullptr || yCh != nullptr) {
     AppendTransformPart(tf, "translate3d(" + CssFloatToString(px) + "px, " + CssFloatToString(py) +
@@ -87,12 +87,12 @@ void AppendSlotTranslation(std::string& tf, const DomTargetBundle& bundle,
 
 void AppendRotation(std::string& tf, const BundleChannelSet& chSet, const Layer* hostLayer,
                     Frame t) {
-  float rx = EvalFloatChannel(chSet.layerRotXCh, t, hostLayer->rotationX);
-  float ry = EvalFloatChannel(chSet.layerRotYCh, t, hostLayer->rotationY);
+  float rx = EvalFloatChannel(chSet, chSet.layerRotXCh, t, hostLayer->rotationX);
+  float ry = EvalFloatChannel(chSet, chSet.layerRotYCh, t, hostLayer->rotationY);
   // These have to come from the channels too: a 3D layer that also animates its in-plane rotation
   // (or skew / scale) used to keep the authored value here, so the spin simply vanished from the
   // transform - a 13.5 degree rotation was rendered as none.
-  float rz = EvalFloatChannel(chSet.rotCh, t, hostLayer->rotationZ);
+  float rz = EvalFloatChannel(chSet, chSet.rotCh, t, hostLayer->rotationZ);
   // Composition order matters: the runtime builds Rz * Ry * Rx (measured: that order reproduces the
   // reference while every other one drifts by several percent).
   if (chSet.rotCh != nullptr || !FloatNearlyZero(rz)) {
@@ -107,8 +107,8 @@ void AppendRotation(std::string& tf, const BundleChannelSet& chSet, const Layer*
 }
 
 void AppendShear(std::string& tf, const BundleChannelSet& chSet, const Layer* hostLayer, Frame t) {
-  float skewX = EvalFloatChannel(chSet.layerSkewXCh, t, hostLayer->skewX);
-  float skewY = EvalFloatChannel(chSet.layerSkewYCh, t, hostLayer->skewY);
+  float skewX = EvalFloatChannel(chSet, chSet.layerSkewXCh, t, hostLayer->skewX);
+  float skewY = EvalFloatChannel(chSet, chSet.layerSkewYCh, t, hostLayer->skewY);
   if (chSet.layerSkewXCh != nullptr || chSet.layerSkewYCh != nullptr || !FloatNearlyZero(skewX) ||
       !FloatNearlyZero(skewY)) {
     AppendTransformPart(
@@ -117,8 +117,8 @@ void AppendShear(std::string& tf, const BundleChannelSet& chSet, const Layer* ho
 }
 
 void AppendScale(std::string& tf, const BundleChannelSet& chSet, const Layer* hostLayer, Frame t) {
-  float scaleX = EvalFloatChannel(chSet.scaleXCh, t, hostLayer->scaleX);
-  float scaleY = EvalFloatChannel(chSet.scaleYCh, t, hostLayer->scaleY);
+  float scaleX = EvalFloatChannel(chSet, chSet.scaleXCh, t, hostLayer->scaleX);
+  float scaleY = EvalFloatChannel(chSet, chSet.scaleYCh, t, hostLayer->scaleY);
   if (chSet.scaleXCh != nullptr || chSet.scaleYCh != nullptr || !FloatNearlyZero(scaleX - 1.0f) ||
       !FloatNearlyZero(scaleY - 1.0f)) {
     AppendTransformPart(
@@ -145,7 +145,7 @@ void EmitTransform3DCssAtFrame(const DomTargetBundle& bundle, const BundleChanne
   // decomposition.
   std::string tf;
   if (chSet.layerMatrix3DCh != nullptr) {
-    Matrix3D matrix = EvalMatrix3DChannel(chSet.layerMatrix3DCh, t, hostLayer->matrix3D);
+    Matrix3D matrix = EvalMatrix3DChannel(chSet, chSet.layerMatrix3DCh, t, hostLayer->matrix3D);
     auto anchored = ApplyAnchorToMatrix(matrix, hostLayer->anchor, hostLayer->anchorZ);
     AppendCssDecl(decls, "transform", Matrix3DToCSS(anchored));
     needsZeroOrigin = true;
@@ -154,9 +154,9 @@ void EmitTransform3DCssAtFrame(const DomTargetBundle& bundle, const BundleChanne
   AppendProjection(tf, chSet, hostLayer, t);
   AppendSlotTranslation(tf, bundle, chSet, hostLayer, t);
   // The anchor conjugates the affine part only; spelling it out keeps the projection outside.
-  float anchorX = EvalFloatChannel(chSet.anchorXCh, t, hostLayer->anchor.x);
-  float anchorY = EvalFloatChannel(chSet.anchorYCh, t, hostLayer->anchor.y);
-  float anchorZ = EvalFloatChannel(chSet.anchorZCh, t, hostLayer->anchorZ);
+  float anchorX = EvalFloatChannel(chSet, chSet.anchorXCh, t, hostLayer->anchor.x);
+  float anchorY = EvalFloatChannel(chSet, chSet.anchorYCh, t, hostLayer->anchor.y);
+  float anchorZ = EvalFloatChannel(chSet, chSet.anchorZCh, t, hostLayer->anchorZ);
   bool hasAnchor =
       !FloatNearlyZero(anchorX) || !FloatNearlyZero(anchorY) || !FloatNearlyZero(anchorZ);
   if (hasAnchor) {
