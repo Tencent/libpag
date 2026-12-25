@@ -75,7 +75,8 @@ static GlyphPositionMode PromoteMode(GlyphPositionMode a, GlyphPositionMode b) {
 // Submits only complete per-glyph source metadata; incomplete metadata is not treated as
 // run-only text, and the builder validates submitted metadata once.
 static void SetRunText(const tgfx::TextBlobBuilder::RunBuffer& runBuffer, size_t glyphCount,
-                       const std::string& clusterText, const std::vector<uint32_t>& clusterOffsets) {
+                       const std::string& clusterText,
+                       const std::vector<uint32_t>& clusterOffsets) {
   if (runBuffer.runText == nullptr || glyphCount == 0 || clusterText.empty() ||
       clusterOffsets.size() != glyphCount) {
     return;

@@ -82,6 +82,7 @@
 #include "pagx/nodes/ViewModelProperty.h"
 #include "pagx/svg/SVGPathParser.h"
 #include "pagx/types/Data.h"
+#include "pagx/utils/Base64.h"
 #include "pagx/utils/ImageMime.h"
 #include "pagx/utils/ImportFormat.h"
 #include "pagx/utils/OutputView.h"
@@ -181,6 +182,31 @@ static std::string FloatListToString(const float* values, size_t count) {
 
 static std::string FloatListToString(const std::vector<float>& values) {
   return FloatListToString(values.data(), values.size());
+}
+
+static std::string Uint32ListToString(const std::vector<uint32_t>& values) {
+  std::string result;
+  result.reserve(values.size() * 4);
+  for (size_t i = 0; i < values.size(); i++) {
+    if (i > 0) {
+      result += ",";
+    }
+    result += std::to_string(values[i]);
+  }
+  return result;
+}
+
+static std::string Base64StringListToString(const std::vector<std::string>& values) {
+  std::string result;
+  for (size_t i = 0; i < values.size(); i++) {
+    if (i > 0) {
+      result += ",";
+    }
+    if (!values[i].empty()) {
+      result += Base64Encode(reinterpret_cast<const uint8_t*>(values[i].data()), values[i].size());
+    }
+  }
+  return result;
 }
 static std::string ViewModelPropertyTypeToString(ViewModelPropertyType t) {
   switch (t) {
@@ -952,6 +978,7 @@ void PAGXSerializer::writeVectorElement(const Element* node) {
       if (text->baseline != Default<Text>().baseline) {
         xml.addAttribute("baseline", TextBaselineToString(text->baseline));
       }
+      xml.addAttribute("emitPdfText", text->emitPdfText, Default<Text>().emitPdfText);
       xml.addOptionalAttribute("left", text->left);
       xml.addOptionalAttribute("right", text->right);
       xml.addOptionalAttribute("top", text->top);
@@ -1025,6 +1052,23 @@ void PAGXSerializer::writeVectorElement(const Element* node) {
             float boundsValues[] = {run->bounds.x, run->bounds.y, run->bounds.width,
                                     run->bounds.height};
             xml.addRequiredAttribute("bounds", FloatListToString(boundsValues, 4));
+          }
+
+          if (!run->clusterText.empty()) {
+            xml.addRequiredAttribute(
+                "clusterText",
+                Base64Encode(reinterpret_cast<const uint8_t*>(run->clusterText.data()),
+                             run->clusterText.size()));
+          }
+
+          if (!run->clusterOffsets.empty()) {
+            xml.addRequiredAttribute("clusterOffsets", Uint32ListToString(run->clusterOffsets));
+          }
+
+          // Empty slots remain empty comma-separated tokens so indexes stay aligned with glyphs.
+          if (!run->glyphUnicodeSequences.empty()) {
+            xml.addAttribute("glyphUnicodeSequences",
+                             Base64StringListToString(run->glyphUnicodeSequences));
           }
 
           WriteCustomData(xml, run);

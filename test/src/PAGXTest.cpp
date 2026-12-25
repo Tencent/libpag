@@ -22240,35 +22240,85 @@ PAGX_TEST(PAGXTest, TextBlobCacheReusesBlobAcrossEmitPdfTextModes) {
   EXPECT_FALSE(shapePaths[0]->path().isEmpty());
 }
 
-PAGX_TEST(PAGXTest, TextEmitPdfTextXmlSerializationDefaultsTrue) {
+PAGX_TEST(PAGXTest, TextEmitPdfTextXmlRoundTripPreservesFalse) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   ASSERT_NE(doc, nullptr);
   auto* layer = doc->makeNode<pagx::Layer>();
   layer->width = 200;
   layer->height = 100;
-  auto* text = doc->makeNode<pagx::Text>();
+  auto* font = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  font->id = "font1";
+  auto* text = doc->makeNode<pagx::Text>("text1");
   text->text = "AB";
   text->fontFamily = "TestFont";
   text->fontSize = 20;
   text->emitPdfText = false;
+  AddTestGlyphRun(doc.get(), text, font, {1, 2});
+  layer->contents = {text};
+  doc->layers.push_back(layer);
+
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(xml.empty());
+  EXPECT_NE(xml.find("emitPdfText=\"false\""), std::string::npos);
+
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(reloaded, nullptr);
+  ASSERT_TRUE(reloaded->errors.empty());
+  auto* reloadedText = reloaded->findNode<pagx::Text>("text1");
+  ASSERT_NE(reloadedText, nullptr);
+  EXPECT_FALSE(reloadedText->emitPdfText);
+
+  reloaded->applyLayout();
+  auto built = pagx::LayerBuilder::Build(reloaded.get());
+  ASSERT_NE(built, nullptr);
+  ASSERT_NE(reloadedText->glyphData, nullptr);
+  ASSERT_NE(reloadedText->glyphData->textBlob, nullptr);
+  auto texts = CollectVectorLayerTexts(built.get());
+  EXPECT_TRUE(texts.empty());
+  auto shapePaths = CollectVectorLayerShapePaths(built.get());
+  ASSERT_EQ(shapePaths.size(), 1u);
+  ASSERT_NE(shapePaths[0], nullptr);
+  EXPECT_FALSE(shapePaths[0]->path().isEmpty());
+}
+
+PAGX_TEST(PAGXTest, TextEmitPdfTextXmlRoundTripKeepsDefaultTrue) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  ASSERT_NE(doc, nullptr);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->width = 200;
+  layer->height = 100;
+  auto* font = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  font->id = "font1";
+  auto* text = doc->makeNode<pagx::Text>("text1");
+  text->text = "AB";
+  text->fontFamily = "TestFont";
+  text->fontSize = 20;
+  AddTestGlyphRun(doc.get(), text, font, {1, 2});
   layer->contents = {text};
   doc->layers.push_back(layer);
 
   auto xml = pagx::PAGXExporter::ToXML(*doc);
   ASSERT_FALSE(xml.empty());
   EXPECT_EQ(xml.find("emitPdfText"), std::string::npos);
+
   auto reloaded = pagx::PAGXImporter::FromXML(xml);
   ASSERT_NE(reloaded, nullptr);
   ASSERT_TRUE(reloaded->errors.empty());
-  pagx::Text* reloadedText = nullptr;
-  for (const auto& node : reloaded->nodes) {
-    if (node->nodeType() == pagx::NodeType::Text) {
-      reloadedText = static_cast<pagx::Text*>(node.get());
-      break;
-    }
-  }
+  auto* reloadedText = reloaded->findNode<pagx::Text>("text1");
   ASSERT_NE(reloadedText, nullptr);
   EXPECT_TRUE(reloadedText->emitPdfText);
+
+  reloaded->applyLayout();
+  auto built = pagx::LayerBuilder::Build(reloaded.get());
+  ASSERT_NE(built, nullptr);
+  ASSERT_NE(reloadedText->glyphData, nullptr);
+  ASSERT_NE(reloadedText->glyphData->textBlob, nullptr);
+  auto texts = CollectVectorLayerTexts(built.get());
+  ASSERT_EQ(texts.size(), 1u);
+  ASSERT_NE(texts[0], nullptr);
+  EXPECT_EQ(texts[0]->textBlob(), reloadedText->glyphData->textBlob);
+  auto shapePaths = CollectVectorLayerShapePaths(built.get());
+  EXPECT_TRUE(shapePaths.empty());
 }
 
 PAGX_TEST(PAGXTest, LayerBuilderLayoutRunsRespectEmitPdfTextFalse) {
@@ -22365,41 +22415,127 @@ PAGX_TEST(PAGXTest, GlyphRunRendererKeepsExplicitRunMetadata) {
   ExpectUnicodeSequence(views[0].typeface, 2, {'B'});
 }
 
-PAGX_TEST(PAGXTest, GlyphRunInMemoryMetadataXmlSerializationDropsSource) {
+PAGX_TEST(PAGXTest, GlyphRunClusterMetadataXmlRoundTripPreservesMetadata) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   ASSERT_NE(doc, nullptr);
   auto* layer = doc->makeNode<pagx::Layer>();
   layer->width = 200;
   layer->height = 100;
   doc->layers.push_back(layer);
-  auto* font = MakeEmbeddedTestFont(doc.get(), 2, 1000);
+  const std::string sourceText = "A\t\xE4\xB8\xAD\nC";
+  const std::string cjkText = "\xE4\xB8\xAD";
+  auto* font = MakeEmbeddedTestFont(doc.get(), 3, 1000);
   font->id = "font1";
   auto* text = doc->makeNode<pagx::Text>("text1");
-  text->text = "AB";
+  text->text = sourceText;
   text->fontFamily = "TestFont";
   text->fontSize = 20;
-  auto* run = AddTestGlyphRun(doc.get(), text, font, {1, 2});
-  run->clusterText = "AB";
-  run->clusterOffsets = {0, 1};
-  run->glyphUnicodeSequences = {"A", "B"};
+  auto* run = AddTestGlyphRun(doc.get(), text, font, {1, 2, 3});
+  run->clusterText = sourceText;
+  run->clusterOffsets = {0, 2, 6};
+  run->glyphUnicodeSequences = {"A", cjkText, "C"};
   layer->contents = {text};
+
+  auto* ligatureFont = MakeEmbeddedTestFont(doc.get(), 3, 1000);
+  ligatureFont->id = "font2";
+  auto* ligatureRun = AddTestGlyphRun(doc.get(), text, ligatureFont, {1, 2, 3});
+  ligatureRun->clusterText = "fi";
+  ligatureRun->clusterOffsets = {0, 1, 1};
+  ligatureRun->glyphUnicodeSequences = {"fi", "", "i"};
+
   auto xml = pagx::PAGXExporter::ToXML(*doc);
   ASSERT_FALSE(xml.empty());
-  EXPECT_EQ(xml.find("clusterText"), std::string::npos);
-  EXPECT_EQ(xml.find("clusterOffsets"), std::string::npos);
-  EXPECT_EQ(xml.find("glyphUnicodeSequences"), std::string::npos);
+  EXPECT_NE(xml.find("clusterText=\"QQnkuK0KQw==\""), std::string::npos);
+  EXPECT_NE(xml.find("clusterOffsets=\"0,2,6\""), std::string::npos);
+  EXPECT_NE(xml.find("glyphUnicodeSequences=\"QQ==,5Lit,Qw==\""), std::string::npos);
+  EXPECT_NE(xml.find("clusterText=\"Zmk=\""), std::string::npos);
+  EXPECT_NE(xml.find("clusterOffsets=\"0,1,1\""), std::string::npos);
+  EXPECT_NE(xml.find("glyphUnicodeSequences=\"Zmk=,,aQ==\""), std::string::npos);
+
   auto reloaded = pagx::PAGXImporter::FromXML(xml);
   ASSERT_NE(reloaded, nullptr);
   ASSERT_TRUE(reloaded->errors.empty());
   auto* reloadedText = reloaded->findNode<pagx::Text>("text1");
   ASSERT_NE(reloadedText, nullptr);
-  ASSERT_EQ(reloadedText->glyphRuns.size(), 1u);
-  EXPECT_TRUE(reloadedText->glyphRuns[0]->clusterText.empty());
-  EXPECT_TRUE(reloadedText->glyphRuns[0]->clusterOffsets.empty());
-  EXPECT_TRUE(reloadedText->glyphRuns[0]->glyphUnicodeSequences.empty());
+  EXPECT_EQ(reloadedText->text, sourceText);
+  ASSERT_EQ(reloadedText->glyphRuns.size(), 2u);
+  auto* reloadedRun = reloadedText->glyphRuns[0];
+  ASSERT_NE(reloadedRun, nullptr);
+  EXPECT_EQ(reloadedRun->glyphs, (std::vector<tgfx::GlyphID>{1, 2, 3}));
+  EXPECT_EQ(reloadedRun->clusterText, sourceText);
+  EXPECT_EQ(reloadedRun->clusterOffsets, (std::vector<uint32_t>{0, 2, 6}));
+  EXPECT_EQ(reloadedRun->glyphUnicodeSequences, (std::vector<std::string>{"A", cjkText, "C"}));
+  auto* reloadedLigatureRun = reloadedText->glyphRuns[1];
+  ASSERT_NE(reloadedLigatureRun, nullptr);
+  EXPECT_EQ(reloadedLigatureRun->glyphs, (std::vector<tgfx::GlyphID>{1, 2, 3}));
+  EXPECT_EQ(reloadedLigatureRun->clusterText, "fi");
+  EXPECT_EQ(reloadedLigatureRun->clusterOffsets, (std::vector<uint32_t>{0, 1, 1}));
+  EXPECT_EQ(reloadedLigatureRun->glyphUnicodeSequences, (std::vector<std::string>{"fi", "", "i"}));
+
   pagx::GlyphRunRenderer::BuildTextBlob(reloadedText, tgfx::Matrix::I());
+  ASSERT_NE(reloadedText->glyphData, nullptr);
   ASSERT_NE(reloadedText->glyphData->textBlob, nullptr);
   auto views = ReadBlobRunViews(*reloadedText->glyphData->textBlob);
+  ASSERT_EQ(views.size(), 2u);
+  EXPECT_EQ(views[0].glyphs, (std::vector<tgfx::GlyphID>{1, 2, 3}));
+  EXPECT_EQ(views[0].text, sourceText);
+  EXPECT_EQ(views[0].clusterOffsets, (std::vector<uint32_t>{0, 2, 6}));
+  ASSERT_NE(views[0].runText, nullptr);
+  EXPECT_EQ(views[0].runText->text, sourceText);
+  EXPECT_EQ(views[0].runText->clusters, (std::vector<uint32_t>{0, 2, 6}));
+  ExpectUnicodeSequence(views[0].typeface, 1, {'A'});
+  ExpectUnicodeSequence(views[0].typeface, 2, {0x4E2D});
+  ExpectUnicodeSequence(views[0].typeface, 3, {'C'});
+  EXPECT_EQ(views[1].glyphs, (std::vector<tgfx::GlyphID>{1, 2, 3}));
+  EXPECT_EQ(views[1].text, "fi");
+  EXPECT_EQ(views[1].clusterOffsets, (std::vector<uint32_t>{0, 1, 1}));
+  ASSERT_NE(views[1].runText, nullptr);
+  EXPECT_EQ(views[1].runText->text, "fi");
+  EXPECT_EQ(views[1].runText->clusters, (std::vector<uint32_t>{0, 1, 1}));
+  ExpectUnicodeSequence(views[1].typeface, 1, {'f', 'i'});
+  ExpectUnicodeSequence(views[1].typeface, 2, {});
+  ExpectUnicodeSequence(views[1].typeface, 3, {'i'});
+}
+
+PAGX_TEST(PAGXTest, LegacyPdfTextMetadataXmlUsesDefaults) {
+  const char* xml = R"(<pagx width="200" height="100">
+  <Layer>
+    <Text id="text1" text="AB" fontFamily="TestFont" fontSize="20">
+      <GlyphRun font="@font1" fontSize="20" glyphs="1,2"/>
+    </Text>
+  </Layer>
+  <Resources>
+    <Font id="font1" unitsPerEm="1000">
+      <Glyph path="M0 0 L100 0 L100 100 L0 100 Z" advance="500"/>
+      <Glyph path="M0 0 L100 0 L100 100 L0 100 Z" advance="500"/>
+    </Font>
+  </Resources>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_TRUE(doc->errors.empty());
+  auto* text = doc->findNode<pagx::Text>("text1");
+  ASSERT_NE(text, nullptr);
+  EXPECT_TRUE(text->emitPdfText);
+  ASSERT_EQ(text->glyphRuns.size(), 1u);
+  auto* run = text->glyphRuns[0];
+  ASSERT_NE(run, nullptr);
+  EXPECT_EQ(run->glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_TRUE(run->clusterText.empty());
+  EXPECT_TRUE(run->clusterOffsets.empty());
+  EXPECT_TRUE(run->glyphUnicodeSequences.empty());
+
+  auto exported = pagx::PAGXExporter::ToXML(*doc);
+  ASSERT_FALSE(exported.empty());
+  EXPECT_EQ(exported.find("emitPdfText"), std::string::npos);
+  EXPECT_EQ(exported.find("clusterText"), std::string::npos);
+  EXPECT_EQ(exported.find("clusterOffsets"), std::string::npos);
+  EXPECT_EQ(exported.find("glyphUnicodeSequences"), std::string::npos);
+
+  pagx::GlyphRunRenderer::BuildTextBlob(text, tgfx::Matrix::I());
+  ASSERT_NE(text->glyphData, nullptr);
+  ASSERT_NE(text->glyphData->textBlob, nullptr);
+  auto views = ReadBlobRunViews(*text->glyphData->textBlob);
   ASSERT_EQ(views.size(), 1u);
   EXPECT_EQ(views[0].glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
   EXPECT_TRUE(views[0].text.empty());
@@ -22407,6 +22543,47 @@ PAGX_TEST(PAGXTest, GlyphRunInMemoryMetadataXmlSerializationDropsSource) {
   EXPECT_EQ(views[0].runText, nullptr);
   ExpectUnicodeSequence(views[0].typeface, 1, {});
   ExpectUnicodeSequence(views[0].typeface, 2, {});
+}
+
+PAGX_TEST(PAGXTest, MalformedGlyphRunMetadataXmlReportsErrorsWithoutCorruptingFields) {
+  const char* xml = R"(<pagx width="200" height="100">
+  <Layer>
+    <Text id="badBase64" text="AB" fontFamily="TestFont" fontSize="20">
+      <GlyphRun font="@font1" fontSize="20" glyphs="1,2" clusterText="****"/>
+    </Text>
+    <Text id="badOffsets" text="AB" fontFamily="TestFont" fontSize="20">
+      <GlyphRun font="@font1" fontSize="20" glyphs="1,2" clusterText="QQ==" clusterOffsets="0,-1"/>
+    </Text>
+  </Layer>
+  <Resources>
+    <Font id="font1" unitsPerEm="1000">
+      <Glyph path="M0 0 L100 0 L100 100 L0 100 Z" advance="500"/>
+      <Glyph path="M0 0 L100 0 L100 100 L0 100 Z" advance="500"/>
+    </Font>
+  </Resources>
+</pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_FALSE(doc->errors.empty());
+
+  auto* badBase64Text = doc->findNode<pagx::Text>("badBase64");
+  ASSERT_NE(badBase64Text, nullptr);
+  ASSERT_EQ(badBase64Text->glyphRuns.size(), 1u);
+  auto* badBase64Run = badBase64Text->glyphRuns[0];
+  ASSERT_NE(badBase64Run, nullptr);
+  EXPECT_EQ(badBase64Run->glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_TRUE(badBase64Run->clusterText.empty());
+  EXPECT_TRUE(badBase64Run->clusterOffsets.empty());
+  EXPECT_TRUE(badBase64Run->glyphUnicodeSequences.empty());
+
+  auto* badOffsetsText = doc->findNode<pagx::Text>("badOffsets");
+  ASSERT_NE(badOffsetsText, nullptr);
+  ASSERT_EQ(badOffsetsText->glyphRuns.size(), 1u);
+  auto* badOffsetsRun = badOffsetsText->glyphRuns[0];
+  ASSERT_NE(badOffsetsRun, nullptr);
+  EXPECT_EQ(badOffsetsRun->glyphs, (std::vector<tgfx::GlyphID>{1, 2}));
+  EXPECT_TRUE(badOffsetsRun->clusterOffsets.empty());
+  EXPECT_TRUE(badOffsetsRun->glyphUnicodeSequences.empty());
 }
 
 // Canonical scene render test: Composition-wrapped layer with animation via scene.
