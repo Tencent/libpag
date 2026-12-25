@@ -2385,6 +2385,22 @@ bool SharedVectorShapePathGeometry(const Element* element,
   }
 }
 
+bool SharedVectorShapeIsReversed(const Element* element) {
+  if (element == nullptr) {
+    return false;
+  }
+  switch (element->nodeType()) {
+    case NodeType::Rectangle:
+      return static_cast<const Rectangle*>(element)->reversed;
+    case NodeType::Ellipse:
+      return static_cast<const Ellipse*>(element)->reversed;
+    case NodeType::Path:
+      return static_cast<const Path*>(element)->reversed;
+    default:
+      return false;
+  }
+}
+
 bool SharedVectorFillSupported(const Fill* fill) {
   return fill != nullptr && std::isfinite(fill->alpha);
 }
@@ -2564,8 +2580,11 @@ struct SharedVectorScopeBuilder {
   bool unsupported = false;
   // Any TrimPath in the scope emits converted Path elements instead of native shape elements.
   bool hasTrimModifier = false;
+  // Accumulated group-scope alpha at the current build position, seeded with the root alpha.
+  float currentAlpha = 1.0f;
   std::unordered_map<uint64_t, const Element*> elementsById = {};
   std::unordered_map<uint64_t, const Element*> shapesById = {};
+  std::unordered_map<uint64_t, float> shapeAlphaById = {};
 
   uint64_t NextId(const Element* element) {
     if (nextId == std::numeric_limits<uint64_t>::max()) {
@@ -2608,6 +2627,7 @@ struct SharedVectorScopeBuilder {
       return false;
     }
     shapesById[id] = polystar;
+    shapeAlphaById[id] = currentAlpha;
     return true;
   }
 
@@ -2626,6 +2646,7 @@ struct SharedVectorScopeBuilder {
       return false;
     }
     shapesById[id] = element;
+    shapeAlphaById[id] = currentAlpha;
     return true;
   }
 
@@ -2758,11 +2779,21 @@ struct SharedVectorScopeBuilder {
             unsupported = true;
             return false;
           }
-          if (!RecordStatus(
-                  context->beginGroup(SharedVectorToVectorMatrix(groupMatrix), group->alpha))) {
+          const float savedAlpha = currentAlpha;
+          const float groupScopeAlpha = currentAlpha * group->alpha;
+          if (!std::isfinite(groupScopeAlpha)) {
+            unsupported = true;
             return false;
           }
-          if (!BuildElements(group->elements, depth + 1)) {
+          currentAlpha = groupScopeAlpha;
+          if (!RecordStatus(
+                  context->beginGroup(SharedVectorToVectorMatrix(groupMatrix), group->alpha))) {
+            currentAlpha = savedAlpha;
+            return false;
+          }
+          const bool built = BuildElements(group->elements, depth + 1);
+          currentAlpha = savedAlpha;
+          if (!built) {
             return false;
           }
           if (!RecordStatus(context->endGroup())) {
@@ -2875,6 +2906,7 @@ bool SVGDocumentEmitter::writeSharedVectorScope(XMLBuilder& out,
   builder.context = &context;
   builder.animator = _animator;
   builder.targetPlacement = targetPlacement;
+  builder.currentAlpha = alpha;
   if (!builder.RecordStatus(context.beginGroup(SharedVectorToVectorMatrix(transform), alpha)) ||
       !builder.BuildElements(elements, 0) || !builder.RecordStatus(context.endGroup())) {
     if (!builder.failed && builder.unsupported) {
@@ -2989,16 +3021,18 @@ bool SVGDocumentEmitter::writeSharedVectorScope(XMLBuilder& out,
       // Binding::finalMatrix is the geometry matrix after group closes and copy poses; the
       // capturedMatrix snapshot stays separate from this final geometry transform.
       entry.transform = SharedVectorFromVectorMatrix(binding.finalMatrix);
-      entry.alpha = alpha;
+      const auto shapeAlphaIt = builder.shapeAlphaById.find(geometry->sourceId());
+      entry.alpha = shapeAlphaIt == builder.shapeAlphaById.end() ? alpha : shapeAlphaIt->second;
       entry.outerAlpha = outerAlpha;
       const auto* shape = shapeIt->second;
       const auto shapeType = shape->nodeType();
       // Untrimmed Rectangle / Ellipse / Path sources reuse the authored node so SVG keeps its
-      // native rect / ellipse / path output. Scopes containing TrimPath or a trimmed slot, and
-      // Polystar sources, emit the converted internal Path node instead.
+      // native rect / ellipse / path output. Scopes containing TrimPath or a trimmed slot, reversed
+      // shapes and Polystar sources emit the converted internal Path node instead.
       const bool nativeShape = !builder.hasTrimModifier && geometry->trimIds().empty() &&
                                (shapeType == NodeType::Rectangle ||
-                                shapeType == NodeType::Ellipse || shapeType == NodeType::Path);
+                                shapeType == NodeType::Ellipse || shapeType == NodeType::Path) &&
+                               !SharedVectorShapeIsReversed(shape);
       const auto cacheIt = pathCache.find(geometry);
       SharedVectorPathCache cache = {};
       if (cacheIt != pathCache.end()) {
