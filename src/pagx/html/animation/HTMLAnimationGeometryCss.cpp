@@ -44,7 +44,8 @@ namespace html_animation {
 std::string RebuildAnimatedPathSVGString(const Path* pathNode,
                                          const std::unordered_map<size_t, const Channel*>& xChs,
                                          const std::unordered_map<size_t, const Channel*>& yChs,
-                                         Frame frame, const Matrix& transform) {
+                                         Frame frame, const BundleChannelSet& chSet,
+                                         const Matrix& transform) {
   if (pathNode == nullptr || pathNode->data == nullptr || pathNode->data->isEmpty()) {
     return "";
   }
@@ -53,12 +54,12 @@ std::string RebuildAnimatedPathSVGString(const Path* pathNode,
   std::vector<Point> pts = base.points();
   for (const auto& kv : xChs) {
     if (kv.first < pts.size()) {
-      pts[kv.first].x = EvalFloatChannel(kv.second, frame, pts[kv.first].x);
+      pts[kv.first].x = EvalFloatChannel(chSet, kv.second, frame, pts[kv.first].x);
     }
   }
   for (const auto& kv : yChs) {
     if (kv.first < pts.size()) {
-      pts[kv.first].y = EvalFloatChannel(kv.second, frame, pts[kv.first].y);
+      pts[kv.first].y = EvalFloatChannel(chSet, kv.second, frame, pts[kv.first].y);
     }
   }
   // The path's own placement applies inside the mask subtree, so it must be composed before the
@@ -132,13 +133,13 @@ std::array<float, 4> ResolveRectangleRadii(const Rectangle* rect, const BundleCh
                                            Frame t) {
   std::array<float, 4> radii = rect->resolvedRoundness();
   if (chSet.roundnessCh != nullptr) {
-    float roundness = EvalFloatChannel(chSet.roundnessCh, t, rect->roundness);
+    float roundness = EvalFloatChannel(chSet, chSet.roundnessCh, t, rect->roundness);
     return NormalizedRectangleRadii({roundness, roundness, roundness, roundness});
   }
-  radii[0] = EvalFloatChannel(chSet.topLeftRadiusCh, t, radii[0]);
-  radii[1] = EvalFloatChannel(chSet.topRightRadiusCh, t, radii[1]);
-  radii[2] = EvalFloatChannel(chSet.bottomRightRadiusCh, t, radii[2]);
-  radii[3] = EvalFloatChannel(chSet.bottomLeftRadiusCh, t, radii[3]);
+  radii[0] = EvalFloatChannel(chSet, chSet.topLeftRadiusCh, t, radii[0]);
+  radii[1] = EvalFloatChannel(chSet, chSet.topRightRadiusCh, t, radii[1]);
+  radii[2] = EvalFloatChannel(chSet, chSet.bottomRightRadiusCh, t, radii[2]);
+  radii[3] = EvalFloatChannel(chSet, chSet.bottomLeftRadiusCh, t, radii[3]);
   return NormalizedRectangleRadii(radii);
 }
 
@@ -159,13 +160,13 @@ void EmitRoundCornerPathCss(const BundleChannelSet& chSet, Frame t, std::string&
     auto pos = rect->renderPosition();
     // A position channel is authored in the node's own space while renderPosition() folds in the
     // layout slot, so the frame applies the delta.
-    pos.x += EvalFloatChannel(chSet.geometryPosXCh, t, rect->position.x) - rect->position.x;
-    pos.y += EvalFloatChannel(chSet.geometryPosYCh, t, rect->position.y) - rect->position.y;
+    pos.x += EvalFloatChannel(chSet, chSet.geometryPosXCh, t, rect->position.x) - rect->position.x;
+    pos.y += EvalFloatChannel(chSet, chSet.geometryPosYCh, t, rect->position.y) - rect->position.y;
     overrides.hasPosition = true;
     overrides.position = pos;
     overrides.hasSize = true;
-    overrides.width = EvalFloatChannel(chSet.geometryWidthCh, t, size.width);
-    overrides.height = EvalFloatChannel(chSet.geometryHeightCh, t, size.height);
+    overrides.width = EvalFloatChannel(chSet, chSet.geometryWidthCh, t, size.width);
+    overrides.height = EvalFloatChannel(chSet, chSet.geometryHeightCh, t, size.height);
     overrides.hasRoundness = true;
     overrides.roundness = ResolveRectangleRadii(rect, chSet, t);
   }
@@ -174,7 +175,7 @@ void EmitRoundCornerPathCss(const BundleChannelSet& chSet, Frame t, std::string&
       shapeType == NodeType::Rectangle &&
       static_cast<const Rectangle*>(chSet.roundCornerShape)->resolvedSmoothness() > 0.0f;
   GeoToPathData(chSet.roundCornerShape, shapeType, raw, &overrides, forceSmoothCurves);
-  float radius = EvalFloatChannel(chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
+  float radius = EvalFloatChannel(chSet, chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
   // A zero radius keeps the sharp outline - all line segments - while a rounded one emits cubics,
   // and CSS only interpolates `d` between paths of the same segment structure. A radius animation
   // starting at 0 therefore stepped from sharp to fully rounded instead of easing; a sub-pixel
@@ -196,19 +197,23 @@ PolystarValues ResolvePolystarValues(const Polystar* star, const BundleChannelSe
   // fraction: `BuildPolystarPath` turns the decimal part into a shortened last vertex and the
   // runtime passes the float through, so flooring here changed a star's outline even when only its
   // radius was animated.
-  values.pointCount = EvalFloatChannel(chSet.starPointCountCh, t, values.pointCount);
+  values.pointCount = EvalFloatChannel(chSet, chSet.starPointCountCh, t, values.pointCount);
   if (star->type == PolystarType::Polygon) {
     values.pointCount = std::floor(values.pointCount);
   }
-  values.outerRadius = EvalFloatChannel(chSet.starOuterRadiusCh, t, values.outerRadius);
-  values.innerRadius = EvalFloatChannel(chSet.starInnerRadiusCh, t, values.innerRadius);
-  values.outerRoundness = EvalFloatChannel(chSet.starOuterRoundnessCh, t, values.outerRoundness);
-  values.innerRoundness = EvalFloatChannel(chSet.starInnerRoundnessCh, t, values.innerRoundness);
-  values.rotation = EvalFloatChannel(chSet.starRotationCh, t, values.rotation);
+  values.outerRadius = EvalFloatChannel(chSet, chSet.starOuterRadiusCh, t, values.outerRadius);
+  values.innerRadius = EvalFloatChannel(chSet, chSet.starInnerRadiusCh, t, values.innerRadius);
+  values.outerRoundness =
+      EvalFloatChannel(chSet, chSet.starOuterRoundnessCh, t, values.outerRoundness);
+  values.innerRoundness =
+      EvalFloatChannel(chSet, chSet.starInnerRoundnessCh, t, values.innerRoundness);
+  values.rotation = EvalFloatChannel(chSet, chSet.starRotationCh, t, values.rotation);
   // The position channel is authored in the element's own space, while the outline is built from
   // renderPosition() (which folds in the layout slot), so the frame applies the delta.
-  values.centerX += EvalFloatChannel(chSet.starPosXCh, t, star->position.x) - star->position.x;
-  values.centerY += EvalFloatChannel(chSet.starPosYCh, t, star->position.y) - star->position.y;
+  values.centerX +=
+      EvalFloatChannel(chSet, chSet.starPosXCh, t, star->position.x) - star->position.x;
+  values.centerY +=
+      EvalFloatChannel(chSet, chSet.starPosYCh, t, star->position.y) - star->position.y;
   return values;
 }
 
@@ -276,9 +281,9 @@ void EmitPolystarCss(const BundleChannelSet& chSet, const Polystar* star, Frame 
 void EmitRoundCornerBoxCss(const BundleChannelSet& chSet, const Rectangle* rect, Frame t,
                            std::string& decls, bool& movesExtent) {
   auto size = rect->renderSize();
-  float width = EvalFloatChannel(chSet.geometryWidthCh, t, size.width);
-  float height = EvalFloatChannel(chSet.geometryHeightCh, t, size.height);
-  float radius = EvalFloatChannel(chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
+  float width = EvalFloatChannel(chSet, chSet.geometryWidthCh, t, size.width);
+  float height = EvalFloatChannel(chSet, chSet.geometryHeightCh, t, size.height);
+  float radius = EvalFloatChannel(chSet, chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
   auto radii = ResolveRectangleRadii(rect, chSet, t);
   // The runtime's corner effect only rounds sharp (line-to-line) joins, so it does nothing once a
   // corner already carries an authored radius.
@@ -295,8 +300,8 @@ void EmitRoundCornerBoxCss(const BundleChannelSet& chSet, const Rectangle* rect,
   if (chSet.geometryWidthCh != nullptr || chSet.geometryHeightCh != nullptr ||
       chSet.geometryPosXCh != nullptr || chSet.geometryPosYCh != nullptr) {
     auto pos = rect->renderPosition();
-    pos.x += EvalFloatChannel(chSet.geometryPosXCh, t, rect->position.x) - rect->position.x;
-    pos.y += EvalFloatChannel(chSet.geometryPosYCh, t, rect->position.y) - rect->position.y;
+    pos.x += EvalFloatChannel(chSet, chSet.geometryPosXCh, t, rect->position.x) - rect->position.x;
+    pos.y += EvalFloatChannel(chSet, chSet.geometryPosYCh, t, rect->position.y) - rect->position.y;
     AppendCssDecl(decls, "left", CssFloatToString(pos.x - width * 0.5f) + "px");
     AppendCssDecl(decls, "top", CssFloatToString(pos.y - height * 0.5f) + "px");
     AppendCssDecl(decls, "width", CssFloatToString(width) + "px");
@@ -324,11 +329,11 @@ BoxGeometry ResolveBoxGeometry(const Node* host, NodeType type, const BundleChan
     // layout slot, so the frame applies the delta.
     if (chSet.geometryPosXCh != nullptr) {
       float x = std::isnan(rect->position.x) ? box.center.x : rect->position.x;
-      box.center.x += EvalFloatChannel(chSet.geometryPosXCh, t, x) - x;
+      box.center.x += EvalFloatChannel(chSet, chSet.geometryPosXCh, t, x) - x;
     }
     if (chSet.geometryPosYCh != nullptr) {
       float y = std::isnan(rect->position.y) ? box.center.y : rect->position.y;
-      box.center.y += EvalFloatChannel(chSet.geometryPosYCh, t, y) - y;
+      box.center.y += EvalFloatChannel(chSet, chSet.geometryPosYCh, t, y) - y;
     }
   } else {
     auto* ellipse = static_cast<const Ellipse*>(host);
@@ -336,9 +341,9 @@ BoxGeometry ResolveBoxGeometry(const Node* host, NodeType type, const BundleChan
     box.staticWidth = ellipse->renderSize().width;
     box.staticHeight = ellipse->renderSize().height;
     box.center.x +=
-        EvalFloatChannel(chSet.geometryPosXCh, t, ellipse->position.x) - ellipse->position.x;
+        EvalFloatChannel(chSet, chSet.geometryPosXCh, t, ellipse->position.x) - ellipse->position.x;
     box.center.y +=
-        EvalFloatChannel(chSet.geometryPosYCh, t, ellipse->position.y) - ellipse->position.y;
+        EvalFloatChannel(chSet, chSet.geometryPosYCh, t, ellipse->position.y) - ellipse->position.y;
   }
   return box;
 }
@@ -362,8 +367,8 @@ void EmitRectangleBoxCss(const Rectangle* rect, const std::string& tagName,
     overrides.hasPosition = true;
     overrides.position = box.center;
     overrides.hasSize = true;
-    overrides.width = EvalFloatChannel(chSet.geometryWidthCh, t, box.staticWidth);
-    overrides.height = EvalFloatChannel(chSet.geometryHeightCh, t, box.staticHeight);
+    overrides.width = EvalFloatChannel(chSet, chSet.geometryWidthCh, t, box.staticWidth);
+    overrides.height = EvalFloatChannel(chSet, chSet.geometryHeightCh, t, box.staticHeight);
     overrides.hasRoundness = true;
     overrides.roundness = ResolveRectangleRadii(rect, chSet, t);
     PathData pathData = PathDataFromSVGString("");
@@ -374,8 +379,8 @@ void EmitRectangleBoxCss(const Rectangle* rect, const std::string& tagName,
     movesExtent = true;
     return;
   }
-  float width = EvalFloatChannel(chSet.geometryWidthCh, t, box.staticWidth);
-  float height = EvalFloatChannel(chSet.geometryHeightCh, t, box.staticHeight);
+  float width = EvalFloatChannel(chSet, chSet.geometryWidthCh, t, box.staticWidth);
+  float height = EvalFloatChannel(chSet, chSet.geometryHeightCh, t, box.staticHeight);
   if (tagName == "div" && rect->resolvedSmoothness() > 0.0f &&
       (hasRoundnessChannel || chSet.geometryWidthCh || chSet.geometryHeightCh)) {
     AppendCssDecl(decls, "clip-path",
@@ -411,8 +416,8 @@ void EmitEllipseBoxCss(const std::string& tagName, const BundleChannelSet& chSet
   if (!HasBoxGeometryChannels(chSet)) {
     return;
   }
-  float width = EvalFloatChannel(chSet.geometryWidthCh, t, box.staticWidth);
-  float height = EvalFloatChannel(chSet.geometryHeightCh, t, box.staticHeight);
+  float width = EvalFloatChannel(chSet, chSet.geometryWidthCh, t, box.staticWidth);
+  float height = EvalFloatChannel(chSet, chSet.geometryHeightCh, t, box.staticHeight);
   if (tagName == "ellipse") {
     AppendCssDecl(decls, "cx", CssFloatToString(box.center.x) + "px");
     AppendCssDecl(decls, "cy", CssFloatToString(box.center.y) + "px");
@@ -453,8 +458,8 @@ static std::array<float, 4> EvaluateRectangleStopRadii(const Rectangle* rect,
                                                        const Size& size, float smoothness,
                                                        bool* constrained) {
   auto radii = ResolveRectangleRadii(rect, channels, t);
-  float width = EvalFloatChannel(channels.geometryWidthCh, t, size.width);
-  float height = EvalFloatChannel(channels.geometryHeightCh, t, size.height);
+  float width = EvalFloatChannel(channels, channels.geometryWidthCh, t, size.width);
+  float height = EvalFloatChannel(channels, channels.geometryHeightCh, t, size.height);
   auto metrics = ResolveRectangleCorners(radii, smoothness, width, height);
   if (metrics.radii != radii) {
     *constrained = true;
@@ -471,8 +476,8 @@ static void EvaluateRectangleStopOutline(const Rectangle* rect, const BundleChan
   overrides.hasPosition = true;
   overrides.position = rect->renderPosition();
   overrides.hasSize = true;
-  overrides.width = EvalFloatChannel(channels.geometryWidthCh, t, size.width);
-  overrides.height = EvalFloatChannel(channels.geometryHeightCh, t, size.height);
+  overrides.width = EvalFloatChannel(channels, channels.geometryWidthCh, t, size.width);
+  overrides.height = EvalFloatChannel(channels, channels.geometryHeightCh, t, size.height);
   overrides.hasRoundness = true;
   overrides.roundness = ResolveRectangleRadii(rect, channels, t);
   GeoToPathData(rect, NodeType::Rectangle, *path, &overrides, true);

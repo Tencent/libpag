@@ -18,6 +18,7 @@
 
 #include "pagx/PAGStateMachine.h"
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include "base/utils/Log.h"
 #include "base/utils/MathUtil.h"
@@ -30,7 +31,8 @@
 #include "pagx/nodes/StateRegion.h"
 #include "pagx/nodes/StateTransition.h"
 #include "pagx/nodes/TransitionCondition.h"
-#include "pagx/runtime/BezierEasing.h"
+#include "pagx/runtime/KeyframeEvaluator.h"
+#include "pagx/utils/FrameRate.h"
 
 namespace pagx {
 
@@ -58,18 +60,32 @@ float CurveMix(const StateTransition* transition, float t) {
   if (transition == nullptr) {
     return t;
   }
-  switch (transition->interpolation) {
-    case KeyframeInterpolationType::None:
-    case KeyframeInterpolationType::Hold:
-      return t >= 1.0f ? 1.0f : 0.0f;
-    case KeyframeInterpolationType::Bezier:
-      return static_cast<float>(SolveBezierEasing(transition->bezierOut.x, transition->bezierOut.y,
-                                                  transition->bezierIn.x, transition->bezierIn.y,
-                                                  t));
-    case KeyframeInterpolationType::Linear:
-    default:
-      return t;
+  float frameRate = NormalizeFrameRate(transition->frameRate);
+  double durationSeconds =
+      static_cast<double>(transition->duration) / static_cast<double>(frameRate);
+  return static_cast<float>(EvaluateKeyframeInterpolationProgress(
+      transition->interpolation, transition->bezierOut, transition->bezierIn, transition->spring,
+      static_cast<double>(t), durationSeconds));
+}
+
+// Returns the peak of the clamped crossfade weight over [0, mix]. Sampling a fixed grid that
+// includes both endpoints keeps the result a pure function of the current mix, so the incoming
+// weight saturates without tracking history across advance() and apply() calls.
+float MonotonicCurveMix(const StateTransition* transition, float mix) {
+  if (!(mix > 0.0f)) {
+    return 0.0f;
   }
+  constexpr int SAMPLE_SEGMENTS = 64;
+  float upper = std::min(mix, 1.0f);
+  float peak = 0.0f;
+  for (int i = 0; i <= SAMPLE_SEGMENTS; ++i) {
+    float u = (i == SAMPLE_SEGMENTS) ? upper : upper * static_cast<float>(i) / SAMPLE_SEGMENTS;
+    float value = CurveMix(transition, u);
+    if (std::isfinite(value)) {
+      peak = std::max(peak, std::clamp(value, 0.0f, 1.0f));
+    }
+  }
+  return peak;
 }
 
 }  // namespace
@@ -401,8 +417,9 @@ bool PAGStateMachine::advanceMix(RegionInstance& ri, int64_t deltaUs) {
     return false;
   }
   // The crossfade duration is authored in frames and converted using the transition's own frame
-  // rate, so the crossfade speed does not depend on which state animations it connects.
-  float frameRate = ri.transition->frameRate > 0.0f ? ri.transition->frameRate : 60.0f;
+  // rate (DEFAULT_PAGX_FRAME_RATE when invalid), so the crossfade speed does not depend on which state
+  // animations it connects.
+  float frameRate = NormalizeFrameRate(ri.transition->frameRate);
   int64_t mixDurationUs = FramesToUs(ri.transition->duration, frameRate);
   float previous = ri.mix;
   if (mixDurationUs <= 0) {
@@ -492,13 +509,18 @@ void PAGStateMachine::apply(float smMix) {
   // This is a "new-over-old" model, matching rive's crossfade semantics, not a bidirectional fade.
   for (auto& ri : regions) {
     for (const auto& f : ri.fadingOut) {
-      float weight = clamped * CurveMix(ri.transition, f.mixFrom);
+      float fadeMix = std::clamp(CurveMix(ri.transition, f.mixFrom), 0.0f, 1.0f);
+      float weight = clamped * fadeMix;
       if (weight <= 0.0f || f.timeline == nullptr) {
         continue;
       }
       f.timeline->apply(weight);
     }
-    float weight = clamped * CurveMix(ri.transition, ri.mix);
+    // Spring curves overshoot and ring, so saturate the incoming weight at the peak of the clamped
+    // curve over [0, mix] to keep the new state from receding and letting the outgoing state bleed
+    // back after the peak.
+    float incomingMix = MonotonicCurveMix(ri.transition, ri.mix);
+    float weight = clamped * incomingMix;
     if (weight <= 0.0f || ri.currentTimeline == nullptr) {
       continue;
     }

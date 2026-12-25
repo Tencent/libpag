@@ -22,8 +22,18 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <unordered_map>
+#include <utility>
+#if defined(_WIN32)
+#include <locale.h>
+#elif defined(__APPLE__)
+#include <xlocale.h>
+#else
+#include <locale.h>
+#endif
 #include "base/utils/Log.h"
 
 namespace pagx {
@@ -397,6 +407,149 @@ bool ParseStrictBool(const std::string& text, bool* outValue) {
     return true;
   }
   return false;
+}
+
+bool ParseExactDecimal(const std::string& text, ExactDecimal* outValue) {
+  if (outValue == nullptr || text.empty()) {
+    return false;
+  }
+  size_t pos = 0;
+  bool negative = false;
+  if (text[pos] == '+' || text[pos] == '-') {
+    negative = text[pos] == '-';
+    ++pos;
+  }
+  std::string integerDigits;
+  std::string fractionDigits;
+  bool seenDigit = false;
+  bool seenDot = false;
+  bool integerNonZero = false;
+  for (; pos < text.size(); ++pos) {
+    const char c = text[pos];
+    if (c >= '0' && c <= '9') {
+      seenDigit = true;
+      if (!seenDot) {
+        if (c != '0' || integerNonZero) {
+          integerNonZero = true;
+          integerDigits.push_back(c);
+        }
+      } else {
+        fractionDigits.push_back(c);
+      }
+    } else if (c == '.' && !seenDot) {
+      seenDot = true;
+    } else {
+      return false;
+    }
+  }
+  if (!seenDigit) {
+    return false;
+  }
+  while (!fractionDigits.empty() && fractionDigits.back() == '0') {
+    fractionDigits.pop_back();
+  }
+  const bool isZero = integerDigits.empty() && fractionDigits.empty();
+  outValue->negative = !isZero && negative;
+  outValue->integerDigits = std::move(integerDigits);
+  outValue->fractionDigits = std::move(fractionDigits);
+  return true;
+}
+
+namespace {
+
+int CompareExactDecimalMagnitude(const ExactDecimal& a, const ExactDecimal& b) {
+  if (a.integerDigits.size() != b.integerDigits.size()) {
+    return a.integerDigits.size() < b.integerDigits.size() ? -1 : 1;
+  }
+  if (a.integerDigits != b.integerDigits) {
+    return a.integerDigits < b.integerDigits ? -1 : 1;
+  }
+  const size_t count = std::max(a.fractionDigits.size(), b.fractionDigits.size());
+  for (size_t i = 0; i < count; ++i) {
+    const char aDigit = i < a.fractionDigits.size() ? a.fractionDigits[i] : '0';
+    const char bDigit = i < b.fractionDigits.size() ? b.fractionDigits[i] : '0';
+    if (aDigit != bDigit) {
+      return aDigit < bDigit ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+ExactDecimal MakeMaxFiniteFloatDecimal() {
+  char buffer[64] = {};
+  snprintf(buffer, sizeof(buffer), "%.0f", static_cast<double>(std::numeric_limits<float>::max()));
+  ExactDecimal value = {};
+  ParseExactDecimal(buffer, &value);
+  return value;
+}
+
+const ExactDecimal& MaxFiniteFloatDecimal() {
+  static const ExactDecimal value = MakeMaxFiniteFloatDecimal();
+  return value;
+}
+
+float ParseFloatInCLocale(const char* text, char** endPtr) {
+#if defined(_WIN32)
+  static const _locale_t locale = _create_locale(LC_NUMERIC, "C");
+  if (locale != nullptr) {
+    return _strtof_l(text, endPtr, locale);
+  }
+#else
+  static const locale_t locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+  if (locale != nullptr) {
+    return strtof_l(text, endPtr, locale);
+  }
+#endif
+  return std::strtof(text, endPtr);
+}
+
+}  // namespace
+
+int ExactDecimal::CompareTo(const ExactDecimal& other) const {
+  if (IsZero() && other.IsZero()) {
+    return 0;
+  }
+  if (negative != other.negative) {
+    return negative ? -1 : 1;
+  }
+  const int magnitude = CompareExactDecimalMagnitude(*this, other);
+  return negative ? -magnitude : magnitude;
+}
+
+ExactDecimal::ToFloatStatus ExactDecimal::ToFloat(float* outValue) const {
+  if (outValue == nullptr) {
+    return ToFloatStatus::InvalidFormat;
+  }
+  if (IsZero()) {
+    *outValue = 0.0f;
+    return ToFloatStatus::Success;
+  }
+  std::string text;
+  if (negative) {
+    text.push_back('-');
+  }
+  if (integerDigits.empty()) {
+    text.push_back('0');
+  } else {
+    text += integerDigits;
+  }
+  if (!fractionDigits.empty()) {
+    text.push_back('.');
+    text += fractionDigits;
+  }
+  char* endPtr = nullptr;
+  const float value = ParseFloatInCLocale(text.c_str(), &endPtr);
+  if (endPtr != text.c_str() + text.size()) {
+    return ToFloatStatus::InvalidFormat;
+  }
+  if (!std::isfinite(value) || CompareExactDecimalMagnitude(*this, MaxFiniteFloatDecimal()) > 0) {
+    return ToFloatStatus::Overflow;
+  }
+  if (value == 0.0f) {
+    return ToFloatStatus::Underflow;
+  }
+  *outValue = value;
+  return ToFloatStatus::Success;
 }
 
 Color ParseColor(const std::string& str, bool* outValid) {
@@ -864,40 +1017,67 @@ std::string FloatToString(float value) {
     return "0";
   }
   char buf[64] = {};
-  // FLT_DECIMAL_DIG significant digits: every distinct float round-trips through the text form.
-  snprintf(buf, sizeof(buf), "%.9g", value);
-  std::string s(buf);
-  // %g may pick scientific notation for very large or very small magnitudes. Re-emit those
-  // in fixed form so the result always matches the schema's decimal patterns. We deliberately
-  // do NOT snap small magnitudes to zero here: even sub-pixel residuals can affect rendered
-  // output for baseline-sensitive callers.
-  if (s.find('e') != std::string::npos || s.find('E') != std::string::npos) {
-    // Use 9 fractional digits for the initial fixed form, which can lose significant digits.
-    snprintf(buf, sizeof(buf), "%.9f", value);
-    s = buf;
-    if (s.find_first_not_of("-0.") == std::string::npos) {
-      // Nine fractional digits collapse smaller non-zero magnitudes (e.g. 1e-30f) onto zero, which
-      // would turn a positive dimension into an invalid zero. Re-emit with the fractional-digit
-      // count that keeps FLT_DECIMAL_DIG significant digits so the value round-trips instead.
-      snprintf(buf, sizeof(buf), "%.9e", value);
-      std::string scientific(buf);
-      auto exponentPos = scientific.find('e');
-      auto exponent =
-          exponentPos != std::string::npos ? atoi(scientific.c_str() + exponentPos + 1) : 0;
-      snprintf(buf, sizeof(buf), "%.*f", exponent < 0 ? 8 - exponent : 0, value);
-      s = buf;
+  // Nine significant digits round-trip every float. The exponent is expanded by hand so the
+  // result stays in fixed notation and ignores the locale's decimal separator.
+  snprintf(buf, sizeof(buf), "%.8e", static_cast<double>(value));
+  const char* ptr = buf;
+  bool negative = false;
+  if (*ptr == '-') {
+    negative = true;
+    ++ptr;
+  } else if (*ptr == '+') {
+    ++ptr;
+  }
+  std::string digits;
+  digits.reserve(16);
+  while (*ptr != '\0' && *ptr != 'e' && *ptr != 'E') {
+    if (*ptr >= '0' && *ptr <= '9') {
+      digits.push_back(*ptr);
     }
-    // Trailing zeros are stripped below so typical values stay short.
-    auto dot = s.find('.');
-    if (dot != std::string::npos) {
-      auto last = s.find_last_not_of('0');
-      if (last == dot) {
-        last--;  // strip trailing dot
-      }
-      s = s.substr(0, last + 1);
+    ++ptr;
+  }
+  int exponent = 0;
+  if (*ptr == 'e' || *ptr == 'E') {
+    ++ptr;
+    bool exponentNegative = false;
+    if (*ptr == '-') {
+      exponentNegative = true;
+      ++ptr;
+    } else if (*ptr == '+') {
+      ++ptr;
+    }
+    while (*ptr >= '0' && *ptr <= '9') {
+      exponent = exponent * 10 + (*ptr - '0');
+      ++ptr;
+    }
+    if (exponentNegative) {
+      exponent = -exponent;
     }
   }
-  return s;
+  while (!digits.empty() && digits.back() == '0') {
+    digits.pop_back();
+  }
+  if (digits.empty()) {
+    return "0";
+  }
+  std::string result;
+  if (negative) {
+    result.push_back('-');
+  }
+  const int pointPos = exponent + 1;
+  if (pointPos <= 0) {
+    result += "0.";
+    result.append(static_cast<size_t>(-pointPos), '0');
+    result += digits;
+  } else if (pointPos >= static_cast<int>(digits.size())) {
+    result += digits;
+    result.append(static_cast<size_t>(pointPos - static_cast<int>(digits.size())), '0');
+  } else {
+    result.append(digits, 0, static_cast<size_t>(pointPos));
+    result.push_back('.');
+    result.append(digits, static_cast<size_t>(pointPos), std::string::npos);
+  }
+  return result;
 }
 
 bool ParseFiniteFloat(const std::string& text, float* value) {

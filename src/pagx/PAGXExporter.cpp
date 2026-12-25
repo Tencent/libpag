@@ -26,6 +26,7 @@
 #include "pagx/PAGXChannelValidation.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/SpringEasingRawMetadata.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -249,7 +250,7 @@ using Options = PAGXExporter::Options;
 
 static void WriteLayerStyle(XMLBuilder& xml, const LayerStyle* node);
 static void WriteLayerFilter(XMLBuilder& xml, const LayerFilter* node);
-static void WriteAnimation(XMLBuilder& xml, const Animation* animation);
+static void WriteAnimation(XMLBuilder& xml, const PAGXDocument* doc, const Animation* animation);
 
 static void WriteCustomData(XMLBuilder& xml, const Node* node) {
   for (const auto& [key, value] : node->customData) {
@@ -279,10 +280,62 @@ static std::string KeyframeInterpolationToString(KeyframeInterpolationType inter
       return "bezier";
     case KeyframeInterpolationType::Hold:
       return "hold";
+    case KeyframeInterpolationType::Spring:
+      return "spring";
     case KeyframeInterpolationType::Linear:
       return "linear";
   }
   return "none";
+}
+
+static std::string SpringEasingModelToString(SpringEasingModel model) {
+  switch (model) {
+    case SpringEasingModel::NormalizedV1:
+      return "normalized-v1";
+    case SpringEasingModel::PhysicalV1:
+      return "physical-v1";
+  }
+  return {};
+}
+
+static KeyframeInterpolationType ResolveExportInterpolation(
+    KeyframeInterpolationType interpolation, const SpringEasing& spring,
+    const SpringEasingRawDeclaration* rawSpring) {
+  if (interpolation != KeyframeInterpolationType::Spring || rawSpring != nullptr) {
+    return interpolation;
+  }
+  if (SpringEasingModelToString(spring.model).empty()) {
+    return KeyframeInterpolationType::Linear;
+  }
+  return interpolation;
+}
+
+static void WriteSpringEasing(XMLBuilder& xml, const SpringEasing& spring,
+                              const SpringEasingRawDeclaration* rawSpring) {
+  if (!spring.isValid() && rawSpring != nullptr) {
+    for (const auto& [name, value] : rawSpring->attributes) {
+      xml.addRequiredAttribute(name.c_str(), value);
+    }
+    return;
+  }
+  const std::string model = SpringEasingModelToString(spring.model);
+  if (model.empty()) {
+    return;
+  }
+  if (spring.model == SpringEasingModel::PhysicalV1) {
+    if (std::isfinite(spring.stiffness)) {
+      xml.addAttribute("springStiffness", FloatToString(spring.stiffness));
+    }
+    if (std::isfinite(spring.damping)) {
+      xml.addAttribute("springDamping", FloatToString(spring.damping));
+    }
+    if (std::isfinite(spring.mass)) {
+      xml.addAttribute("springMass", FloatToString(spring.mass));
+    }
+  } else if (std::isfinite(spring.bounce)) {
+    xml.addAttribute("springBounce", FloatToString(spring.bounce));
+  }
+  xml.addAttribute("springModel", model);
 }
 
 template <typename T>
@@ -340,20 +393,32 @@ std::string KeyframeValueToString<Matrix3D>(const Matrix3D& value) {
 }
 
 template <typename T>
-static void WriteTypedChannel(XMLBuilder& xml, const TypedChannel<T>* channel,
-                              const char* typeName) {
+static void WriteTypedChannel(XMLBuilder& xml, const PAGXDocument* doc,
+                              const TypedChannel<T>* channel, const char* typeName) {
   xml.openElement("Channel");
   xml.addAttribute("id", channel->id);
   xml.addRequiredAttribute("name", channel->name);
   xml.addAttribute("type", typeName);
   xml.addAttribute("pivotInterpolation", channel->pivotInterpolation, false);
   xml.closeElementStart();
-  for (const auto& key : channel->keyframes) {
+  for (size_t keyIndex = 0; keyIndex < channel->keyframes.size(); ++keyIndex) {
+    const auto& key = channel->keyframes[keyIndex];
+    size_t occurrence = 0;
+    for (size_t previousIndex = 0; previousIndex < keyIndex; ++previousIndex) {
+      const auto& previous = channel->keyframes[previousIndex];
+      if (previous.time == key.time &&
+          detail::SpringRawMetadataAccess::IsSameSpring(previous.spring, key.spring)) {
+        ++occurrence;
+      }
+    }
+    const auto* rawSpring = detail::SpringRawMetadataAccess::GetKeyframeRaw(doc, channel, key.time,
+                                                                            key.spring, occurrence);
     xml.openElement("Key");
     xml.addRequiredAttribute("time", key.time);
     xml.addRequiredAttribute("value", KeyframeValueToString<T>(key.value));
-    if (key.interpolation != KeyframeInterpolationType::Linear) {
-      xml.addAttribute("interpolation", KeyframeInterpolationToString(key.interpolation));
+    const auto interpolation = ResolveExportInterpolation(key.interpolation, key.spring, rawSpring);
+    if (interpolation != KeyframeInterpolationType::Linear) {
+      xml.addAttribute("interpolation", KeyframeInterpolationToString(interpolation));
     }
     if (key.bezierOut != Point{}) {
       xml.addAttribute("bezierOut", PointToString(key.bezierOut));
@@ -361,36 +426,39 @@ static void WriteTypedChannel(XMLBuilder& xml, const TypedChannel<T>* channel,
     if (key.bezierIn != Point{}) {
       xml.addAttribute("bezierIn", PointToString(key.bezierIn));
     }
+    if (interpolation == KeyframeInterpolationType::Spring) {
+      WriteSpringEasing(xml, key.spring, rawSpring);
+    }
     xml.closeElementSelfClosing();
   }
   xml.closeElement();
 }
 
-static void WriteChannel(XMLBuilder& xml, const Channel* channel) {
+static void WriteChannel(XMLBuilder& xml, const PAGXDocument* doc, const Channel* channel) {
   switch (channel->valueType()) {
     case ChannelValueType::Float:
-      WriteTypedChannel(xml, static_cast<const TypedChannel<float>*>(channel), "float");
+      WriteTypedChannel(xml, doc, static_cast<const TypedChannel<float>*>(channel), "float");
       break;
     case ChannelValueType::Bool:
-      WriteTypedChannel(xml, static_cast<const TypedChannel<bool>*>(channel), "bool");
+      WriteTypedChannel(xml, doc, static_cast<const TypedChannel<bool>*>(channel), "bool");
       break;
     case ChannelValueType::Int:
-      WriteTypedChannel(xml, static_cast<const TypedChannel<int>*>(channel), "int");
+      WriteTypedChannel(xml, doc, static_cast<const TypedChannel<int>*>(channel), "int");
       break;
     case ChannelValueType::String:
-      WriteTypedChannel(xml, static_cast<const TypedChannel<std::string>*>(channel), "string");
+      WriteTypedChannel(xml, doc, static_cast<const TypedChannel<std::string>*>(channel), "string");
       break;
     case ChannelValueType::ImageRef:
-      WriteTypedChannel(xml, static_cast<const TypedChannel<ImageRef>*>(channel), "image");
+      WriteTypedChannel(xml, doc, static_cast<const TypedChannel<ImageRef>*>(channel), "image");
       break;
     case ChannelValueType::Color:
-      WriteTypedChannel(xml, static_cast<const TypedChannel<Color>*>(channel), "color");
+      WriteTypedChannel(xml, doc, static_cast<const TypedChannel<Color>*>(channel), "color");
       break;
     case ChannelValueType::Matrix:
-      WriteTypedChannel(xml, static_cast<const TypedChannel<Matrix>*>(channel), "matrix");
+      WriteTypedChannel(xml, doc, static_cast<const TypedChannel<Matrix>*>(channel), "matrix");
       break;
     case ChannelValueType::Matrix3D:
-      WriteTypedChannel(xml, static_cast<const TypedChannel<Matrix3D>*>(channel), "matrix3D");
+      WriteTypedChannel(xml, doc, static_cast<const TypedChannel<Matrix3D>*>(channel), "matrix3D");
       break;
     case ChannelValueType::PAGImage:
       // PAGImage channels carry a runtime-only decoded bitmap with no serializable form, so they
@@ -452,7 +520,8 @@ static void WriteCondition(XMLBuilder& xml, const TransitionCondition* condition
   xml.closeElementSelfClosing();
 }
 
-static void WriteTransition(XMLBuilder& xml, const StateTransition* transition,
+static void WriteTransition(XMLBuilder& xml, const PAGXDocument* doc,
+                            const StateTransition* transition,
                             const std::vector<StateMachineInput*>& inputs) {
   xml.openElement("Transition");
   xml.addAttribute("id", transition->id);
@@ -460,9 +529,13 @@ static void WriteTransition(XMLBuilder& xml, const StateTransition* transition,
   xml.addRequiredAttribute("to", transition->to);
   xml.addRequiredAttribute("duration", transition->duration);
   xml.addAttribute("frameRate", transition->frameRate, 60.0f);
-  if (transition->interpolation != KeyframeInterpolationType::Linear) {
-    xml.addAttribute("interpolation", KeyframeInterpolationToString(transition->interpolation));
-    if (transition->interpolation == KeyframeInterpolationType::Bezier) {
+  const auto* rawSpring =
+      detail::SpringRawMetadataAccess::GetTransitionRaw(doc, transition, transition->spring);
+  const auto interpolation =
+      ResolveExportInterpolation(transition->interpolation, transition->spring, rawSpring);
+  if (interpolation != KeyframeInterpolationType::Linear) {
+    xml.addAttribute("interpolation", KeyframeInterpolationToString(interpolation));
+    if (interpolation == KeyframeInterpolationType::Bezier) {
       if (transition->bezierOut != Point{}) {
         xml.addAttribute("bezierOut", PointToString(transition->bezierOut));
       }
@@ -470,6 +543,9 @@ static void WriteTransition(XMLBuilder& xml, const StateTransition* transition,
         xml.addAttribute("bezierIn", PointToString(transition->bezierIn));
       }
     }
+  }
+  if (interpolation == KeyframeInterpolationType::Spring) {
+    WriteSpringEasing(xml, transition->spring, rawSpring);
   }
   if (transition->enableEarlyExit) {
     xml.addAttribute("earlyExit", "true");
@@ -487,7 +563,7 @@ static void WriteTransition(XMLBuilder& xml, const StateTransition* transition,
   xml.closeElement();
 }
 
-static void WriteStateRegion(XMLBuilder& xml, const StateRegion* region,
+static void WriteStateRegion(XMLBuilder& xml, const PAGXDocument* doc, const StateRegion* region,
                              const std::vector<StateMachineInput*>& inputs) {
   xml.openElement("StateRegion");
   xml.addAttribute("id", region->id);
@@ -517,7 +593,7 @@ static void WriteStateRegion(XMLBuilder& xml, const StateRegion* region,
   xml.closeElementStart();
   for (const auto* transition : region->transitions) {
     if (transition != nullptr) {
-      WriteTransition(xml, transition, inputs);
+      WriteTransition(xml, doc, transition, inputs);
     }
   }
   xml.closeElement();
@@ -525,7 +601,7 @@ static void WriteStateRegion(XMLBuilder& xml, const StateRegion* region,
   xml.closeElement();
 }
 
-static void WriteStateMachine(XMLBuilder& xml, const StateMachine* sm) {
+static void WriteStateMachine(XMLBuilder& xml, const PAGXDocument* doc, const StateMachine* sm) {
   if (sm == nullptr) {
     return;
   }
@@ -565,14 +641,14 @@ static void WriteStateMachine(XMLBuilder& xml, const StateMachine* sm) {
 
   for (const auto* region : sm->regions) {
     if (region != nullptr) {
-      WriteStateRegion(xml, region, sm->inputs);
+      WriteStateRegion(xml, doc, region, sm->inputs);
     }
   }
 
   xml.closeElement();
 }
 
-static void WriteAnimation(XMLBuilder& xml, const Animation* animation) {
+static void WriteAnimation(XMLBuilder& xml, const PAGXDocument* doc, const Animation* animation) {
   if (animation == nullptr) {
     return;
   }
@@ -588,7 +664,7 @@ static void WriteAnimation(XMLBuilder& xml, const Animation* animation) {
     xml.addRequiredAttribute("target", object->target);
     xml.closeElementStart();
     for (const auto* ch : object->channels) {
-      WriteChannel(xml, ch);
+      WriteChannel(xml, doc, ch);
     }
     xml.closeElement();
   }
@@ -1622,9 +1698,9 @@ void PAGXSerializer::writeResource(const Node* node) {
               continue;
             }
             if (animChild->nodeType() == NodeType::Animation) {
-              WriteAnimation(xml, static_cast<const Animation*>(animChild));
+              WriteAnimation(xml, _doc, static_cast<const Animation*>(animChild));
             } else if (animChild->nodeType() == NodeType::StateMachine) {
-              WriteStateMachine(xml, static_cast<const StateMachine*>(animChild));
+              WriteStateMachine(xml, _doc, static_cast<const StateMachine*>(animChild));
             }
           }
           xml.closeElement();
@@ -2097,9 +2173,9 @@ std::string PAGXSerializer::serialize(const PAGXDocument& doc) {
       }
       if (node->nodeType() == NodeType::Animation) {
         auto* animation = static_cast<const Animation*>(node);
-        if (!animation->objects.empty()) WriteAnimation(xml, animation);
+        if (!animation->objects.empty()) WriteAnimation(xml, &doc, animation);
       } else if (node->nodeType() == NodeType::StateMachine) {
-        WriteStateMachine(xml, static_cast<const StateMachine*>(node));
+        WriteStateMachine(xml, &doc, static_cast<const StateMachine*>(node));
       }
     }
     for (const auto& node : doc.nodes) {
@@ -2110,9 +2186,9 @@ std::string PAGXSerializer::serialize(const PAGXDocument& doc) {
       }
       if (node->nodeType() == NodeType::Animation) {
         auto* animation = static_cast<const Animation*>(node.get());
-        if (!animation->objects.empty()) WriteAnimation(xml, animation);
+        if (!animation->objects.empty()) WriteAnimation(xml, &doc, animation);
       } else {
-        WriteStateMachine(xml, static_cast<const StateMachine*>(node.get()));
+        WriteStateMachine(xml, &doc, static_cast<const StateMachine*>(node.get()));
       }
     }
     xml.closeElement();
