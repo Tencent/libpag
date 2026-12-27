@@ -2748,6 +2748,7 @@ Using the `composition` attribute, a Layer can import an external PAGX file as a
 |-----------|------|---------|-------------|
 | `ref` | idref | (required) | The id of the referenced Animation, prefixed with `@` |
 | `playing` | bool | true | Initial playing state; set to `false` to start paused |
+| `evaluationOffset` | Frame | 0 | Offset in frames of the referenced Animation: a positive value delays its content, a negative value skips ahead. `loop` and `pingPong` animations shift their phase and keep the same period |
 
 ```xml
 <Resources>

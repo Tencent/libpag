@@ -2729,6 +2729,7 @@ PAGX 状态机为需要根据运行时外部输入来控制时间线行为的场
 |------|------|--------|------|
 | `ref` | idref | (必填) | 被引用 Animation 的 id，需以 `@` 开头 |
 | `playing` | bool | true | 初始播放状态；设为 `false` 则加载时暂停 |
+| `evaluationOffset` | Frame | 0 | 以被引用 Animation 的帧为单位的偏移：正值延迟内容播放，负值跳过开头内容。`loop` 和 `pingPong` 动画只平移相位，周期不变 |
 
 **示例**：以下片段展示如何在资源中声明动画，并在引用 Composition 的 Layer 上挂载驱动器。
 
