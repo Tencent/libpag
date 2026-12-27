@@ -36,6 +36,7 @@
 #include "pagx/runtime/Drawable.h"
 #include "pagx/runtime/KeyframeEvaluator.h"
 #include "pagx/runtime/KeyframeEvaluatorImpl.h"
+#include "pagx/runtime/MixUtils.h"
 #include "pagx/runtime/SlotVisibilityTracker.h"
 #include "pagx/tgfx.h"
 #include "pagx/types/LayerRole.h"
@@ -56,6 +57,25 @@
 #endif  // TGFX_USE_OPENGL
 
 namespace pag {
+
+// Regression: mixing with a full or zero mix has to return the target or the current value
+// exactly. The arithmetic form current + (target - current) * mix can land one ULP below the
+// target in floats, which drops a channel by one step once the color is quantized to eight bits.
+PAGX_TEST(PAGXRuntimeTest, MixFloatEndpointsAreExact) {
+  for (int value = 0; value <= 255; value++) {
+    const float channel = static_cast<float>(value) / 255.0f;
+    for (int other = 0; other <= 255; other += 17) {
+      const float current = static_cast<float>(other) / 255.0f;
+      EXPECT_EQ(pagx::MixFloat(current, channel, 1.0f), channel);
+      EXPECT_EQ(pagx::MixFloat(current, channel, 0.0f), current);
+      const auto mixed = pagx::MixTGFXColor(tgfx::Color{current, current, current, 1.0f},
+                                            tgfx::Color{channel, channel, channel, 1.0f}, 1.0f);
+      EXPECT_EQ(mixed.red, channel);
+      EXPECT_EQ(mixed.green, channel);
+      EXPECT_EQ(mixed.blue, channel);
+    }
+  }
+}
 
 /**
  * Test case: PAGScene registers itself with the source document on creation and unregisters on

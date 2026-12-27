@@ -2216,6 +2216,69 @@ class PAGXViewTest {
     }
 
     /**
+     * Covers a color written at run time: the same color written to a rectangle and to a polystar
+     * has to read back exactly at the center of the shape.
+     */
+    @Test
+    fun color_write_is_exact() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val firstFrame = CountDownLatch(1)
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            var rectangleView: PAGXView? = null
+            var starView: PAGXView? = null
+            scenario.onActivity { activity ->
+                val rect = PAGXView(activity)
+                rect.setSpec(PAGXThemeTestActivity.themeSpec())
+                rect.setOnFirstFrameListener { firstFrame.countDown() }
+                activity.content.addView(
+                    rect,
+                    FrameLayout.LayoutParams(
+                        PAGXThemeTestActivity.THEME_WIDTH, PAGXThemeTestActivity.THEME_HEIGHT
+                    )
+                )
+                val star = PAGXView(activity)
+                star.setSpec(starSpec())
+                activity.content.addView(
+                    star, FrameLayout.LayoutParams(STAR_WIDTH, STAR_HEIGHT).apply {
+                        topMargin = PAGXThemeTestActivity.THEME_HEIGHT
+                    }
+                )
+                rectangleView = rect
+                starView = star
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync {
+                rectangleView!!.setValue(
+                    PAGXKey.color(PAGXThemeTestActivity.BRAND_FIELD),
+                    PAGXThemeTestActivity.DARK_BRAND
+                )
+                starView!!.setValue(PAGXKey.color("tint"), PAGXThemeTestActivity.DARK_BRAND)
+            }
+            val rectangleBitmap = awaitPixel(
+                rectangleView!!, PAGXThemeTestActivity.THEME_WIDTH,
+                PAGXThemeTestActivity.THEME_HEIGHT, PAGXThemeTestActivity.BRAND_SAMPLE_X,
+                PAGXThemeTestActivity.SAMPLE_Y, PAGXThemeTestActivity.DARK_BRAND
+            )
+            assertEquals(
+                "The rectangle does not show the written color.",
+                PAGXThemeTestActivity.DARK_BRAND,
+                rectangleBitmap.getPixel(
+                    PAGXThemeTestActivity.BRAND_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y
+                )
+            )
+            val starBitmap = awaitPixel(
+                starView!!, STAR_WIDTH, STAR_HEIGHT, STAR_SAMPLE_X, STAR_SAMPLE_Y,
+                PAGXThemeTestActivity.DARK_BRAND
+            )
+            assertEquals(
+                "The polystar does not show the written color.",
+                PAGXThemeTestActivity.DARK_BRAND,
+                starBitmap.getPixel(STAR_SAMPLE_X, STAR_SAMPLE_Y)
+            )
+        }
+    }
+
+    /**
      * Covers the theme fields of an island: the view takes the color of the token from the theme of
      * the host, follows a switch to the dark mode without any code of the host, keeps a value the
      * host wrote itself and falls back to the color of the asset when the theme has no such token.
@@ -2546,9 +2609,7 @@ class PAGXViewTest {
     }
 
     /**
-     * Waits until the given point of the theme sample shows the given color. A color written at
-     * run time reaches the surface through a float conversion, which can move one channel by one
-     * step, so the channels are compared with a small tolerance.
+     * Waits until the given point of the theme sample shows the given color.
      */
     private fun awaitThemePixel(view: PAGXView, x: Int, y: Int, expected: Int) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -2566,7 +2627,7 @@ class PAGXViewTest {
                 bitmap.height == PAGXThemeTestActivity.THEME_HEIGHT
             ) {
                 last = bitmap.getPixel(x, y)
-                if (channelsMatch(last, expected)) {
+                if (last == expected) {
                     return
                 }
             }
@@ -2576,16 +2637,6 @@ class PAGXViewTest {
             "Timed out waiting for pixel ($x, $y) to become ${Integer.toHexString(expected)}, " +
                 "last was ${Integer.toHexString(last)}."
         )
-    }
-
-    /**
-     * Reports whether two colors differ by no more than one step in every channel.
-     */
-    private fun channelsMatch(actual: Int, expected: Int): Boolean {
-        return abs(Color.red(actual) - Color.red(expected)) <= 1 &&
-            abs(Color.green(actual) - Color.green(expected)) <= 1 &&
-            abs(Color.blue(actual) - Color.blue(expected)) <= 1 &&
-            abs(Color.alpha(actual) - Color.alpha(expected)) <= 1
     }
 
     /**
@@ -2632,13 +2683,11 @@ class PAGXViewTest {
         ) {
             return false
         }
-        return channelsMatch(
-            bitmap.getPixel(PAGXThemeTestActivity.BRAND_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y),
-            brand
-        ) && channelsMatch(
-            bitmap.getPixel(PAGXThemeTestActivity.ACCENT_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y),
-            accent
-        )
+        val brandPixel =
+            bitmap.getPixel(PAGXThemeTestActivity.BRAND_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y)
+        val accentPixel =
+            bitmap.getPixel(PAGXThemeTestActivity.ACCENT_SAMPLE_X, PAGXThemeTestActivity.SAMPLE_Y)
+        return brandPixel == brand && accentPixel == accent
     }
 
     /**
@@ -3567,6 +3616,16 @@ class PAGXViewTest {
                 )
             ),
             size = PAGXSize(TABLET_WIDTH.toFloat(), TABLET_HEIGHT.toFloat())
+        )
+    }
+
+    private fun starSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "star.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("star.png", 0f, 0f, STAR_WIDTH.toFloat(), STAR_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(STAR_WIDTH.toFloat(), STAR_HEIGHT.toFloat())
         )
     }
 

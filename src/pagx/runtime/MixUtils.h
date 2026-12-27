@@ -28,6 +28,12 @@ namespace pagx {
 // Linear interpolation helpers used by continuous-channel writers. Discrete channels ignore mix
 // and overwrite directly, so they don't go through these helpers.
 inline float MixFloat(float current, float target, float mix) {
+  if (mix >= 1.0f) {
+    return target;
+  }
+  if (mix <= 0.0f) {
+    return current;
+  }
   return current + (target - current) * mix;
 }
 

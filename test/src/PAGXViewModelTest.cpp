@@ -1182,6 +1182,64 @@ PAGX_TEST(PAGXViewModelTest, ColorValueTriggersDataBindSync) {
   EXPECT_EQ(px & 0xFF, 0u);
 }
 
+// Regression: a color written at run time has to read back exactly. Mixing with a full mix used to
+// compute current + (target - current) * 1 in floats, which can land one ULP below the target and
+// drop a channel by one step once quantized to eight bits.
+PAGX_TEST(PAGXViewModelTest, ColorValueRendersExact) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* s = doc->makeNode<pagx::ViewModel>("T");
+  auto* p = doc->makeNode<pagx::ViewModelProperty>();
+  p->name = "bg";
+  p->propertyType = pagx::ViewModelPropertyType::Color;
+  p->defaultColor = pagx::Color{1.0f, 0x88 / 255.0f, 0.0f, 1.0f};
+  s->properties.push_back(p);
+  doc->viewModel = s;
+  auto l = doc->makeNode<pagx::Layer>("r");
+  l->width = 200;
+  l->height = 200;
+  auto r = doc->makeNode<pagx::Rectangle>();
+  r->size.width = 200;
+  r->size.height = 200;
+  auto f = doc->makeNode<pagx::Fill>();
+  auto c = doc->makeNode<pagx::SolidColor>("fillColor");
+  c->color = {1.0f, 0x88 / 255.0f, 0.0f, 1.0f};
+  f->color = c;
+  auto g = doc->makeNode<pagx::Group>();
+  g->elements.push_back(r);
+  g->elements.push_back(f);
+  l->contents.push_back(g);
+  doc->layers.push_back(l);
+  auto db = doc->makeNode<pagx::DataBind>();
+  db->source = "$vm.bg";
+  db->target = "@fillColor";
+  db->channel = "color";
+  doc->dataBinds.push_back(db);
+  auto sc = pagx::PAGScene::Make(
+      std::shared_ptr<pagx::PAGXDocument>(doc.get(), [](pagx::PAGXDocument*) {}));
+  ASSERT_NE(sc, nullptr);
+  auto vm = sc->viewModel();
+  ASSERT_NE(vm, nullptr);
+  const uint32_t colors[] = {0xFFFF3B30u, 0xFF2D6CDFu, 0xFFFDD835u, 0xFF34C759u};
+  for (auto color : colors) {
+    auto v = vm->propertyColor("bg");
+    ASSERT_NE(v, nullptr);
+    v->value(pagx::Color{static_cast<float>((color >> 16) & 0xFF) / 255.0f,
+                         static_cast<float>((color >> 8) & 0xFF) / 255.0f,
+                         static_cast<float>(color & 0xFF) / 255.0f,
+                         static_cast<float>((color >> 24) & 0xFF) / 255.0f});
+    auto sf = pagx::PAGSurface::MakeOffscreen(200, 200);
+    ASSERT_NE(sf, nullptr);
+    EXPECT_TRUE(sc->draw(sf));
+    std::array<uint8_t, 200 * 200 * 4> pixels = {};
+    ASSERT_TRUE(sf->readPixels(pixels.data(), 200 * 4));
+    auto px = *reinterpret_cast<uint32_t*>(pixels.data() + (100 * 200 + 100) * 4);
+    EXPECT_EQ(px & 0xFF, (color >> 16) & 0xFF);
+    EXPECT_EQ((px >> 8) & 0xFF, (color >> 8) & 0xFF);
+    EXPECT_EQ((px >> 16) & 0xFF, color & 0xFF);
+    EXPECT_EQ((px >> 24) & 0xFF, (color >> 24) & 0xFF);
+  }
+}
+
 PAGX_TEST(PAGXViewModelTest, ImageValueTriggersDataBindSync) {
   const std::string redPNG =
       "data:image/png;base64,"
