@@ -730,4 +730,39 @@ PAG_TEST(PAGFileTest, EditableIndices) {
   ASSERT_EQ(editableTexts[1], static_cast<int>(0));
 }
 
+static void CheckEditableIndicesCodec(const std::shared_ptr<File>& file) {
+  auto byteData = Codec::Encode(file);
+  ASSERT_NE(byteData, nullptr);
+  auto decodedFile = Codec::Decode(byteData->data(), static_cast<uint32_t>(byteData->length()), "");
+  ASSERT_NE(decodedFile, nullptr);
+  EXPECT_EQ(*decodedFile->editableImages, *file->editableImages);
+  EXPECT_EQ(*decodedFile->editableTexts, *file->editableTexts);
+}
+
+/**
+ * 用例描述: 可编辑图层索引编解码测试
+ */
+PAG_TEST(PAGFileTest, EditableIndicesCodec) {
+  auto pagFile = LoadPAGFile("resources/apitest/editableTextLayer.pag");
+  ASSERT_NE(pagFile, nullptr);
+  CheckEditableIndicesCodec(pagFile->getFile());
+
+  pagFile = LoadPAGFile("resources/apitest/test.pag");
+  ASSERT_NE(pagFile, nullptr);
+  auto file = pagFile->getFile();
+  ASSERT_EQ(file->numImages(), 2);
+  ASSERT_EQ(file->numTexts(), 2);
+  CheckEditableIndicesCodec(file);
+  *file->editableImages = {1};
+  CheckEditableIndicesCodec(file);
+  *file->editableImages = {};
+  CheckEditableIndicesCodec(file);
+  *file->editableTexts = {};
+  CheckEditableIndicesCodec(file);
+  *file->editableImages = {0, 1};
+  CheckEditableIndicesCodec(file);
+  *file->editableTexts = {1};
+  CheckEditableIndicesCodec(file);
+}
+
 }  // namespace pag
