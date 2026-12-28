@@ -220,7 +220,8 @@ std::string ShadowValue(const Shadow* s) {
   auto color = PaintColor(s->color);
   if (color.empty()) return {};
   return Pixels(s->offsetX) + " " + Pixels(s->offsetY) + " " +
-         Pixels(2 * BlurRadius(s->blurX, s->blurY)) + " " + color;
+         Pixels(2 * BlurRadius(s->blurX, s->blurY)) +
+         (s->spread != 0 ? " " + Pixels(s->spread) : "") + " " + color;
 }
 void AddLayerEffects(Style& css, const Layer* l, const Layer* src, std::string shadows) {
   std::string filters;

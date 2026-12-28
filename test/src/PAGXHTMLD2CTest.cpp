@@ -1500,10 +1500,12 @@ CLI_TEST(PAGXHTMLD2CTest, LinearGradientOriginsReflectionsAndHardStops) {
   EXPECT_EQ(value(2, {0, 0, 80, 80}), "#112233");
 }
 
-CLI_TEST(PAGXHTMLD2CTest, CenterStrokeCoversBothSides) {
+CLI_TEST(PAGXHTMLD2CTest, CenterStrokeAndShadowSpread) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="160">
     <Layer width="80" height="40"><Rectangle size="80,40" position="40,20"/>
       <Fill color="#123456"/><Stroke color="#ABCDEF"/>
+      <DropShadowStyle offsetY="2" blurX="2" blurY="2" spread="3" color="#010203"/>
+      <InnerShadowStyle blurX="4" blurY="4" spread="-1" color="#040506"/>
     </Layer></pagx>)");
   ASSERT_TRUE(doc);
   doc->applyLayout();
@@ -1514,7 +1516,9 @@ CLI_TEST(PAGXHTMLD2CTest, CenterStrokeCoversBothSides) {
   ASSERT_EQ(root.children.size(), 1u);
   const auto& style = root.children.front().paint;
   ASSERT_TRUE(style.count("box-shadow"));
-  EXPECT_EQ(style.at("box-shadow"), "inset 0 0 0 0.5px #ABCDEF, 0 0 0 0.5px #ABCDEF");
+  EXPECT_EQ(style.at("box-shadow"),
+            "inset 0 0 0 0.5px #ABCDEF, 0 0 0 0.5px #ABCDEF, "
+            "0 2px 4px 3px #010203, inset 0 0 8px -1px #040506");
 }
 
 CLI_TEST(PAGXHTMLD2CTest, IndependentCornerMetadataDoesNotRequireUniformRadius) {
