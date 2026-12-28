@@ -148,8 +148,7 @@ class Converter {
   void reconcileLayout(D2CNode& node, const Expanded& expanded, size_t first);
   std::string flowPaintedContent(D2CNode& node, const Expanded& expanded, size_t first, size_t end);
   Style containerPaint(const Layer* layer, const Rect& bounds, bool separatePaint);
-  void buildPaintPhase(std::vector<D2CNode>& out, const Layer* layer, LayerPlacement phase,
-                       Point offset, float parentWidth);
+  void buildPaintPhase(D2CNode& host, const Layer* layer, LayerPlacement phase, Point offset);
   D2CNode base(const Layer* layer, Kind kind, bool flow, Point offset);
   Style paint(const Layer* layer, const Rect& box, bool shape);
   bool graphic(D2CNode& node, const Layer* layer, const Stats& counts, Point offset);

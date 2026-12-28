@@ -60,8 +60,15 @@ const ImagePattern* FindImage(const std::vector<Element*>& elements) {
       auto* f = static_cast<const Fill*>(e);
       if (f->alpha > 0 && f->color && f->color->nodeType() == NodeType::ImagePattern)
         return static_cast<const ImagePattern*>(f->color);
+    } else if (e->nodeType() == NodeType::Stroke) {
+      auto* s = static_cast<const Stroke*>(e);
+      if (s->width > 0 && s->alpha > 0 && s->color &&
+          s->color->nodeType() == NodeType::ImagePattern)
+        return static_cast<const ImagePattern*>(s->color);
     } else if (e->nodeType() == NodeType::Group) {
-      if (auto* pattern = FindImage(static_cast<const Group*>(e)->elements)) return pattern;
+      auto* group = static_cast<const Group*>(e);
+      if (group->alpha <= 0) continue;
+      if (auto* pattern = FindImage(group->elements)) return pattern;
     }
   }
   return nullptr;
@@ -445,9 +452,32 @@ bool SelectPaint(PAGXDocument& scratch, const std::vector<Element*>& elements, L
   std::reverse(selected.begin(), selected.end());
   return paints;
 }
+
+bool SingleFullShape(const Layer* view, const Rect& host) {
+  auto* shape = view->contents.front();
+  return (shape->nodeType() == NodeType::Rectangle || shape->nodeType() == NodeType::Ellipse) &&
+         SimpleShape(view) && GeometryBounds(shape) == Rect{0, 0, host.width, host.height};
+}
+
+// A theme color under a normal image can stay editable. Remove it from the paint view so
+// a translucent base is applied exactly once. Preserve all other stacks for native compositing.
+std::string TakeImageBase(std::vector<Element*>& paints) {
+  if (paints.size() != 3 || paints[1]->nodeType() != NodeType::Fill ||
+      paints[2]->nodeType() != NodeType::Fill)
+    return {};
+  auto* base = static_cast<const Fill*>(paints[1]);
+  auto* image = static_cast<const Fill*>(paints[2]);
+  if (base->blendMode != BlendMode::Normal || image->blendMode != BlendMode::Normal ||
+      !base->color || base->color->nodeType() != NodeType::SolidColor)
+    return {};
+  auto binding = ColorBinding::Read(base, base->color);
+  if (!binding) return {};
+  paints.erase(paints.begin() + 1);
+  return binding.cssValue(base->alpha);
+}
 }  // namespace
-void Converter::buildPaintPhase(std::vector<D2CNode>& out, const Layer* l, LayerPlacement phase,
-                                Point offset, float parentWidth) {
+void Converter::buildPaintPhase(D2CNode& host, const Layer* l, LayerPlacement phase, Point offset) {
+  auto& out = host.children;
   if (!paintScopes) paintScopes = PAGXDocument::Make(1, 1);
   std::vector<Element*> selected;
   if (!SelectPaint(*paintScopes, l->contents, phase, selected)) return;
@@ -464,8 +494,28 @@ void Converter::buildPaintPhase(std::vector<D2CNode>& out, const Layer* l, Layer
   }
   view->contents = std::move(selected);
   measurePaintPhase(view);
+  if (FindImage(view->contents)) {
+    // For a compound path without a single measurable box the host supplies the actual
+    // raster extent. Use its local viewport as the reference for positioning that raster.
+    if (localBounds(view).isEmpty() && view->matrix.isIdentity() && !host.box.isEmpty())
+      bounds[view] = {0, 0, host.box.width, host.box.height};
+    auto& paints = view->contents;
+    if (phase == LayerPlacement::Background && view->matrix.isIdentity() && offset.x == 0 &&
+        offset.y == 0 && SingleFullShape(view, host.box)) {
+      if (auto color = TakeImageBase(paints); !color.empty())
+        host.paint["background-color"] = color;
+      if (!host.paint.empty()) {
+        if (paints.front()->nodeType() == NodeType::Ellipse) host.paint["border-radius"] = "50%";
+        else if (auto radius = static_cast<const Rectangle*>(paints.front())->roundness; radius > 0)
+          host.paint["border-radius"] = Pixels(radius);
+      }
+    }
+    if (HasBinding(paints))
+      diagnostics->diagnostics.push_back("image paint requires compositing color bindings: " +
+                                         l->id);
+  }
   auto first = out.size();
-  build(out, view, false, offset, parentWidth);
+  build(out, view, false, offset, host.box.width);
   // A stroke overlays its host with a transparent interior. Keep that interior clickable
   // even when inference is disabled. Filled shapes, text and asset slots retain hit testing.
   const bool strokeOnly = phase == LayerPlacement::Foreground &&
@@ -610,8 +660,11 @@ void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow,
                         !paint(l, r, true).empty();
   const bool expandComposition = l->composition && !l->composition->layers.empty() &&
                                  (!design || (preserve && !cssShape) || !ex.children.empty());
+  // Container CSS cannot represent an image paint stack. Split the layer's own painters
+  // without baking its children into the image. counts.images also includes descendants.
   const bool splitPaint = !l->contents.empty() && (expandComposition || !ex.children.empty()) &&
-                          (!design || ownText || HasForegroundPainter(l->contents) || expandComposition);
+                          (!design || ownText || expandComposition ||
+                           HasForegroundPainter(l->contents) || FindImage(l->contents));
   if (!expandComposition && !splitPaint && !counts.text && (ex.children.empty() || !preserve)) {
     bool panel =
         !ex.children.empty() && FirstGeometry(PaintSource(l)) && !paint(l, r, false).empty();
@@ -677,8 +730,7 @@ void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow,
 
 void Converter::buildContents(D2CNode& n, const Layer* l, Point childOffset, bool splitPaint,
                               bool expandComposition) {
-  if (splitPaint)
-    buildPaintPhase(n.children, l, LayerPlacement::Background, childOffset, n.box.width);
+  if (splitPaint) buildPaintPhase(n, l, LayerPlacement::Background, childOffset);
   if (expandComposition) {
     // The instance owns positioning. Its referenced layers retain their composition-local coordinates.
     instances.push_back(l);
@@ -719,7 +771,17 @@ void Converter::buildContents(D2CNode& n, const Layer* l, Point childOffset, boo
   reconcileLayout(n, ex, first);
   if (!splitPaint) return;
   const auto end = n.children.size();
-  buildPaintPhase(n.children, l, LayerPlacement::Foreground, childOffset, n.box.width);
+  buildPaintPhase(n, l, LayerPlacement::Foreground, childOffset);
+  // A full-size image behind live content follows the host without contributing a flex
+  // item. A lone paint can collapse into the host and must keep its placement and hit area.
+  if (first == 1 && end > first && !expandComposition) {
+    auto& bg = n.children.front();
+    if (bg.image && bg.partialLayerPaint && bg.transform.empty() &&
+        bg.box == Rect::MakeXYWH(0, 0, n.box.width, n.box.height)) {
+      bg.backgroundLayer = true;
+      bg.passThrough = true;
+    }
+  }
   if (n.layout || end - first < 2) return;
   std::string reason;
   if (!staticLayout) reason = "dynamic layout";

@@ -1391,6 +1391,157 @@ CLI_TEST(PAGXHTMLD2CTest, IndependentScopedRenderedFragments) {
   std::ofstream(dir + "/pair.html") << pair + "</body></html>";
 }
 
+CLI_TEST(PAGXHTMLD2CTest, ImagePaintStackSurvivesEmptyMaskedChild) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="320" height="200">
+    <Resources><Image id="pic" source="hash:abcd1234"/></Resources>
+    <Layer data-node-type="15" width="320" height="200">
+      <Layer id="card" data-node-type="4" width="158" height="158" x="12" y="16">
+        <Path data="M0 6Q0 0 6 0H156Q158 0 158 2V158H0Z"/>
+        <Fill color="#F7F7F7" data-css-color="var(--base, #F7F7F7)"/>
+        <Fill><ImagePattern image="@pic" scaleMode="none" matrix="0.3,0,0,0.3,0,0"/></Fill>
+        <Fill><ImagePattern image="@pic" scaleMode="zoom"/></Fill>
+        <Layer id="mask" visible="false">
+          <Path data="M0 6Q0 0 6 0H156Q158 0 158 2V158H0Z"/><Fill/>
+        </Layer>
+        <Layer name="__clip" mask="@mask" maskType="contour" layout="vertical"
+               left="0" top="0" right="0" bottom="0" scrollRect="0,0,158,158"/>
+      </Layer>
+    </Layer></pagx>)xml");
+  ASSERT_TRUE(doc);
+  auto png = MakeTestPNGImage(doc.get())->data;
+  ASSERT_TRUE(doc->loadFileData("hash:abcd1234", png));
+  std::string error;
+  auto page = pagx::HTMLD2CPage::Prepare(*doc, {}, &error);
+  ASSERT_TRUE(page) << error;
+  ASSERT_EQ(page->assets().size(), 1u);
+  const auto& asset = page->assets().front();
+  EXPECT_EQ(asset.source, doc->findNode<pagx::Layer>("card"));
+  ASSERT_NE(asset.layer, asset.source);
+  EXPECT_TRUE(asset.layer->children.empty());
+  EXPECT_EQ(asset.layer->contents.size(), 4u);
+  EXPECT_EQ(asset.bounds, pagx::Rect::MakeXYWH(0, 0, 158, 158));
+  auto zip = page->toData({{png, asset.bounds}}, nullptr, &error);
+  ASSERT_TRUE(zip) << error;
+  std::unordered_map<std::string, std::string> files;
+  ASSERT_TRUE(ExtractZipEntries(zip.get(), &files, &error));
+  const auto& html = files.at("index.html");
+  auto img = html.find("<img ");
+  ASSERT_NE(img, std::string::npos);
+  EXPECT_EQ(html.find("<img ", img + 1), std::string::npos);
+  EXPECT_EQ(html.find("data-ph="), std::string::npos);
+}
+
+CLI_TEST(PAGXHTMLD2CTest, ImageBackgroundKeepsMaskedTextAndOnlySplitsOwnPaint) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="200">
+    <Resources><Image id="photo" source="hash:abcd1234"/></Resources>
+    <Layer data-node-type="15" width="320" height="200" layout="horizontal">
+      <Layer id="card" width="140" height="80" alpha="0.5">
+        <Rectangle size="140,80" position="70,40" roundness="8"/>
+        <Fill><ImagePattern image="@photo" scaleMode="zoom"/></Fill>
+        <Layer id="mask" visible="false" width="100" height="60">
+          <Rectangle size="100,60" position="50,30"/><Fill alpha="0.5" color="#EEEEEE"/>
+        </Layer>
+        <Layer name="__clip" width="140" height="80" mask="@mask">
+          <Layer width="100" height="20" data-role="button"><Text text="Action"/></Layer>
+        </Layer>
+      </Layer>
+      <Layer id="plain" width="140" height="80" layout="horizontal">
+        <Rectangle size="140,80" position="70,40"/><Fill color="#AABBCC"/>
+        <Layer width="40" height="40"><Rectangle size="40,40" position="20,20"/>
+          <Fill><ImagePattern image="@photo"/></Fill></Layer>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto root = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(root.children.size(), 2u);
+  const auto& card = root.children.front();
+  ASSERT_EQ(card.children.size(), 2u);
+  EXPECT_TRUE(card.flow);
+  EXPECT_EQ(card.opacity, 0.5f);
+  const auto& bg = card.children.front();
+  EXPECT_TRUE(bg.useImageAsset && bg.partialLayerPaint && bg.backgroundLayer);
+  EXPECT_TRUE(bg.passThrough);
+  EXPECT_FALSE(bg.flow || bg.canExport());
+  EXPECT_EQ(bg.opacity, 1);
+  const auto& group = card.children.back();
+  EXPECT_TRUE(group.paint.count("mask-image"));
+  ASSERT_EQ(group.children.size(), 1u);
+  EXPECT_EQ(group.children.front().plainText(), "Action");
+  EXPECT_FALSE(group.children.front().passThrough);
+  const auto& plain = root.children.back();
+  ASSERT_TRUE(plain.paint.count("background"));
+  EXPECT_EQ(plain.paint.at("background"), "#AABBCC");
+  ASSERT_EQ(plain.children.size(), 1u);
+  EXPECT_TRUE(plain.children.front().useImageAsset);
+  EXPECT_FALSE(plain.children.front().partialLayerPaint);
+}
+
+CLI_TEST(PAGXHTMLD2CTest, FullImageBackgroundAllowsContentLayoutInference) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="200">
+    <Resources><Image id="photo" source="hash:abcd1234"/></Resources>
+    <Layer data-node-type="15" width="320" height="200">
+      <Layer id="card" width="160" height="80">
+        <Rectangle size="160,80" position="80,40"/>
+        <Fill><ImagePattern image="@photo"/></Fill>
+        <Layer x="8" y="10"><TextBox width="120" height="20" overflow="hidden">
+          <Text text="First"/></TextBox></Layer>
+        <Layer x="8" y="42"><TextBox width="120" height="20" overflow="hidden">
+          <Text text="Second"/></TextBox></Layer>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto root = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(root.children.size(), 1u);
+  const auto& card = root.children.front();
+  ASSERT_TRUE(card.layout && !card.layout->row);
+  ASSERT_EQ(card.children.size(), 3u);
+  EXPECT_TRUE(card.children[0].backgroundLayer && !card.children[0].flow);
+  EXPECT_TRUE(card.children[1].flow && card.children[2].flow);
+  EXPECT_EQ(card.children[1].marginTop, 10);
+  EXPECT_EQ(card.children[2].marginTop, 12);
+}
+
+CLI_TEST(PAGXHTMLD2CTest, ImagePhasesRetainThemeAndPatternStroke) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="100" height="80">
+    <Resources><Image id="photo" source="hash:abcd1234"/></Resources>
+    <Layer data-node-type="15" width="100" height="80">
+      <Layer width="80" height="60">
+        <Rectangle size="80,60" position="40,30" roundness="6"/>
+        <Fill color="#F7F7F7" data-css-color="var(--surface, #F7F7F7)"/>
+        <Fill><ImagePattern image="@photo" scaleMode="zoom"/></Fill>
+        <Stroke width="0.5" placement="foreground"><ImagePattern image="@photo"/></Stroke>
+        <Layer width="40" height="20"><Text text="Button"/></Layer>
+      </Layer>
+    </Layer></pagx>)xml");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto root = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(root.children.size(), 1u);
+  const auto& card = root.children.front();
+  ASSERT_TRUE(card.paint.count("background-color"));
+  EXPECT_NE(card.paint.at("background-color").find("var(--surface"), std::string::npos);
+  EXPECT_EQ(card.paint.at("border-radius"), "6px");
+  ASSERT_EQ(card.children.size(), 3u);
+  EXPECT_TRUE(card.children[0].useImageAsset && card.children[0].backgroundLayer);
+  EXPECT_EQ(card.children[1].plainText(), "Button");
+  const auto& border = card.children[2];
+  EXPECT_TRUE(border.image && border.passThrough && border.partialLayerPaint);
+  EXPECT_FALSE(border.useImageAsset || border.canExport());
+  ASSERT_NE(border.paintLayer, nullptr);
+  EXPECT_EQ(border.paintLayer->contents.size(), 2u);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, ClippedViewportAndSubpixelCurve) {
   auto doc = pagx::PAGXImporter::FromXML(
       R"(<pagx width="360" height="200"><Layer data-node-type="15" name="Page" width="360" height="200" layout="vertical">

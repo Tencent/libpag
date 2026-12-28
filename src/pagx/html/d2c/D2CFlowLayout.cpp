@@ -734,7 +734,8 @@ std::string Converter::flowPaintedContent(D2CNode& n, const Expanded& ex, size_t
   for (size_t i = 0; i < nodes.size(); ++i) {
     const auto& k = nodes[i];
     if (i < first || i >= end) {
-      if (k.kind != Kind::Shape || !k.partialLayerPaint || !k.transform.empty() || k.inkBounds)
+      if ((!k.backgroundLayer && k.kind != Kind::Shape) || !k.partialLayerPaint ||
+          !k.transform.empty() || k.inkBounds)
         return "non-decorative paint phase";
       continue;
     }
