@@ -1456,6 +1456,74 @@ CLI_TEST(PAGXHTMLD2CTest, CyclicReferenceStopsAtTheInstance) {
                           [](auto& s) { return s.find("cyclic") != std::string::npos; }));
 }
 
+CLI_TEST(PAGXHTMLD2CTest, ColorMetadataUsesPaintFallbackAndIndependentOpacity) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="650" height="80">
+    <Layer><Text text="Modern"/><Fill color="#123456" data-css-color="var(--current, #ABCDEF)"
+      data-color-var-web="var(--obsolete)" data-color-var-name="wrong"/></Layer>
+    <Layer x="100"><Text text="Web"/><Fill alpha="0.5" color="#112233"
+      data-color-var-web="color: var(--web, var(--inner))" data-color-var-name="ignored"/></Layer>
+    <Layer x="200"><Text text="Name"/><Fill><SolidColor color="#445566"
+      data-color-var-name="wb/color/text primary"/></Fill></Layer>
+    <Layer x="300"><Text text="Unsafe"/><Fill color="#778899"
+      data-color-var-web="var(--bad); display:none" data-color-var-name="bad;display:none"/></Layer>
+    <Layer x="400"><Text text="First"/><Fill color="#112233"
+      data-color-var-name="same" data-color-var-ref="$0:42"/></Layer>
+    <Layer x="500"><Text text="Second"/><Fill color="#445566"
+      data-color-var-name="same" data-color-var-ref="$0:43"/></Layer>
+    </pagx>)xml");
+  ASSERT_TRUE(doc);
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                            pagx::HTMLOutputMode::FullDocument);
+  auto css = html.substr(0, html.find("</style>"));
+  EXPECT_NE(css.find("var(--current, #ABCDEF)"), std::string::npos);
+  EXPECT_EQ(css.find("--obsolete"), std::string::npos);
+  EXPECT_EQ(css.find("--wrong"), std::string::npos);
+  EXPECT_NE(css.find("color-mix(in srgb, var(--web, var(--inner, #112233)) 50%, transparent)"),
+            std::string::npos);
+  EXPECT_EQ(css.find("--ignored"), std::string::npos);
+  EXPECT_NE(css.find("var(--wb-color-text-primary, #445566)"), std::string::npos);
+  EXPECT_EQ(css.find("--bad"), std::string::npos);
+  EXPECT_NE(css.find("#778899"), std::string::npos);
+  EXPECT_NE(css.find("var(--same, #112233)"), std::string::npos);
+  EXPECT_NE(css.find("var(--same, #445566)"), std::string::npos);
+  auto first = css.find("var(--pagx-");
+  ASSERT_NE(first, std::string::npos);
+  auto second = css.find("var(--pagx-", first + 1);
+  ASSERT_NE(second, std::string::npos);
+  EXPECT_NE(css.substr(first, css.find(',', first) - first),
+            css.substr(second, css.find(',', second) - second));
+}
+
+CLI_TEST(PAGXHTMLD2CTest, NamedColorReferencesStayDistinctWithoutRewritingWebSyntax) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="650" height="80">
+    <Layer><Text text="Local"/><Fill color="#112233" data-css-color-source="name"
+      data-css-color="var(--Brand-Accent, #112233)" data-color-var-ref="$0:42"/></Layer>
+    <Layer x="110"><Text text="Library"/><Fill color="#112233" data-css-color-source="name"
+      data-css-color="var(--Brand-Accent, #112233)" data-color-var-ref="$lib:42:100:1:200:2"/></Layer>
+    <Layer x="220"><Text text="Web"/><Fill color="#AABBCC" data-css-color-source="web"
+      data-css-color="color :  var(--web, #ABCDEF)" data-color-var-ref="$0:42"/></Layer>
+    <Layer x="330"><Text text="Legacy"/><Fill color="#334455"
+      data-color-var-name="浅色/Brand/Accent 01"/></Layer>
+    <Layer x="440"><Text text="Literal"/><Fill color="#556677" data-color-var-name="Palette/主色"/></Layer>
+    </pagx>)xml");
+  ASSERT_TRUE(doc);
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                            pagx::HTMLOutputMode::FullDocument);
+  auto css = html.substr(0, html.find("</style>"));
+  auto first = css.find("var(--pagx-");
+  ASSERT_NE(first, std::string::npos);
+  auto second = css.find("var(--pagx-", first + 1);
+  ASSERT_NE(second, std::string::npos);
+  EXPECT_NE(css.substr(first, css.find(',', first) - first),
+            css.substr(second, css.find(',', second) - second));
+  EXPECT_NE(css.find(", var(--Brand-Accent, #112233))"), std::string::npos);
+  EXPECT_EQ(css.find("$lib:"), std::string::npos);
+  EXPECT_NE(css.find("color :  var(--web, #ABCDEF)"), std::string::npos);
+  EXPECT_NE(css.find("var(--Brand-Accent-01, #334455)"), std::string::npos);
+  EXPECT_NE(css.find("#556677"), std::string::npos);
+  EXPECT_EQ(css.find("var(--Palette"), std::string::npos);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, InvalidPathBlocksOnlySelectedPaintGraph) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="80">
     <Resources>

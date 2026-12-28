@@ -29,9 +29,10 @@ namespace pagx::d2c {
 // read() accepts a var() expression or a single color declaration. The latter can
 // retain its original property spacing when emitted into the matching CSS slot.
 struct ColorBinding {
-  std::string_view expression;
-  std::string_view declaration;
-  std::string_view property;
+  // A name-only binding synthesizes a var() expression with the resolved paint as fallback.
+  std::string expression;
+  std::string declaration;
+  std::string property;
 
   static ColorBinding Read(const Node* owner, const Node* source = nullptr);
   static bool HasBoundStop(const Gradient* gradient);
