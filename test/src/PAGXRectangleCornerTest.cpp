@@ -531,6 +531,32 @@ PAGX_TEST(PAGXRectangleCornerTest, RectangleRadiusParsingTrimsWhitespace) {
   EXPECT_TRUE(std::isnan(unitRect->topLeftRadius));
 }
 
+PAGX_TEST(PAGXRectangleCornerTest, RectangleRoundnessRequiresFinitePrefix) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer>
+      <Rectangle id="R" size="80,60" roundness=" 2.5em" smoothness="0.5px"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(doc, nullptr);
+  EXPECT_FALSE(HasErrorContaining(doc->errors, "roundness"));
+  EXPECT_TRUE(HasErrorContaining(doc->errors, "smoothness"));
+  auto* rect = doc->findNode<pagx::Rectangle>("R");
+  ASSERT_NE(rect, nullptr);
+  EXPECT_FLOAT_EQ(rect->roundness, 2.5f);
+
+  for (const std::string value : {"px10", "nan", "inf", "1e100px"}) {
+    SCOPED_TRACE(value);
+    auto invalidDoc = pagx::PAGXImporter::FromXML(
+        R"(<pagx width="100" height="100"><Layer><Rectangle id="R" size="80,60" roundness=")" +
+        value + R"("/></Layer></pagx>)");
+    ASSERT_NE(invalidDoc, nullptr);
+    EXPECT_TRUE(HasErrorContaining(invalidDoc->errors, "roundness"));
+    auto* invalidRect = invalidDoc->findNode<pagx::Rectangle>("R");
+    ASSERT_NE(invalidRect, nullptr);
+    EXPECT_FLOAT_EQ(invalidRect->roundness, 0.0f);
+  }
+}
+
 /**
  * Test case: conflicting uniform and per-corner corner animation modes are rejected with the
  * target id and conflicting channel names, consistently for XML import and programmatic builds,

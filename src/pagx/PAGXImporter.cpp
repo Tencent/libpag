@@ -943,7 +943,7 @@ static Rectangle* ParseRectangle(const DOMNode* node, PAGXDocument* doc) {
   }
   rect->size = GetSizeAttribute(node, "size", {0, 0}, doc);
   rect->position = GetPointAttribute(node, "position", Default<Rectangle>().position, doc);
-  rect->roundness = GetFloatAttribute(node, "roundness", Default<Rectangle>().roundness, doc);
+  rect->roundness = GetRadiusAttribute(node, "roundness", Default<Rectangle>().roundness, doc);
   rect->topLeftRadius =
       GetRadiusAttribute(node, "topLeftRadius", Default<Rectangle>().topLeftRadius, doc);
   rect->topRightRadius =
@@ -2866,7 +2866,16 @@ static float GetRadiusAttribute(const DOMNode* node, const std::string& name, fl
     return defaultValue;
   }
   float value = 0;
-  if (!ParseStrictFloat(TrimAsciiWhitespace(*str), &value)) {
+  bool valid = false;
+  if (name == "roundness") {
+    // Legacy rectangles accept a numeric prefix such as "10px" for roundness.
+    char* end = nullptr;
+    value = std::strtof(str->c_str(), &end);
+    valid = end != str->c_str() && std::isfinite(value);
+  } else {
+    valid = ParseStrictFloat(TrimAsciiWhitespace(*str), &value);
+  }
+  if (!valid) {
     if (doc) {
       ReportError(doc, node, "Invalid value '" + *str + "' for '" + name + "' attribute.");
     }
