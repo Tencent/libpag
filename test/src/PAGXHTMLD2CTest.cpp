@@ -1801,6 +1801,40 @@ CLI_TEST(PAGXHTMLD2CTest, LinearGradientOriginsReflectionsAndHardStops) {
   EXPECT_EQ(value(2, {0, 0, 80, 80}), "#112233");
 }
 
+CLI_TEST(PAGXHTMLD2CTest, FractionalCenterStrokeKeepsTheAuthoredWidthAndBox) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="80">
+    <Layer width="200" height="80" data-node-type="15">
+      <Layer width="40" height="30" x="5" y="10">
+        <Rectangle size="40,30" position="20,15"/><Fill color="#EEEEEE"/><Stroke color="#113355"/>
+      </Layer>
+      <Layer width="40" height="30" x="60" y="10">
+        <Ellipse size="40,30" position="20,15"/><Stroke color="#113355" width="0.5"/>
+      </Layer>
+      <Layer width="40" height="30" x="115" y="10">
+        <Rectangle size="40,30" position="20,15"/><Fill color="#EEEEEE"/>
+        <Stroke color="#113355" width="0"/>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  options.svgIcons = true;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  const auto& shapes = page.children.size() == 1 ? page.children.front().children : page.children;
+  ASSERT_EQ(shapes.size(), 3u);
+  const auto& rect = shapes[0];
+  ASSERT_TRUE(rect.svg);
+  EXPECT_NE(rect.svg->body.find("stroke-width=\"1\""), std::string::npos);
+  EXPECT_EQ(rect.box.width, 40);
+  EXPECT_EQ(rect.box.height, 30);
+  ASSERT_TRUE(shapes[1].svg);
+  EXPECT_NE(shapes[1].svg->body.find("stroke-width=\"0.5\""), std::string::npos);
+  EXPECT_FALSE(shapes[2].svg);
+  EXPECT_FALSE(shapes[2].paint.count("box-shadow"));
+}
+
 CLI_TEST(PAGXHTMLD2CTest, CenterStrokeAndShadowSpread) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="160">
     <Layer width="80" height="40"><Rectangle size="80,40" position="40,20"/>

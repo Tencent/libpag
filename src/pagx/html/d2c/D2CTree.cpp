@@ -124,6 +124,32 @@ bool SimpleShape(const Layer* l) {
   return hasGeometry;
 }
 
+// Two box shadows overlap at a fractional edge. A single SVG stroke keeps the
+// centerline and coverage intact. Only replace fixed, standalone shape paints:
+// a CSS border on a resizable container must still follow the container.
+bool NeedsVectorStroke(const Layer* layer, const Rect& box) {
+  if (layer->composition || layer->hasScrollRect || layer->clipToBounds || !layer->styles.empty() ||
+      !layer->filters.empty() || HasInteraction(layer) || box.isEmpty() || layer->contents.empty())
+    return false;
+  auto* shape = layer->contents.front();
+  if ((shape->nodeType() != NodeType::Rectangle && shape->nodeType() != NodeType::Ellipse) ||
+      GeometryBounds(shape) != box)
+    return false;
+  bool fractional = false;
+  for (auto* e : layer->contents) {
+    if (e->nodeType() == NodeType::Stroke) {
+      auto* stroke = static_cast<const Stroke*>(e);
+      if (stroke->blendMode != BlendMode::Normal || stroke->align != StrokeAlign::Center)
+        return false;
+      const float spread = stroke->width * 0.5f;
+      if (spread > 0 && spread != std::floor(spread)) fractional = true;
+    } else if (e->nodeType() == NodeType::Fill &&
+               static_cast<const Fill*>(e)->blendMode != BlendMode::Normal)
+      return false;
+  }
+  return fractional;
+}
+
 bool HasFlowText(const D2CNode& n) {
   // Text laid out inside fixed paint bounds cannot make the host a height anchor in its
   // parent. A scroll viewport can be larger than that parent's measured content.
@@ -347,6 +373,16 @@ bool Converter::graphic(D2CNode& n, const Layer* l, const Stats& counts, Point o
         !std::isfinite(l->height)) {
       auto ink = GeometryBounds(FirstGeometry(PaintSource(l)));
       if (ink && (ink->width >= 1 || ink->height >= 1)) n.inkBounds = ink;
+    }
+    if (options.svgIcons && !n.flow && n.widthType == Sizing::Fixed &&
+        n.heightType == Sizing::Fixed && sourceParents.count(l) && Translation(placement(l)) &&
+        NeedsVectorStroke(l, r)) {
+      n.assetBounds = parentBounds(l);
+      if (auto vector = svg(l, n.assetBounds)) {
+        n.kind = Kind::Placeholder;
+        n.svg = std::move(vector);
+        return true;
+      }
     }
     n.paint = paint(l, n.inkBounds.value_or(r), true);
     if (!n.paint.empty()) {
