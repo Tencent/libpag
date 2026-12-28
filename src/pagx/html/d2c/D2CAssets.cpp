@@ -50,6 +50,15 @@ std::string Assets::resolve(const Image* image) {
     it->second = GetImageSrc(image, &context);
     error = context.zipWriteError;
   }
+  // Adapters bake correction into the supplied bytes and consume its metadata. For a
+  // direct asset, report remaining metadata once per image without interpreting its format.
+  if (!it->second.empty() && image->customData.count("color-correction")) {
+    auto message = "D2C copied image bytes without applying data-color-correction on image '" +
+                   image->id + "'.";
+    if (context.report) context.report->diagnostics.push_back(message);
+    else
+      context.addWarning("HTMLExporter: warning: " + message);
+  }
   return it->second;
 }
 }  // namespace pagx::d2c

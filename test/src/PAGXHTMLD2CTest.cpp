@@ -778,6 +778,45 @@ CLI_TEST(PAGXHTMLD2CTest, MissingHashAndEmbeddedZipResource) {
   EXPECT_EQ(report.frames.front().placeholders, 0u);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, ColorCorrectionReportsOnlyImagesDeliveredAsBytes) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="150" height="50"><Resources>
+    <Image id="photo" source="hash:abcdef12" data-color-correction="1:0.5,0,0,0,0,0,0"/>
+    <Image id="other" source="hash:abcdef12" data-color-correction="1:1,0,0,0,0,0,0"/>
+    </Resources>
+    <Layer name="A" data-node-type="15" width="100" height="50">
+      <Layer width="40" height="40"><Rectangle size="40,40" position="20,20"/>
+        <Fill><ImagePattern image="@photo"/></Fill></Layer>
+      <Layer x="50" width="40" height="40"><Rectangle size="40,40" position="20,20"/>
+        <Fill><ImagePattern image="@photo"/></Fill></Layer>
+    </Layer>
+    <Layer name="B" data-node-type="15" x="100" width="50" height="50">
+      <Layer width="40" height="40"><Rectangle size="40,40" position="20,20"/>
+        <Fill><ImagePattern image="@other"/></Fill></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  pagx::HTMLD2COptions options;
+  options.frameName = "A";
+  pagx::HTMLD2CReport report;
+  std::string error;
+  auto diagnostics = [&]() {
+    EXPECT_TRUE(pagx::HTMLExporter::ToD2CData(*doc, options, &report, &error)) << error;
+    std::vector<std::string> messages;
+    for (const auto& frame : report.frames)
+      for (const auto& message : frame.diagnostics)
+        if (message.find("data-color-correction") != std::string::npos) messages.push_back(message);
+    return messages;
+  };
+  EXPECT_TRUE(diagnostics().empty());  // No bytes: the host still has to render the placeholders.
+  ASSERT_TRUE(doc->loadFileData("hash:abcdef12", MakeTestPNGImage(doc.get())->data));
+  auto messages = diagnostics();
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_NE(messages[0].find("data-color-correction on image 'photo'"), std::string::npos);
+  auto* image = doc->findNode<pagx::Image>("photo");
+  ASSERT_TRUE(image);
+  image->customData.erase("color-correction");
+  EXPECT_TRUE(diagnostics().empty());
+}
+
 CLI_TEST(PAGXHTMLD2CTest, RenderUsesExactHashVariantAndRestoresSource) {
   namespace fs = std::filesystem;
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="40" height="20"><Resources>
