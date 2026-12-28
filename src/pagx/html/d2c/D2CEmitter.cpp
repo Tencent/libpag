@@ -159,10 +159,10 @@ std::string Emitter::runHTML(const D2CNode& n) {
     } else if (r.weight != base.weight)
       font(r);
     for (auto& kv : r.decoration)
-      if (!base.decoration.count(kv.first) || base.decoration.at(kv.first) != kv.second)
+      if (!n.textStyle.count(kv.first) || n.textStyle.at(kv.first) != kv.second)
         s[kv.first] = kv.second;
     for (auto& kv : base.decoration)
-      if (!r.decoration.count(kv.first)) {
+      if (n.textStyle.count(kv.first) && !r.decoration.count(kv.first)) {
         static const Style resets = {
             {"text-transform", "none"},        {"font-variant", "normal"},
             {"text-decoration", "none"},       {"background", "none"},

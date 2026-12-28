@@ -36,8 +36,30 @@ struct TextInput {
   const Stroke* stroke;
 };
 
-void Collect(const std::vector<Element*>& elements, const Fill* inherited, const Stroke* inheritedStroke,
-             std::vector<TextInput>& out) {
+void ApplyTextMetadata(const Text* text, TextRun& run, const std::string& id,
+                       HTMLD2CFrameReport& report) {
+  const auto& tc = Metadata(text, "text-case");
+  if (tc == "1" || tc == "upper") run.decoration["text-transform"] = "uppercase";
+  else if (tc == "2" || tc == "lower")
+    run.decoration["text-transform"] = "lowercase";
+  else if (tc == "3" || tc == "title")
+    run.decoration["text-transform"] = "capitalize";
+  else if (tc == "4" || tc == "small-caps")
+    run.decoration["font-variant"] = "small-caps";
+  else if (tc == "5" || tc == "small-caps-forced")
+    run.decoration["font-variant"] = "all-small-caps";
+  else if (!tc.empty() && tc != "0" && tc != "original")
+    report.diagnostics.push_back("unknown data-text-case on " + id);
+  const auto& deco = Metadata(text, "text-decoration");
+  if (deco == "1" || deco == "underline") run.decoration["text-decoration"] = "underline";
+  else if (deco == "2" || deco == "strikethrough")
+    run.decoration["text-decoration"] = "line-through";
+  else if (!deco.empty() && deco != "0" && deco != "none")
+    report.diagnostics.push_back("unknown data-text-decoration on " + id);
+}
+
+void Collect(const std::vector<Element*>& elements, const Fill* inherited,
+             const Stroke* inheritedStroke, std::vector<TextInput>& out) {
   auto* fill = First<Fill>(elements, NodeType::Fill);
   if (!fill) fill = inherited;
   auto* stroke = First<Stroke>(elements, NodeType::Stroke);
@@ -130,15 +152,7 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
       auto color = FirstColor(stroke, stroke->color, stroke->alpha);
       if (!color.empty()) r.decoration["-webkit-text-stroke"] = Pixels(stroke->width) + " " + color;
     }
-    auto& tc = Metadata(t, "text-case");
-    if (tc == "1" || tc == "2" || tc == "3")
-      r.decoration["text-transform"] = tc == "1"   ? "uppercase"
-                                       : tc == "2" ? "lowercase"
-                                                   : "capitalize";
-    if (tc == "4" || tc == "5") r.decoration["font-variant"] = "small-caps";
-    auto& deco = Metadata(t, "text-decoration");
-    if (deco == "1" || deco == "2")
-      r.decoration["text-decoration"] = deco == "1" ? "underline" : "line-through";
+    ApplyTextMetadata(t, r, l->id, *diagnostics);
     for (auto* g : t->glyphRuns) baselines.insert(Number(g->y, 1));
     n.runs.push_back(std::move(r));
   }
@@ -164,7 +178,11 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
   const auto& r = n.runs[n.baseRun];
   n.kind = Kind::Text;
   n.textStyle = {{"font-size", Pixels(r.size)}, {r.colorProperty, r.color}};
-  for (auto& kv : r.decoration) n.textStyle[kv.first] = kv.second;
+  for (auto& kv : r.decoration) {
+    // Descendants cannot cancel a text decoration painted by their ancestor.
+    if (kv.first == "text-decoration" && n.runs.size() > 1) continue;
+    n.textStyle[kv.first] = kv.second;
+  }
   if (r.weight != 400) n.textStyle["font-weight"] = std::to_string(r.weight);
   if (r.spacing) n.textStyle["letter-spacing"] = Pixels(r.spacing);
   if (tb && tb->lineHeight > 0) n.textStyle["line-height"] = Pixels(tb->lineHeight);

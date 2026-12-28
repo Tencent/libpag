@@ -1456,6 +1456,22 @@ CLI_TEST(PAGXHTMLD2CTest, CyclicReferenceStopsAtTheInstance) {
                           [](auto& s) { return s.find("cyclic") != std::string::npos; }));
 }
 
+CLI_TEST(PAGXHTMLD2CTest, MixedTextDecorationStaysOnItsOwnRun) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="300" height="60"><Layer>
+    <TextBox width="260"><Text text="Underlined" data-text-decoration="underline"/>
+      <Text text="Plain" data-text-case="lower"/></TextBox>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                            pagx::HTMLOutputMode::FullDocument);
+  auto live = html.substr(0, html.find("<template"));
+  EXPECT_NE(live.find("text-decoration:underline"), std::string::npos);
+  EXPECT_NE(live.find("text-transform:lowercase"), std::string::npos);
+  EXPECT_NE(live.find(">Underlined</span>"), std::string::npos);
+  EXPECT_NE(live.find("Plain"), std::string::npos);
+  EXPECT_EQ(live.find("text-decoration:none"), std::string::npos);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, ColorMetadataUsesPaintFallbackAndIndependentOpacity) {
   auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="650" height="80">
     <Layer><Text text="Modern"/><Fill color="#123456" data-css-color="var(--current, #ABCDEF)"
