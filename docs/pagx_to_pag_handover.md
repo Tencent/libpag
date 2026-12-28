@@ -52,7 +52,7 @@ a0634235f Audit the remaining filter rules and align path text glyphs numericall
 
 | 可见度 | 样本数 |
 |---|---|
-| <0.1% | 15 |
+| <0.1% | 22 |
 | 0.1–0.3% | 19 |
 | 0.3–0.5% | 8 |
 | 0.5–1% | 0 |

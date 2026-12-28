@@ -24,6 +24,14 @@ enum class PAGExportWarning {
   InvalidAnimationTiming, // duration<=0 或 frameRate<=0，原样保留，运行时时长为 0
   NonFiniteValue,         // Inf 等非有限值导出报错的明细
   ImageScaledDown,        // 图片按最大显示缩放缩小
+  // 以下 6 项在一期之后的二期/三期补入（迁移器与编码器实际产出）：
+  UnsupportedColorSource, // 颜色源/通道值类型无二进制编码；或迁移期无法对应的旧版特性
+                           // （wiggly selector、动画混合模式、不支持的图层样式/特效等）
+  SubDocumentExpansionLimit,          // 子文档展开超出规范上限（实例数/节点数）
+  UnresolvedMaskReference,            // 遮罩引用在本文档节点编号空间内无法解析
+  UnresolvedDisplacementMapReference, // 置换图图层引用在本文档节点编号空间内无法解析
+  LegacyMaskClipped,       // 旧版羽化遮罩把伸到图层原点之外的部分裁掉；迁移后完整可见（不复刻）
+  ApproximateRoundCorners, // 非均匀组缩放下的圆角为近似：旧版缩放后取圆角，PAGX 先圆角后拉伸（不复刻）
 };
 
 struct PAGExportIssue {
@@ -42,6 +50,7 @@ struct PAGExportResult {
 struct PAGExportOptions {
   bool strict = false;                     // 任何 warning 都失败
   std::string reportPath;                  // 非空则写 report.json
+  std::string inputPath;                   // 输入文件路径，写入报告的 "input" 字段；非文件来源留空
   std::vector<std::string> fallbackFonts;  // --fallback <path|name>，与 pagx embed/render 同名同义
   // 图片处理参数固定为默认值（§4.5），不提供调节。
 };
