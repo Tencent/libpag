@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <set>
 #include <string_view>
+#include <unordered_map>
 #include "pagx/html/HTMLPage.h"
 #include "pagx/html/d2c/D2CConverter.h"
 #include "pagx/html/d2c/D2CSourceMap.h"
@@ -39,6 +40,7 @@ class Assets {
   HTMLWriterContext& context;
   std::map<const Image*, std::string> images = {};
   std::map<const Data*, std::string> externalURLs = {};
+  std::unordered_map<std::string_view, std::string> rasterURLs = {};
 };
 
 class Emitter {

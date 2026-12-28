@@ -24,7 +24,10 @@
 namespace pagx::d2c {
 std::string Assets::rasterURL(const Data* png) {
   if (!error.empty()) return {};
-  auto [asset, first] = externalURLs.try_emplace(png);
+  // Separate host renders can produce byte-identical PNGs at different placements.
+  // The prepared page keeps every raster alive throughout this emission.
+  std::string_view bytes(reinterpret_cast<const char*>(png->bytes()), png->size());
+  auto [asset, first] = rasterURLs.try_emplace(bytes);
   if (first) {
     auto name = context.nextId("art") + ".png";
     if (!context.writeResource(name, png->bytes(), png->size(), &error)) return {};

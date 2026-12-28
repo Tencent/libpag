@@ -677,7 +677,9 @@ CLI_TEST(PAGXHTMLD2CTest, PreparedSnapshotRastersAndOutsets) {
                                                     {nullptr, assets[1].bounds}};
   EXPECT_FALSE(page->toData(rasters, &report, &error));
   EXPECT_FALSE(error.empty());
-  rasters[1].png = png;
+  // Each host readback owns its own allocation, even for repeated graphics.
+  rasters[1].png = pagx::Data::MakeWithCopy(png->bytes(), png->size());
+  ASSERT_NE(rasters[1].png.get(), png.get());
   auto data = page->toData(rasters, &report, &error);
   ASSERT_TRUE(data) << error;
   ASSERT_TRUE(error.empty());
