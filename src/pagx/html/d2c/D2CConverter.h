@@ -140,6 +140,8 @@ class Converter {
              float parentWidth);
   void buildLayer(std::vector<D2CNode>& out, const Layer* layer, bool flow, Point offset,
                   float parentWidth);
+  bool applyMask(D2CNode& node, const Layer* layer, const Rect& bounds);
+  D2CNode maskedAsset(const Layer* layer, bool flow, Point offset);
   void buildContents(D2CNode& node, const Layer* layer, Point offset, bool splitPaint,
                      bool expandComposition);
   void reconcileLayout(D2CNode& node, const Expanded& expanded, size_t first);
@@ -153,6 +155,8 @@ class Converter {
   void imageSource(D2CNode& node, const Layer* layer);
   bool textNode(D2CNode& node, const Layer* layer, float parentWidth);
   std::optional<SvgContent> svg(const Layer* layer);
+  Style maskStyle(const Layer* layer, const Rect& bounds);
+  bool isBoxMask(const Layer* layer, const Rect& bounds);
   Rect subtreeExtent(const Layer* layer);
   void resetPage();
   void cull(const Layer* root);

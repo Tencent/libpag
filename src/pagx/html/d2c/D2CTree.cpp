@@ -246,7 +246,7 @@ Stats Converter::stats(const Layer* l) {
   st.graphics = l->composition || FirstGeometry(l) || First<Group>(l->contents, NodeType::Group) ||
                 First<Element>(l->contents, NodeType::Polystar);
   st.themed = HasBinding(l->contents);
-  st.keepStructure = ex.layout || HasInteraction(l) || !staticLayout ||
+  st.keepStructure = l->mask || ex.layout || HasInteraction(l) || !staticLayout ||
                      std::any_of(l->styles.begin(), l->styles.end(), [](auto* style) {
                        return style->nodeType() == NodeType::BackgroundBlurStyle;
                      });
@@ -333,7 +333,7 @@ bool Converter::graphic(D2CNode& n, const Layer* l, const Stats& counts, Point o
           std::none_of(pattern->customData.begin(), pattern->customData.end(),
                        [](const auto& kv) { return kv.first.rfind("paint-filter", 0) == 0; });
     }
-  } else if (kids.empty() && SimpleShape(l)) {
+  } else if (kids.empty() && !l->mask && SimpleShape(l)) {
     n.kind = Kind::Shape;
     auto r = localBounds(l);
     if (design && r.width < 1 && r.height < 1 && !std::isfinite(l->width) &&
@@ -506,9 +506,11 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
     }
   } leave{building, l};
 
+  const auto first = out.size();
   const bool transformed = !Translation(placement(l)) && !HasLayer3DTransform(l);
-  if (transformed && design && flow) {
-    // CSS transforms do not affect flex sizing. Reserve the projected bounds in the parent.
+  if (transformed && ((design && flow) || l->mask)) {
+    // CSS transforms do not affect flex sizing. A sibling mask also lives in this parent
+    // space and must not receive the target's transform. Use one slot for both purposes.
     auto projected = parentBounds(l);
     D2CNode slot;
     slot.flow = flow;
@@ -520,7 +522,7 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
     if (slot.heightType == Sizing::Hug) slot.heightType = Sizing::Fixed;
     buildLayer(slot.children, l, false, {-projected.x, -projected.y}, projected.width);
     if (slot.children.empty()) return;
-    // A whole-layer vector or raster already has the projected dimensions.
+    // A whole-layer vector or raster already contains its mask and projected dimensions.
     if (slot.children.size() == 1 && slot.children[0].kind == Kind::Placeholder &&
         !slot.children[0].useImageAsset) {
       auto& asset = slot.children.front();
@@ -532,6 +534,48 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
       out.push_back(std::move(slot));
   } else
     buildLayer(out, l, flow, offset, pw);
+  if (!l->mask || out.size() == first) return;
+  auto& node = out.back();
+  auto bounds = node.box;
+  bounds.x -= offset.x;
+  bounds.y -= offset.y;
+  // Placement strips generated flow offsets. Restore them only to compare coordinates
+  // with an independently positioned sibling mask, never to position the CSS flex item.
+  if (design && flow && l->includeInLayout) {
+    auto placed = MapBounds(BuildLayerMatrix(l), localBounds(l));
+    bounds.x = placed.x;
+    bounds.y = placed.y;
+  }
+  if (!applyMask(node, l, bounds)) node = maskedAsset(l, flow, offset);
+}
+
+bool Converter::applyMask(D2CNode& n, const Layer* l, const Rect& bounds) {
+  auto owner = sourceParents.find(l);
+  auto mask = sourceParents.find(l->mask);
+  if (owner == sourceParents.end() || mask == sourceParents.end() ||
+      owner->second != mask->second || owner->second == l || HasLayer3DTransform(l) ||
+      HasLayer3DTransform(l->mask))
+    return false;
+  if (n.kind == Kind::Placeholder) return true;
+  if (n.kind == Kind::Box && isBoxMask(l, bounds)) {
+    n.clip = true;
+    return true;
+  }
+  auto style = maskStyle(l, bounds);
+  if (style.empty()) return false;
+  auto& css = n.kind == Kind::Text ? n.textStyle : n.paint;
+  css.insert(style.begin(), style.end());
+  return true;
+}
+
+D2CNode Converter::maskedAsset(const Layer* l, bool flow, Point offset) {
+  // Unsupported paint or coordinate spaces require a composited asset. Never reveal
+  // the original pixels through an approximate rectangular clip.
+  diagnostics->diagnostics.push_back("mask requires compositing: " + l->id);
+  auto asset = base(l, Kind::Placeholder, flow, offset);
+  asset.paintLayer = l;
+  asset.assetBounds = parentBounds(l);
+  return asset;
 }
 
 void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow, Point offset,
@@ -545,7 +589,7 @@ void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow,
                   First<TextBox>(l->contents, NodeType::TextBox) ||
                   (ownText && !FirstGeometry(l));
   if (pureText && l->children.empty() && !l->composition && textNode(n, l, pw)) {
-    if (design && !flow && !Translation(m)) {
+    if ((design || l->mask) && !flow && !Translation(m)) {
       LocalTransform(n, m, r, offset);
       n.centeredText = false;
       n.textStyle["transform"] = n.transform;
@@ -568,23 +612,6 @@ void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow,
                                  (!design || (preserve && !cssShape) || !ex.children.empty());
   const bool splitPaint = !l->contents.empty() && (expandComposition || !ex.children.empty()) &&
                           (!design || ownText || HasForegroundPainter(l->contents) || expandComposition);
-  if (l->mask && Translation(m) && Translation(placement(l->mask)) && !ex.children.empty()) {
-    auto mask = parentBounds(l->mask);
-    if (mask.width >= 1 && mask.height >= 1) {
-      n.box = {offset.x + mask.x, offset.y + mask.y, mask.width, mask.height};
-      n.clip = true;
-      auto paintMask = paint(l->mask, localBounds(l->mask), true);
-      for (auto key : {"border-radius", "clip-path"})
-        if (paintMask.count(key)) n.paint[key] = paintMask[key];
-      if (ex.layout) n.layout = ReadLayout(ex.layout);
-      buildContents(n, l, {m.tx - mask.x, m.ty - mask.y}, splitPaint, expandComposition);
-      n.flowText = HasFlowText(n);
-      if (!n.children.empty()) {
-        out.push_back(std::move(n));
-        return;
-      }
-    }
-  }
   if (!expandComposition && !splitPaint && !counts.text && (ex.children.empty() || !preserve)) {
     bool panel =
         !ex.children.empty() && FirstGeometry(PaintSource(l)) && !paint(l, r, false).empty();
@@ -617,6 +644,14 @@ void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow,
     n.stretch = false;
   }
   Point childOffset = {-r.x, -r.y};
+  if (l->mask && !flow && !ex.layout && !ex.clip && !expandComposition && l->contents.empty() &&
+      Translation(m)) {
+    // An otherwise empty mask group may have no size or a union larger than the mask.
+    // Moving its viewport must not move any child in parent space.
+    auto box = parentBounds(l->mask);
+    n.box = {offset.x + box.x, offset.y + box.y, box.width, box.height};
+    childOffset = {m.tx - box.x, m.ty - box.y};
+  }
   if (n.clip && l->hasScrollRect && (l->scrollRect.x != 0 || l->scrollRect.y != 0)) {
     childOffset = {-l->scrollRect.x, -l->scrollRect.y};
     n.box.width = l->scrollRect.width;
@@ -634,10 +669,10 @@ void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow,
   buildContents(n, l, childOffset, splitPaint, expandComposition);
   if (n.children.empty() && n.paint.empty()) return;
   n.flowText = HasFlowText(n);
-  if (staticLayout && !n.layout && !splitPaint && !expandComposition)
+  if (staticLayout && !l->mask && !n.layout && !splitPaint && !expandComposition)
     Flowify(n, false, *diagnostics);
   n.fits = n.fits && Fits(n);
-  out.push_back(HasInteraction(l) ? std::move(n) : Collapse(std::move(n)));
+  out.push_back(l->mask || HasInteraction(l) ? std::move(n) : Collapse(std::move(n)));
 }
 
 void Converter::buildContents(D2CNode& n, const Layer* l, Point childOffset, bool splitPaint,
@@ -726,10 +761,21 @@ D2CNode Converter::buildPage(const Frame& frame, HTMLD2CFrameReport& report) {
                       !HasForegroundPainter(l->contents);
     bool splitPaint = !l->contents.empty() && !background;
     page.paint = containerPaint(l, frame.bounds, splitPaint || (l->composition && !background));
-    building.insert(l);
-    buildContents(page, l, offset, splitPaint, l->composition != nullptr);
-    building.erase(l);
-    canInferLayout = !splitPaint && !l->composition;
+    if (l->mask && (!Translation(placement(l)) || !applyMask(page, l, parentBounds(l)))) {
+      auto asset = maskedAsset(l, false, {});
+      asset.box = page.box;
+      page.paint.clear();
+      page.layout.reset();
+      page.opacity = 1;
+      page.blend.clear();
+      page.children.push_back(std::move(asset));
+      canInferLayout = false;
+    } else {
+      building.insert(l);
+      buildContents(page, l, offset, splitPaint, l->composition != nullptr);
+      building.erase(l);
+      canInferLayout = !splitPaint && !l->composition && !l->mask;
+    }
   } else
     for (auto* l : doc.layers) build(page.children, l, false, offset, page.box.width);
   page.flowText = HasFlowText(page);

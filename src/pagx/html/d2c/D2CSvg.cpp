@@ -29,6 +29,7 @@
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
+#include "pagx/utils/Base64.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ModifierResolver.h"
 #include "pagx/utils/StringParser.h"
@@ -48,11 +49,11 @@ class SvgWriter {
  public:
   explicit SvgWriter(Converter& converter) : converter(converter) {
   }
-  std::optional<SvgContent> write(const Layer* root) {
+  std::optional<SvgContent> write(const Layer* root, std::optional<MaskType> mask = {}) {
     auto m = converter.placement(root);
     auto box = converter.parentBounds(root);
     Point origin = Translation(m) ? Point{m.tx, m.ty} : Point{};
-    auto body = layer(root, {}, origin);
+    auto body = layer(root, mask, origin);
     if (failed || body.empty()) return {};
     box.x -= origin.x;
     box.y -= origin.y;
@@ -232,7 +233,7 @@ class SvgWriter {
         auto m = BuildGroupMatrix(g);
         std::string attrs;
         if (!m.isIdentity()) attrs += Attr("transform", MatrixCSS(m));
-        if (g->alpha < 1) attrs += Attr("opacity", Alpha(g->alpha));
+        if (!contour && g->alpha < 1) attrs += Attr("opacity", Alpha(g->alpha));
         if (!inner.empty()) body += attrs.empty() ? inner : "<g" + attrs + ">" + inner + "</g>";
         // VectorGroup passes transformed geometry to following parent painters. Group opacity
         // affects the group's own painters, while its geometry remains available to the parent.
@@ -267,7 +268,8 @@ class SvgWriter {
   }
   std::string layer(const Layer* l, std::optional<MaskType> mask, Point origin = {},
                     bool flow = false) {
-    if (!tick() || !active.insert(l).second) {
+    if (!tick() || !active.insert(l).second ||
+        (mask && (l->mask || !l->styles.empty() || !l->filters.empty()))) {
       failed = true;
       return {};
     }
@@ -319,5 +321,29 @@ class SvgWriter {
 }  // namespace
 std::optional<SvgContent> Converter::svg(const Layer* l) {
   return SvgWriter(*this).write(l);
+}
+
+// A CSS image keeps the mask independent of the editable DOM below it. Pin the painted
+// rectangle in the parent's coordinate system so it neither tiles nor scales with its host.
+Style Converter::maskStyle(const Layer* layer, const Rect& bounds) {
+  auto* mask = layer->mask;
+  auto content = SvgWriter(*this).write(mask, layer->maskType);
+  if (!content) return {};
+  auto& view = content->bounds;
+  auto xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"" + Number(view.x, 4) + " " +
+             Number(view.y, 4) + " " + Number(view.width, 4) + " " + Number(view.height, 4) +
+             "\">" + content->body + "</svg>";
+  auto image = "url('data:image/svg+xml;base64," +
+               Base64Encode(reinterpret_cast<const uint8_t*>(xml.data()), xml.size()) + "')";
+  auto box = parentBounds(mask);
+  Style style;
+  for (std::string key : {"mask-", "-webkit-mask-"}) {
+    style[key + "image"] = image;
+    style[key + "mode"] = layer->maskType == MaskType::Luminance ? "luminance" : "alpha";
+    style[key + "position"] = Pixels(box.x - bounds.x) + " " + Pixels(box.y - bounds.y);
+    style[key + "size"] = Pixels(box.width) + " " + Pixels(box.height);
+    style[key + "repeat"] = "no-repeat";
+  }
+  return style;
 }
 }  // namespace pagx::d2c

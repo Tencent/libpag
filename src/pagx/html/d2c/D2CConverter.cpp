@@ -182,9 +182,9 @@ const Expanded& Converter::expand(const Layer* l) {
       result.layout = c;
       for (auto* g : c->children)
         if (g && (visible(g) || (g->includeInLayout && FlowItem(g)))) result.children.push_back({g, true});
-    } else if (design && c->name == "__clip" && TransparentWrapper(c) &&
+    } else if (design && c->name == "__clip" && !c->mask && TransparentWrapper(c) &&
                (!c->hasScrollRect || (c->scrollRect.x == 0 && c->scrollRect.y == 0)) &&
-               (c->hasScrollRect || c->clipToBounds || c->mask ||
+               (c->hasScrollRect || c->clipToBounds ||
                 (c->id.find("__clip") != std::string::npos && !c->children.empty()))) {
       result.clip = true;
       const auto& next = expand(c);
@@ -194,6 +194,17 @@ const Expanded& Converter::expand(const Layer* l) {
       result.children.push_back({c, l->layout != LayoutMode::None});
   }
   return expanded.emplace(l, std::move(result)).first->second;
+}
+
+// Only a fully opaque, untransformed rectangle coinciding with the target can be
+// implemented by clipping the target's own border box. Luminance also depends on color.
+bool Converter::isBoxMask(const Layer* layer, const Rect& bounds) {
+  auto* mask = layer->mask;
+  if (!mask || layer->maskType == MaskType::Luminance || !mask->children.empty() ||
+      mask->composition || !Translation(placement(mask)) || !Translation(placement(layer)))
+    return false;
+  auto coverage = Cover(mask);
+  return coverage && MapBounds(placement(mask), *coverage) == bounds;
 }
 
 void Converter::resetPage() {

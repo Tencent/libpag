@@ -1749,6 +1749,105 @@ CLI_TEST(PAGXHTMLD2CTest, InstanceMatrixScalesEditableContentOnce) {
   EXPECT_TRUE(page.children[1].transform.empty());
 }
 
+CLI_TEST(PAGXHTMLD2CTest, PreservesSoftMasksOnEditableGroups) {
+  for (auto type : {std::string{}, std::string{"alpha"}, std::string{"luminance"}}) {
+    const auto attr = type.empty() ? std::string{} : "maskType=\"" + type + "\"";
+    auto doc = pagx::PAGXImporter::FromXML(
+        R"(<pagx width="160" height="80"><Layer data-node-type="15" width="160" height="80"
+          layout="horizontal">
+          <Layer id="mask" visible="false" includeInLayout="false" width="80" height="40">
+            <Rectangle size="80,40" position="40,20"/><Fill alpha="0.5" color="#EEEEEE"/></Layer>
+          <Layer id="content" name="__clip" width="80" height="40" mask="@mask" )" +
+        attr + R"(><Layer width="80" height="40"><Text text="Editable"/></Layer>
+          </Layer></Layer></pagx>)");
+    ASSERT_TRUE(doc);
+    doc->applyLayout();
+    pagx::HTMLD2COptions options;
+    Converter converter(*doc, options);
+    pagx::HTMLD2CFrameReport report;
+    auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+    ASSERT_EQ(page.children.size(), 1u);
+    auto& group = page.children.front();
+    EXPECT_FALSE(group.clip);
+    ASSERT_EQ(group.children.size(), 1u);
+    EXPECT_EQ(group.children[0].plainText(), "Editable");
+    ASSERT_TRUE(group.paint.count("mask-image"));
+    EXPECT_EQ(group.paint.at("mask-mode"), type == "luminance" ? "luminance" : "alpha");
+    EXPECT_EQ(group.paint.at("mask-repeat"), "no-repeat");
+    EXPECT_EQ(group.paint.at("mask-size"), "80px 40px");
+    auto& image = group.paint.at("mask-image");
+    auto first = image.find("base64,");
+    ASSERT_NE(first, std::string::npos);
+    first += 7;
+    auto bytes = pagx::Base64Decode(image.substr(first, image.size() - first - 2));
+    ASSERT_TRUE(bytes);
+    std::string xml(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+    EXPECT_NE(xml.find("fill-opacity=\"0.5\""), std::string::npos);
+  }
+}
+
+CLI_TEST(PAGXHTMLD2CTest, SiblingMaskStaysOutsideTransformedFlowItem) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="180" height="160">
+    <Layer data-node-type="15" width="180" height="160" layout="horizontal">
+      <Layer id="mask" visible="false" includeInLayout="false" width="23" height="61"
+          left="7" top="11"><Rectangle position="11.5,30.5" size="23,61"/>
+          <Fill color="#EEEEEE" alpha="0.5"/></Layer>
+      <Layer id="content" width="80" height="40" mask="@mask" matrix="0,1,-1,0,40,0"
+          includeInLayout="false" data-stack-positioning="auto" left="0" top="0">
+        <Layer width="80" height="40"><Text text="Editable"/></Layer>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 1u);
+  auto& slot = page.children.front();
+  EXPECT_TRUE(slot.flow);
+  EXPECT_TRUE(slot.transform.empty());
+  EXPECT_EQ(slot.box.width, 40);
+  EXPECT_EQ(slot.box.height, 80);
+  ASSERT_TRUE(slot.paint.count("mask-image"));
+  EXPECT_EQ(slot.paint.at("mask-size"), "23px 61px");
+  EXPECT_EQ(slot.paint.at("mask-position"), "7px 11px");
+  ASSERT_EQ(slot.children.size(), 1u);
+  auto& target = slot.children.front();
+  EXPECT_FALSE(target.flow);
+  EXPECT_FALSE(target.paint.count("mask-image"));
+  EXPECT_EQ(target.box.x, 40);
+  EXPECT_EQ(target.box.width, 80);
+  EXPECT_EQ(target.transform, "matrix(0,1,-1,0,0,0)");
+  ASSERT_EQ(target.children.size(), 1u);
+  EXPECT_EQ(target.children.front().plainText(), "Editable");
+}
+
+CLI_TEST(PAGXHTMLD2CTest, UnsupportedMaskUsesCompositedFrame) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="160" height="80">
+    <Layer id="mask" visible="false" width="160" height="80">
+      <Text text="Text mask"/><Fill color="#000000"/></Layer>
+    <Layer id="frame" data-node-type="15" width="160" height="80" mask="@mask">
+      <Rectangle size="160,80" position="80,40"/><Fill color="#CC3300"/>
+      <Layer width="160" height="80"><Text text="Masked"/></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  EXPECT_TRUE(page.paint.empty());
+  ASSERT_EQ(page.children.size(), 1u);
+  auto& asset = page.children.front();
+  EXPECT_EQ(asset.kind, Kind::Placeholder);
+  EXPECT_EQ(asset.paintLayer, doc->layers.back());
+  EXPECT_TRUE(asset.children.empty());
+  EXPECT_FALSE(asset.svg);
+  EXPECT_FALSE(asset.useImageAsset);
+  EXPECT_FALSE(report.diagnostics.empty());
+}
+
 CLI_TEST(PAGXHTMLD2CTest, InvalidPathBlocksOnlySelectedPaintGraph) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="80">
     <Resources>
