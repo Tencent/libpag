@@ -156,6 +156,14 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
     n.runs.emplace_back();
   }
   n.maxLines = LineLimit(tb, l, *diagnostics);
+  // The text background is painted before positioning in its parent.
+  auto paintBox = localBounds(l);
+  auto paintSize = [](float local, float measured) {
+    if (local > 0 && std::isfinite(local)) return local;
+    return measured > 0 && std::isfinite(measured) ? measured : 1.f;
+  };
+  paintBox.width = paintSize(paintBox.width, n.box.width);
+  paintBox.height = paintSize(paintBox.height, n.box.height);
   std::set<std::string> baselines;
   for (auto [t, f, stroke] : texts) {
     TextRun r;
@@ -173,7 +181,7 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
       if (!color.empty()) r.color = color;
       if (auto binding = ColorBinding::Read(f, f->color))
         std::tie(r.colorProperty, r.color) = binding.cssProperty("color", f->alpha);
-      auto paintValue = PaintValue(f, f->color, f->alpha, n.box);
+      auto paintValue = PaintValue(f, f->color, f->alpha, paintBox, diagnostics);
       if (paintValue.find("gradient(") != std::string::npos) {
         r.decoration["background"] = paintValue;
         r.decoration["background-clip"] = "text";

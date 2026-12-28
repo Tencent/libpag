@@ -1458,6 +1458,48 @@ CLI_TEST(PAGXHTMLD2CTest, CyclicReferenceStopsAtTheInstance) {
                           [](auto& s) { return s.find("cyclic") != std::string::npos; }));
 }
 
+CLI_TEST(PAGXHTMLD2CTest, LinearGradientUsesLocalPixelNormal) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="900" height="500"><Layer>
+    <Fill><LinearGradient fitsToGeometry="false"
+      matrix="-644.580688,357.220459,-528.278137,-338.177246,627.0979,-45.4579811">
+      <ColorStop color="#111111" offset="0"/><ColorStop color="#222222" offset="0.313116044"/>
+      <ColorStop color="#333333" offset="0.614583313"/><ColorStop color="#444444" offset="1"/>
+    </LinearGradient></Fill></Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  auto* fill = First<pagx::Fill>(doc->layers.front()->contents, pagx::NodeType::Fill);
+  ASSERT_TRUE(fill);
+  EXPECT_EQ(PaintValue(fill, fill->color, 1, {0, 0, 814.190125f, 469.334839f}),
+            "linear-gradient(212.6253deg, #111111 7.5019%, #222222 31.8373%, "
+            "#333333 55.2674%, #444444 85.2221%)");
+}
+
+CLI_TEST(PAGXHTMLD2CTest, LinearGradientOriginsReflectionsAndHardStops) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="400" height="100"><Layer>
+    <Fill><LinearGradient startPoint="0,0" endPoint="1,1">
+      <ColorStop offset="0" color="#112233"/><ColorStop offset="0.5" color="#111111"/>
+      <ColorStop offset="0.5" color="#222222"/><ColorStop offset="1" color="#334455"/>
+    </LinearGradient></Fill>
+    <Fill><LinearGradient fitsToGeometry="false" matrix="-200,0,0,1,250,0">
+      <ColorStop offset="0" color="#112233"/><ColorStop offset="1" color="#334455"/>
+    </LinearGradient></Fill>
+    <Fill><LinearGradient matrix="1,1,1,1,0,0">
+      <ColorStop offset="0" color="#112233"/><ColorStop offset="1" color="#334455"/>
+    </LinearGradient></Fill>
+  </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  const auto& elements = doc->layers.front()->contents;
+  ASSERT_EQ(elements.size(), 3u);
+  auto value = [&](size_t index, pagx::Rect box) {
+    auto* fill = static_cast<const pagx::Fill*>(elements[index]);
+    return PaintValue(fill, fill->color, 1, box);
+  };
+  EXPECT_EQ(value(0, {10, 50, 200, 100}),
+            "linear-gradient(153.4349deg, #112233 0%, #111111 50%, #222222 50%, #334455 100%)");
+  EXPECT_EQ(value(1, {100, 0, 100, 40}), "linear-gradient(270deg, #112233 -50%, #334455 150%)");
+  EXPECT_EQ(value(1, {0, 0, 100, 40}), "linear-gradient(270deg, #112233 -150%, #334455 50%)");
+  EXPECT_EQ(value(2, {0, 0, 80, 80}), "#112233");
+}
+
 CLI_TEST(PAGXHTMLD2CTest, ImageCropUsesTheNativeTransformOnlyOnce) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="360" height="110"><Resources>
     <Image id="photo" source="images/photo.png"/></Resources>

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/html/d2c/D2CColorBinding.h"
 #include "pagx/html/d2c/D2CConverter.h"
@@ -113,16 +114,54 @@ std::string MetadataRadius(const Path* path, float w, float h, bool covers) {
   }
   return Radii(radii, std::min(numbers[0], numbers[1]) / 2);
 }
-void Fills(const std::vector<Element*>& elements, const Rect& box,
+struct LinearProjection {
+  double angle;
+  double start;
+  double step;
+};
+
+// A maps gradient coordinates into local pixels. The CSS gradient line is normal to
+// equal-color lines, so its direction transforms by inverse transpose, not by A.
+std::optional<LinearProjection> ProjectLinear(const LinearGradient& g, const Rect& box) {
+  if (!(box.width > 0 && box.height > 0)) return {};
+  const auto& m = g.matrix;
+  const double sx = g.fitsToGeometry ? std::max(box.width, 1.f / 16) : 1;
+  const double sy = g.fitsToGeometry ? std::max(box.height, 1.f / 16) : 1;
+  const double a = sx * m.a, b = sy * m.b, c = sx * m.c, d = sy * m.d;
+  const double det = a * d - b * c;
+  if (std::abs(det) <=
+      std::numeric_limits<double>::epsilon() * (std::abs(a * d) + std::abs(b * c))) {
+    return {};
+  }
+  const double vx = static_cast<double>(g.endPoint.x) - g.startPoint.x;
+  const double vy = static_cast<double>(g.endPoint.y) - g.startPoint.y;
+  const double lengthSquared = vx * vx + vy * vy;
+  if (lengthSquared <= 1.0 / (32768.0 * 32768.0)) return {};
+  const double qx = (d * vx - b * vy) / (det * lengthSquared);
+  const double qy = (a * vy - c * vx) / (det * lengthSquared);
+  // Non-fitted gradients share their layer's coordinate system across paint boxes.
+  const double x =
+      a * g.startPoint.x + c * g.startPoint.y + sx * m.tx - (g.fitsToGeometry ? 0 : box.x);
+  const double y =
+      b * g.startPoint.x + d * g.startPoint.y + sy * m.ty - (g.fitsToGeometry ? 0 : box.y);
+  const double center = qx * (box.width * 0.5 - x) + qy * (box.height * 0.5 - y);
+  const double span = std::abs(qx) * box.width + std::abs(qy) * box.height;
+  if (!(span > 0) || !std::isfinite(span) || !std::isfinite(center)) return {};
+  const auto angle = std::atan2(qx, -qy) * 180 / 3.141592653589793;
+  return LinearProjection{std::fmod(angle + 360, 360), 0.5 - center / span, 1 / span};
+}
+
+void Fills(const std::vector<Element*>& elements, const Rect& box, HTMLD2CFrameReport* report,
            std::vector<std::string>& backgrounds) {
   for (auto* e : elements)
     if (e->nodeType() == NodeType::Fill) {
       auto* f = static_cast<const Fill*>(e);
-      auto color = PaintValue(f, f->color, f->alpha, box);
+      auto color = PaintValue(f, f->color, f->alpha, box, report);
       if (!color.empty()) backgrounds.push_back(std::move(color));
     }
 }
-void GroupPaint(const Group* group, const Rect& box, std::vector<std::string>& backgrounds,
+void GroupPaint(const Group* group, const Rect& box, HTMLD2CFrameReport* report,
+                std::vector<std::string>& backgrounds,
                 std::string& radius, std::string& edges) {
   const Element* geometry = nullptr;
   for (auto* e : group->elements)
@@ -164,7 +203,7 @@ void GroupPaint(const Group* group, const Rect& box, std::vector<std::string>& b
     if (r > 0 && radius.empty()) radius = Pixels(std::min({r, box.width / 2, box.height / 2}));
   } else
     return;
-  Fills(group->elements, box, backgrounds);
+  Fills(group->elements, box, report, backgrounds);
 }
 template <typename Shadow>
 std::string ShadowValue(const Shadow* s) {
@@ -251,25 +290,29 @@ std::string FirstColor(const Node* owner, const ColorSource* c, float alpha) {
   }
   return {};
 }
-std::string PaintValue(const Node* owner, const ColorSource* c, float alpha, const Rect& box) {
+std::string PaintValue(const Node* owner, const ColorSource* c, float alpha, const Rect& box,
+                       HTMLD2CFrameReport* report) {
   if (auto binding = ColorBinding::Read(owner, c)) return binding.cssValue(alpha);
   auto* g = AsGradient(c);
-  if (!g || g->colorStops.empty()) return FirstColor(owner, c, alpha);
+  if (!g) return FirstColor(owner, c, alpha);
+  if (g->colorStops.empty()) {
+    if (report) report->diagnostics.push_back("empty gradient: " + g->id);
+    return {};
+  }
+  if (g->colorStops.size() == 1) return FirstColor(owner, c, alpha);
   auto w = box.width, h = box.height;
   float sx = g->fitsToGeometry ? w : 1.f, sy = g->fitsToGeometry ? h : 1.f;
   double start = 0, step = 1;
   std::string desc;
   if (c->nodeType() == NodeType::LinearGradient) {
-    auto* l = static_cast<const LinearGradient*>(g);
-    auto a = g->matrix.mapPoint(l->startPoint), b = g->matrix.mapPoint(l->endPoint);
-    double dx = (b.x - a.x) * sx, dy = (b.y - a.y) * sy, len = std::hypot(dx, dy);
-    if (len < 1e-6 || w <= 0 || h <= 0) return FirstColor(owner, c, alpha);
-    auto angle = std::atan2(dx, -dy);
-    auto extent = std::abs(w * std::sin(angle)) + std::abs(h * std::cos(angle));
-    start = ((a.x * sx - w / 2) * dx + (a.y * sy - h / 2) * dy) / len / extent + 0.5;
-    step = len / extent;
-    desc = "linear-gradient(" + Number(std::fmod(angle * 180 / 3.141592653589793 + 360, 360), 1) +
-           "deg";
+    auto projection = ProjectLinear(*static_cast<const LinearGradient*>(g), box);
+    if (!projection) {
+      if (report) report->diagnostics.push_back("degenerate linear gradient: " + g->id);
+      return FirstColor(owner, c, alpha);
+    }
+    start = projection->start;
+    step = projection->step;
+    desc = "linear-gradient(" + Number(projection->angle, 4) + "deg";
   } else {
     auto* radial = static_cast<const RadialGradient*>(g);
     auto p = g->matrix.mapPoint(radial->center);
@@ -281,8 +324,13 @@ std::string PaintValue(const Node* owner, const ColorSource* c, float alpha, con
   for (auto* stop : g->colorStops) {
     auto binding = ColorBinding::Read(stop);
     auto color = binding ? binding.cssValue(alpha) : PaintColor(stop->color, alpha);
+    const double percent = 100 * (start + stop->offset * step);
+    if (!std::isfinite(percent)) {
+      if (report) report->diagnostics.push_back("invalid gradient offset: " + g->id);
+      return FirstColor(owner, c, alpha);
+    }
     desc += ", " + (color.empty() ? "transparent" : color) + " " +
-            Number(100 * (start + stop->offset * step), 1) + "%";
+            Number(percent, c->nodeType() == NodeType::LinearGradient ? 4 : 1) + "%";
   }
   return desc + ")";
 }
@@ -319,11 +367,12 @@ Style Converter::paint(const Layer* l, const Rect& box, bool shape) {
       }
     }
   }
-  Fills(src->contents, box, backgrounds);
+  Fills(src->contents, box, diagnostics, backgrounds);
   if (!geo && !shape)
     for (auto* e : src->contents)
       if (e->nodeType() == NodeType::Group)
-        GroupPaint(static_cast<const Group*>(e), localBounds(l), backgrounds, radius, edges);
+        GroupPaint(static_cast<const Group*>(e), localBounds(l), diagnostics, backgrounds, radius,
+                   edges);
   for (size_t i = backgrounds.size(); i > 0; --i) {
     const auto& bg = backgrounds[i - 1];
     Append(css["background"], i == 1 || bg.find("gradient(") != std::string::npos

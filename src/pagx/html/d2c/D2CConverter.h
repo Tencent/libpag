@@ -56,7 +56,8 @@ std::string MatrixCSS(const Matrix& matrix);
 float BlurRadius(float x, float y);
 std::string PaintColor(const Color& color, float alpha = 1);
 std::string FirstColor(const Node* owner, const ColorSource* source, float alpha);
-std::string PaintValue(const Node* owner, const ColorSource* source, float alpha, const Rect& box);
+std::string PaintValue(const Node* owner, const ColorSource* source, float alpha, const Rect& box,
+                       HTMLD2CFrameReport* diagnostics = nullptr);
 bool IsGeometry(NodeType type);
 const Element* FirstGeometry(const Layer* layer);
 const Layer* PaintSource(const Layer* layer);
