@@ -2,6 +2,7 @@ import './utils/polyfills';
 import { PAGBind } from './binding';
 import * as types from './types';
 import createPAG from './wasm/libpag';
+import { createPAGInitError, isWasmFeatureSupported, UNSUPPORTED_WASM_MESSAGE } from './utils/wasm-compat';
 import { WebAssemblyQueue } from './utils/queue';
 import { isModuleWebGPUBackend } from './core/backend-context';
 
@@ -52,11 +53,14 @@ const initWebGPUDevice = async (module: types.PAG, webGPUDevice?: types.WebGPUDe
 /**
  * Initialize pag webassembly module.
  */
-const PAGInit = (moduleOption: ModuleOption = {}): Promise<types.PAG> =>
-  createPAG(moduleOption)
+const PAGInit = (moduleOption: ModuleOption = {}): Promise<types.PAG> => {
+  if (!isWasmFeatureSupported()) {
+    return Promise.reject(new Error(UNSUPPORTED_WASM_MESSAGE));
+  }
+  return createPAG(moduleOption)
     .catch((error: any) => {
       console.error(error);
-      throw new Error('PAGInit fail! Please check .wasm file path valid.');
+      throw createPAGInitError(error);
     })
     .then(async (module: types.PAG) => {
       if (isModuleWebGPUBackend(module) === true) {
@@ -70,5 +74,6 @@ const PAGInit = (moduleOption: ModuleOption = {}): Promise<types.PAG> =>
       module.PAGFont.registerFallbackFontNames();
       return module;
     });
+};
 
 export { PAGInit, types };

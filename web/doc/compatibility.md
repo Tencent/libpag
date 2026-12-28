@@ -2,7 +2,7 @@
 
 | [<img src="https://raw.githubusercontent.com/alrra/browser-logos/master/src/chrome/chrome_48x48.png" alt="Chrome" width="24px" height="24px" />](http://godban.github.io/browsers-support-badges/)<br/>Chrome | [<img src="https://raw.githubusercontent.com/alrra/browser-logos/master/src/safari/safari_48x48.png" alt="Safari" width="24px" height="24px" />](http://godban.github.io/browsers-support-badges/)<br/>Safari | [<img src="https://raw.githubusercontent.com/alrra/browser-logos/master/src/chrome/chrome_48x48.png" alt="Chrome" width="24px" height="24px" />](http://godban.github.io/browsers-support-badges/)<br/>Chrome for Android | [<img src="https://raw.githubusercontent.com/alrra/browser-logos/master/src/safari/safari_48x48.png" alt="Safari" width="24px" height="24px" />](http://godban.github.io/browsers-support-badges/)<br/>Safari on iOS |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Chrome >= 69                                                                                                                                                                                                  | Safari >= 11.3                                                                                                                                                                                                | Android >= 7.0                                                                                                                                                                                                            | iOS >= 11.3                                                                                                                                                                                                          |
+| Chrome >= 85                                                                                                                                                                                                  | Safari >= 15                                                                                                                                                                                                  | Android >= 7.0                                                                                                                                                                                                            | iOS >= 15                                                                                                                                                                                                            |
 
 libpag Web端是基于 WebAssembly + WebGL实现，并通过适配 Web 平台能力来支持 libpag 全能力，以上的兼容表仅代表可以运行的兼容性。
 
@@ -15,6 +15,28 @@ libpag 的渲染性能受以下条件影响：
 本文主要讲解 libpag Web端在各个浏览器中的性能，以及一些兼容兜底方案。
 
 > 注册软件解码器 ffavc 需要加载多一个 wasm 文件，会增加内存和 CPU 占用。
+
+## 低版本系统与旧浏览器降级
+
+当前 wasm 构建依赖 Safari 15（iOS 15）及以上版本才支持的 WebAssembly 特性（bulk memory、non-trapping float-to-int 等），iOS 15 以下的 Safari / WKWebView 无法运行。`PAGInit` 会在下载 wasm 文件前进行能力检测，不支持的浏览器会直接 reject 并给出明确错误提示（包含 `iOS 15 / Safari 15` 信息）。
+
+接入方可以捕获 `PAGInit` 的 reject，展示不依赖 WebAssembly 的降级资源：
+
+- 静态图：PNG / WebP 封面或首帧，兼容性最好；
+- 动图：APNG / GIF / 动态 WebP，无需 WebAssembly；
+- 视频：MP4 / WebM，使用 `<video autoplay muted loop playsinline>` 播放；iOS Safari 与微信内置浏览器需要同时设置 `muted` 和 `playsinline`，在省电模式或微信中可能还需要在用户交互后再调用 `play()`。
+
+```ts
+window.libpag
+  .PAGInit()
+  .then(async (PAG) => {
+    // 使用 libpag 播放动效
+  })
+  .catch((error) => {
+    console.warn(error);
+    // 展示静态图、APNG/GIF 或视频等降级资源
+  });
+```
 
 ## 桌面端
 

@@ -85,6 +85,43 @@ for (const filename of ['libpag.umd.js', 'libpag.min.js']) {
   });
 }
 
+for (const filename of ['libpag.umd.js', 'libpag.min.js']) {
+  test(`${filename} rejects unsupported browsers before requesting wasm`, async () => {
+    const requests = [];
+    const sandbox = {
+      URL,
+      TextDecoder,
+      TextEncoder,
+      AbortController,
+      WeakRef,
+      FinalizationRegistry,
+      WebAssembly: {
+        validate() {
+          return false;
+        },
+      },
+      console: { log() {}, warn() {}, error() {} },
+      navigator: { userAgent: 'bundle-format-test' },
+      location: { href: 'https://example.test/cypress/index.html' },
+      document: {
+        currentScript: null,
+        baseURI: 'https://example.test/cypress/index.html',
+      },
+      fetch(url) {
+        requests.push(String(url));
+        return Promise.reject(new Error('Unsupported browsers must not request wasm'));
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    const context = vm.createContext(sandbox);
+    const source = fs.readFileSync(path.join(libDir, filename), 'utf8');
+    new vm.Script(source, { filename }).runInContext(context);
+    await assert.rejects(context.libpag.PAGInit(), /iOS 15 \/ Safari 15/);
+    assert.equal(requests.length, 0);
+  });
+}
+
 for (const backend of ['webgl', 'webgpu']) {
   test(`the ${backend} Cypress page loads the UMD bundle as a classic script`, () => {
     const filename = backend === 'webgpu' ? 'index-webgpu.html' : 'index.html';
