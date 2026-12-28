@@ -1010,6 +1010,22 @@ static Polystar* ParsePolystar(const DOMNode* node, PAGXDocument* doc) {
   return polystar;
 }
 
+static void ReadPathGeometry(const DOMNode* node, PAGXDocument* doc, const std::string& data,
+                             PathData* target) {
+  // SVG path syntax uses neither N nor I. The tolerant parser can skip a non-finite literal
+  // and recover at the next command, so report it while the original token is still available.
+  for (auto i = data.find_first_of("nNiI"); i != std::string::npos;
+       i = data.find_first_of("nNiI", i + 1)) {
+    if (!std::isfinite(std::strtof(data.c_str() + i, nullptr))) {
+      ReportWarning(doc, node, "Non-finite path coordinate (NaN or Inf). The path may be incomplete.");
+      break;
+    }
+  }
+  *target = PathDataFromSVGString(data);
+  target->sourceLine = node->line;
+  target->endLine = node->endLine;
+}
+
 static Path* ParsePath(const DOMNode* node, PAGXDocument* doc) {
   auto path = makeNodeFromXML<Path>(node, doc);
   if (!path) {
@@ -1024,12 +1040,8 @@ static Path* ParsePath(const DOMNode* node, PAGXDocument* doc) {
         ReportError(doc, node, "Resource '" + dataAttr + "' not found for 'data' attribute.");
       }
     } else {
-      // Inline path data. PathDataFromSVGString returns a default-constructed node, so restore the
-      // source span after the whole-object assignment instead of setting it beforehand.
       path->data = doc->makeNode<PathData>();
-      *path->data = PathDataFromSVGString(dataAttr);
-      path->data->sourceLine = node->line;
-      path->data->endLine = node->endLine;
+      ReadPathGeometry(node, doc, dataAttr, path->data);
     }
   }
   path->reversed = GetBoolAttribute(node, "reversed", Default<Path>().reversed, doc);
@@ -1294,9 +1306,7 @@ static TextPath* ParseTextPath(const DOMNode* node, PAGXDocument* doc) {
     } else {
       // Inline path data
       textPath->path = doc->makeNode<PathData>();
-      *textPath->path = PathDataFromSVGString(pathAttr);
-      textPath->path->sourceLine = node->line;
-      textPath->path->endLine = node->endLine;
+      ReadPathGeometry(node, doc, pathAttr, textPath->path);
     }
   }
   textPath->baselineOrigin =
@@ -1658,13 +1668,7 @@ static PathData* ParsePathData(const DOMNode* node, PAGXDocument* doc) {
     return nullptr;
   }
   const auto& data = GetAttribute(node, "data");
-  if (!data.empty()) {
-    int sourceLine = pathData->sourceLine;
-    int endLine = pathData->endLine;
-    *pathData = PathDataFromSVGString(data);
-    pathData->sourceLine = sourceLine;
-    pathData->endLine = endLine;
-  }
+  if (!data.empty()) ReadPathGeometry(node, doc, data, pathData);
   return pathData;
 }
 
@@ -2416,9 +2420,7 @@ static Glyph* ParseGlyph(const DOMNode* node, PAGXDocument* doc) {
       }
     } else {
       glyph->path = doc->makeNode<PathData>();
-      *glyph->path = PathDataFromSVGString(pathAttr);
-      glyph->path->sourceLine = node->line;
-      glyph->path->endLine = node->endLine;
+      ReadPathGeometry(node, doc, pathAttr, glyph->path);
     }
   }
   const auto& imageAttr = GetAttribute(node, "image");

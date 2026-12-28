@@ -1456,6 +1456,62 @@ CLI_TEST(PAGXHTMLD2CTest, CyclicReferenceStopsAtTheInstance) {
                           [](auto& s) { return s.find("cyclic") != std::string::npos; }));
 }
 
+CLI_TEST(PAGXHTMLD2CTest, InvalidPathBlocksOnlySelectedPaintGraph) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="80">
+    <Resources>
+      <PathData id="invalid" data="M0 0C1 2 3 1e500 5 6Z"/>
+      <Composition id="shared" width="160" height="80">
+        <Layer id="mask" data-node-id="design-mask" visible="false" width="160" height="80">
+          <Group><Path id="operand" data="@invalid"/><Fill color="#FFFFFF"/></Group>
+        </Layer>
+        <Layer mask="@mask" width="160" height="80"><Text text="Masked"/></Layer>
+      </Composition>
+    </Resources>
+    <Layer id="first" data-node-type="15" width="160" height="80">
+      <Layer><Text text="Visible"/></Layer>
+      <Layer visible="false"><Path data="@invalid"/><Fill color="#112233"/></Layer>
+    </Layer>
+    <Layer id="second" data-node-type="15" width="160" height="80">
+      <Layer composition="@shared" width="160" height="80"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  options.frameIndex = 1;
+  Converter converter(*doc, options);
+  std::string error;
+  auto frames = converter.frames(&error);
+  ASSERT_EQ(frames.size(), 1u) << error;
+  EXPECT_EQ(frames.front().layer->id, "first");
+  options.frameIndex = 2;
+  EXPECT_TRUE(converter.frames(&error).empty());
+  EXPECT_NE(error.find("non-finite path coordinate"), std::string::npos) << error;
+  EXPECT_NE(error.find("design-mask"), std::string::npos) << error;
+  EXPECT_NE(error.find("operand"), std::string::npos) << error;
+  error.clear();
+  EXPECT_FALSE(pagx::HTMLD2CPage::Prepare(*doc, {}, &error));
+  EXPECT_NE(error.find("design-mask"), std::string::npos) << error;
+}
+
+CLI_TEST(PAGXHTMLD2CTest, NonFinitePathLiteralWarnsBeforeContourRecovery) {
+  for (std::string token : {"NaN", "-inf", "+INFINITY"}) {
+    auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="80" height="80">
+      <Layer id="art">
+        <Path data="M0 0L10 0L)" + token + R"( 4M20 20L30 30Z"/>
+        <Fill color="#123456"/>
+      </Layer></pagx>)");
+    ASSERT_TRUE(doc);
+    ASSERT_EQ(doc->errors.size(), 1u);
+    EXPECT_EQ(doc->errors.front().find("warning: line 3:"), 0u);
+    ASSERT_EQ(doc->diagnostics.size(), 1u);
+    EXPECT_EQ(doc->diagnostics.front().line, 3);
+    EXPECT_NE(doc->diagnostics.front().message.find("Non-finite path coordinate"),
+              std::string::npos);
+    EXPECT_NE(pagx::PAGXExporter::ToXML(*doc).find("M20 20L30 30Z"), std::string::npos);
+  }
+}
+
 CLI_TEST(PAGXHTMLD2CTest, NativePainterOrder) {
   auto doc = pagx::PAGXImporter::FromXML(
       R"(<pagx width="320" height="200"><Layer name="host" width="80" height="40">

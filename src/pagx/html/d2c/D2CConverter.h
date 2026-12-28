@@ -85,6 +85,7 @@ class Converter {
  public:
   Converter(const PAGXDocument& document, const HTMLD2COptions& options, float minScale = 0);
   std::vector<Frame> frames(std::string* error);
+  bool validatePaths(const Layer* root, std::string* error) const;
   void selectPage(const Layer* root);
   D2CNode buildPage(const Frame& frame, HTMLD2CFrameReport& report);
   Frame drawingFrame(const Frame& frame) const;

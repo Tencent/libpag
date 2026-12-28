@@ -98,6 +98,7 @@ struct Session {
     if (select) {
       frames = converter->frames(error);
     } else {
+      if (converter && !converter->validatePaths(nullptr, error)) return false;
       frames.push_back({nullptr, "page", {0, 0, document.width, document.height}, 1});
     }
     if (report && converter) {

@@ -24,8 +24,10 @@
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/Gradient.h"
+#include "pagx/nodes/Path.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/TextPath.h"
 #include "pagx/utils/ExporterUtils.h"
 
 namespace pagx::d2c {
@@ -482,6 +484,59 @@ const Layer* Converter::sourceRoot(const Layer* root, HTMLD2CFrameReport& report
   return root;
 }
 
+// Validate only the selected paint graph. A hidden mask or a shared composition can
+// still supply geometry, while an unrelated board or unused resource must not block export.
+bool Converter::validatePaths(const Layer* root, std::string* error) const {
+  std::unordered_set<const Layer*> seen;
+  std::unordered_set<const Element*> groups;
+  std::vector<const Layer*> layers;
+  auto append = [&](const std::vector<Layer*>& children) {
+    for (auto* child : children)
+      if (visible(child)) layers.push_back(child);
+  };
+  if (root) layers.push_back(root);
+  else append(doc.layers);
+  std::vector<const Element*> elements;
+  while (!layers.empty()) {
+    auto* layer = layers.back();
+    layers.pop_back();
+    if (!seen.insert(layer).second) continue;
+    append(layer->children);
+    if (layer->composition) append(layer->composition->layers);
+    if (layer->mask) layers.push_back(layer->mask);
+    elements.assign(layer->contents.begin(), layer->contents.end());
+    while (!elements.empty()) {
+      auto* e = elements.back();
+      elements.pop_back();
+      if (!e) continue;
+      auto type = e->nodeType();
+      if (type == NodeType::Group || type == NodeType::TextBox) {
+        if (!groups.insert(e).second) continue;
+        const auto& children = static_cast<const Group*>(e)->elements;
+        elements.insert(elements.end(), children.begin(), children.end());
+        continue;
+      }
+      if (type != NodeType::Path && type != NodeType::TextPath) continue;
+      auto* path = type == NodeType::Path ? static_cast<const Path*>(e) : nullptr;
+      auto* data = path ? path->data : static_cast<const TextPath*>(e)->path;
+      if (!data || data->isEmpty()) continue;
+      auto finite = [](Point p) { return std::isfinite(p.x) && std::isfinite(p.y); };
+      if ((!path || finite(path->position)) &&
+          std::all_of(data->points().begin(), data->points().end(), finite))
+        continue;
+      if (error) {
+        auto id = Metadata(layer, "node-id");
+        if (id.empty()) id = layer->id.empty() ? layer->name : layer->id;
+        *error = "non-finite path coordinate in layer '" + id + "'";
+        if (!e->id.empty()) *error += ", path '" + e->id + "'";
+        if (e->sourceLine > 0) *error += " at line " + std::to_string(e->sourceLine);
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 std::vector<Frame> Converter::frames(std::string* error) {
   if (pageRoot) resetPage();
   std::vector<const Layer*> candidates;
@@ -533,6 +588,7 @@ std::vector<Frame> Converter::frames(std::string* error) {
     if ((!options.frameName.empty() && name != options.frameName) ||
         (options.frameIndex && options.frameIndex != i + 1))
       continue;
+    if (!validatePaths(l, error)) return {};
     auto box = l ? localBounds(l) : Rect{0, 0, doc.width, doc.height};
     if (!std::isfinite(box.width) || !std::isfinite(box.height) || box.isEmpty()) {
       if (error)
