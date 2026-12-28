@@ -56,7 +56,7 @@ std::string Radii(std::array<float, 4> radii, float cap) {
   for (auto& r : radii) r = std::clamp(r, 0.f, std::max(0.f, cap));
   auto range = std::minmax_element(radii.begin(), radii.end());
   if (*range.second == 0) return {};
-  if (*range.second - *range.first < 0.5f) return Pixels(radii[0]);
+  if (*range.second - *range.first < 0.005f) return Pixels(radii[0]);
   std::string result;
   for (float r : radii) Append(result, Pixels(r), " ");
   return result;
@@ -67,8 +67,11 @@ std::optional<std::string> RoundRect(const Path* path, float w, float h) {
   if (!path->data) return {};
   auto& pts = path->data->points();
   auto& verbs = path->data->verbs();
-  const float tol = 0.6f;
-  if (verbs.size() > 18 || pts.empty()) return {};
+  const float tol = 0.01f;
+  if (verbs.size() > 18 || pts.empty() || verbs.empty() || verbs.back() != PathVerb::Close)
+    return {};
+  auto smoothing = ParseFloatList(Metadata(path, "corner-smoothing"));
+  if (!smoothing.empty() && smoothing.front() > 0) return {};
   for (auto p : pts) {
     if (p.x <= -tol || p.x >= w + tol || p.y <= -tol || p.y >= h + tol ||
         std::min({std::abs(p.x), std::abs(p.x - w), std::abs(p.y), std::abs(p.y - h)}) >= tol)
@@ -78,12 +81,19 @@ std::optional<std::string> RoundRect(const Path* path, float w, float h) {
   size_t index = 0;
   for (auto verb : verbs) {
     if (verb == PathVerb::Close) continue;
-    if (verb == PathVerb::Quad) return {};
+    if (verb == PathVerb::Quad || (verb == PathVerb::Move && index > 0)) return {};
     index += verb == PathVerb::Cubic ? 3 : 1;
     if (index > pts.size()) return {};
+    if (verb == PathVerb::Line && !ends.empty() &&
+        std::abs(ends.back().x - pts[index - 1].x) > tol &&
+        std::abs(ends.back().y - pts[index - 1].y) > tol)
+      return {};
     ends.push_back(pts[index - 1]);
   }
   if (ends.size() < 4 || ends.size() > 16) return {};
+  if (std::abs(ends.front().x - ends.back().x) > tol &&
+      std::abs(ends.front().y - ends.back().y) > tol)
+    return {};
   std::array<float, 4> radii = {};
   size_t i = 0;
   for (Point corner : {Point{0, 0}, Point{w, 0}, Point{w, h}, Point{0, h}}) {
@@ -95,24 +105,24 @@ std::optional<std::string> RoundRect(const Path* path, float w, float h) {
   return Radii(radii, std::min(w, h) / 2);
 }
 
-std::string MetadataRadius(const Path* path, float w, float h, bool covers) {
-  auto numbers = ParseFloatList(Metadata(path, "size"));
-  if (numbers.size() != 2 || numbers[0] <= 0 || numbers[1] <= 0) return {};
+std::string MetadataRadius(const Node* node, float w, float h, bool covers) {
+  auto numbers = ParseFloatList(Metadata(node, "size"));
+  if (numbers.size() != 2 || !(numbers[0] > 0 && numbers[1] > 0)) return {};
   bool same = std::abs(numbers[0] - w) <= 1.5 && std::abs(numbers[1] - h) <= 1.5;
   if (!same && !(covers && numbers[0] >= w - 0.5f && numbers[1] >= h - 0.5f)) return {};
-  auto value = ParseFloatList(Metadata(path, "corner-radius"));
-  if (value.empty() || value[0] <= 0) return {};
+  auto value = ParseFloatList(Metadata(node, "corner-radius"));
   std::array<float, 4> radii;
-  radii.fill(value[0]);
-  if (Metadata(path, "rectangle-corner-radii-independent") == "true") {
+  radii.fill(value.size() == 1 && std::isfinite(value[0]) ? value[0] : 0.f);
+  if (Metadata(node, "rectangle-corner-radii-independent") == "true") {
     int i = 0;
     for (auto key : {"top-left", "top-right", "bottom-right", "bottom-left"}) {
-      auto v = ParseFloatList(Metadata(path, std::string("rectangle-") + key + "-corner-radius"));
-      if (v.size() == 1) radii[i] = v.front();
+      auto v = ParseFloatList(Metadata(node, std::string("rectangle-") + key + "-corner-radius"));
+      if (v.size() == 1 && std::isfinite(v.front()) && v.front() >= 0) radii[i] = v.front();
       ++i;
     }
   }
-  return Radii(radii, std::min(numbers[0], numbers[1]) / 2);
+  // CSS scales overlapping pairs together. A single corner can exceed half the short edge.
+  return Radii(radii, std::min(numbers[0], numbers[1]));
 }
 struct LinearProjection {
   double angle;
@@ -361,9 +371,19 @@ Style Converter::paint(const Layer* l, const Rect& box, bool shape) {
       if (round) radius = *round;
       else {
         auto d = GetPathSVGString(p);
-        if (shape && !d.empty() && d.size() < 6000) clip = "path(\"" + d + "\")";
-        else
-          radius = MetadataRadius(p, w, h, First<Fill>(src->contents, NodeType::Fill) != nullptr);
+        if (shape) {
+          if (d.empty() || d.size() >= 6000) return {};
+          auto* fill = First<Fill>(src->contents, NodeType::Fill);
+          clip = fill && fill->fillRule == FillRule::EvenOdd ? "path(evenodd, \"" : "path(\"";
+          clip += d + "\")";
+        } else {
+          const Node* owner = p;
+          if (Metadata(p, "corner-radius").empty() &&
+              Metadata(p, "rectangle-corner-radii-independent").empty())
+            owner = src;
+          radius =
+              MetadataRadius(owner, w, h, First<Fill>(src->contents, NodeType::Fill) != nullptr);
+        }
       }
     }
   }

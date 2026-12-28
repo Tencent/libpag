@@ -1500,6 +1500,30 @@ CLI_TEST(PAGXHTMLD2CTest, LinearGradientOriginsReflectionsAndHardStops) {
   EXPECT_EQ(value(2, {0, 0, 80, 80}), "#112233");
 }
 
+CLI_TEST(PAGXHTMLD2CTest, IndependentCornerMetadataDoesNotRequireUniformRadius) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="240" height="200">
+    <Layer data-node-type="15" width="240" height="200">
+      <Layer id="card" width="80" height="40" data-node-type="4">
+        <Group><Path data="M0 4Q0 0 4 0H72Q80 0 80 8V40H0Z" data-size="80,40"
+          data-corner-radius="0" data-rectangle-corner-radii-independent="true"
+          data-rectangle-top-left-corner-radius="4" data-rectangle-top-right-corner-radius="8"
+          data-rectangle-bottom-left-corner-radius="0" data-rectangle-bottom-right-corner-radius="0"/>
+          <Fill color="#123456"/></Group>
+        <Layer><Text text="Inside"/></Layer>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto root = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(root.children.size(), 1u);
+  const auto& style = root.children.front().paint;
+  ASSERT_TRUE(style.count("border-radius"));
+  EXPECT_EQ(style.at("border-radius"), "4px 8px 0 0");
+}
+
 CLI_TEST(PAGXHTMLD2CTest, ImageCropUsesTheNativeTransformOnlyOnce) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="360" height="110"><Resources>
     <Image id="photo" source="images/photo.png"/></Resources>
