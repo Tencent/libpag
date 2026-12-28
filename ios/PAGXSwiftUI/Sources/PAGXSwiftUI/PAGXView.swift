@@ -39,6 +39,7 @@ public struct PAGXView: View {
     private let onError: (Int, String) -> Void
     private let slots: [PAGXSlotContent]
     private let playback: PAGXPlaybackState?
+    private let autoPlayEnabled: Bool
 
     /// - Parameters:
     ///   - spec everything the island needs, see `PAGXSpec`
@@ -65,9 +66,11 @@ public struct PAGXView: View {
         self.onError = onError
         self.slots = []
         self.playback = nil
+        self.autoPlayEnabled = true
     }
 
-    private init(_ base: PAGXView, slots: [PAGXSlotContent], playback: PAGXPlaybackState?) {
+    private init(_ base: PAGXView, slots: [PAGXSlotContent], playback: PAGXPlaybackState?,
+                 autoPlay: Bool) {
         self.spec = base.spec
         self.values = base.values
         self.onHotspot = base.onHotspot
@@ -77,6 +80,7 @@ public struct PAGXView: View {
         self.onError = base.onError
         self.slots = slots
         self.playback = playback
+        self.autoPlayEnabled = autoPlay
     }
 
     /// Places native content in the named slot. The content is hosted in a view of the size of
@@ -85,12 +89,20 @@ public struct PAGXView: View {
         var slots = self.slots
         slots.removeAll { $0.name == name }
         slots.append(PAGXSlotContent(name: name, content: AnyView(content())))
-        return PAGXView(self, slots: slots, playback: playback)
+        return PAGXView(self, slots: slots, playback: playback, autoPlay: autoPlayEnabled)
     }
 
     /// Binds the playback of the default timeline to a state held by the caller.
     public func playback(_ state: PAGXPlaybackState) -> PAGXView {
-        return PAGXView(self, slots: slots, playback: state)
+        return PAGXView(self, slots: slots, playback: state, autoPlay: autoPlayEnabled)
+    }
+
+    /// Sets whether the default timeline starts playing once the asset has loaded. The default is
+    /// true. When false the island stays on its first frame until the bound `PAGXPlaybackState`
+    /// plays it. The value is read when the asset finishes loading, so a change only affects the
+    /// next load.
+    public func autoPlay(_ enabled: Bool) -> PAGXView {
+        return PAGXView(self, slots: slots, playback: playback, autoPlay: enabled)
     }
 
     public var body: some View {
@@ -105,7 +117,8 @@ public struct PAGXView: View {
             onFirstFrame: onFirstFrame,
             onError: onError,
             slots: slots,
-            playback: playback
+            playback: playback,
+            autoPlay: autoPlayEnabled
         )
     }
 }
@@ -120,6 +133,7 @@ struct PAGXViewRepresentable: UIViewRepresentable {
     let onError: (Int, String) -> Void
     let slots: [PAGXSlotContent]
     let playback: PAGXPlaybackState?
+    let autoPlay: Bool
 
     func makeCoordinator() -> Coordinator {
         return Coordinator()
@@ -146,6 +160,7 @@ struct PAGXViewRepresentable: UIViewRepresentable {
         coordinator.onHotspot = onHotspot
         coordinator.onFirstFrame = onFirstFrame
         coordinator.onError = onError
+        view.autoPlay = autoPlay
         view.spec = spec
         coordinator.attach(view)
         return view
@@ -188,6 +203,7 @@ struct PAGXViewRepresentable: UIViewRepresentable {
         }
         // Assigning the spec again is free while it stays equal: the view keeps the loaded scene
         // and only reloads when the spec really changes.
+        uiView.autoPlay = autoPlay
         uiView.spec = spec
         coordinator.onHotspot = onHotspot
         coordinator.onFirstFrame = onFirstFrame

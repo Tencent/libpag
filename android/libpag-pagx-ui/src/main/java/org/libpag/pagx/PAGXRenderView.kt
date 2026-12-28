@@ -351,6 +351,13 @@ open class PAGXRenderView : ViewGroup {
         }
 
     /**
+     * Whether the default timeline starts playing once the asset has loaded. When false the island
+     * stays on its first frame until [play] is called. The value is read when the asset finishes
+     * loading, so a change only affects the next load; a [play] or [pause] made before that wins.
+     */
+    var autoPlay: Boolean = true
+
+    /**
      * Whether the host keeps a render surface while the view is out of the window.
      */
     protected val hasRetainedSurface: Boolean
@@ -1884,8 +1891,9 @@ open class PAGXRenderView : ViewGroup {
                 driver?.setProgress(restoreProgress)
             } else {
                 // The render target starts playing on its own when the asset declares a default
-                // timeline; only an explicit play() or pause() overrides that.
-                playbackRequested?.let { driver?.setPlaying(it) }
+                // timeline; an explicit play() or pause(), or autoPlay turned off, overrides that.
+                val playing = playbackRequested ?: if (autoPlay) null else false
+                playing?.let { driver?.setPlaying(it) }
                 driver?.setProgress(playbackProgress)
             }
         }

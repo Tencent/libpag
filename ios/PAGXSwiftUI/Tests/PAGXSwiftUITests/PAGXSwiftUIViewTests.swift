@@ -29,6 +29,15 @@ private let BrandProbe = 30
 private let Green: UInt32 = 0xFF00FF00
 private let Red: UInt32 = 0xFFFF0000
 private let AwaitTimeout: TimeInterval = 10
+// once.pag moves a square along one row from x 20 to x 315 in 30 frames at 60 frames per second.
+private let OnceWidth: CGFloat = 375
+private let OnceHeight: CGFloat = 200
+private let OnceDuration: TimeInterval = 0.5
+private let MoverStartX = 20
+private let MoverEndX = 315
+private let MoverRowY = 100
+private let Mover: UInt32 = 0xFFFF3B30
+private let White: UInt32 = 0xFFFFFFFF
 
 /// Holds the value the test writes into the component, so that changing it recomposes the view.
 private final class BrandModel: ObservableObject {
@@ -239,6 +248,51 @@ final class PAGXSwiftUIViewTests: XCTestCase {
                         "The scroll island did not take the size of its parent.")
     }
 
+    /// With autoplay turned off the island stays on its first frame and the playback state reports
+    /// that it is not playing; playing the state then runs the timeline once to its end.
+    func testAutoPlayOff() {
+        var firstFrames = 0
+        var ended = 0
+        var errors: [String] = []
+        let state = PAGXPlaybackState(onPlaybackEnd: { ended += 1 })
+        let root = PAGXView(Self.onceSpec(),
+                            onFirstFrame: { firstFrames += 1 },
+                            onError: { code, message in
+                                errors.append(String(code) + ":" + message)
+                            })
+            .playback(state)
+            .autoPlay(false)
+            .frame(width: OnceWidth, height: OnceHeight)
+        let controller = hostInWindow(root, frame: CGRect(x: 0, y: 0, width: OnceWidth, height: OnceHeight))
+        awaitFirstFrame(firstFrames: { firstFrames }, errorText: { errors.joined(separator: ",") })
+        guard let island = Self.findIsland(in: controller.view) else {
+            return XCTFail("The hosted view has no island.")
+        }
+
+        // Without autoplay the island stays on its first frame for longer than the timeline.
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: OnceDuration * 2))
+        XCTAssertFalse(state.isPlaying, "The state reports playing without play().")
+        XCTAssertEqual(0, ended, "The end was reported without playing.")
+        XCTAssertEqual(moverColor(in: island, atDesignX: MoverStartX + 1), Mover,
+                       "The square left its first frame.")
+        XCTAssertEqual(moverColor(in: island, atDesignX: MoverEndX + 1), White,
+                       "The square reached its last frame.")
+
+        // Playing the state then follows the usual playback and stops on the last frame.
+        state.play()
+        XCTAssertTrue(state.isPlaying, "The state does not report playing after play().")
+        let deadline = Date(timeIntervalSinceNow: AwaitTimeout)
+        while ended == 0 && Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        }
+        XCTAssertEqual(1, ended, "The end was not reported once.")
+        XCTAssertFalse(state.isPlaying, "The state still reports playing after the end.")
+        XCTAssertEqual(moverColor(in: island, atDesignX: MoverEndX + 1), Mover,
+                       "The square is not on its last frame.")
+        XCTAssertEqual(moverColor(in: island, atDesignX: MoverStartX + 1), White,
+                       "The square left a trace on its first frame.")
+    }
+
     // MARK: - Samples
 
     /// The repository root, derived from the path of this file.
@@ -262,6 +316,23 @@ final class PAGXSwiftUIViewTests: XCTestCase {
                         bundle: bundle,
                         fallback: [slice],
                         size: CGSize(width: ThemeWidth, height: ThemeHeight),
+                        scroll: .disabled,
+                        requires: [],
+                        hotspots: [],
+                        slots: [],
+                        themeFields: [:])
+    }
+
+    private static func onceSpec() -> PAGXSpec {
+        let bundle = Bundle(path: repositoryPath("resources/pagx/pagxview"))
+        XCTAssertNotNil(bundle)
+        let slice = PAGXFallbackSlice(resource: "once.png",
+                                      rect: CGRect(x: 0, y: 0, width: OnceWidth, height: OnceHeight))
+        return PAGXSpec(asset: "once.pag",
+                        subdirectory: nil,
+                        bundle: bundle,
+                        fallback: [slice],
+                        size: CGSize(width: OnceWidth, height: OnceHeight),
                         scroll: .disabled,
                         requires: [],
                         hotspots: [],
@@ -362,6 +433,24 @@ final class PAGXSwiftUIViewTests: XCTestCase {
         XCTFail("Timed out waiting for the brand color " + expectedText + ": the last one was " +
                 lastText + "; island found: " + foundText + "; first frames: " + framesText +
                 "; errors: " + errorText + ".")
+    }
+
+    /// The color on the row the square of once.pag moves along, at a design x, read from an
+    /// offscreen snapshot of the current frame.
+    private func moverColor(in island: PAGXUIView, atDesignX x: Int) -> UInt32 {
+        let snapshot = island.snapshotFull(false)
+        guard let pixels = Self.rgba(from: snapshot), let width = snapshot.cgImage?.width else {
+            return 0
+        }
+        let scale = CGFloat(width) / OnceWidth
+        let row = Int(CGFloat(MoverRowY) * scale)
+        let column = Int(CGFloat(x) * scale)
+        let index = (row * width + column) * 4
+        guard index + 3 < pixels.count else {
+            return 0
+        }
+        return (UInt32(pixels[index + 3]) << 24) | (UInt32(pixels[index]) << 16) |
+            (UInt32(pixels[index + 1]) << 8) | UInt32(pixels[index + 2])
     }
 
     private func findIsland() -> PAGXUIView? {

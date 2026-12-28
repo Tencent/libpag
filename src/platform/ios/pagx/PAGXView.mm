@@ -373,6 +373,7 @@ static NSNumber* _testFreezeProgress = nil;
   _hotspotElements = @[];
   _contentInsets = UIEdgeInsetsZero;
   _displayZoom = 1;
+  _autoPlay = YES;
   self.clipsToBounds = YES;
 
   _renderView = [[PAGXViewRenderView alloc] initWithFrame:self.bounds];
@@ -574,9 +575,11 @@ static NSNumber* _testFreezeProgress = nil;
     [driver setProgress:freeze.doubleValue];
   } else {
     // The render target starts playing on its own when the asset declares a default timeline;
-    // only an explicit play or pause overrides that.
+    // an explicit play or pause, or autoPlay turned off, overrides that.
     if (_playbackRequested != nil) {
       [driver setPlaying:_playbackRequested.boolValue];
+    } else if (!_autoPlay) {
+      [driver setPlaying:NO];
     }
     [driver setProgress:self.progress];
   }

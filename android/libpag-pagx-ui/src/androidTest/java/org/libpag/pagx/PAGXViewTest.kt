@@ -1122,6 +1122,48 @@ class PAGXViewTest {
     }
 
     @Test
+    fun auto_play_off() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        val ended = AtomicInteger(0)
+        var view: PAGXView? = null
+        ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val pagxView = PAGXView(viewContext)
+                pagxView.autoPlay = false
+                pagxView.setSpec(onceSpec())
+                pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                pagxView.setOnPlaybackEndListener { ended.incrementAndGet() }
+                activity.content.addView(
+                    pagxView,
+                    FrameLayout.LayoutParams(MOTION_WIDTH, MOTION_HEIGHT)
+                )
+                view = pagxView
+            }
+            assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+
+            // Without autoplay the island stays on its first frame for longer than the timeline.
+            Thread.sleep(PLAYBACK_PERIOD_MS * 2)
+            var progress = -1.0
+            instrumentation.runOnMainSync { progress = view!!.progress }
+            assertEquals("The timeline advanced without play().", 0.0, progress, 0.0)
+            val still = awaitTextureContent(view!!, MOTION_WIDTH, MOTION_HEIGHT)
+            assertEquals("The square left its first frame.", RED, still.getPixel(MOVER_START_X + 1, MOVER_ROW_Y))
+            assertEquals("The square reached its last frame.", WHITE, still.getPixel(MOVER_END_X + 1, MOVER_ROW_Y))
+            assertEquals("The end was reported without playing.", 0, ended.get())
+
+            // play() then follows the usual playback: the timeline plays once and stops at its end.
+            instrumentation.runOnMainSync { view!!.play() }
+            awaitPlaybackEnd(ended, 1)
+            val last = awaitPixel(view!!, MOTION_WIDTH, MOTION_HEIGHT, MOVER_END_X + 1, MOVER_ROW_Y, RED)
+            assertEquals("The square is not on its last frame.", WHITE, last.getPixel(MOVER_START_X + 1, MOVER_ROW_Y))
+            Thread.sleep(PLAYBACK_PERIOD_MS)
+            assertEquals("The end was reported more than once.", 1, ended.get())
+        }
+    }
+
+    @Test
     fun playback_repeat_count() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val viewContext = instrumentation.context

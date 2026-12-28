@@ -119,6 +119,13 @@ NS_SWIFT_NAME(PAGXUIView)
 @property(nonatomic) NSInteger repeatCount;
 
 /**
+ * Whether the default timeline starts playing once the asset has loaded. The default is YES. When
+ * NO the island stays on its first frame until play is called. The value is read when the asset
+ * finishes loading, so a change only affects the next load; a play or pause made before that wins.
+ */
+@property(nonatomic) BOOL autoPlay;
+
+/**
  * Called when the first frame has been drawn and the fallback image has been hidden.
  */
 @property(nonatomic, copy, nullable) void (^onFirstFrame)(void);

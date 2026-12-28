@@ -1407,6 +1407,63 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
                    width:MotionWidth];
 }
 
+- (void)testAutoPlayOff {
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  view.contentScaleFactor = 1;
+  view.autoPlay = NO;
+  view.spec = [self onceSpec];
+  NSMutableArray<NSNumber*>* ended = [NSMutableArray array];
+  view.onPlaybackEnd = ^{
+    [ended addObject:@1];
+  };
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  [self.hostView addSubview:view];
+  [self waitForExpectations:@[ firstFrame ] timeout:10];
+
+  // Without autoplay the island stays on its first frame for longer than the timeline. The run
+  // loop keeps running, so a display link that advanced the timeline would show it.
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:PlaybackPeriod * 2]];
+  NSData* still = [self awaitDrawable:view];
+  [self assertPixelInData:still
+                       x:MoverStartX + 1
+                       y:MoverRowY
+                     red:255
+                   green:59
+                    blue:48
+                   width:MotionWidth];
+  [self assertPixelInData:still
+                       x:MoverEndX + 1
+                       y:MoverRowY
+                     red:255
+                   green:255
+                    blue:255
+                   width:MotionWidth];
+  XCTAssertEqual(ended.count, 0u, @"The end was reported without playing.");
+
+  // play then follows the usual playback: the timeline plays once and stops at its end.
+  [view play];
+  [self awaitPlaybackEndCount:ended expected:1];
+  NSData* last = [self awaitPixelInView:view
+                                      x:MoverEndX + 1
+                                      y:MoverRowY
+                                    red:255
+                                  green:59
+                                   blue:48
+                                  width:MotionWidth];
+  [self assertPixelInData:last
+                       x:MoverStartX + 1
+                       y:MoverRowY
+                     red:255
+                   green:255
+                    blue:255
+                   width:MotionWidth];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:PlaybackPeriod]];
+  XCTAssertEqual(ended.count, 1u, @"The end was reported more than once.");
+}
+
 - (void)testPlaybackRepeatCount {
   PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
   view.contentScaleFactor = 1;

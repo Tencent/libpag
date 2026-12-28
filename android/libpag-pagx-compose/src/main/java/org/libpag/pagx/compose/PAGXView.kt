@@ -70,6 +70,8 @@ import kotlin.math.roundToInt
  * @param onHotspotPressed called when a hotspot is pressed or released
  * @param hotspotLabels accessibility labels that override the ones the asset declares
  * @param playback playback of the default timeline held by the caller
+ * @param autoPlay whether the default timeline starts playing once the asset has loaded; when
+ * false the island stays on its first frame until [PAGXPlaybackState.play] is called
  * @param scrollState scroll state of a scroll island; a state of the caller links the island with
  * an outer scroll container
  * @param contentPadding blank space above and below the content of a scroll island
@@ -86,6 +88,7 @@ fun PAGXView(
     onHotspotPressed: ((String, Boolean) -> Unit)? = null,
     hotspotLabels: Map<String, String> = emptyMap(),
     playback: PAGXPlaybackState? = null,
+    autoPlay: Boolean = true,
     scrollState: ScrollState? = null,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     onFirstFrame: () -> Unit = {},
@@ -118,6 +121,7 @@ fun PAGXView(
     // The asset is loaded again only when the spec changes; a recomposition with the same spec
     // keeps the loaded scene.
     SideEffect {
+        renderView.autoPlay = autoPlay
         renderView.setSpec(spec)
     }
 

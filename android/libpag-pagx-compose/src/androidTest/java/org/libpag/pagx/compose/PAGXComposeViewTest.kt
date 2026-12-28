@@ -77,6 +77,8 @@ class PAGXComposeViewTest {
         private const val GREEN = 0xFF00FF00.toInt()
         private const val RED = 0xFFFF0000.toInt()
         private const val AWAIT_TIMEOUT_MS = 10000L
+        // The default timeline of once.pag lasts 30 frames at 60 frames per second.
+        private const val ONCE_DURATION_MS = 500L
 
         private const val ROLES_WIDTH = 375
         private const val ROLES_HEIGHT = 200
@@ -608,6 +610,47 @@ class PAGXComposeViewTest {
      * Covers the release of an island that leaves the composition: it gives up the render surface
      * it kept and the scene it loaded.
      */
+    /**
+     * With autoplay turned off the island stays on its first frame and the playback state reports
+     * that it is not playing; playing the state then runs the timeline once to its end.
+     */
+    @Test
+    fun compose_auto_play_off() {
+        val firstFrames = AtomicInteger(0)
+        val ended = AtomicInteger(0)
+        var playback: PAGXPlaybackState? = null
+        rule.setContent {
+            val state = rememberPAGXPlaybackState(onPlaybackEnd = { ended.incrementAndGet() })
+            playback = state
+            PAGXView(
+                spec = onceSpec(),
+                modifier = Modifier.size(ROLES_WIDTH.dp, ROLES_HEIGHT.dp),
+                playback = state,
+                autoPlay = false,
+                onFirstFrame = { firstFrames.incrementAndGet() }
+            )
+        }
+        awaitFirstFrame(firstFrames)
+        Thread.sleep(ONCE_DURATION_MS * 2)
+        rule.runOnIdle {
+            assertFalse("The state reports playing without play().", playback!!.isPlaying)
+            assertEquals("The timeline advanced without play().", 0.0, playback!!.progress, 0.0)
+        }
+        assertEquals("The end was reported without playing.", 0, ended.get())
+
+        rule.runOnIdle {
+            playback!!.play()
+            assertTrue("The state does not report playing after play().", playback!!.isPlaying)
+        }
+        awaitCount(ended, 1)
+        rule.runOnIdle {
+            assertFalse("The state still reports playing after the end.", playback!!.isPlaying)
+            assertEquals("The timeline did not stop on its last frame.", 1.0, playback!!.progress, 0.001)
+        }
+        Thread.sleep(ONCE_DURATION_MS)
+        assertEquals("The end was reported more than once.", 1, ended.get())
+    }
+
     @Test
     fun compose_release() {
         val shown = mutableStateOf(true)
@@ -673,6 +716,16 @@ class PAGXComposeViewTest {
                 PAGXHotspotRect("hs_mid", 20f, 700f, 335f, 60f),
                 PAGXHotspotRect("hs_bottom", 20f, 1720f, 335f, 60f)
             )
+        )
+    }
+
+    private fun onceSpec(): PAGXSpec {
+        return PAGXSpec(
+            asset = "once.pag",
+            fallback = listOf(
+                PAGXFallbackSlice("once.png", 0f, 0f, ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
+            ),
+            size = PAGXSize(ROLES_WIDTH.toFloat(), ROLES_HEIGHT.toFloat())
         )
     }
 
@@ -878,6 +931,17 @@ class PAGXComposeViewTest {
             Thread.sleep(50)
         }
         return nodes
+    }
+
+    private fun awaitCount(counter: AtomicInteger, expected: Int) {
+        val deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            if (counter.get() >= expected) {
+                return
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("Timed out waiting for " + expected + " calls, got " + counter.get() + ".")
     }
 
     private fun awaitFirstFrame(firstFrames: AtomicInteger) {

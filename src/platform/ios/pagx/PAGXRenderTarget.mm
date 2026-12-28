@@ -904,6 +904,13 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   if (pagx::PAGXRuntime::Get().isBackgrounded()) {
     return;
   }
+  // A render-queue task that saw the target playing can start the link after the host paused it,
+  // because the start hops back to the main thread. The link only exists to play, so a link that
+  // ticks while the target is paused stops itself instead of advancing the timeline.
+  if (!_playing) {
+    [self stopDisplayLink];
+    return;
+  }
   auto delta = static_cast<int64_t>(link.duration * 1000000.0);
   dispatch_async(pagx::PAGXRuntime::Get().renderQueue(), ^{
     if (pagx::PAGXRuntime::Get().isBackgrounded() || !self->_visible) {
