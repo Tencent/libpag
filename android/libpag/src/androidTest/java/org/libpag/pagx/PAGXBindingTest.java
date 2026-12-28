@@ -56,6 +56,7 @@ public class PAGXBindingTest {
     private static final String SAMPLE = "binding.pagx";
     private static final String HIDDEN_FRAMES = "hidden_frames.pagx";
     private static final String FULL_SCREEN = "full_screen.pagx";
+    private static final String CHANNELS = "channels.pag";
     private static final int WIDTH = 160;
     private static final int HEIGHT = 160;
     private static final int FULL_WIDTH = 375;
@@ -122,6 +123,59 @@ public class PAGXBindingTest {
             assertEquals(0xFF00FF00, reset.getPixel(60, 20));
             assertEquals(0xFF0000FF, reset.getPixel(100, 20));
             assertEquals(0xFF0000FF, reset.getPixel(20, 60));
+        } finally {
+            target.release();
+            scene.release();
+        }
+    }
+
+    /**
+     * Animated channels written into the exported PAG binary drive the default timeline on the
+     * device: a layer moves, turns with rotation.z, fades, and a fill color and a rectangle width
+     * change between the start, the middle and the end of the timeline.
+     */
+    @Test
+    public void animation_channels() throws Exception {
+        PAGXScene scene = loadSampleNamed(CHANNELS, WIDTH, HEIGHT);
+        PAGXRenderTarget target = new PAGXRenderTarget(scene);
+        try {
+            target.setProgress(0);
+            Bitmap start = target.snapshot(WIDTH, HEIGHT);
+            target.setProgress(0.5);
+            Bitmap middle = target.snapshot(WIDTH, HEIGHT);
+            target.setProgress(1);
+            Bitmap end = target.snapshot(WIDTH, HEIGHT);
+            assertNotNull(start);
+            assertNotNull(middle);
+            assertNotNull(end);
+
+            assertEquals(0xFFFF0000, start.getPixel(10, 10));
+            assertEquals(0, Color.alpha(middle.getPixel(10, 10)));
+            assertEquals(0xFFFF0000, middle.getPixel(60, 10));
+            assertEquals(0xFFFF0000, end.getPixel(110, 10));
+            assertEquals(0, Color.alpha(end.getPixel(10, 10)));
+
+            assertEquals(0xFF00FF00, start.getPixel(15, 60));
+            assertEquals(0, Color.alpha(start.getPixel(40, 35)));
+            assertEquals(0, Color.alpha(middle.getPixel(15, 60)));
+            assertEquals(0, Color.alpha(end.getPixel(15, 60)));
+            assertEquals(0xFF00FF00, end.getPixel(40, 35));
+
+            assertEquals(0xFF0000FF, start.getPixel(110, 50));
+            int fading = Color.alpha(middle.getPixel(110, 50));
+            assertTrue("alpha " + fading, fading > 100 && fading < 160);
+            assertEquals(0, Color.alpha(end.getPixel(110, 50)));
+
+            assertEquals(0xFFFF0000, start.getPixel(10, 120));
+            int mixed = middle.getPixel(10, 120);
+            assertTrue(Integer.toHexString(mixed), Color.red(mixed) > 60 && Color.red(mixed) < 200
+                && Color.green(mixed) > 60 && Color.green(mixed) < 200);
+            assertEquals(0xFF00FF00, end.getPixel(10, 120));
+
+            assertEquals(0, Color.alpha(start.getPixel(90, 120)));
+            assertEquals(0xFF000000, middle.getPixel(90, 120));
+            assertEquals(0, Color.alpha(middle.getPixel(130, 120)));
+            assertEquals(0xFF000000, end.getPixel(130, 120));
         } finally {
             target.release();
             scene.release();

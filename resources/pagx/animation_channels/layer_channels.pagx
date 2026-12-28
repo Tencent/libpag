@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- One layer per animated Layer channel. Every channel runs for one second at 60 frames per
+     second, so the tests can sample it at the start, the middle and the end. The four static
+     layers at the bottom write the same transform with the per-axis attribute names and with the
+     combined ones, so the tests can check that both spell the same pose. -->
+<pagx width="200" height="200">
+  <Layer id="moveX" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="moveY" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="spin" width="40" height="40" anchor="20,20">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="spinLegacy" width="40" height="40" anchor="20,20">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="stretchX" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="stretchY" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="pivotX" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="pivotY" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="fade" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="blink" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="pose3D" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Layer id="tiltZ" width="40" height="40" rotationZ="30" anchor="20,20">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#2D6CDF"/>
+  </Layer>
+  <Layer id="tilt" width="40" height="40" rotation="30" anchor="20,20">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#2D6CDF"/>
+  </Layer>
+  <Layer id="flipXY" width="40" height="40" scaleX="-1" scaleY="2" anchor="20,20">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#2D6CDF"/>
+  </Layer>
+  <Layer id="flip" width="40" height="40" scale="-1,2" anchor="20,20">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#2D6CDF"/>
+  </Layer>
+  <Animations>
+    <Animation id="motion" duration="60" frameRate="60">
+      <Object target="moveX">
+        <Channel name="x" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="100"/>
+        </Channel>
+      </Object>
+      <Object target="moveY">
+        <Channel name="y" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="80"/>
+        </Channel>
+      </Object>
+      <Object target="spin">
+        <Channel name="rotation.z" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="90"/>
+        </Channel>
+      </Object>
+      <Object target="spinLegacy">
+        <Channel name="rotation" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="90"/>
+        </Channel>
+      </Object>
+      <Object target="stretchX">
+        <Channel name="scale.x" type="float">
+          <Key time="0" value="1"/>
+          <Key time="60" value="2"/>
+        </Channel>
+      </Object>
+      <Object target="stretchY">
+        <Channel name="scale.y" type="float">
+          <Key time="0" value="1"/>
+          <Key time="60" value="0.5"/>
+        </Channel>
+      </Object>
+      <Object target="pivotX">
+        <Channel name="anchor.x" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="20"/>
+        </Channel>
+      </Object>
+      <Object target="pivotY">
+        <Channel name="anchor.y" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="10"/>
+        </Channel>
+      </Object>
+      <Object target="fade">
+        <Channel name="alpha" type="float">
+          <Key time="0" value="1"/>
+          <Key time="60" value="0.2"/>
+        </Channel>
+      </Object>
+      <Object target="blink">
+        <Channel name="visible" type="bool">
+          <Key time="0" value="true"/>
+          <Key time="30" value="false"/>
+        </Channel>
+      </Object>
+      <Object target="pose3D">
+        <Channel name="matrix3D" type="matrix3D">
+          <Key time="0" value="1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1" interpolation="hold"/>
+          <Key time="30" value="1,0,0,0,0,1,0,0,0,0,1,0,10,0,0,1" interpolation="hold"/>
+          <Key time="60" value="1,0,0,0,0,1,0,0,0,0,1,0,20,0,0,1" interpolation="hold"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

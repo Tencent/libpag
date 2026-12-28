@@ -1013,7 +1013,10 @@
     <xs:attribute name="matrix3D" type="Matrix3DType"/>
     <xs:attribute name="anchor" type="PointType" default="0,0"/>
     <xs:attribute name="rotation" type="xs:decimal" default="0"/>
+    <xs:attribute name="rotationZ" type="xs:decimal"/>
     <xs:attribute name="scale" type="PointType" default="1,1"/>
+    <xs:attribute name="scaleX" type="xs:decimal"/>
+    <xs:attribute name="scaleY" type="xs:decimal"/>
     <xs:attribute name="skew" type="xs:decimal" default="0"/>
     <xs:attribute name="skewAxis" type="xs:decimal" default="0"/>
     <xs:attribute name="startTime" type="xs:decimal" default="0"/>
@@ -1153,6 +1156,7 @@
       <xs:enumeration value="image"/>
       <xs:enumeration value="color"/>
       <xs:enumeration value="matrix"/>
+      <xs:enumeration value="matrix3D"/>
       <xs:enumeration value="path"/>
     </xs:restriction>
   </xs:simpleType>

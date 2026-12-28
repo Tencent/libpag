@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A damped spring sampled once per frame into linear keys, the way a spring easing is baked for
+     playback: 61 keys over one second at 60 frames per second on two channels. -->
+<pagx width="300" height="100">
+  <Layer id="dot" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+  </Layer>
+  <Animations>
+    <Animation id="spring" duration="60" frameRate="60">
+      <Object target="dot">
+        <Channel name="x" type="float">
+          <Key time="0" value="0"/>
+          <Key time="1" value="23.937"/>
+          <Key time="2" value="53.763"/>
+          <Key time="3" value="86.678"/>
+          <Key time="4" value="120.211"/>
+          <Key time="5" value="152.3"/>
+          <Key time="6" value="181.344"/>
+          <Key time="7" value="206.207"/>
+          <Key time="8" value="226.202"/>
+          <Key time="9" value="241.051"/>
+          <Key time="10" value="250.823"/>
+          <Key time="11" value="255.871"/>
+          <Key time="12" value="256.758"/>
+          <Key time="13" value="254.187"/>
+          <Key time="14" value="248.934"/>
+          <Key time="15" value="241.79"/>
+          <Key time="16" value="233.514"/>
+          <Key time="17" value="224.79"/>
+          <Key time="18" value="216.208"/>
+          <Key time="19" value="208.24"/>
+          <Key time="20" value="201.237"/>
+          <Key time="21" value="195.432"/>
+          <Key time="22" value="190.945"/>
+          <Key time="23" value="187.797"/>
+          <Key time="24" value="185.928"/>
+          <Key time="25" value="185.216"/>
+          <Key time="26" value="185.492"/>
+          <Key time="27" value="186.561"/>
+          <Key time="28" value="188.217"/>
+          <Key time="29" value="190.257"/>
+          <Key time="30" value="192.493"/>
+          <Key time="31" value="194.76"/>
+          <Key time="32" value="196.921"/>
+          <Key time="33" value="198.869"/>
+          <Key time="34" value="200.529"/>
+          <Key time="35" value="201.858"/>
+          <Key time="36" value="202.838"/>
+          <Key time="37" value="203.475"/>
+          <Key time="38" value="203.795"/>
+          <Key time="39" value="203.837"/>
+          <Key time="40" value="203.648"/>
+          <Key time="41" value="203.281"/>
+          <Key time="42" value="202.79"/>
+          <Key time="43" value="202.227"/>
+          <Key time="44" value="201.635"/>
+          <Key time="45" value="201.057"/>
+          <Key time="46" value="200.521"/>
+          <Key time="47" value="200.053"/>
+          <Key time="48" value="199.666"/>
+          <Key time="49" value="199.369"/>
+          <Key time="50" value="199.162"/>
+          <Key time="51" value="199.042"/>
+          <Key time="52" value="198.999"/>
+          <Key time="53" value="199.022"/>
+          <Key time="54" value="199.097"/>
+          <Key time="55" value="199.212"/>
+          <Key time="56" value="199.351"/>
+          <Key time="57" value="199.503"/>
+          <Key time="58" value="199.656"/>
+          <Key time="59" value="199.802"/>
+          <Key time="60" value="199.932"/>
+        </Channel>
+        <Channel name="scale.x" type="float">
+          <Key time="0" value="0.5"/>
+          <Key time="1" value="0.56"/>
+          <Key time="2" value="0.634"/>
+          <Key time="3" value="0.717"/>
+          <Key time="4" value="0.801"/>
+          <Key time="5" value="0.881"/>
+          <Key time="6" value="0.953"/>
+          <Key time="7" value="1.016"/>
+          <Key time="8" value="1.066"/>
+          <Key time="9" value="1.103"/>
+          <Key time="10" value="1.127"/>
+          <Key time="11" value="1.14"/>
+          <Key time="12" value="1.142"/>
+          <Key time="13" value="1.135"/>
+          <Key time="14" value="1.122"/>
+          <Key time="15" value="1.104"/>
+          <Key time="16" value="1.084"/>
+          <Key time="17" value="1.062"/>
+          <Key time="18" value="1.041"/>
+          <Key time="19" value="1.021"/>
+          <Key time="20" value="1.003"/>
+          <Key time="21" value="0.989"/>
+          <Key time="22" value="0.977"/>
+          <Key time="23" value="0.969"/>
+          <Key time="24" value="0.965"/>
+          <Key time="25" value="0.963"/>
+          <Key time="26" value="0.964"/>
+          <Key time="27" value="0.966"/>
+          <Key time="28" value="0.971"/>
+          <Key time="29" value="0.976"/>
+          <Key time="30" value="0.981"/>
+          <Key time="31" value="0.987"/>
+          <Key time="32" value="0.992"/>
+          <Key time="33" value="0.997"/>
+          <Key time="34" value="1.001"/>
+          <Key time="35" value="1.005"/>
+          <Key time="36" value="1.007"/>
+          <Key time="37" value="1.009"/>
+          <Key time="38" value="1.009"/>
+          <Key time="39" value="1.01"/>
+          <Key time="40" value="1.009"/>
+          <Key time="41" value="1.008"/>
+          <Key time="42" value="1.007"/>
+          <Key time="43" value="1.006"/>
+          <Key time="44" value="1.004"/>
+          <Key time="45" value="1.003"/>
+          <Key time="46" value="1.001"/>
+          <Key time="47" value="1"/>
+          <Key time="48" value="0.999"/>
+          <Key time="49" value="0.998"/>
+          <Key time="50" value="0.998"/>
+          <Key time="51" value="0.998"/>
+          <Key time="52" value="0.997"/>
+          <Key time="53" value="0.998"/>
+          <Key time="54" value="0.998"/>
+          <Key time="55" value="0.998"/>
+          <Key time="56" value="0.998"/>
+          <Key time="57" value="0.999"/>
+          <Key time="58" value="0.999"/>
+          <Key time="59" value="1"/>
+          <Key time="60" value="1"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

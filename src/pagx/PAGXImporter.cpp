@@ -561,6 +561,10 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
   if (!scaleStr.empty()) {
     layer->scale = ParsePoint(scaleStr);
   }
+  // Per-axis spellings of the same 2D transform; when both forms are present the per-axis one wins.
+  layer->rotation = GetFloatAttribute(node, "rotationZ", layer->rotation, doc);
+  layer->scale.x = GetFloatAttribute(node, "scaleX", layer->scale.x, doc);
+  layer->scale.y = GetFloatAttribute(node, "scaleY", layer->scale.y, doc);
   layer->skew = GetFloatAttribute(node, "skew", Default<Layer>().skew, doc);
   layer->skewAxis = GetFloatAttribute(node, "skewAxis", Default<Layer>().skewAxis, doc);
   layer->startTime = GetFloatAttribute(node, "startTime", Default<Layer>().startTime, doc);

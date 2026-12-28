@@ -374,6 +374,60 @@ destinationBytesPerImage:width * height * 4];
   [target releaseTarget];
 }
 
+/**
+ * Animated channels written into the exported PAG binary drive the default timeline on the device:
+ * a layer moves, turns with rotation.z, fades, and a fill color and a rectangle width change
+ * between the start, the middle and the end of the timeline.
+ */
+- (void)testAnimationChannels {
+  NSURL* url = [[NSBundle bundleForClass:[PAGXBindingTests class]] URLForResource:@"channels"
+                                                                    withExtension:@"pag"];
+  XCTAssertNotNil(url);
+  auto scene = [PAGXScene sceneWithPath:url.path];
+  XCTAssertNotNil(scene);
+  auto target = [[PAGXRenderTarget alloc] initWithScene:scene];
+  XCTAssertNotNil(target);
+  auto size = CGSizeMake(TestWidth, TestHeight);
+  [target setProgress:0];
+  auto start = [self snapshotPixels:[target snapshotWithSize:size]];
+  [target setProgress:0.5];
+  auto middle = [self snapshotPixels:[target snapshotWithSize:size]];
+  [target setProgress:1];
+  auto end = [self snapshotPixels:[target snapshotWithSize:size]];
+  XCTAssertNotNil(start);
+  XCTAssertNotNil(middle);
+  XCTAssertNotNil(end);
+
+  [self assertPixels:start width:TestWidth x:10 y:10 r:255 g:0 b:0 a:255];
+  [self assertAlpha:middle width:TestWidth x:10 y:10 alpha:0];
+  [self assertPixels:middle width:TestWidth x:60 y:10 r:255 g:0 b:0 a:255];
+  [self assertPixels:end width:TestWidth x:110 y:10 r:255 g:0 b:0 a:255];
+  [self assertAlpha:end width:TestWidth x:10 y:10 alpha:0];
+
+  [self assertPixels:start width:TestWidth x:15 y:60 r:0 g:255 b:0 a:255];
+  [self assertAlpha:start width:TestWidth x:40 y:35 alpha:0];
+  [self assertAlpha:middle width:TestWidth x:15 y:60 alpha:0];
+  [self assertAlpha:end width:TestWidth x:15 y:60 alpha:0];
+  [self assertPixels:end width:TestWidth x:40 y:35 r:0 g:255 b:0 a:255];
+
+  [self assertPixels:start width:TestWidth x:110 y:50 r:0 g:0 b:255 a:255];
+  auto fading = PixelAt(middle, TestWidth, 110, 50)[3];
+  XCTAssertTrue(fading > 100 && fading < 160, @"Alpha %d.", fading);
+  [self assertAlpha:end width:TestWidth x:110 y:50 alpha:0];
+
+  [self assertPixels:start width:TestWidth x:10 y:120 r:255 g:0 b:0 a:255];
+  auto mixed = PixelAt(middle, TestWidth, 10, 120);
+  XCTAssertTrue(mixed[0] > 60 && mixed[0] < 200 && mixed[1] > 60 && mixed[1] < 200,
+                @"Color %02x%02x%02x.", mixed[0], mixed[1], mixed[2]);
+  [self assertPixels:end width:TestWidth x:10 y:120 r:0 g:255 b:0 a:255];
+
+  [self assertAlpha:start width:TestWidth x:90 y:120 alpha:0];
+  [self assertPixels:middle width:TestWidth x:90 y:120 r:0 g:0 b:0 a:255];
+  [self assertAlpha:middle width:TestWidth x:130 y:120 alpha:0];
+  [self assertPixels:end width:TestWidth x:130 y:120 r:0 g:0 b:0 a:255];
+  [target releaseTarget];
+}
+
 - (void)testHitTest {
   auto scene = [self loadScene];
   auto target = [[PAGXRenderTarget alloc] initWithScene:scene];

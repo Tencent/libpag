@@ -286,7 +286,9 @@ struct LayerRuntimeTarget : RuntimeTarget {
       recompose();
       return true;
     }
-    if (channel == "skew" || channel == "skewAxis" || channel == "rotation") {
+    // "rotation.z" is the per-axis spelling of the 2D rotation, so it drives the same state.
+    if (channel == "skew" || channel == "skewAxis" || channel == "rotation" ||
+        channel == "rotation.z") {
       const auto* v = std::get_if<float>(&value);
       if (v == nullptr) {
         return false;
@@ -309,7 +311,7 @@ struct LayerRuntimeTarget : RuntimeTarget {
     if (channel == "x" || channel == "y" || channel == "matrix" || channel == "matrix3D" ||
         channel == "anchor.x" || channel == "anchor.y" || channel == "scale.x" ||
         channel == "scale.y" || channel == "skew" || channel == "skewAxis" ||
-        channel == "rotation") {
+        channel == "rotation" || channel == "rotation.z") {
       return true;
     }
     return RuntimeTarget::hasWriter(channel);

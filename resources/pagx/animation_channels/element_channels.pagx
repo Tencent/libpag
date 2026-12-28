@@ -1,0 +1,356 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- One target element per animated channel of the elements inside a layer: group transforms,
+     geometry, painters, trim paths, text range selectors, filters and layer styles. Every element
+     starts at its static attribute values, and every channel runs for one second at 60 frames
+     per second, so the tests can sample it at the start, the middle and the end. -->
+<pagx width="400" height="400">
+  <Layer id="groups" width="200" height="40">
+    <Group id="slideX">
+      <Rectangle width="20" height="20"/>
+      <Fill color="#FF3B30"/>
+    </Group>
+    <Group id="slideY">
+      <Rectangle width="20" height="20"/>
+      <Fill color="#FF9500"/>
+    </Group>
+    <Group id="turn" anchor="10,10">
+      <Rectangle width="20" height="20"/>
+      <Fill color="#FFCC00"/>
+    </Group>
+    <Group id="widen">
+      <Rectangle width="20" height="20"/>
+      <Fill color="#34C759"/>
+    </Group>
+    <Group id="flatten">
+      <Rectangle width="20" height="20"/>
+      <Fill color="#007AFF"/>
+    </Group>
+  </Layer>
+  <Layer id="shapes" width="200" height="200">
+    <Rectangle id="growWidth" position="20,20" size="40,40"/>
+    <Rectangle id="growHeight" position="80,20" size="40,40"/>
+    <Rectangle id="rounded" position="140,20" size="40,40"/>
+    <Fill id="tint" color="#FF0000"/>
+    <Stroke id="outline" color="#000000" width="1"/>
+  </Layer>
+  <Layer id="trimmed" width="100" height="100">
+    <Ellipse position="50,50" size="80,80"/>
+    <TrimPath id="trim" start="0" end="1"/>
+    <Stroke color="#000000" width="4"/>
+  </Layer>
+  <Layer id="clipShape">
+    <Rectangle id="clipRect" position="20,20" size="40,40" roundness="8"/>
+    <Fill color="#FFFFFF"/>
+  </Layer>
+  <Layer id="clipped" width="100" height="100" mask="@clipShape">
+    <Rectangle width="100" height="100"/>
+    <Fill color="#34C759"/>
+  </Layer>
+  <Layer id="caption" width="200" height="40">
+    <Text text="ABCD" fontFamily="Noto Sans SC" fontSize="24"/>
+    <Fill color="#000000"/>
+    <TextModifier position="0,10" alpha="0.5">
+      <RangeSelector id="unit" unit="index" start="0" end="1" shape="square"/>
+    </TextModifier>
+  </Layer>
+  <Layer id="blurred" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+    <BlurFilter id="blur" blurX="0" blurY="0"/>
+  </Layer>
+  <Layer id="shadowed" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+    <DropShadowStyle id="dropShadow" offsetX="0" offsetY="0" blurX="0" blurY="0" color="#000000"/>
+    <InnerShadowStyle id="innerShadow" offsetX="0" offsetY="0" blurX="0" blurY="0" color="#000000"/>
+  </Layer>
+  <Layer id="spreadShadowed" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+    <DropShadowStyle id="spreadShadow" offsetX="0" offsetY="0" blurX="4" blurY="4" spread="10" color="#000000"/>
+  </Layer>
+  <Layer id="innerShadowed" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+    <InnerShadowFilter id="innerShadowFilter" offsetX="0" offsetY="0" blurX="0" blurY="0" color="#000000" shadowOnly="true"/>
+  </Layer>
+  <Layer id="frosted" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#80FFFFFF"/>
+    <BackgroundBlurStyle id="backdrop" blurX="0" blurY="0"/>
+  </Layer>
+  <Layer id="glassy" width="40" height="40">
+    <Rectangle width="40" height="40" roundness="10"/>
+    <Fill color="#80FFFFFF"/>
+    <GlassStyle id="glass" refraction="80" depth="20" frost="5" dispersion="50" splay="0" lightAngle="45" lightIntensity="80"/>
+  </Layer>
+  <Layer id="grainy" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+    <NoiseStyle id="monoNoise" mode="mono" size="4" density="0.5" color="#000000"/>
+  </Layer>
+  <Layer id="grainyDuo" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+    <NoiseStyle id="duoNoise" mode="duo" firstColor="#000000" secondColor="#FFFFFF"/>
+  </Layer>
+  <Layer id="grainyMulti" width="40" height="40">
+    <Rectangle width="40" height="40"/>
+    <Fill color="#FF3B30"/>
+    <NoiseStyle id="multiNoise" mode="multi" opacity="0.15"/>
+  </Layer>
+  <Animations>
+    <Animation id="motion" duration="60" frameRate="60">
+      <Object target="slideX">
+        <Channel name="position.x" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="50"/>
+        </Channel>
+      </Object>
+      <Object target="slideY">
+        <Channel name="position.y" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="40"/>
+        </Channel>
+      </Object>
+      <Object target="turn">
+        <Channel name="rotation" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="90"/>
+        </Channel>
+      </Object>
+      <Object target="widen">
+        <Channel name="scale.x" type="float">
+          <Key time="0" value="1"/>
+          <Key time="60" value="2"/>
+        </Channel>
+      </Object>
+      <Object target="flatten">
+        <Channel name="scale.y" type="float">
+          <Key time="0" value="1"/>
+          <Key time="60" value="0.5"/>
+        </Channel>
+      </Object>
+      <Object target="growWidth">
+        <Channel name="size.width" type="float">
+          <Key time="0" value="40"/>
+          <Key time="60" value="80"/>
+        </Channel>
+        <Channel name="position.x" type="float">
+          <Key time="0" value="20"/>
+          <Key time="60" value="40"/>
+        </Channel>
+      </Object>
+      <Object target="growHeight">
+        <Channel name="size.height" type="float">
+          <Key time="0" value="40"/>
+          <Key time="60" value="80"/>
+        </Channel>
+        <Channel name="position.y" type="float">
+          <Key time="0" value="20"/>
+          <Key time="60" value="40"/>
+        </Channel>
+      </Object>
+      <Object target="rounded">
+        <Channel name="roundness" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="20"/>
+        </Channel>
+      </Object>
+      <Object target="tint">
+        <Channel name="color" type="color">
+          <Key time="0" value="#FF0000"/>
+          <Key time="60" value="#0000FF"/>
+        </Channel>
+      </Object>
+      <Object target="outline">
+        <Channel name="width" type="float">
+          <Key time="0" value="1"/>
+          <Key time="60" value="9"/>
+        </Channel>
+        <Channel name="color" type="color">
+          <Key time="0" value="#000000"/>
+          <Key time="60" value="#00FF00"/>
+        </Channel>
+      </Object>
+      <Object target="trim">
+        <Channel name="start" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="0.25"/>
+        </Channel>
+        <Channel name="end" type="float">
+          <Key time="0" value="1"/>
+          <Key time="60" value="0.5"/>
+        </Channel>
+      </Object>
+      <Object target="clipRect">
+        <Channel name="size.width" type="float">
+          <Key time="0" value="40"/>
+          <Key time="60" value="80"/>
+        </Channel>
+        <Channel name="position.x" type="float">
+          <Key time="0" value="20"/>
+          <Key time="60" value="40"/>
+        </Channel>
+      </Object>
+      <Object target="unit">
+        <Channel name="weight" type="float">
+          <Key time="0" value="1"/>
+          <Key time="60" value="0"/>
+        </Channel>
+      </Object>
+      <Object target="blur">
+        <Channel name="blurX" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="8"/>
+        </Channel>
+        <Channel name="blurY" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="6"/>
+        </Channel>
+      </Object>
+      <Object target="dropShadow">
+        <Channel name="offsetX" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="6"/>
+        </Channel>
+        <Channel name="offsetY" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="4"/>
+        </Channel>
+        <Channel name="blurX" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="8"/>
+        </Channel>
+        <Channel name="blurY" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="6"/>
+        </Channel>
+        <Channel name="color" type="color">
+          <Key time="0" value="#000000"/>
+          <Key time="60" value="#FF0000"/>
+        </Channel>
+      </Object>
+      <Object target="innerShadow">
+        <Channel name="offsetX" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="6"/>
+        </Channel>
+        <Channel name="offsetY" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="4"/>
+        </Channel>
+        <Channel name="blurX" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="8"/>
+        </Channel>
+        <Channel name="blurY" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="6"/>
+        </Channel>
+        <Channel name="color" type="color">
+          <Key time="0" value="#000000"/>
+          <Key time="60" value="#0000FF"/>
+        </Channel>
+      </Object>
+      <Object target="spreadShadow">
+        <Channel name="spread" type="float">
+          <Key time="0" value="10"/>
+          <Key time="60" value="50"/>
+        </Channel>
+      </Object>
+      <Object target="innerShadowFilter">
+        <Channel name="offsetX" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="6"/>
+        </Channel>
+        <Channel name="offsetY" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="4"/>
+        </Channel>
+        <Channel name="blurX" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="8"/>
+        </Channel>
+        <Channel name="blurY" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="6"/>
+        </Channel>
+        <Channel name="color" type="color">
+          <Key time="0" value="#000000"/>
+          <Key time="60" value="#00FF00"/>
+        </Channel>
+      </Object>
+      <Object target="backdrop">
+        <Channel name="blurX" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="10"/>
+        </Channel>
+        <Channel name="blurY" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="8"/>
+        </Channel>
+      </Object>
+      <Object target="glass">
+        <Channel name="refraction" type="float">
+          <Key time="0" value="80"/>
+          <Key time="60" value="40"/>
+        </Channel>
+        <Channel name="depth" type="float">
+          <Key time="0" value="20"/>
+          <Key time="60" value="40"/>
+        </Channel>
+        <Channel name="frost" type="float">
+          <Key time="0" value="5"/>
+          <Key time="60" value="25"/>
+        </Channel>
+        <Channel name="dispersion" type="float">
+          <Key time="0" value="50"/>
+          <Key time="60" value="10"/>
+        </Channel>
+        <Channel name="splay" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="50"/>
+        </Channel>
+        <Channel name="lightAngle" type="float">
+          <Key time="0" value="45"/>
+          <Key time="60" value="-45"/>
+        </Channel>
+        <Channel name="lightIntensity" type="float">
+          <Key time="0" value="80"/>
+          <Key time="60" value="20"/>
+        </Channel>
+      </Object>
+      <Object target="monoNoise">
+        <Channel name="size" type="float">
+          <Key time="0" value="4"/>
+          <Key time="60" value="8"/>
+        </Channel>
+        <Channel name="density" type="float">
+          <Key time="0" value="0.5"/>
+          <Key time="60" value="0.9"/>
+        </Channel>
+        <Channel name="color" type="color">
+          <Key time="0" value="#000000"/>
+          <Key time="60" value="#FF0000"/>
+        </Channel>
+      </Object>
+      <Object target="duoNoise">
+        <Channel name="firstColor" type="color">
+          <Key time="0" value="#000000"/>
+          <Key time="60" value="#FF0000"/>
+        </Channel>
+        <Channel name="secondColor" type="color">
+          <Key time="0" value="#FFFFFF"/>
+          <Key time="60" value="#0000FF"/>
+        </Channel>
+      </Object>
+      <Object target="multiNoise">
+        <Channel name="opacity" type="float">
+          <Key time="0" value="0.15"/>
+          <Key time="60" value="0.6"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

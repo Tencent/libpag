@@ -958,7 +958,9 @@ Layer 的子元素按类型自动归类为五个集合：
 | `y` | float | 0 | Y 位置（推荐使用约束属性 `top`） |
 | `anchor` | Point | 0,0 | 变换锚点，语义与 Group 相同（见 §6.7） |
 | `rotation` | float | 0 | 旋转角度（度） |
+| `rotationZ` | float | - | `rotation` 的分轴写法；两者同时设置时以它为准 |
 | `scale` | Point | 1,1 | 缩放 (sx,sy) |
+| `scaleX` / `scaleY` | float | - | `scale` 两个分量的分轴写法；同时设置时以它们为准 |
 | `skew` | float | 0 | 倾斜角度（度） |
 | `skewAxis` | float | 0 | 倾斜轴角度（度） |
 | `matrix` | Matrix | 单位矩阵 | 2D 变换 "a,b,c,d,tx,ty" |
@@ -3135,6 +3137,7 @@ Layer / Group
 | `anchor.x` | float | 变换锚点 X |
 | `anchor.y` | float | 变换锚点 Y |
 | `rotation` | float | 旋转角度 |
+| `rotation.z` | float | `rotation` 的分轴写法，驱动同一个旋转 |
 | `scale.x` | float | 缩放 X |
 | `scale.y` | float | 缩放 Y |
 | `skew` | float | 倾斜角度 |

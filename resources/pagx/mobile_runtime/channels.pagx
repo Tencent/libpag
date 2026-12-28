@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Animated channels checked by pixels in the binding tests. channels.pag is this document exported
+     to a PAG binary with the pagx export command, the form an asset reaches the device in. Every channel runs
+     for one second, so progress 0, 0.5 and 1 sample its start, middle and end:
+       mover    x 0 -> 100, a red square along the top edge
+       spinner  rotation.z 0 -> 90 about its center (40, 60), a green bar turning upright
+       fader    alpha 1 -> 0, a blue square
+       tint     color red -> green on the bottom left square
+       bar      size.width 20 -> 100 with position.x 10 -> 50, a black bar growing to the right -->
+<pagx width="160" height="160">
+  <Layer id="mover" width="20" height="20">
+    <Rectangle width="20" height="20"/>
+    <Fill color="#FF0000"/>
+  </Layer>
+  <Layer id="spinner" x="40" y="60" width="60" height="20" anchor="30,10">
+    <Rectangle width="60" height="20"/>
+    <Fill color="#00FF00"/>
+  </Layer>
+  <Layer id="fader" x="100" y="40" width="20" height="20">
+    <Rectangle width="20" height="20"/>
+    <Fill color="#0000FF"/>
+  </Layer>
+  <Layer x="0" y="110" width="20" height="20">
+    <Rectangle width="20" height="20"/>
+    <Fill id="tint" color="#FF0000"/>
+  </Layer>
+  <Layer x="40" y="110" width="100" height="20">
+    <Rectangle id="bar" position="10,10" size="20,20"/>
+    <Fill color="#000000"/>
+  </Layer>
+  <Animations>
+    <Animation id="motion" duration="60" frameRate="60">
+      <Object target="mover">
+        <Channel name="x" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="100"/>
+        </Channel>
+      </Object>
+      <Object target="spinner">
+        <Channel name="rotation.z" type="float">
+          <Key time="0" value="0"/>
+          <Key time="60" value="90"/>
+        </Channel>
+      </Object>
+      <Object target="fader">
+        <Channel name="alpha" type="float">
+          <Key time="0" value="1"/>
+          <Key time="60" value="0"/>
+        </Channel>
+      </Object>
+      <Object target="tint">
+        <Channel name="color" type="color">
+          <Key time="0" value="#FF0000"/>
+          <Key time="60" value="#00FF00"/>
+        </Channel>
+      </Object>
+      <Object target="bar">
+        <Channel name="size.width" type="float">
+          <Key time="0" value="20"/>
+          <Key time="60" value="100"/>
+        </Channel>
+        <Channel name="position.x" type="float">
+          <Key time="0" value="10"/>
+          <Key time="60" value="50"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

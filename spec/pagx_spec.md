@@ -958,7 +958,9 @@ Layer child elements are automatically categorized into five collections by type
 | `y` | float | 0 | Y position (prefer constraint attribute `top`) |
 | `anchor` | Point | 0,0 | Transform anchor, same semantics as Group (see §6.7) |
 | `rotation` | float | 0 | Rotation angle (degrees) |
+| `rotationZ` | float | - | Per-axis spelling of `rotation`; overrides it when both are set |
 | `scale` | Point | 1,1 | Scale (sx,sy) |
+| `scaleX` / `scaleY` | float | - | Per-axis spelling of the `scale` components; overrides them when both are set |
 | `skew` | float | 0 | Skew angle (degrees) |
 | `skewAxis` | float | 0 | Skew axis angle (degrees) |
 | `matrix` | Matrix | identity matrix | 2D transform "a,b,c,d,tx,ty" |
@@ -3141,6 +3143,7 @@ The following lists all node channels that can be driven via `<Channel>` (animat
 | `anchor.x` | float | Transform anchor X |
 | `anchor.y` | float | Transform anchor Y |
 | `rotation` | float | Rotation angle |
+| `rotation.z` | float | Per-axis spelling of `rotation`; drives the same rotation |
 | `scale.x` | float | Scale X |
 | `scale.y` | float | Scale Y |
 | `skew` | float | Skew angle |
