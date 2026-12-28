@@ -45,16 +45,59 @@ std::string Attr(const char* key, float value) {
 std::string RectAttrs(const Rect& r) {
   return Attr("x", r.x) + Attr("y", r.y) + Attr("width", r.width) + Attr("height", r.height);
 }
+
+// Measure only paths that actually reach a painter, after resolving modifiers and group
+// geometry. The outer box is conservative for curves and miter joins.
+void Include(Rect* bounds, const Rect& box) {
+  if (!bounds || box.isEmpty() || !std::isfinite(box.x) || !std::isfinite(box.y) ||
+      !std::isfinite(Right(box)) || !std::isfinite(Bottom(box)))
+    return;
+  if (bounds->isEmpty()) *bounds = box;
+  else
+    *bounds = Rect::MakeLTRB(std::min(bounds->x, box.x), std::min(bounds->y, box.y),
+                             std::max(Right(*bounds), Right(box)),
+                             std::max(Bottom(*bounds), Bottom(box)));
+}
+
+Rect PaintedGeometry(const Element* element, const Stroke* stroke) {
+  auto box = *GeometryBounds(element);
+  if (!stroke || stroke->align == StrokeAlign::Inside) return box;
+  auto pad = stroke->width * (stroke->align == StrokeAlign::Outside ? 1.f : 0.5f);
+  if (element->nodeType() == NodeType::Path) {
+    float factor = stroke->cap == LineCap::Square ? std::sqrt(2.f) : 1.f;
+    if (stroke->join == LineJoin::Miter) factor = std::max(factor, stroke->miterLimit);
+    pad *= factor;
+  }
+  return {box.x - pad, box.y - pad, box.width + 2 * pad, box.height + 2 * pad};
+}
+
 class SvgWriter {
  public:
   explicit SvgWriter(Converter& converter) : converter(converter) {
   }
-  std::optional<SvgContent> write(const Layer* root, std::optional<MaskType> mask = {}) {
+  std::optional<SvgContent> write(const Layer* root, Rect& viewport,
+                                  std::optional<MaskType> mask = {}) {
     auto m = converter.placement(root);
-    auto box = converter.parentBounds(root);
     Point origin = Translation(m) ? Point{m.tx, m.ty} : Point{};
-    auto body = layer(root, mask, origin);
+    // Only supply a missing dimension. An authored zero or percentage is a layout decision.
+    bool measureX =
+        viewport.width <= 0 && !std::isfinite(root->width) && !std::isfinite(root->percentWidth);
+    bool measureY =
+        viewport.height <= 0 && !std::isfinite(root->height) && !std::isfinite(root->percentHeight);
+    Rect ink;
+    auto body = layer(root, mask, origin, false, measureX || measureY ? &ink : nullptr);
     if (failed || body.empty()) return {};
+    if (!ink.isEmpty()) {
+      if (measureX) {
+        viewport.x = ink.x + origin.x;
+        viewport.width = ink.width;
+      }
+      if (measureY) {
+        viewport.y = ink.y + origin.y;
+        viewport.height = ink.height;
+      }
+    }
+    auto box = viewport;
     box.x -= origin.x;
     box.y -= origin.y;
     box.width = std::max(box.width, 0.01f);
@@ -212,13 +255,13 @@ class SvgWriter {
       if (IsGeometry(e->nodeType())) out.push_back(resolver.transformGeometry(e, matrix));
     return true;
   }
-  std::string scope(const std::vector<Element*>& elements, bool contour) {
+  std::string scope(const std::vector<Element*>& elements, bool contour, Rect* ink) {
     bool modifiers = std::any_of(elements.begin(), elements.end(), [](auto* e) {
       auto t = e->nodeType();
       return t == NodeType::MergePath || t == NodeType::RoundCorner || t == NodeType::TrimPath ||
              t == NodeType::Polystar;
     });
-    if (!modifiers) return paintScope(elements, contour);
+    if (!modifiers) return paintScope(elements, contour, ink);
     if (!scratch) scratch = PAGXDocument::Make(1, 1);
     ModifierResolver resolver(scratch.get());
     std::vector<Element*> flat;
@@ -233,9 +276,9 @@ class SvgWriter {
         return {};
       }
     }
-    return paintScope(resolver.resolve(flat), contour);
+    return paintScope(resolver.resolve(flat), contour, ink);
   }
-  std::string paintScope(const std::vector<Element*>& elements, bool contour) {
+  std::string paintScope(const std::vector<Element*>& elements, bool contour, Rect* ink) {
     auto paintersLeft = std::count_if(elements.begin(), elements.end(), [](auto* e) {
       return e->nodeType() == NodeType::Fill || e->nodeType() == NodeType::Stroke;
     });
@@ -250,8 +293,10 @@ class SvgWriter {
       } else if (e->nodeType() == NodeType::Group) {
         if (!tick()) return {};
         auto* g = static_cast<const Group*>(e);
-        auto inner = scope(g->elements, contour);
+        Rect groupInk;
+        auto inner = scope(g->elements, contour, ink ? &groupInk : nullptr);
         auto m = BuildGroupMatrix(g);
+        if (!groupInk.isEmpty() && (contour || g->alpha > 0)) Include(ink, MapBounds(m, groupInk));
         std::string attrs;
         if (!m.isIdentity()) attrs += Attr("transform", MatrixCSS(m));
         if (!contour && g->alpha < 1) attrs += Attr("opacity", Alpha(g->alpha));
@@ -279,6 +324,7 @@ class SvgWriter {
         auto* stroke = e->nodeType() == NodeType::Stroke ? static_cast<const Stroke*>(e) : nullptr;
         for (auto& [element, shape] : paths) {
           if (!tick()) return {};
+          if (ink) Include(ink, PaintedGeometry(element, stroke));
           body += shape + p + strokeClip(element, shape, stroke) + "/>";
         }
       } else {
@@ -289,22 +335,31 @@ class SvgWriter {
     return body;
   }
   std::string layer(const Layer* l, std::optional<MaskType> mask, Point origin = {},
-                    bool flow = false) {
+                    bool flow = false, Rect* bounds = nullptr) {
     if (!tick() || !active.insert(l).second ||
         (mask && (l->mask || !l->styles.empty() || !l->filters.empty()))) {
       failed = true;
       return {};
     }
-    auto body = scope(l->contents, mask == MaskType::Contour);
+    Rect local;
+    Rect* ink = bounds ? &local : nullptr;
+    auto body = scope(l->contents, mask == MaskType::Contour, ink);
     if (l->composition)
       for (auto* c : l->composition->layers)
-        if (converter.visible(c)) body += layer(c, mask, {});
+        if (converter.visible(c)) body += layer(c, mask, {}, false, ink);
     for (auto* c : l->children)
       if (converter.visible(c))
         body += layer(c, mask, {},
                       l->layout != LayoutMode::None && FlowItem(c) && !std::isfinite(c->left) &&
-                          !std::isfinite(c->top));
+                          !std::isfinite(c->top),
+                      ink);
     if (l->hasScrollRect && !body.empty()) {
+      if (ink && !local.isEmpty()) {
+        const auto& r = l->scrollRect;
+        local = Rect::MakeLTRB(std::max(local.x, r.x) - r.x, std::max(local.y, r.y) - r.y,
+                               std::min(Right(local), Right(r)) - r.x,
+                               std::min(Bottom(local), Bottom(r)) - r.y);
+      }
       auto cid = id();
       defs += "<clipPath" + Attr("id", cid) + "><rect" + RectAttrs(l->scrollRect) + "/></clipPath>";
       body = "<g" + Attr("clip-path", "url(#" + cid + ")") + ">" + body + "</g>";
@@ -316,6 +371,7 @@ class SvgWriter {
     auto m = flow ? BuildLayerMatrix(l) : converter.placement(l);
     m.tx -= origin.x;
     m.ty -= origin.y;
+    if (!local.isEmpty()) Include(bounds, MapBounds(m, local));
     std::string attrs;
     if (!m.isIdentity()) attrs += Attr("transform", MatrixCSS(m));
     if (l->alpha < 1 && mask != MaskType::Contour) attrs += Attr("opacity", Alpha(l->alpha));
@@ -341,15 +397,16 @@ class SvgWriter {
   }
 };
 }  // namespace
-std::optional<SvgContent> Converter::svg(const Layer* l) {
-  return SvgWriter(*this).write(l);
+std::optional<SvgContent> Converter::svg(const Layer* l, Rect& viewport) {
+  return SvgWriter(*this).write(l, viewport);
 }
 
 // A CSS image keeps the mask independent of the editable DOM below it. Pin the painted
 // rectangle in the parent's coordinate system so it neither tiles nor scales with its host.
 Style Converter::maskStyle(const Layer* layer, const Rect& bounds) {
   auto* mask = layer->mask;
-  auto content = SvgWriter(*this).write(mask, layer->maskType);
+  auto box = parentBounds(mask);
+  auto content = SvgWriter(*this).write(mask, box, layer->maskType);
   if (!content) return {};
   auto& view = content->bounds;
   auto xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"" + Number(view.x, 4) + " " +
@@ -357,7 +414,6 @@ Style Converter::maskStyle(const Layer* layer, const Rect& bounds) {
              "\">" + content->body + "</svg>";
   auto image = "url('data:image/svg+xml;base64," +
                Base64Encode(reinterpret_cast<const uint8_t*>(xml.data()), xml.size()) + "')";
-  auto box = parentBounds(mask);
   Style style;
   for (std::string key : {"mask-", "-webkit-mask-"}) {
     style[key + "image"] = image;

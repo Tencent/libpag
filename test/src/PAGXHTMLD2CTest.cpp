@@ -1542,6 +1542,117 @@ CLI_TEST(PAGXHTMLD2CTest, ImagePhasesRetainThemeAndPatternStroke) {
   EXPECT_EQ(border.paintLayer->contents.size(), 2u);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, ImplicitSvgBoundsFollowNestedPaintAndLayerPlacement) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="160" height="90">
+    <Layer width="160" height="90" data-node-type="15">
+      <Layer id="icon" x="30" y="20">
+        <Group position="-6,2">
+          <Group position="1,-4"><Path data="M0 0H8V6H0Z"/><Fill color="#123456"/></Group>
+        </Group>
+        <Group position="10,4"><Path data="M0 0H5V8H0Z"/><Fill color="#FF0000"/></Group>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  options.svgIcons = true;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto root = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(root.children.size(), 1u);
+  const auto& icon = root.children.front();
+  ASSERT_TRUE(icon.svg);
+  EXPECT_EQ(icon.svg->bounds, (pagx::Rect{-5, -2, 20, 14}));
+  EXPECT_EQ(icon.box, (pagx::Rect{25, 18, 20, 14}));
+}
+
+CLI_TEST(PAGXHTMLD2CTest, ImplicitMaskAndConstrainedViewportHaveIndependentBounds) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="100">
+    <Layer width="200" height="100" data-node-type="15">
+      <Layer id="mask" visible="false" x="12" y="3">
+        <Path data="M-2 4H78Q88 4 88 14V54H-2Z"/><Fill color="#FFFFFF"/>
+      </Layer>
+      <Layer id="window" mask="@mask" maskType="contour" left="0" right="0" height="60"
+             layout="horizontal" scrollRect="0,0,200,60">
+        <Layer width="70" height="20"><Text text="Visible"/></Layer>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto root = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(root.children.size(), 1u);
+  const auto& window = root.children.front();
+  ASSERT_TRUE(window.paint.count("mask-image"));
+  EXPECT_EQ(window.paint.at("mask-position"), "10px 7px");
+  EXPECT_EQ(window.paint.at("mask-size"), "90px 50px");
+  EXPECT_EQ(window.box, (pagx::Rect{0, 0, 200, 60}));
+  EXPECT_TRUE(window.clip);
+  ASSERT_EQ(window.children.size(), 1u);
+  EXPECT_EQ(window.children.front().plainText(), "Visible");
+}
+
+CLI_TEST(PAGXHTMLD2CTest, StrokedSvgKeepsItsEmptyFlowSlot) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="100">
+    <Layer width="200" height="100" data-node-type="15" layout="vertical">
+      <Layer id="icon">
+        <Group position="3,5">
+          <Path data="M0 0Q5 8 10 0"/><Stroke color="#FF0000" width="2" join="round"/>
+        </Group>
+      </Layer>
+      <Layer width="70" height="20"><Text text="Next"/></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  options.svgIcons = true;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto root = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(root.children.size(), 2u);
+  const auto& slot = root.children.front();
+  EXPECT_TRUE(slot.flow);
+  EXPECT_LE(slot.box.height, 1);
+  ASSERT_EQ(slot.children.size(), 1u);
+  const auto& vector = slot.children.front();
+  ASSERT_TRUE(vector.svg);
+  EXPECT_FALSE(vector.flow);
+  EXPECT_EQ(vector.svg->bounds, (pagx::Rect{2, 4, 12, 10}));
+  EXPECT_EQ(vector.box, vector.svg->bounds);
+  EXPECT_EQ(root.children.back().plainText(), "Next");
+}
+
+CLI_TEST(PAGXHTMLD2CTest, TransformedImplicitVectorAppliesSoftMaskOnce) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="120" height="80">
+    <Layer width="120" height="80" data-node-type="15" layout="horizontal">
+      <Layer id="mask" visible="false" includeInLayout="false" width="20" height="20">
+        <Rectangle size="20,20" position="10,10"/><Fill alpha="0.5" color="#FFFFFF"/>
+      </Layer>
+      <Layer id="icon" matrix="0.5,0,0,0.5,0,0" mask="@mask">
+        <Group><Path data="M0 0H40V40H0Z"/><Fill color="#224466"/></Group>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  options.svgIcons = true;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 1u);
+  const auto& slot = page.children.front();
+  EXPECT_TRUE(slot.flow);
+  EXPECT_FALSE(slot.paint.count("mask-image"));
+  ASSERT_EQ(slot.children.size(), 1u);
+  const auto& icon = slot.children.front();
+  ASSERT_TRUE(icon.svg);
+  EXPECT_EQ(icon.box, (pagx::Rect{0, 0, 20, 20}));
+  EXPECT_NE(icon.svg->body.find("fill-opacity=\"0.5\""), std::string::npos);
+  EXPECT_NE(icon.svg->body.find("<mask "), std::string::npos);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, ClippedViewportAndSubpixelCurve) {
   auto doc = pagx::PAGXImporter::FromXML(
       R"(<pagx width="360" height="200"><Layer data-node-type="15" name="Page" width="360" height="200" layout="vertical">

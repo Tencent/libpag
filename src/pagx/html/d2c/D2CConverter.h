@@ -154,7 +154,7 @@ class Converter {
   bool graphic(D2CNode& node, const Layer* layer, const Stats& counts, Point offset);
   void imageSource(D2CNode& node, const Layer* layer);
   bool textNode(D2CNode& node, const Layer* layer, float parentWidth);
-  std::optional<SvgContent> svg(const Layer* layer);
+  std::optional<SvgContent> svg(const Layer* layer, Rect& viewport);
   Style maskStyle(const Layer* layer, const Rect& bounds);
   bool isBoxMask(const Layer* layer, const Rect& bounds);
   Rect subtreeExtent(const Layer* layer);

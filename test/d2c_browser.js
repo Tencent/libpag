@@ -736,6 +736,63 @@ async function paintedLayout(browser, cli, out) {
   }
 }
 
+async function implicitVectorBounds(browser, cli, out) {
+  const src = path.join(out, 'implicit.pagx'), dst = path.join(out, 'implicit.html');
+  // The icon spans two groups. The mask viewport is larger than the child it clips.
+  fs.writeFileSync(src, `<pagx width="180" height="80">
+    <Layer id="frame" width="180" height="80" data-node-type="15">
+      <Rectangle position="90,40" size="180,80"/><Fill color="#FFFFFF"/>
+      <Layer id="icon" matrix="1,0,0,1,10,24">
+        <Group><Path data="M2 4H12V24H2Z"/><Fill color="#FF0000"/></Group>
+        <Group position="18,4"><Path data="M0 0H10V20H0Z"/><Fill color="#0000FF"/></Group>
+      </Layer>
+      <Layer id="panel" width="100" height="60" matrix="1,0,0,1,60,10" data-node-type="4">
+        <Layer id="under" data-role="button" x="80" y="40" width="12" height="12">
+          <Rectangle size="12,12" position="6,6"/><Fill color="#FF6600"/>
+        </Layer>
+        <Layer id="mask" name="__clip_mask" visible="false">
+          <Path data="M20 0H80Q100 0 100 20V40Q100 60 80 60H20Q0 60 0 40V20Q0 0 20 0Z"/>
+          <Fill color="#FFFFFF"/>
+        </Layer>
+        <Layer id="clip" name="__clip" layout="horizontal" alignment="start" left="0" right="0" top="0" bottom="0"
+          scrollRect="0,0,100,60" mask="@mask" maskType="contour">
+          <Layer id="tile" width="70" height="30">
+            <Rectangle size="70,30" position="35,15"/><Fill color="#00FF00"/>
+          </Layer>
+        </Layer>
+      </Layer>
+    </Layer></pagx>`);
+  execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', 'none', '--html-svg-icons',
+    '--input', src, '--output', dst]);
+  for (const scale of [1, 2]) {
+    const page = await openPage(browser, dst, 180, 80, scale);
+    try {
+      const png = await page.screenshot({ encoding: 'base64' });
+      const { boxes, pixels, hits } = await page.evaluate(async png => {
+        const boxes = ['icon', 'clip', 'tile'].map(id => {
+          const rect = document.querySelector('.page [data-node-id="' + id + '"]').getBoundingClientRect();
+          return [rect.x, rect.y, rect.width, rect.height];
+        });
+        const img = new Image();
+        img.src = 'data:image/png;base64,' + png;
+        await img.decode();
+        const ctx = new OffscreenCanvas(180, 80).getContext('2d');
+        ctx.drawImage(img, 0, 0, 180, 80);
+        // Both icon paths, the space between them, the clipped corner and the mask interior.
+        const pixels = [[16, 36], [32, 36], [25, 36], [61, 11], [85, 25]].map(([x, y]) =>
+          [...ctx.getImageData(x, y, 1, 1).data]);
+        const hits = [[145, 55], [85, 25]].map(([x, y]) =>
+          document.elementFromPoint(x, y).closest('[data-node-id]')?.dataset.nodeId);
+        return { boxes, pixels, hits };
+      }, png);
+      assert.deepEqual(hits, ['under', 'tile']);
+      assert.deepEqual(boxes, [[12, 28, 26, 20], [60, 10, 100, 60], [60, 10, 70, 30]]);
+      assert.deepEqual(pixels, [[255, 0, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255],
+        [255, 255, 255, 255], [0, 255, 0, 255]]);
+    } finally { await page.close(); }
+  }
+}
+
 async function responsive(browser, args) {
   const [cli, fragmentPair, out] = args;
   assert(out, 'responsive PAGX_CLI FRAGMENT_PAIR OUTPUT_DIR');
@@ -749,6 +806,7 @@ async function responsive(browser, args) {
   await localFlow(browser, cli, out);
   await boundedColumn(browser, cli, out);
   await paintedLayout(browser, cli, out);
+  await implicitVectorBounds(browser, cli, out);
   const near = (v, expected) => assert(Math.abs(v - expected) <= 0.5, v + ' differs from ' + expected);
   const page = await openPage(browser, fragmentPair, 900);
   try {

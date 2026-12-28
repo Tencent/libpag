@@ -391,9 +391,15 @@ bool Converter::graphic(D2CNode& n, const Layer* l, const Stats& counts, Point o
       n.paint["border-radius"] = Pixels(r);
   }
   if (!counts.images && (options.svgIcons || counts.themed) && !(decor && !n.flow && !options.keepDecor)) {
-    n.svg = svg(l);
-    if (n.svg) n.paint.clear();
-    else {
+    n.svg = svg(l, n.assetBounds);
+    if (n.svg) {
+      n.paint.clear();
+      if (n.box.isEmpty() && !n.assetBounds.isEmpty()) {
+        n.box = n.assetBounds;
+        n.box.x += offset.x;
+        n.box.y += offset.y;
+      }
+    } else {
       ++diagnostics->svgFallbacks;
       diagnostics->diagnostics.push_back("vector export fallback: " + l->id);
     }
@@ -576,7 +582,12 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
     if (slot.children.size() == 1 && slot.children[0].kind == Kind::Placeholder &&
         !slot.children[0].useImageAsset) {
       auto& asset = slot.children.front();
-      asset.box = slot.box;
+      if (asset.svg && projected.isEmpty()) {
+        // The SVG measured its own extent in slot coordinates, including the mask.
+        asset.box.x += slot.box.x;
+        asset.box.y += slot.box.y;
+      } else
+        asset.box = slot.box;
       asset.flow = flow;
       SetSizing(asset, l, design);
       out.push_back(std::move(asset));
@@ -584,19 +595,36 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
       out.push_back(std::move(slot));
   } else
     buildLayer(out, l, flow, offset, pw);
-  if (!l->mask || out.size() == first) return;
+  if (out.size() == first) return;
   auto& node = out.back();
-  auto bounds = node.box;
-  bounds.x -= offset.x;
-  bounds.y -= offset.y;
-  // Placement strips generated flow offsets. Restore them only to compare coordinates
-  // with an independently positioned sibling mask, never to position the CSS flex item.
-  if (design && flow && l->includeInLayout) {
-    auto placed = MapBounds(BuildLayerMatrix(l), localBounds(l));
-    bounds.x = placed.x;
-    bounds.y = placed.y;
+  if (l->mask) {
+    auto bounds = node.box;
+    bounds.x -= offset.x;
+    bounds.y -= offset.y;
+    // Placement strips generated flow offsets. Restore them only to compare coordinates
+    // with an independently positioned sibling mask, never to position the CSS flex item.
+    if (design && flow && l->includeInLayout) {
+      auto placed = MapBounds(BuildLayerMatrix(l), localBounds(l));
+      bounds.x = placed.x;
+      bounds.y = placed.y;
+    }
+    if (!applyMask(node, l, bounds)) node = maskedAsset(l, flow, offset);
   }
-  if (!applyMask(node, l, bounds)) node = maskedAsset(l, flow, offset);
+  // Unmeasured flow artwork can overflow its slot. A measured drawing must not change
+  // the flex basis or move following text. The vector already contains any sibling mask.
+  if (flow && node.flow && node.svg && !node.box.isEmpty() && parentBounds(l).isEmpty()) {
+    D2CNode slot;
+    slot.box = parentBounds(l);
+    slot.box.x += offset.x;
+    slot.box.y += offset.y;
+    slot.flow = true;
+    SetSizing(slot, l, design);
+    node.flow = false;
+    node.box.x -= slot.box.x;
+    node.box.y -= slot.box.y;
+    slot.children.push_back(std::move(node));
+    node = std::move(slot);
+  }
 }
 
 bool Converter::applyMask(D2CNode& n, const Layer* l, const Rect& bounds) {
@@ -675,6 +703,28 @@ void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow,
     }
   }
   n.paint = containerPaint(l, r, splitPaint || expandComposition);
+  // A viewport pinned on both sides of an axis can be larger than its children.
+  // Keep the scroll origin separate from the local origin used for child placement.
+  if (design && l->hasScrollRect && !l->scrollRect.isEmpty() && Translation(m)) {
+    if (!std::isfinite(l->width) && !std::isfinite(l->percentWidth) && std::isfinite(l->left) &&
+        std::isfinite(l->right)) {
+      r.x = 0;
+      n.box.x = offset.x + m.tx;
+      n.box.width = l->scrollRect.width;
+      n.clip = true;
+    }
+    if (!std::isfinite(l->height) && !std::isfinite(l->percentHeight) && std::isfinite(l->top) &&
+        std::isfinite(l->bottom)) {
+      r.y = 0;
+      n.box.y = offset.y + m.ty;
+      n.box.height = l->scrollRect.height;
+      n.clip = true;
+    }
+    // Enlarging a transparent viewport must not introduce a hit target over its siblings.
+    if (n.clip && l->contents.empty() && !l->composition && !HasInteraction(l) &&
+        n.component.empty() && n.paint.empty())
+      n.passThrough = true;
+  }
   auto clipBounds = l->hasScrollRect ? l->scrollRect : r;
   if (ex.clip) {
     for (auto child : ex.children)
@@ -702,8 +752,10 @@ void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow,
     // An otherwise empty mask group may have no size or a union larger than the mask.
     // Moving its viewport must not move any child in parent space.
     auto box = parentBounds(l->mask);
-    n.box = {offset.x + box.x, offset.y + box.y, box.width, box.height};
-    childOffset = {m.tx - box.x, m.ty - box.y};
+    if (!box.isEmpty()) {
+      n.box = {offset.x + box.x, offset.y + box.y, box.width, box.height};
+      childOffset = {m.tx - box.x, m.ty - box.y};
+    }
   }
   if (n.clip && l->hasScrollRect && (l->scrollRect.x != 0 || l->scrollRect.y != 0)) {
     childOffset = {-l->scrollRect.x, -l->scrollRect.y};
