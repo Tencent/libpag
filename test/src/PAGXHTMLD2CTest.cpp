@@ -1680,6 +1680,38 @@ CLI_TEST(PAGXHTMLD2CTest, KeepsIrregularMeasuredItemsLocal) {
   EXPECT_FALSE(report.diagnostics.empty());
 }
 
+CLI_TEST(PAGXHTMLD2CTest, InstanceMatrixScalesEditableContentOnce) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="120">
+    <Layer data-node-type="15" width="320" height="120" layout="horizontal">
+      <Layer id="scaled" data-component-id="a" width="80" height="40"
+             matrix="0.5,0,0,0.5,0,0" data-instance-scale="0.5">
+        <Layer width="80" height="40"><Text text="Editable"/></Layer>
+      </Layer>
+      <Layer id="baked" data-component-id="b" width="40" height="20" data-instance-scale="0.5">
+        <Layer width="40" height="20"><Text text="Baked"/></Layer>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 2u);
+  auto& slot = page.children[0];
+  EXPECT_TRUE(slot.flow);
+  EXPECT_EQ(slot.box.width, 40);
+  EXPECT_EQ(slot.box.height, 20);
+  ASSERT_EQ(slot.children.size(), 1u);
+  auto& content = slot.children.front();
+  EXPECT_EQ(content.box.width, 80);
+  EXPECT_EQ(content.transform, "matrix(0.5,0,0,0.5,0,0)");
+  ASSERT_EQ(content.children.size(), 1u);
+  EXPECT_EQ(content.children.front().plainText(), "Editable");
+  EXPECT_EQ(page.children[1].box.width, 40);
+  EXPECT_TRUE(page.children[1].transform.empty());
+}
+
 CLI_TEST(PAGXHTMLD2CTest, InvalidPathBlocksOnlySelectedPaintGraph) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="80">
     <Resources>

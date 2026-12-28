@@ -29,6 +29,7 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/utils/ExporterUtils.h"
+#include "pagx/utils/LayerTransformUtils.h"
 #include "pagx/utils/StringParser.h"
 
 namespace pagx::d2c {
@@ -89,6 +90,15 @@ bool HasPaint(const std::vector<Element*>& elements) {
       return true;
   }
   return false;
+}
+
+// The children and font metrics stay in local units. Keep the placement in CSS lengths
+// (which scale with rem/vw) and apply only the linear transform around the local origin.
+void LocalTransform(D2CNode& n, Matrix matrix, const Rect& local, Point offset) {
+  auto origin = matrix.mapPoint({local.x, local.y});
+  n.box = {origin.x + offset.x, origin.y + offset.y, local.width, local.height};
+  matrix.tx = matrix.ty = 0;
+  n.transform = MatrixCSS(matrix);
 }
 
 bool SimpleShape(const Layer* l) {
@@ -482,6 +492,36 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
       set.erase(layer);
     }
   } leave{building, l};
+
+  const bool transformed = !Translation(placement(l)) && !HasLayer3DTransform(l);
+  if (transformed && design && flow) {
+    // CSS transforms do not affect flex sizing. Reserve the projected bounds in the parent.
+    auto projected = parentBounds(l);
+    D2CNode slot;
+    slot.flow = flow;
+    slot.box = projected;
+    slot.box.x += offset.x;
+    slot.box.y += offset.y;
+    SetSizing(slot, l, design);
+    if (slot.widthType == Sizing::Hug) slot.widthType = Sizing::Fixed;
+    if (slot.heightType == Sizing::Hug) slot.heightType = Sizing::Fixed;
+    buildLayer(slot.children, l, false, {-projected.x, -projected.y}, projected.width);
+    if (slot.children.empty()) return;
+    // A whole-layer vector or raster already has the projected dimensions.
+    if (slot.children.size() == 1 && slot.children[0].kind == Kind::Placeholder) {
+      auto& asset = slot.children.front();
+      asset.box = slot.box;
+      asset.flow = flow;
+      SetSizing(asset, l, design);
+      out.push_back(std::move(asset));
+    } else
+      out.push_back(std::move(slot));
+  } else
+    buildLayer(out, l, flow, offset, pw);
+}
+
+void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow, Point offset,
+                           float pw) {
   auto n = base(l, Kind::Box, flow, offset);
   auto& ex = expand(l);
   auto r = localBounds(l);
@@ -491,6 +531,12 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
                   First<TextBox>(l->contents, NodeType::TextBox) ||
                   (ownText && !FirstGeometry(l));
   if (pureText && l->children.empty() && !l->composition && textNode(n, l, pw)) {
+    if (design && !flow && !Translation(m)) {
+      LocalTransform(n, m, r, offset);
+      n.centeredText = false;
+      n.textStyle["transform"] = n.transform;
+      n.textStyle["transform-origin"] = "0 0";
+    }
     out.push_back(std::move(n));
     return;
   }
@@ -562,9 +608,10 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
     n.box.width = l->scrollRect.width;
     n.box.height = l->scrollRect.height;
   }
-  // Design containers use the parent-space box to lay out their descendants.
-  // Native PAGX containers keep their local transform instead.
-  if (!design && !Translation(m) && !flow) {
+  if (design && !Translation(m) && !flow) {
+    auto local = n.clip && l->hasScrollRect ? l->scrollRect : r;
+    LocalTransform(n, m, local, offset);
+  } else if (!design && !Translation(m) && !flow) {
     n.box = {0, 0, r.width, r.height};
     m.tx += offset.x;
     m.ty += offset.y;
