@@ -1456,6 +1456,24 @@ CLI_TEST(PAGXHTMLD2CTest, CyclicReferenceStopsAtTheInstance) {
                           [](auto& s) { return s.find("cyclic") != std::string::npos; }));
 }
 
+CLI_TEST(PAGXHTMLD2CTest, BareTextReservesExplicitLayerHeightWithAutoLineHeight) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="160">
+    <Layer data-node-type="15" width="320" height="160" layout="vertical">
+      <Layer width="120" height="25"><Text text="Label"/></Layer>
+      <Layer width="120" height="32" data-text-auto-resize="height"><Text text="Auto"/></Layer>
+      <Layer width="100" height="1"><Rectangle size="100,1"/><Fill color="#112233"/></Layer>
+    </Layer>
+  </pagx>)");
+  ASSERT_TRUE(doc);
+  pagx::HTMLD2COptions options;
+  options.fit = pagx::HTMLD2CFit::None;
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                            pagx::HTMLOutputMode::FullDocument, options);
+  EXPECT_NE(html.find("min-height:25px"), std::string::npos);
+  EXPECT_EQ(html.find("min-height:32px"), std::string::npos);
+  EXPECT_EQ(html.find("line-height:25px"), std::string::npos);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, TextEnumsAndLineLimitsPreserveEditableContent) {
   auto render = [](const std::string& box, const std::string& text, const std::string& layer = "") {
     auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="100"><Layer )" + layer +

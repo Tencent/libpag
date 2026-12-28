@@ -237,9 +237,18 @@ Style Emitter::nodeStyle(const D2CNode& n, bool parentRow, bool image, bool pare
     if (leaf && n.box.height < 1 && css.count("height")) css["height"] = "1px";
   }
   if (n.kind == Kind::Text || n.kind == Kind::Input) {
-    if (n.fixedHeight && !flexHeight) css.try_emplace("height", Pixels(*n.fixedHeight));
-    else
+    if (n.fixedHeight && !flexHeight) {
+      css.try_emplace("height", Pixels(*n.fixedHeight));
+    } else if (!flexHeight && n.flow && n.source && n.source->children.empty() &&
+               n.heightType == Sizing::Fixed && std::isfinite(n.source->height) &&
+               n.source->height > 0 && Metadata(n.source, "text-auto-resize").empty() &&
+               !First<TextBox>(n.source->contents, NodeType::TextBox)) {
+      // A bare Text can occupy a taller layer than its font. Preserve the space used
+      // to measure subsequent flow gaps without forcing a particular line height.
+      MinHeight(css);
+    } else {
       css.erase("height");
+    }
     bool fixedWidth = n.flow && n.nativeSizing && n.source &&
                       (std::isfinite(n.source->width) || std::isfinite(n.source->percentWidth));
     if (!fixedWidth) css.erase("width");
