@@ -244,14 +244,24 @@ Style Emitter::nodeStyle(const D2CNode& n, bool parentRow, bool image, bool pare
                       (std::isfinite(n.source->width) || std::isfinite(n.source->percentWidth));
     if (!fixedWidth) css.erase("width");
     bool fill = css.count("flex") || stretch;
-    if (!fill && n.truncate && n.flow) css["max-width"] = "100%";
-    else if (!fill && n.fixedWidth && !fixedWidth)
-      css[n.wrap ? "width" : "min-width"] = Pixels(*n.fixedWidth);
+    if (!fill && n.fixedWidth && !fixedWidth)
+      css[n.wrap || n.maxLines ? "width" : "min-width"] = Pixels(*n.fixedWidth);
     if (n.kind == Kind::Text) {
-      if (n.truncate) {
-        css["white-space"] = "nowrap";
+      if (n.maxLines) {
+        css["min-width"] = "0";
+        if (n.flow && !fill) css["max-width"] = "100%";
+        if (n.flow && parentRow && !css.count("flex")) css["flex-shrink"] = "1";
         css["overflow"] = "hidden";
-        css["text-overflow"] = "ellipsis";
+        if (n.maxLines == 1) {
+          css["white-space"] = "nowrap";
+          css["text-overflow"] = "ellipsis";
+        } else {
+          css["display"] = "-webkit-box";
+          css["-webkit-box-orient"] = "vertical";
+          css["-webkit-line-clamp"] = std::to_string(n.maxLines);
+          css["overflow-wrap"] = "anywhere";
+          if (n.newline) css["white-space"] = "pre-line";
+        }
       } else if (n.newline)
         css["white-space"] = n.wrap || fill ? "pre-line" : "pre";
       else if (!n.wrap && !fill)
@@ -278,7 +288,7 @@ Style Emitter::nodeStyle(const D2CNode& n, bool parentRow, bool image, bool pare
       LayoutCSS(css, *n.layout);
       if (n.flow && n.layout->row && n.widthType == Sizing::Hug &&
           std::any_of(n.children.begin(), n.children.end(),
-                      [](auto& c) { return c.flow && c.truncate; }))
+                      [](auto& c) { return c.flow && c.maxLines; }))
         css["max-width"] = "100%";
     }
     if (n.clip) css["overflow"] = "hidden";

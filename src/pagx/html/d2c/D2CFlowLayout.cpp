@@ -348,7 +348,7 @@ bool LocalItem(const D2CNode& n, const Rect& viewport) {
       (n.source && Metadata(n.source, "stack-positioning") == "absolute"))
     return false;
   return n.kind == Kind::Placeholder || n.kind == Kind::Shape ||
-         (n.kind == Kind::Text && !n.centeredText && !n.multiline && !n.wrap && !n.truncate);
+         (n.kind == Kind::Text && !n.centeredText && !n.multiline && !n.wrap && n.maxLines == 0);
 }
 
 // An independently positioned strip may overlap a backdrop. It must keep the original contiguous
@@ -455,7 +455,7 @@ bool ColumnItem(const D2CNode& n, const Rect& viewport) {
       !Contains(viewport, n.box) || n.widthType == Sizing::Fill || n.heightType == Sizing::Fill)
     return false;
   if (n.kind == Kind::Text)
-    return !n.truncate && !n.centeredText && !n.fixedHeight &&
+    return n.maxLines == 0 && !n.centeredText && !n.fixedHeight &&
            (!n.wrap || (n.fixedWidth && *n.fixedWidth <= viewport.width - n.box.x));
   return n.kind == Kind::Box && n.layout && !n.inferred && n.fits && !n.layout->wrap &&
          n.layout->gap >= 0 && n.widthType == Sizing::Fixed && n.flowText &&
@@ -605,7 +605,7 @@ std::string Converter::flowPaintedContent(D2CNode& n, const Expanded& ex, size_t
     if (layer->mask || !translated(layer) || !k.transform.empty() || k.inkBounds)
       return "masked or transformed child";
     if (k.box.isEmpty() || !Contains(viewport, k.box, 0.01f)) return "content exceeds container";
-    intrinsic |= k.centeredText || k.truncate || (k.kind == Kind::Text && !k.fixedHeight);
+    intrinsic |= k.centeredText || k.maxLines > 0 || (k.kind == Kind::Text && !k.fixedHeight);
   }
 
   // An isolated run can still be grouped at its original paint index. Paint phases are

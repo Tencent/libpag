@@ -1456,6 +1456,59 @@ CLI_TEST(PAGXHTMLD2CTest, CyclicReferenceStopsAtTheInstance) {
                           [](auto& s) { return s.find("cyclic") != std::string::npos; }));
 }
 
+CLI_TEST(PAGXHTMLD2CTest, TextEnumsAndLineLimitsPreserveEditableContent) {
+  auto render = [](const std::string& box, const std::string& text, const std::string& layer = "") {
+    auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="100"><Layer )" + layer +
+                                           R"(><TextBox width="84" lineHeight="20" )" + box +
+                                           R"(><Text text="Use Cases and More" )" + text +
+                                           R"(/></TextBox></Layer></pagx>)");
+    EXPECT_TRUE(doc);
+    if (!doc) return std::string{};
+    pagx::HTMLD2COptions opts;
+    opts.fit = pagx::HTMLD2CFit::None;
+    auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                              pagx::HTMLOutputMode::FullDocument, opts);
+    return html.substr(0, html.find("<template"));
+  };
+  auto legacy = render(R"(data-text-truncation="1" data-max-lines="1")",
+                       R"(data-text-case="1" data-text-decoration="1")");
+  auto named = render(R"(data-text-truncation="ending")",
+                      R"(data-text-case="upper" data-text-decoration="underline")");
+  for (const auto& html : {legacy, named}) {
+    EXPECT_NE(html.find("Use Cases and More"), std::string::npos);
+    EXPECT_NE(html.find("text-transform:uppercase"), std::string::npos);
+    EXPECT_NE(html.find("text-decoration:underline"), std::string::npos);
+    EXPECT_NE(html.find("text-overflow:ellipsis"), std::string::npos);
+    EXPECT_NE(html.find("white-space:nowrap"), std::string::npos);
+    EXPECT_NE(html.find("width:84px"), std::string::npos);
+    EXPECT_EQ(html.find("-webkit-line-clamp"), std::string::npos);
+  }
+  auto multi = render(R"(data-text-truncation="ending" data-max-lines="2")",
+                      R"(data-text-case="small-caps-forced" data-text-decoration="strikethrough")");
+  EXPECT_NE(multi.find("Use Cases and More"), std::string::npos);
+  EXPECT_NE(multi.find("font-variant:all-small-caps"), std::string::npos);
+  EXPECT_NE(multi.find("text-decoration:line-through"), std::string::npos);
+  EXPECT_NE(multi.find("-webkit-line-clamp:2"), std::string::npos);
+  EXPECT_NE(multi.find("-webkit-box-orient:vertical"), std::string::npos);
+  EXPECT_NE(multi.find("display:-webkit-box"), std::string::npos);
+  EXPECT_EQ(multi.find("text-overflow:ellipsis"), std::string::npos);
+  auto fixed = render(R"(height="45" overflow="hidden" data-text-truncation="ending")", "",
+                      R"(data-text-auto-resize="none")");
+  EXPECT_NE(fixed.find("-webkit-line-clamp:2"), std::string::npos);
+  for (auto box : {R"(data-max-lines="1")", R"(data-text-truncation="0" data-max-lines="2")",
+                   R"(data-text-truncation="1" data-max-lines="0")",
+                   R"(data-text-truncation="ending" data-max-lines="-1")",
+                   R"(data-text-truncation="ending" data-max-lines="2px")",
+                   R"(data-text-truncation="ending" data-max-lines="99999999999999")",
+                   R"(data-text-truncation="unexpected" data-max-lines="1")"}) {
+    auto html = render(box, R"(data-text-case="unknown" data-text-decoration="9")");
+    EXPECT_NE(html.find("Use Cases and More"), std::string::npos);
+    EXPECT_EQ(html.find("text-overflow:ellipsis"), std::string::npos) << box;
+    EXPECT_EQ(html.find("-webkit-line-clamp"), std::string::npos) << box;
+    EXPECT_EQ(html.find("text-transform:unknown"), std::string::npos);
+  }
+}
+
 CLI_TEST(PAGXHTMLD2CTest, MixedTextDecorationStaysOnItsOwnRun) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="300" height="60"><Layer>
     <TextBox width="260"><Text text="Underlined" data-text-decoration="underline"/>

@@ -17,7 +17,9 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <limits>
 #include <set>
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/html/d2c/D2CColorBinding.h"
@@ -35,6 +37,36 @@ struct TextInput {
   const Fill* fill;
   const Stroke* stroke;
 };
+
+// A positive max-lines alone is common in older files, even for unbounded paragraphs.
+int LineLimit(const TextBox* box, const Layer* layer, HTMLD2CFrameReport& report) {
+  if (!box) return 0;
+  const auto& mode = Metadata(box, "text-truncation");
+  if (mode.empty() || mode == "0" || mode == "none" || mode == "disabled") return 0;
+  if (mode != "1" && mode != "ending") {
+    report.diagnostics.push_back("unknown data-text-truncation on " + layer->id);
+    return 0;
+  }
+  auto it = box->customData.find("max-lines");
+  if (it == box->customData.end()) {
+    // Ardot fixed-size paragraphs truncate at the last full line. A positive TextBox lineHeight
+    // fixes the height of every line. Never infer the editable limit from the current glyphs.
+    if (Metadata(layer, "text-auto-resize") == "none" && box->overflow == Overflow::Hidden &&
+        box->writingMode == WritingMode::Horizontal && box->paragraphAlign == ParagraphAlign::Near &&
+        box->wordWrap && box->padding.isZero() && box->height > 0 && box->lineHeight > 0) {
+      auto lines = std::floor(static_cast<double>(box->height) / box->lineHeight);
+      if (lines > 1 && lines <= std::numeric_limits<int>::max()) return static_cast<int>(lines);
+    }
+    return 1;
+  }
+  const auto& value = it->second;
+  int lines = 0;
+  auto end = value.data() + value.size();
+  auto result = std::from_chars(value.data(), end, lines);
+  if (result.ec == std::errc{} && result.ptr == end && lines > 0) return lines;
+  report.diagnostics.push_back("invalid data-max-lines on " + layer->id);
+  return 0;
+}
 
 void ApplyTextMetadata(const Text* text, TextRun& run, const std::string& id,
                        HTMLD2CFrameReport& report) {
@@ -123,6 +155,7 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
     if (!tb && Metadata(l, "node-type") != "13") return false;
     n.runs.emplace_back();
   }
+  n.maxLines = LineLimit(tb, l, *diagnostics);
   std::set<std::string> baselines;
   for (auto [t, f, stroke] : texts) {
     TextRun r;
@@ -160,7 +193,7 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
                           [](const auto& run) { return run.text.find('\n') != std::string::npos; });
   n.multiline = baselines.size() > 1 || n.newline;
   const auto& resize = Metadata(l, "text-auto-resize");
-  if (resize == "width-and-height" && n.multiline && !n.newline)
+  if (!n.maxLines && resize == "width-and-height" && n.multiline && !n.newline)
     n.newline = RestoreLines(texts, n.runs);
   size_t longest = 0;
   for (size_t i = 0; i < n.runs.size(); ++i) {
@@ -206,9 +239,12 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
     }
   if (!shadows.empty()) n.textStyle["text-shadow"] = shadows;
   if (n.opacity < 1) n.textStyle["opacity"] = Alpha(n.opacity);
-  if (resize != "width-and-height" && tb && std::isfinite(tb->width) && tb->width > 0) {
+  if ((n.maxLines || resize != "width-and-height") && tb && std::isfinite(tb->width) &&
+      tb->width > 0) {
     n.fixedWidth =
         parentWidth > 0 && tb->width > parentWidth + 1 ? std::ceil(parentWidth) : tb->width;
+  } else if (n.maxLines && std::isfinite(l->width) && l->width > 0) {
+    n.fixedWidth = l->width;
   } else if (n.multiline && !n.newline)
     n.fixedWidth = std::ceil(n.box.width) + 1;
   // A fixed text area contributes its own height to a hugging parent. Auto-resizing text is
@@ -220,18 +256,16 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
   }
   n.wrap =
       n.fixedWidth && (!tb || tb->wordWrap) && (n.fixedHeight || n.multiline || resize != "none");
-  if (tb && Metadata(tb, "max-lines") == "1" && Metadata(tb, "text-truncation") == "1") {
-    n.truncate = true;
-    n.wrap = false;
-    n.newline = false;
-    n.multiline = false;
+  if (n.maxLines) {
+    n.wrap = n.multiline = n.maxLines > 1;
+    if (n.maxLines == 1) n.newline = false;
   }
   if (!n.flow && !n.fixedWidth)
     n.centeredText =
         (tb && tb->textAlign == TextAlign::Center) ||
         (parentWidth > 0 && std::abs(n.box.x + n.box.width / 2 - parentWidth / 2) < 2 &&
          n.box.width < parentWidth * 0.95f);
-  if (!n.wrap && !n.truncate && parentWidth > 0 && n.box.width > parentWidth + 1)
+  if (!n.wrap && !n.maxLines && parentWidth > 0 && n.box.width > parentWidth + 1)
     diagnostics->diagnostics.push_back("single-line text exceeds parent: " + l->id);
   return true;
 }

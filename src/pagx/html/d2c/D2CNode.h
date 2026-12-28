@@ -114,7 +114,7 @@ struct D2CNode {
   bool wrap = false;
   bool multiline = false;
   bool newline = false;
-  bool truncate = false;
+  int maxLines = 0;  // Effective line limit. Zero means truncation is disabled.
   bool centeredText = false;
   bool email = false;
   bool largeImage = false;

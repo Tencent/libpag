@@ -23,6 +23,9 @@
 #include <string>
 #include <vector>
 
+// The D2C reader accepts both named and legacy numeric text metadata.
+#define PAGX_HTML_D2C_NAMED_TEXT_ENUMS 1
+
 namespace pagx {
 
 enum class HTMLD2CFit { Auto, Rem, Vw, Scale, Zoom, None };
