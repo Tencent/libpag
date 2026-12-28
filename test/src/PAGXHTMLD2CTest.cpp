@@ -1611,6 +1611,75 @@ CLI_TEST(PAGXHTMLD2CTest, NamedColorReferencesStayDistinctWithoutRewritingWebSyn
   EXPECT_EQ(css.find("var(--Palette"), std::string::npos);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, ReconcilesOnlyVerifiedLayoutFrames) {
+  struct Sample {
+    std::string title;
+    std::string icon;
+    bool compact;
+  };
+  for (const auto& sample : std::vector<Sample>{
+           {R"(includeInLayout="false" left="0" top="0")",
+            R"(includeInLayout="false" left="103" top="5")", true},
+           {R"(includeInLayout="false" left="0" top="0")",
+            R"(includeInLayout="false" left="376" top="5")", false},
+           {R"(data-layout-frame="0,0,100,30")", R"(data-layout-frame="103,5,20,20")", true},
+           {R"(data-layout-frame="0,0,100,30")", R"(data-layout-frame="103,5,20,20bad")", false},
+           {R"(data-layout-frame="0,0,100,30")", R"(data-layout-frame="103,5,50,20")", false},
+           {"", "", false}}) {
+    auto doc = pagx::PAGXImporter::FromXML(
+        R"(<pagx width="396" height="30"><Layer id="row" data-node-type="15" width="396"
+            height="30" layout="horizontal" arrangement="spaceBetween">
+          <Layer id="title" width="100" height="30" data-stack-positioning="auto" )" +
+        sample.title + R"(><Text text="Title"/></Layer>
+          <Layer id="arrow" width="20" height="20" data-stack-positioning="auto" )" +
+        sample.icon + R"(><Rectangle size="20,20" position="10,10"/><Fill color="#123456"/>
+          </Layer></Layer></pagx>)");
+    ASSERT_TRUE(doc);
+    doc->applyLayout();
+    pagx::HTMLD2COptions options;
+    Converter converter(*doc, options);
+    pagx::HTMLD2CFrameReport report;
+    auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+    ASSERT_TRUE(page.layout);
+    ASSERT_EQ(page.children.size(), 2u);
+    EXPECT_TRUE(page.children[0].flow);
+    EXPECT_TRUE(page.children[1].flow);
+    EXPECT_EQ(page.layout->justify,
+              sample.compact ? pagx::Arrangement::Start : pagx::Arrangement::SpaceBetween);
+    if (sample.compact) {
+      EXPECT_EQ(page.layout->gap, 3);
+      EXPECT_EQ(page.children[0].fixedWidth, 100);
+      EXPECT_EQ(page.children[1].alignSelf, pagx::Alignment::Center);
+      EXPECT_EQ(page.children[1].box.x, 103);
+    }
+  }
+}
+
+CLI_TEST(PAGXHTMLD2CTest, KeepsIrregularMeasuredItemsLocal) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="160">
+    <Layer id="column" data-node-type="15" width="200" height="160" layout="vertical"
+           arrangement="spaceBetween">
+      <Layer width="40" height="20" data-layout-frame="0,0,40,20"><Text text="A"/></Layer>
+      <Layer width="40" height="20" data-layout-frame="0,26,40,20"><Text text="B"/></Layer>
+      <Layer width="40" height="20" data-layout-frame="0,60,40,20"><Text text="C"/></Layer>
+      <Layer width="30" height="20" includeInLayout="false" data-stack-positioning="unknown"
+             left="88" top="10"><Text text="Extra"/></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 4u);
+  EXPECT_FALSE(page.children[1].flow);
+  EXPECT_EQ(page.children[1].box.y, 26);
+  EXPECT_EQ(page.children[2].box.y, 60);
+  EXPECT_FALSE(page.children[3].flow);
+  EXPECT_EQ(page.children[3].box.x, 88);
+  EXPECT_FALSE(report.diagnostics.empty());
+}
+
 CLI_TEST(PAGXHTMLD2CTest, InvalidPathBlocksOnlySelectedPaintGraph) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="80">
     <Resources>

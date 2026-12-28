@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <regex>
 #include "pagx/html/d2c/D2CConverter.h"
@@ -572,7 +574,149 @@ void GroupLocalRun(D2CNode& n) {
   *at = std::move(group);
   n.children.erase(at + 1, at + static_cast<ptrdiff_t>(run.count));
 }
+
+// Layout-frame is captured before the editor normalizes an in-flow transform. Older exports
+// freeze both axes in the layer instead. A normal layoutPosition is the result of applying
+// the declared constraints, so it cannot independently confirm those constraints.
+std::optional<Rect> MeasuredFrame(const Layer* layer, const Rect& box) {
+  const auto& data = Metadata(layer, "layout-frame");
+  if (data.empty()) {
+    if (!layer->includeInLayout && Metadata(layer, "stack-positioning") == "auto" &&
+        std::isfinite(layer->left) && std::isfinite(layer->top))
+      return box;
+    return {};
+  }
+  const char* p = data.c_str();
+  Rect frame = {};
+  for (auto* value : {&frame.x, &frame.y, &frame.width, &frame.height}) {
+    char* end = nullptr;
+    *value = std::strtof(p, &end);
+    if (end == p || !std::isfinite(*value)) return {};
+    p = end + std::strspn(end, " \t\r\n");
+    if (value != &frame.height) {
+      if (*p == ',') ++p;
+      else if (p == end) return {};
+    }
+  }
+  if (*p || frame.isEmpty() || std::abs(frame.width - box.width) > 0.5f ||
+      std::abs(frame.height - box.height) > 0.5f)
+    return {};
+  return frame;
+}
 }  // namespace
+
+void Converter::reconcileLayout(D2CNode& n, const Expanded& ex, size_t first) {
+  if (!staticLayout || !design || !n.layout || n.layout->wrap || !ex.layout ||
+      n.children.size() - first != ex.children.size() || n.widthType == Sizing::Hug ||
+      n.heightType == Sizing::Hug)
+    return;
+  auto& layout = *n.layout;
+  const bool row = layout.row;
+  auto start = [row](const Rect& r) { return row ? r.x : r.y; };
+  auto length = [row](const Rect& r) { return row ? r.width : r.height; };
+  auto& pad = layout.padding;
+  auto leading = row ? pad.left : pad.top;
+  auto trailing = length(n.box) - (row ? pad.right : pad.bottom);
+  auto available = trailing - leading;
+  struct Item {
+    D2CNode* node;
+    Rect frame;
+  };
+  std::vector<Item> items;
+  for (size_t i = 0; i < ex.children.size(); ++i) {
+    auto& k = n.children[first + i];
+    if (!k.flow) continue;
+    auto* l = ex.children[i].layer;
+    if (k.kind == Kind::Slot || k.source != l || k.sourceParent != ex.layout ||
+        k.instances != n.instances || k.inkBounds || !k.transform.empty() || l->mask ||
+        !Translation(placement(l)) || HasLayer3DTransform(l) || k.grow || k.stretch ||
+        k.widthType == Sizing::Fill || k.heightType == Sizing::Fill || k.box.isEmpty())
+      return;
+    auto frame = MeasuredFrame(l, k.box);
+    if (!frame) return;
+    items.push_back({&k, *frame});
+    available -= length(*frame);
+  }
+  if (items.size() < 2) return;
+  auto count = static_cast<float>(items.size());
+  // The emitter implements a negative declared gap with margins between flow items.
+  auto gap = layout.gap;
+  auto free = available - gap * (count - 1);
+  auto cursor = leading;
+  switch (layout.justify) {
+    case Arrangement::Start:
+      break;
+    case Arrangement::End:
+      cursor += free;
+      break;
+    case Arrangement::Center:
+      cursor += free / 2;
+      break;
+    case Arrangement::SpaceBetween:
+      gap += std::max(0.f, free) / (count - 1);
+      break;
+    case Arrangement::SpaceAround:
+      cursor += free / (2 * count);
+      gap += std::max(0.f, free) / count;
+      break;
+    case Arrangement::SpaceEvenly:
+      cursor += free / (count + 1);
+      gap += std::max(0.f, free) / (count + 1);
+      break;
+  }
+
+  auto near = [](float a, float b) { return std::abs(a - b) <= 0.5f; };
+  bool matches = true;
+  auto& head = items.front().frame;
+  auto measured = start(items[1].frame) - start(head) - length(head);
+  auto compact = leading;
+  bool uniform = measured >= 0;
+  for (auto& item : items) {
+    auto& frame = item.frame;
+    matches &= near(start(frame), cursor);
+    uniform &= near(start(frame), compact);
+    cursor += length(frame) + gap;
+    compact += length(frame) + measured;
+  }
+  uniform &= compact - measured <= trailing + 0.5f;
+  if (!matches && uniform) {
+    layout.justify = Arrangement::Start;
+    layout.gap = measured;
+  }
+  bool aligned = true;
+  for (auto& item : items) {
+    auto& child = *item.node;
+    if (!matches) {
+      child.box = item.frame;
+      if (child.kind == Kind::Text && !child.fixedWidth && child.widthType == Sizing::Fixed)
+        child.fixedWidth = child.box.width;
+      if (!uniform) {
+        child.flow = false;
+        continue;
+      }
+    }
+    // Cross-axis alignment is independent of main-axis spacing. A right-aligned toolbar
+    // can still have a small centered icon, even when its title consumes the full height.
+    auto cross = row ? item.frame.y - pad.top : item.frame.x - pad.left;
+    auto room = row ? n.box.height - pad.top - pad.bottom - item.frame.height
+                    : n.box.width - pad.left - pad.right - item.frame.width;
+    auto align = child.alignSelf.value_or(layout.align);
+    auto expected = align == Alignment::Center ? room / 2 : align == Alignment::End ? room : 0;
+    if (near(cross, expected)) continue;
+    aligned = false;
+    if (near(cross, room / 2)) child.alignSelf = Alignment::Center;
+    else if (near(cross, room)) child.alignSelf = Alignment::End;
+    else {
+      child.alignSelf = Alignment::Start;
+      (row ? child.marginTop : child.marginLeft) = cross;
+    }
+  }
+  if (matches && aligned) return;
+  auto reason = matches ? ": recovered cross-axis alignment"
+                : uniform ? ": recovered measured layout gap"
+                          : ": retained measured item positions";
+  diagnostics->diagnostics.push_back(n.source->id + reason);
+}
 
 // A painted host already has its own background and foreground. Plan only the intervening
 // siblings, without folding a background, guessing alignment or changing the paint order.

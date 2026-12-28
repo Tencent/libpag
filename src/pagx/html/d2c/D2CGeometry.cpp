@@ -113,7 +113,9 @@ std::string MatrixCSS(const Matrix& m) {
 
 bool FlowItem(const Layer* layer) {
   const auto& value = Metadata(layer, "stack-positioning");
-  return value.empty() ? layer->includeInLayout : value != "absolute";
+  if (value == "auto") return true;
+  if (value == "absolute") return false;
+  return layer->includeInLayout;
 }
 
 bool Translation(const Matrix& m) {

@@ -620,6 +620,7 @@ void Converter::buildContents(D2CNode& n, const Layer* l, Point childOffset, boo
       build(n.children, c.layer, n.layout && c.inLayout && FlowItem(c.layer), childOffset,
             n.box.width);
   }
+  reconcileLayout(n, ex, first);
   if (!splitPaint) return;
   const auto end = n.children.size();
   buildPaintPhase(n.children, l, LayerPlacement::Foreground, childOffset, n.box.width);
