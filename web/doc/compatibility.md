@@ -18,24 +18,47 @@ libpag 的渲染性能受以下条件影响：
 
 ## 低版本系统与旧浏览器降级
 
-当前 wasm 构建依赖 Safari 15（iOS 15）及以上版本才支持的 WebAssembly 特性（bulk memory、non-trapping float-to-int 等），iOS 15 以下的 Safari / WKWebView 无法运行。`PAGInit` 会在下载 wasm 文件前进行能力检测，不支持的浏览器会直接 reject 并给出明确错误提示（包含 `iOS 15 / Safari 15` 信息）。
+当前 wasm 构建依赖 Safari 15（iOS 15）及以上版本才支持的 WebAssembly 特性（bulk memory、non-trapping float-to-int 等），iOS 15 以下的 Safari / WKWebView 无法运行。对于能够加载并解析 SDK JavaScript 的浏览器，`PAGInit` 会在下载 wasm 文件前进行能力检测，检测失败时直接 reject 并给出明确错误提示（包含 `iOS 15 / Safari 15` 信息）。
 
-接入方可以捕获 `PAGInit` 的 reject，展示不依赖 WebAssembly 的降级资源：
+能力检测通过不代表 wasm 资源有效。错误路径返回 HTML、资源损坏或截断同样会产生 `CompileError`；此时错误会提示先检查 wasm 文件路径和内容，并保留原始错误详情，不会直接判定浏览器不兼容。确认资源有效后，再检查浏览器的 WebAssembly 特性支持；不提供 `validate()` 的微信小程序环境也需要在实例化失败后排查这两类原因。
+
+更早的浏览器（例如 Safari 13.0 / iOS 13.3）无法解析当前 bundle 中的 optional chaining 等 JavaScript 语法，SDK 会在脚本解析阶段失败，`window.libpag` 不会建立。这种失败发生在调用 `PAGInit` 之前，不能仅靠 `PAGInit().catch(...)` 兜底。
+
+接入方应默认显示不依赖 WebAssembly 的降级资源，只有在动效初始化和首帧渲染成功后才隐藏：
 
 - 静态图：PNG / WebP 封面或首帧，兼容性最好；
 - 动图：APNG / GIF / 动态 WebP，无需 WebAssembly；
 - 视频：MP4 / WebM，使用 `<video autoplay muted loop playsinline>` 播放；iOS Safari 与微信内置浏览器需要同时设置 `muted` 和 `playsinline`，在省电模式或微信中可能还需要在用户交互后再调用 `play()`。
 
-```ts
-window.libpag
-  .PAGInit()
-  .then(async (PAG) => {
-    // 使用 libpag 播放动效
-  })
-  .catch((error) => {
-    console.warn(error);
-    // 展示静态图、APNG/GIF 或视频等降级资源
-  });
+下面的加载代码本身使用 ES5 语法，覆盖脚本加载失败、SDK 未导出、初始化同步异常和 Promise reject。页面需预先提供 `id="pag-fallback"` 的降级资源节点，并按部署位置调整 `script.src`；使用此方式时，不要再通过另一个 `<script>` 标签提前加载 SDK。
+
+```js
+function showFallback(error) {
+  document.getElementById('pag-fallback').style.display = 'block';
+  if (window.console && typeof window.console.warn === 'function') {
+    window.console.warn(error);
+  }
+}
+
+function startPAG() {
+  if (!window.libpag || typeof window.libpag.PAGInit !== 'function') {
+    showFallback(new Error('libpag SDK failed to load or parse.'));
+    return;
+  }
+  try {
+    window.libpag.PAGInit().then(function (PAG) {
+      // 在这里初始化播放；仅在首帧渲染成功后隐藏 pag-fallback。
+    }).catch(showFallback);
+  } catch (error) {
+    showFallback(error);
+  }
+}
+
+var script = document.createElement('script');
+script.src = './lib/libpag.umd.js';
+script.onload = startPAG;
+script.onerror = showFallback;
+document.head.appendChild(script);
 ```
 
 ## 桌面端

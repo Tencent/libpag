@@ -60,7 +60,11 @@ export const isWasmCompileError = (error: any): boolean => {
 export const createPAGInitError = (error: any): Error => {
   const detail = getErrorDetail(error);
   if (isWasmCompileError(error)) {
-    return new Error(detail ? `${UNSUPPORTED_WASM_MESSAGE} ${detail}` : UNSUPPORTED_WASM_MESSAGE);
+    const message =
+      'PAGInit fail! Unable to compile .wasm file. Please check .wasm file path and content. ' +
+      'If the file is valid, check browser WebAssembly support (iOS 15 / Safari 15 or later), ' +
+      'or use a static image or video fallback.';
+    return new Error(detail ? `${message} ${detail}` : message);
   }
   const fallback = 'PAGInit fail! Please check .wasm file path valid.';
   return new Error(detail ? `${fallback} ${detail}` : fallback);

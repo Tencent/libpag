@@ -57,15 +57,45 @@ test('defers to instantiation when WXWebAssembly does not expose validate', func
   assert.equal(loadCompat({}).isWasmFeatureSupported(), true);
 });
 
-test('maps wasm CompileError failures to the compatibility message', function () {
+test('keeps ambiguous wasm compile failures separate from confirmed incompatibility', function () {
   const compat = loadCompat({});
   const aborted = new Error("Aborted(CompileError: WebAssembly.Module doesn't parse at byte 18018: invalid section)");
   const error = compat.createPAGInitError(aborted);
+  assert.match(error.message, /check \.wasm file path and content/);
+  assert.match(error.message, /If the file is valid/);
   assert.match(error.message, /iOS 15 \/ Safari 15/);
   assert.match(error.message, /invalid section/);
+  assert.doesNotMatch(error.message, /The current browser is not supported/);
   assert.equal(compat.isWasmCompileError({ name: 'CompileError', message: 'bad module' }), true);
   assert.equal(compat.isWasmCompileError(new Error('network failed')), false);
 });
+
+for (const fixture of [
+  {
+    name: 'HTML returned by a wrong wasm path',
+    bytes: new TextEncoder().encode('<!doctype html>'),
+    detail: /magic word/,
+  },
+  { name: 'a truncated wasm section', bytes: new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1]), detail: /section/ },
+  { name: 'an invalid wasm version', bytes: new Uint8Array([0, 97, 115, 109, 2, 0, 0, 0]), detail: /version/ },
+]) {
+  test('does not blame a supported browser for ' + fixture.name, async function () {
+    const compat = loadCompat(WebAssembly);
+    assert.equal(compat.isWasmFeatureSupported(), true);
+    let compileError;
+    await assert.rejects(WebAssembly.compile(fixture.bytes), function (error) {
+      compileError = error;
+      return error instanceof WebAssembly.CompileError;
+    });
+    assert.match(compileError.message, fixture.detail);
+    for (const cause of [compileError, new Error('Aborted(' + compileError + ')'), String(compileError)]) {
+      const error = compat.createPAGInitError(cause);
+      assert.match(error.message, /check \.wasm file path and content/);
+      assert.doesNotMatch(error.message, /The current browser is not supported/);
+      assert.ok(error.message.endsWith(cause.message || cause));
+    }
+  });
+}
 
 test('keeps the generic PAGInit error for non-wasm failures', function () {
   const compat = loadCompat({});
