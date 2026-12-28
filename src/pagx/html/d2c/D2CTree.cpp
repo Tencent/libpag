@@ -314,15 +314,21 @@ bool Converter::graphic(D2CNode& n, const Layer* l, const Stats& counts, Point o
       auto* pattern = FindImage(l->contents);
       auto* geometry = FirstGeometry(l);
       auto bounds = localBounds(l);
+      auto ink = GeometryBounds(geometry);
+      bool coversBox = ink && std::abs(ink->x - bounds.x) < 0.01f &&
+                       std::abs(ink->y - bounds.y) < 0.01f &&
+                       std::abs(ink->width - bounds.width) < 0.01f &&
+                       std::abs(ink->height - bounds.height) < 0.01f;
       bool clipFits = !l->hasScrollRect || (l->scrollRect.x == 0 && l->scrollRect.y == 0 &&
                                             Contains(l->scrollRect, bounds));
       n.useImageAsset =
-          geometry &&
+          geometry && coversBox && !HasLayer3DTransform(l) && (!n.flow || Translation(placement(l))) &&
           (geometry->nodeType() == NodeType::Rectangle ||
            geometry->nodeType() == NodeType::Ellipse) &&
           kids.empty() && !l->mask && !l->composition && l->filters.empty() && l->styles.empty() &&
           clipFits && l->contents.size() == 2 && f && f->alpha == 1 &&
-          f->blendMode == BlendMode::Normal && pattern && pattern->matrix.isIdentity() &&
+          f->blendMode == BlendMode::Normal && pattern && pattern->scaleMode != ScaleMode::None &&
+          pattern->matrix.isIdentity() &&
           pattern->tileModeX == TileMode::Decal && pattern->tileModeY == TileMode::Decal &&
           std::none_of(pattern->customData.begin(), pattern->customData.end(),
                        [](const auto& kv) { return kv.first.rfind("paint-filter", 0) == 0; });
@@ -364,6 +370,13 @@ bool Converter::graphic(D2CNode& n, const Layer* l, const Stats& counts, Point o
   auto style = paint(l, n.box, false);
   if (auto it = style.find("backdrop-filter"); it != style.end()) n.paint.insert(*it);
   if (n.useImageAsset) {
+    // Object-fit operates in the untransformed box. The original bitmap does not
+    // include the layer's rotation or reflection, unlike a host-composited asset.
+    auto matrix = placement(l);
+    if (!Translation(matrix)) {
+      n.transformedBounds = n.box;
+      LocalTransform(n, matrix, localBounds(l), offset);
+    }
     if (auto it = style.find("border-radius"); it != style.end()) n.paint.insert(*it);
     auto* g = FirstGeometry(l);
     if (g->nodeType() == NodeType::Ellipse) n.paint["border-radius"] = "50%";
@@ -508,7 +521,8 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
     buildLayer(slot.children, l, false, {-projected.x, -projected.y}, projected.width);
     if (slot.children.empty()) return;
     // A whole-layer vector or raster already has the projected dimensions.
-    if (slot.children.size() == 1 && slot.children[0].kind == Kind::Placeholder) {
+    if (slot.children.size() == 1 && slot.children[0].kind == Kind::Placeholder &&
+        !slot.children[0].useImageAsset) {
       auto& asset = slot.children.front();
       asset.box = slot.box;
       asset.flow = flow;

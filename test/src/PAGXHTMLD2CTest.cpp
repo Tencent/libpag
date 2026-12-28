@@ -1456,6 +1456,43 @@ CLI_TEST(PAGXHTMLD2CTest, CyclicReferenceStopsAtTheInstance) {
                           [](auto& s) { return s.find("cyclic") != std::string::npos; }));
 }
 
+CLI_TEST(PAGXHTMLD2CTest, ImageCropUsesTheNativeTransformOnlyOnce) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="360" height="110"><Resources>
+    <Image id="photo" source="images/photo.png"/></Resources>
+    <Layer data-node-type="15" width="360" height="110" layout="horizontal" gap="20">
+    <Layer width="80" height="100">
+      <Rectangle size="80,100" position="40,50"/>
+      <Fill><ImagePattern image="@photo" scaleMode="zoom"
+        data-image-transform="0.8,0,0.1,0,1,0"/></Fill></Layer>
+    <Layer width="80" height="100" x="100">
+      <Rectangle size="80,100" position="40,50"/>
+      <Fill><ImagePattern image="@photo" scaleMode="zoom"
+        matrix="-1,0,0,1,76,0" data-image-transform="-0.8,0,0.86,0,1,0"/></Fill></Layer>
+    <Layer width="80" height="100" matrix="0,1,-1,0,100,0">
+      <Rectangle size="80,100" position="40,50"/>
+      <Fill><ImagePattern image="@photo" scaleMode="zoom"/></Fill></Layer></Layer>
+    </pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto root = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(root.children.size(), 3u);
+  EXPECT_TRUE(root.children[0].useImageAsset);
+  EXPECT_FALSE(root.children[1].useImageAsset);
+  EXPECT_EQ(root.children[1].paintLayer, doc->layers.front()->children[1]);
+  const auto& slot = root.children[2];
+  ASSERT_EQ(slot.children.size(), 1u);
+  EXPECT_EQ(slot.box.width, 100);
+  EXPECT_EQ(slot.box.height, 80);
+  const auto& rotated = slot.children.front();
+  EXPECT_TRUE(rotated.useImageAsset);
+  EXPECT_EQ(rotated.box.width, 80);
+  EXPECT_EQ(rotated.box.height, 100);
+  EXPECT_EQ(rotated.transform, "matrix(0,1,-1,0,0,0)");
+}
+
 CLI_TEST(PAGXHTMLD2CTest, BareTextReservesExplicitLayerHeightWithAutoLineHeight) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="160">
     <Layer data-node-type="15" width="320" height="160" layout="vertical">
