@@ -147,9 +147,11 @@ class SvgWriter {
     auto binding = contour ? ColorBinding{} : ColorBinding::Read(s, s->color);
     auto col = contour ? "white" : binding ? binding.cssValue() : source(s->color);
     if (col.empty() || s->width <= 0) return {};
-    std::string attrs = Attr("fill", "none") +
-                        (binding.property == "stroke" ? Attr("style", std::string(binding.declaration))
-                                                      : Attr("stroke", col)) + Attr("stroke-width", s->width);
+    std::string attrs =
+        Attr("fill", "none") +
+        (binding.property == "stroke" ? Attr("style", std::string(binding.declaration))
+                                      : Attr("stroke", col)) +
+        Attr("stroke-width", s->align == StrokeAlign::Center ? s->width : 2 * s->width);
     if (!contour && s->alpha < 1) attrs += Attr("stroke-opacity", Alpha(s->alpha));
     if (!s->dashes.empty()) {
       std::string d;
@@ -163,6 +165,25 @@ class SvgWriter {
     return attrs + Attr("stroke-linecap", LineCapToString(s->cap)) +
            Attr("stroke-linejoin", LineJoinToString(s->join)) +
            Attr("stroke-miterlimit", s->miterLimit);
+  }
+  // As in the native renderer, expand a non-centered stroke to twice its width and keep
+  // only the requested side of the original path. The cutout must leave paints below intact.
+  std::string strokeClip(const Element* element, const std::string& shape, const Stroke* stroke) {
+    if (!stroke || stroke->align == StrokeAlign::Center) return {};
+    auto key = id();
+    if (stroke->align == StrokeAlign::Inside) {
+      defs += "<clipPath" + Attr("id", key) + ">" + shape + "/></clipPath>";
+      return Attr("clip-path", "url(#" + key + ")");
+    }
+    // geometry() only emits elements with known bounds.
+    auto bounds = *GeometryBounds(element);
+    auto pad = stroke->width * std::max(2.f, stroke->miterLimit);
+    auto region = RectAttrs(
+        {bounds.x - pad, bounds.y - pad, bounds.width + pad * 2, bounds.height + pad * 2});
+    defs += "<mask" + Attr("id", key) + Attr("maskUnits", "userSpaceOnUse") +
+            Attr("mask-type", "luminance") + region + "><rect" + region + Attr("fill", "white") +
+            "/>" + shape + Attr("fill", "black") + "/></mask>";
+    return Attr("mask", "url(#" + key + ")");
   }
   // Unpainted groups contribute paths to the following parent painter or boolean operation.
   // Resolve modifiers in a scratch document so separate instances retain their original geometry.
@@ -218,14 +239,14 @@ class SvgWriter {
     auto paintersLeft = std::count_if(elements.begin(), elements.end(), [](auto* e) {
       return e->nodeType() == NodeType::Fill || e->nodeType() == NodeType::Stroke;
     });
-    std::vector<std::string> paths;
+    std::vector<std::pair<const Element*, std::string>> paths;
     std::string body;
     for (auto* e : elements) {
       if (failed) return {};
       if (IsGeometry(e->nodeType())) {
         if (!tick()) return {};
         auto g = geometry(e);
-        if (!g.empty()) paths.push_back(std::move(g));
+        if (!g.empty()) paths.emplace_back(e, std::move(g));
       } else if (e->nodeType() == NodeType::Group) {
         if (!tick()) return {};
         auto* g = static_cast<const Group*>(e);
@@ -247,18 +268,19 @@ class SvgWriter {
           }
           for (auto* element : inherited) {
             auto path = geometry(element);
-            if (!path.empty()) paths.push_back(std::move(path));
+            if (!path.empty()) paths.emplace_back(element, std::move(path));
           }
         }
       } else if (e->nodeType() == NodeType::Fill || e->nodeType() == NodeType::Stroke) {
         --paintersLeft;
         if (paths.empty()) continue;
         auto p = painter(e, contour);
-        if (!p.empty())
-          for (auto& g : paths) {
-            if (!tick()) return {};
-            body += g + p + "/>";
-          }
+        if (p.empty()) continue;
+        auto* stroke = e->nodeType() == NodeType::Stroke ? static_cast<const Stroke*>(e) : nullptr;
+        for (auto& [element, shape] : paths) {
+          if (!tick()) return {};
+          body += shape + p + strokeClip(element, shape, stroke) + "/>";
+        }
       } else {
         failed = true;
         return {};

@@ -1500,6 +1500,23 @@ CLI_TEST(PAGXHTMLD2CTest, LinearGradientOriginsReflectionsAndHardStops) {
   EXPECT_EQ(value(2, {0, 0, 80, 80}), "#112233");
 }
 
+CLI_TEST(PAGXHTMLD2CTest, CenterStrokeCoversBothSides) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="160">
+    <Layer width="80" height="40"><Rectangle size="80,40" position="40,20"/>
+      <Fill color="#123456"/><Stroke color="#ABCDEF"/>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto root = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(root.children.size(), 1u);
+  const auto& style = root.children.front().paint;
+  ASSERT_TRUE(style.count("box-shadow"));
+  EXPECT_EQ(style.at("box-shadow"), "inset 0 0 0 0.5px #ABCDEF, 0 0 0 0.5px #ABCDEF");
+}
+
 CLI_TEST(PAGXHTMLD2CTest, IndependentCornerMetadataDoesNotRequireUniformRadius) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="240" height="200">
     <Layer data-node-type="15" width="240" height="200">
@@ -1522,6 +1539,35 @@ CLI_TEST(PAGXHTMLD2CTest, IndependentCornerMetadataDoesNotRequireUniformRadius) 
   const auto& style = root.children.front().paint;
   ASSERT_TRUE(style.count("border-radius"));
   EXPECT_EQ(style.at("border-radius"), "4px 8px 0 0");
+}
+
+CLI_TEST(PAGXHTMLD2CTest, AlignedPathStrokesUseTheirActualContour) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="100">
+    <Layer width="80" height="60">
+      <Path data="M40 0L80 30L40 60L0 30Z"/>
+      <Fill color="#123456"/>
+      <Stroke color="#102030" width="0.5" align="inside"/>
+      <Stroke color="#908070" width="2" align="outside"/>
+      <Stroke color="#AABBCC"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  options.svgIcons = true;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto root = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(root.children.size(), 1u);
+  ASSERT_TRUE(root.children.front().svg);
+  const auto& body = root.children.front().svg->body;
+  EXPECT_NE(body.find("<clipPath"), std::string::npos);
+  EXPECT_NE(body.find("clip-path=\"url(#"), std::string::npos);
+  EXPECT_NE(body.find("stroke=\"#102030\" stroke-width=\"1\""), std::string::npos);
+  EXPECT_NE(body.find("mask-type=\"luminance\""), std::string::npos);
+  EXPECT_NE(body.find("mask=\"url(#"), std::string::npos);
+  EXPECT_NE(body.find("stroke=\"#908070\" stroke-width=\"4\""), std::string::npos);
+  EXPECT_NE(body.find("stroke=\"#AABBCC\" stroke-width=\"1\""), std::string::npos);
 }
 
 CLI_TEST(PAGXHTMLD2CTest, ImageCropUsesTheNativeTransformOnlyOnce) {

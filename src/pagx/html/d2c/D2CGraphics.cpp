@@ -360,6 +360,9 @@ Style Converter::paint(const Layer* l, const Rect& box, bool shape) {
   auto w = box.width, h = box.height;
   bool line = shape && std::min(w, h) <= 2;
   auto* geo = FirstGeometry(src);
+  const auto hasStroke = std::any_of(src->contents.begin(), src->contents.end(), [](auto* e) {
+    return e->nodeType() == NodeType::Stroke && static_cast<const Stroke*>(e)->width > 0;
+  });
   if (geo) {
     if (geo->nodeType() == NodeType::Ellipse) radius = "50%";
     else if (geo->nodeType() == NodeType::Rectangle) {
@@ -370,6 +373,9 @@ Style Converter::paint(const Layer* l, const Rect& box, bool shape) {
       auto round = RoundRect(p, w, h);
       if (round) radius = *round;
       else {
+        // A shadow follows the CSS box, not the clip path. Let SVG or the host
+        // paint the stroke around the actual path.
+        if (shape && hasStroke) return {};
         auto d = GetPathSVGString(p);
         if (shape) {
           if (d.empty() || d.size() >= 6000) return {};
@@ -417,10 +423,12 @@ Style Converter::paint(const Layer* l, const Rect& box, bool shape) {
         css["outline-offset"] = Pixels(s->align == StrokeAlign::Outside  ? 0
                                        : s->align == StrokeAlign::Center ? -s->width / 2
                                                                          : -s->width);
-      } else
-        Append(shadows, std::string(s->align == StrokeAlign::Inside ? "inset " : "") + "0 0 0 " +
-                            Pixels(s->align == StrokeAlign::Center ? s->width / 2 : s->width) +
-                            " " + color);
+      } else {
+        auto width = s->align == StrokeAlign::Center ? s->width / 2 : s->width;
+        auto edge = "0 0 0 " + Pixels(width) + " " + color;
+        if (s->align != StrokeAlign::Outside) Append(shadows, "inset " + edge);
+        if (s->align != StrokeAlign::Inside) Append(shadows, edge);
+      }
     }
   Append(edges, shadows);
   AddLayerEffects(css, l, src, std::move(edges));
