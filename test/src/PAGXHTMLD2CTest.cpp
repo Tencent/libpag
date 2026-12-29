@@ -2615,6 +2615,65 @@ CLI_TEST(PAGXHTMLD2CTest, CompoundGeometryAndParentPainters) {
   EXPECT_NE(group.find("opacity=\"0.5\""), std::string::npos);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, ExportDocumentScope) {
+  namespace fs = std::filesystem;
+  fs::path dir = ProjectPath::Absolute("test/out/D2CDocumentScope");
+  fs::create_directories(dir);
+  auto src = (dir / "design.pagx").string();
+  auto dst = (dir / "page.html").string();
+  std::ofstream(src) << R"(<pagx width="320" height="160">
+    <Layer id="a" name="Board" data-node-type="15" width="100" height="80"
+           matrix="1,0,0,1,18,12">
+      <Rectangle size="100,80" position="50,40"/><Fill color="#112233"/>
+      <Stroke color="#345678" align="outside"/>
+      <DropShadowStyle offsetY="4" blurX="2" blurY="2" color="#000000"/>
+      <Layer><Text text="First"/></Layer>
+    </Layer>
+    <Layer id="b" name="Other" data-node-type="15" width="120" height="60"
+           matrix="1,0,0,1,180,12"><Layer><Text text="Second"/></Layer></Layer>
+    </pagx>)";
+  auto run = [&](const std::vector<std::string>& flags) {
+    std::vector<std::string> args = {"export", "--input",       src,          "--output",
+                                     dst,      "--html-report", "--html-fit", "none"};
+    args.insert(args.end(), flags.begin(), flags.end());
+    return CallRun(pagx::cli::RunExport, std::move(args));
+  };
+  {
+    StreamCapture out(std::cout);
+    ASSERT_EQ(run({"--html-profile", "d2c"}), 0);
+    EXPECT_NE(out.str().find("selection=artboards"), std::string::npos);
+    EXPECT_NE(out.str().find("frame=Board width=100 height=80"), std::string::npos);
+    EXPECT_NE(out.str().find("frame=Other width=120 height=60"), std::string::npos);
+  }
+  {
+    StreamCapture out(std::cout);
+    ASSERT_EQ(run({"--html-profile", "d2c", "--html-document"}), 0);
+    EXPECT_NE(out.str().find("selection=document"), std::string::npos);
+    EXPECT_NE(out.str().find("frame=page width=320 height=160"), std::string::npos);
+    EXPECT_EQ(out.str().find("frame=Board"), std::string::npos);
+  }
+  auto html = ReadTextFile(dst);
+  EXPECT_NE(html.find("data-pagx-source-map"), std::string::npos);
+  EXPECT_NE(html.find("First"), std::string::npos);
+  EXPECT_NE(html.find("Second"), std::string::npos);
+  EXPECT_NE(html.find("0 4px 4px"), std::string::npos);
+  ASSERT_EQ(run({"--html-document", "--html-profile", "d2c"}), 0);
+  EXPECT_EQ(ReadTextFile(dst), html);
+  ASSERT_EQ(run({}), 0);
+  auto fidelity = ReadTextFile(dst);
+  ASSERT_EQ(run({"--html-document"}), 0);
+  EXPECT_EQ(ReadTextFile(dst), fidelity);
+
+  StreamCapture errors(std::cerr);
+  EXPECT_NE(run({"--html-document", "--html-artboards"}), 0);
+  EXPECT_NE(run({"--html-frame", "Board", "--html-document"}), 0);
+  EXPECT_NE(run({"--html-document", "--html-frame-index", "1"}), 0);
+  EXPECT_NE(run({"--format", "svg", "--html-document"}), 0);
+  EXPECT_NE(errors.str().find("--html-document cannot be combined with --html-frame-index"),
+            std::string::npos);
+  EXPECT_EQ(ReadTextFile(dst), fidelity);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, IsolatedResponsiveFragments) {
   namespace fs = std::filesystem;
   auto doc = pagx::PAGXImporter::FromXML(

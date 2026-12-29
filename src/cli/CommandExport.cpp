@@ -54,6 +54,7 @@ struct ExportOptions {
   HTMLD2COptions d2c = {};
   HTMLRasterBounds rasterBounds = {};
   bool htmlReport = false;
+  bool htmlDocument = false;
   bool htmlArtboards = false;
   bool htmlSourceMap = false;
   std::optional<HTMLLayoutMode> htmlLayout;
@@ -131,7 +132,8 @@ constexpr const char* kHTMLUsage = R"(HTML options:
   --html-scope <id>           Isolate an embedded fragment with an ASCII identifier
   --html-cull                 Omit provably covered static siblings
   --html-source-map           Include design definitions and per-instance references
-  --html-artboards             Export one HTML document per discovered artboard
+  --html-document             Export the entire canvas as one page (default for fidelity)
+  --html-artboards            Export one page per discovered artboard (default for d2c)
   --html-frame <name>         Select matching design frames by exact name
   --html-frame-index <n>      Select one frame by its one-based scene index
   --html-fit <mode>           none (default), auto, rem, vw, scale or zoom
@@ -324,6 +326,8 @@ static bool ParseHTMLOption(int argc, char* argv[], int& i, ExportOptions& optio
   if (arg == "--html-animations") options.htmlExportAnimations = true;
   else if (arg == "--html-source-map")
     options.htmlSourceMap = true;
+  else if (arg == "--html-document")
+    options.htmlDocument = true;
   else if (arg == "--html-artboards")
     options.htmlArtboards = true;
   else if (arg == "--html-semantics")
@@ -457,6 +461,7 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
   // group of flags the caller may not have passed.
   std::string svgFlagUsed = {};
   std::string htmlFlagUsed = {};
+  std::string artboardFlagUsed = {};
   std::string pptFlagUsed = {};
   int i = 1;
   while (i < argc) {
@@ -476,6 +481,9 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
         return 1;
       }
       htmlFlagUsed = arg;
+      if (arg == "--html-artboards" || arg == "--html-frame" || arg == "--html-frame-index") {
+        artboardFlagUsed = arg;
+      }
       MarkNonVideoOption(options, arg.c_str());
     } else if (arg == "--input" && i + 1 < argc) {
       options->inputFiles.emplace_back(argv[++i]);
@@ -540,6 +548,11 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
   }
   if (!pptFlagUsed.empty() && options->format != "pptx") {
     return RejectFlagForFormat(pptFlagUsed, options->format, "pptx");
+  }
+  if (options->htmlDocument && !artboardFlagUsed.empty()) {
+    std::cerr << "pagx export: error: --html-document cannot be combined with " << artboardFlagUsed
+              << "\n";
+    return 1;
   }
   return 0;
 }
@@ -781,6 +794,7 @@ static int ExportToHTML(const ExportOptions& options) {
     if (!options.htmlFitSet) request.fit = HTMLD2CFit::None;
     if (!options.htmlCullSet) request.cullOccluded = false;
   }
+  if (options.htmlDocument) request.artboards = false;
   if (options.htmlLayout) request.layout = *options.htmlLayout;
   if (options.htmlText) request.text = *options.htmlText;
   if (options.htmlGraphics) request.graphics = *options.htmlGraphics;
@@ -802,6 +816,8 @@ static int ExportToHTML(const ExportOptions& options) {
   }
   for (auto& file : written) std::cout << "pagx export: wrote " << file << "\n";
   if (options.htmlReport) {
+    bool select = request.artboards || request.frameIndex || !request.frameName.empty();
+    std::cout << "selection=" << (select ? "artboards" : "document") << "\n";
     std::cout << "positioning-conflicts=" << report.positioningConflicts
               << " occluded=" << report.occluded << "\n";
     for (auto& f : report.frames) {

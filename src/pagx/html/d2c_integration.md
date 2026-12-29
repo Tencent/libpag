@@ -8,6 +8,15 @@ pagx export --input page.pagx --output page.html --html-frame-index 1 \
   --html-graphics render --html-fit none --html-report
 ```
 
+`--html-profile d2c` 默认逐画板导出。要保留文档画布内已有的留白、画板偏移、外描边和阴影，使用 `--html-document`。此模式将所有画板写入同一页，保留各图层的裁剪规则。它与 `--html-artboards`、`--html-frame`、`--html-frame-index` 互斥。
+
+C++ 调用方可以对 `HTMLExportRequest::D2C()` 设置 `artboards = false`，保持 `frameName` 为空字符串且 `frameIndex` 为 0。`--html-report` 中的 `selection` 标识选板策略，`frame` 行列出实际页面尺寸。
+
+```sh
+pagx export --input page.pagx --output full.html --html-profile d2c \
+  --html-document --html-svg-icons --html-report
+```
+
 ## 共享导出流程
 
 1. **资源与选板。** 每次调用创建一个会话。会话解析可用的图片字节、计算布局、检查导入，按需建立文档索引，然后生成每页的来源图层、绘制根和本地边界。由内部 `__clip` 识别出的画板可保留拥有它的外层填充和阴影。相对文件和完整 `hash:…#cc=…` 变体经同一个资源解析器进入布局、原生绘制和导出。磁盘和 ZIP 共享资源写入接口。[会话](HTMLExportSession.cpp) · [资源](HTMLResourceLocator.cpp) · [选板](d2c/D2CConverter.cpp)
