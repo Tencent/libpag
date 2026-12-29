@@ -297,7 +297,9 @@ async function StartBrowser(session, directory, options, config, runInfo) {
   if (process.platform === 'darwin') args.push('--use-gl=angle', '--use-angle=metal');
   if (process.platform === 'linux') {
     args.push('--disable-dev-shm-usage');
-    if (options.backend === 'webgpu') args.push('--use-webgpu-adapter=swiftshader');
+    if (options.backend === 'webgpu') {
+      args.push('--enable-unsafe-swiftshader', '--use-webgpu-adapter=swiftshader');
+    }
   }
   // The suite blocks the page main thread with long synchronous WASM stretches (software video
   // decoding), which can exceed puppeteer's default 180s protocol timeout mid-run.

@@ -60,6 +60,8 @@ KeyValue EvaluateKeyframeSegment(const KeyValue& leftValue, const KeyValue& righ
       return leftValue;
     case KeyframeInterpolationType::Linear:
       return EvaluateLerp(leftValue, rightValue, progress);
+    case KeyframeInterpolationType::Spring:
+      return leftValue;
     case KeyframeInterpolationType::Bezier:
       if (bezierOut == nullptr || bezierIn == nullptr) {
         return EvaluateLerp(leftValue, rightValue, progress);
@@ -71,6 +73,22 @@ KeyValue EvaluateKeyframeSegment(const KeyValue& leftValue, const KeyValue& righ
                             progress));
   }
   return leftValue;
+}
+
+KeyValue EvaluateKeyframeSegmentWithSpring(const KeyValue& leftValue, const KeyValue& rightValue,
+                                           double progress, KeyframeInterpolationType interp,
+                                           const Point* bezierOut, const Point* bezierIn,
+                                           const SpringEasing* spring,
+                                           double segmentDurationSeconds) {
+  if (interp == KeyframeInterpolationType::None || interp == KeyframeInterpolationType::Hold) {
+    return progress >= 1.0 ? rightValue : leftValue;
+  }
+  SpringEasing defaultSpring = {};
+  const auto& effectiveSpring = spring != nullptr ? *spring : defaultSpring;
+  auto easedT = EvaluateKeyframeInterpolationProgress(
+      interp, bezierOut != nullptr ? *bezierOut : Point{},
+      bezierIn != nullptr ? *bezierIn : Point{}, effectiveSpring, progress, segmentDurationSeconds);
+  return EvaluateLerp(leftValue, rightValue, easedT);
 }
 
 }  // namespace pagx

@@ -48,7 +48,7 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
  * evenly spaced linear stops.
  */
 std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
-                                   bool* outSampled = nullptr);
+                                   bool* outSampled = nullptr, bool* outSpringSampled = nullptr);
 
 /**
  * Stops for one glyph of an animated RangeSelector. The timeline is cut at every key and wherever a

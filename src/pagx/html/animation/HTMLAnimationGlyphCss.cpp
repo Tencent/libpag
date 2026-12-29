@@ -125,26 +125,26 @@ ModifierValues ResolveModifierValues(const RangeSelectorGlyph& glyph, const Bund
   values.factor = glyph.factor;
   if (glyph.selector != nullptr) {
     const auto* selector = glyph.selector;
-    values.factor =
-        ComputeRangeSelectorFactor(selector, glyph.glyphIndex, glyph.totalGlyphs,
-                                   EvalFloatChannel(chSet.rangeStartCh, t, selector->start),
-                                   EvalFloatChannel(chSet.rangeEndCh, t, selector->end),
-                                   EvalFloatChannel(chSet.rangeOffsetCh, t, selector->offset),
-                                   EvalFloatChannel(chSet.rangeEaseInCh, t, selector->easeIn),
-                                   EvalFloatChannel(chSet.rangeEaseOutCh, t, selector->easeOut),
-                                   EvalFloatChannel(chSet.rangeWeightCh, t, selector->weight));
+    values.factor = ComputeRangeSelectorFactor(
+        selector, glyph.glyphIndex, glyph.totalGlyphs,
+        EvalFloatChannel(chSet, chSet.rangeStartCh, t, selector->start),
+        EvalFloatChannel(chSet, chSet.rangeEndCh, t, selector->end),
+        EvalFloatChannel(chSet, chSet.rangeOffsetCh, t, selector->offset),
+        EvalFloatChannel(chSet, chSet.rangeEaseInCh, t, selector->easeIn),
+        EvalFloatChannel(chSet, chSet.rangeEaseOutCh, t, selector->easeOut),
+        EvalFloatChannel(chSet, chSet.rangeWeightCh, t, selector->weight));
   }
   values.absFactor = std::abs(values.factor);
-  values.posX = EvalFloatChannel(chSet.modPosXCh, t, modifier->position.x);
-  values.posY = EvalFloatChannel(chSet.modPosYCh, t, modifier->position.y);
-  values.rotation = EvalFloatChannel(chSet.modRotationCh, t, modifier->rotation);
-  values.scaleX = EvalFloatChannel(chSet.modScaleXCh, t, modifier->scale.x);
-  values.scaleY = EvalFloatChannel(chSet.modScaleYCh, t, modifier->scale.y);
-  values.skew = EvalFloatChannel(chSet.modSkewCh, t, modifier->skew);
-  values.skewAxis = EvalFloatChannel(chSet.modSkewAxisCh, t, modifier->skewAxis);
-  values.anchorX = EvalFloatChannel(chSet.modAnchorXCh, t, modifier->anchor.x);
-  values.anchorY = EvalFloatChannel(chSet.modAnchorYCh, t, modifier->anchor.y);
-  values.alpha = EvalFloatChannel(chSet.modAlphaCh, t, modifier->alpha);
+  values.posX = EvalFloatChannel(chSet, chSet.modPosXCh, t, modifier->position.x);
+  values.posY = EvalFloatChannel(chSet, chSet.modPosYCh, t, modifier->position.y);
+  values.rotation = EvalFloatChannel(chSet, chSet.modRotationCh, t, modifier->rotation);
+  values.scaleX = EvalFloatChannel(chSet, chSet.modScaleXCh, t, modifier->scale.x);
+  values.scaleY = EvalFloatChannel(chSet, chSet.modScaleYCh, t, modifier->scale.y);
+  values.skew = EvalFloatChannel(chSet, chSet.modSkewCh, t, modifier->skew);
+  values.skewAxis = EvalFloatChannel(chSet, chSet.modSkewAxisCh, t, modifier->skewAxis);
+  values.anchorX = EvalFloatChannel(chSet, chSet.modAnchorXCh, t, modifier->anchor.x);
+  values.anchorY = EvalFloatChannel(chSet, chSet.modAnchorYCh, t, modifier->anchor.y);
+  values.alpha = EvalFloatChannel(chSet, chSet.modAlphaCh, t, modifier->alpha);
   return values;
 }
 
@@ -206,7 +206,8 @@ void AppendGlyphFill(std::string& decls, const RangeSelectorGlyph& glyph,
       !(modifier->fillColor.has_value() && (glyph.composed || glyph.selector != nullptr))) {
     return;
   }
-  Color tint = EvalColorChannel(chSet.modFillColorCh, t, modifier->fillColor.value_or(Color()));
+  Color tint =
+      EvalColorChannel(chSet, chSet.modFillColorCh, t, modifier->fillColor.value_or(Color()));
   // The static writer blends the modifier colour into the text's own fill by the glyph factor and
   // paints the untouched base colour at factor 0. Mirror both branches with this frame's factor:
   // painting the modifier colour at factor 0 would tint a glyph the modifier does not reach.
@@ -234,13 +235,13 @@ void AppendSpanStroke(std::string& decls, const RangeSelectorGlyph& glyph,
   // width.
   Color strokeColor = glyph.baseStrokeColor;
   if (chSet.modStrokeColorCh != nullptr) {
-    Color tint = EvalColorChannel(chSet.modStrokeColorCh, t,
+    Color tint = EvalColorChannel(chSet, chSet.modStrokeColorCh, t,
                                   modifier->strokeColor.value_or(glyph.baseStrokeColor));
     strokeColor = (glyph.hasBaseStrokeColor && absF > 0.0f)
                       ? LerpColor(glyph.baseStrokeColor, tint, absF)
                       : tint;
   }
-  float width = EvalFloatChannel(chSet.modStrokeWidthCh, t, glyph.baseStrokeWidth);
+  float width = EvalFloatChannel(chSet, chSet.modStrokeWidthCh, t, glyph.baseStrokeWidth);
   width = glyph.baseStrokeWidth + (width - glyph.baseStrokeWidth) * absF;
   // `-webkit-text-stroke` takes a single colour, so the painter's own alpha has to ride in it: the
   // static tag uses `ColorToRGBA(colour, stroke->alpha)` for the same reason.
@@ -256,7 +257,7 @@ void AppendSvgStroke(std::string& decls, const RangeSelectorGlyph& glyph,
   const TextModifier* modifier = glyph.modifier;
   if (chSet.modStrokeColorCh != nullptr && glyph.hasBaseStrokeColor) {
     Color tint =
-        EvalColorChannel(chSet.modStrokeColorCh, t, modifier->strokeColor.value_or(Color()));
+        EvalColorChannel(chSet, chSet.modStrokeColorCh, t, modifier->strokeColor.value_or(Color()));
     // The glyph keeps its own outline and the modifier colour is mixed in by the selector factor:
     // scaling the alpha instead measured 0.917 against 0.971 for the mix.
     Color painted = (glyph.hasBaseStrokeColor && absF > 0.0f)
@@ -265,7 +266,8 @@ void AppendSvgStroke(std::string& decls, const RangeSelectorGlyph& glyph,
     AppendCssDecl(decls, "stroke", ColorToSVGHex(painted));
   }
   if (chSet.modStrokeWidthCh != nullptr && glyph.hasBaseStrokeWidth) {
-    float width = EvalFloatChannel(chSet.modStrokeWidthCh, t, modifier->strokeWidth.value_or(0.0f));
+    float width =
+        EvalFloatChannel(chSet, chSet.modStrokeWidthCh, t, modifier->strokeWidth.value_or(0.0f));
     // Same mix, against the text's own stroke width rather than zero.
     width = glyph.baseStrokeWidth + (width - glyph.baseStrokeWidth) * absF;
     // A negative width is not a valid CSS length: the declaration would be dropped and the tag's
@@ -285,6 +287,23 @@ void AppendGlyphOpacity(std::string& decls, const RangeSelectorGlyph& glyph,
   // weight above 1 cannot push the value past the alpha it started from.
   float opacity = std::clamp(1.0f + (values.alpha - 1.0f) * values.absFactor, 0.0f, 1.0f);
   AppendCssDecl(decls, "opacity", CssFloatToString(opacity));
+}
+
+// Latest time before windowEnd whose keyframe percentage formats strictly below 100%, so a trailing
+// spring's left limit can sit on its own stop ahead of the suppressed endpoint.
+double RangeGlyphTailLimitTime(double windowStart, double windowEnd) {
+  const double duration = windowEnd - windowStart;
+  double offset = std::max(1e-6, duration * 1e-5);
+  double limit = windowEnd - offset;
+  while (limit > windowStart) {
+    const double percent = (limit - windowStart) * 100.0 / duration;
+    if (CssFloatToString(static_cast<float>(percent)) != "100") {
+      return limit;
+    }
+    offset *= 2.0;
+    limit = windowEnd - offset;
+  }
+  return windowStart;
 }
 
 }  // namespace
@@ -309,7 +328,7 @@ std::string ModifierGlyphDecls(const RangeSelectorGlyph& glyph, const BundleChan
 // channel, so the keys alone describe it; a bundle whose channels disagree on easing falls back to
 // evenly spaced linear stops.
 std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTimingInfo& timing,
-                                   bool* outSampled) {
+                                   bool* outSampled, bool* outSpringSampled) {
   if (timing.effectiveDuration <= 0 || chSet.rangeGlyph == nullptr) {
     return {};
   }
@@ -363,6 +382,7 @@ std::string EmitModifierGlyphStops(const BundleChannelSet& chSet, const BundleTi
       }
     }
   }
+  AddSpringSampleStops(chSet, windowStart, windowEnd, times, outSpringSampled);
   std::string stops = {};
   for (Frame t : times) {
     std::string decls = ModifierGlyphDecls(glyph, chSet, t);
@@ -409,15 +429,50 @@ std::string EmitRangeSelectorGlyphStops(const BundleChannelSet& chSet,
   }
   const std::vector<double> times(cuts.begin(), cuts.end());
 
+  const double duration = static_cast<double>(timing.effectiveDuration);
+  const double endFactor = RangeGlyphFactorAt(chSet, windowEnd);
   const double tolerance = RangeGlyphFactorTolerance(*chSet.rangeGlyph);
+  RangeGlyphFitBudget budget = {};
+  budget.remainingCandidateEvaluations = RANGE_GLYPH_FIT_BUDGET;
+  bool splitTail = false;
+  double tailLimitTime = 0.0;
+  double tailLeftFactor = 0.0;
+  // A Once trailing physical spring freezes on its last key at windowEnd while the factor just
+  // before it still follows the spring. Fit the last piece to that left limit and hold it through a
+  // steps stop before the suppressed 100% stop so the endpoint jump does not bend the whole piece.
+  if (ShouldSuppressTrailingSpringTail(chSet, windowEnd) && windowEnd > windowStart) {
+    const double limitTime = RangeGlyphTailLimitTime(windowStart, windowEnd);
+    const double lastStart = times[times.size() - 2];
+    if (limitTime > lastStart) {
+      const double leftFactor = RangeGlyphFactorAt(chSet, limitTime);
+      if (std::abs(leftFactor - endFactor) > 1e-9) {
+        splitTail = true;
+        tailLimitTime = limitTime;
+        tailLeftFactor = leftFactor;
+      }
+    }
+  }
   std::vector<RangeGlyphStop> pieces = {};
   for (size_t k = 0; k + 1 < times.size(); ++k) {
-    if (times[k + 1] - times[k] < 1e-6) {
+    double t0 = times[k];
+    double t1 = times[k + 1];
+    if (t1 - t0 < 1e-6) {
       continue;
     }
-    AppendRangeGlyphPiece(chSet, times[k], times[k + 1], tolerance, 0, pieces);
+    bool useLeftLimitAtEnd = true;
+    if (splitTail && k + 2 == times.size()) {
+      t1 = tailLimitTime;
+      useLeftLimitAtEnd = false;
+      if (t1 - t0 < 1e-6) {
+        continue;
+      }
+    }
+    AppendRangeGlyphPiece(chSet, t0, t1, tolerance, useLeftLimitAtEnd, 0, budget, pieces);
   }
-  pieces.push_back({windowEnd, RangeGlyphFactorAt(chSet, windowEnd), {}});
+  if (splitTail) {
+    pieces.push_back({tailLimitTime, tailLeftFactor, "steps(1, end)"});
+  }
+  pieces.push_back({windowEnd, endFactor, {}});
   // A stop whose value equals both neighbours only repeats a flat stretch.
   std::vector<RangeGlyphStop> kept = {};
   for (size_t k = 0; k < pieces.size(); ++k) {
@@ -433,7 +488,6 @@ std::string EmitRangeSelectorGlyphStops(const BundleChannelSet& chSet,
   pieces = std::move(kept);
 
   std::string stops = {};
-  const double duration = static_cast<double>(timing.effectiveDuration);
   for (const auto& piece : pieces) {
     double percent = std::clamp((piece.time - windowStart) * 100.0 / duration, 0.0, 100.0);
     std::string decls = RangeGlyphDecls(*chSet.rangeGlyph, piece.factor);

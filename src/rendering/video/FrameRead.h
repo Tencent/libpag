@@ -36,7 +36,7 @@ struct FrameRead {
   // Synchronous bitmap readers produce the requested frame. Platforms without a frame receipt
   // explicitly mark their ready pixels Unverified so display can proceed without caching them.
   FrameVerification verification = FrameVerification::Verified;
-  // The target passed to acquireNextBuffer(), usually codec PTS * 1000, not a measured receipt.
+  // The target passed to acquireNextBuffer(), usually the codec PTS, not a measured receipt.
   // A Ready buffer verifies this binding in tgfx; it does not redefine the playback sample time.
   int64_t verifiedTargetTimestamp = -1;
 

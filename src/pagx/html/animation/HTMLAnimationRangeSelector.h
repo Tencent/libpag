@@ -36,10 +36,13 @@ struct RangeValues {
 };
 
 /**
- * Value of a linear / hold float channel at a fractional frame. A glyph's factor crosses the
- * selector edges between keys, so its stops do not land on whole frames.
+ * Value of a float channel at a fractional frame position, evaluated through the runtime
+ * keyframe sequence so Linear, Hold, Bezier and Spring interpolation (with the bundle's frame
+ * rate and trailing-spring policy) all match the runtime. A glyph's factor crosses the selector
+ * edges between keys, so its stops do not land on whole frames.
  */
-double EvalLinearFloatAt(const Channel* ch, double t, double fallback);
+double EvalChannelFloatAt(const BundleChannelSet& chSet, const Channel* ch, double t,
+                          double fallback);
 
 inline constexpr int RANGE_GLYPH_EDGE_COUNT = 7;
 
@@ -49,6 +52,14 @@ struct RangeGlyphStop {
   double factor = 0.0;
   std::string easing = {};
 };
+
+// Deterministic cap on the cubic-bezier candidate evaluations spent on one glyph. Zero disables
+// generic fitting so the caller can force the sampled stop fallback.
+struct RangeGlyphFitBudget {
+  int remainingCandidateEvaluations = 0;
+};
+
+inline constexpr int RANGE_GLYPH_FIT_BUDGET = 900;
 
 RangeValues RangeValuesAt(const BundleChannelSet& chSet, double t);
 
@@ -67,9 +78,13 @@ bool RangeGlyphEdgeMatters(SelectorShape shape, int edge);
 double RangeGlyphFactorTolerance(const RangeSelectorGlyph& glyph);
 
 // Appends the stops covering [t0, t1]. A monotonic rational piece is one stop eased by a fitted
-// cubic-bezier; a piece the fit cannot reach within the tolerance is split in half.
+// cubic-bezier; a piece the fit cannot reach within the tolerance is split in half down to the
+// maximum depth, where exact factor samples become linear stops. `useLeftLimitAtEnd` reads the
+// piece's end just before t1 so an internal hold jump stays on the next stop; continuous pieces
+// clear it so the fitted endpoint is the factor at t1. Generic candidates draw from `budget`.
 void AppendRangeGlyphPiece(const BundleChannelSet& chSet, double t0, double t1, double tolerance,
-                           int depth, std::vector<RangeGlyphStop>& stops);
+                           bool useLeftLimitAtEnd, int depth, RangeGlyphFitBudget& budget,
+                           std::vector<RangeGlyphStop>& stops);
 
 }  // namespace html_animation
 }  // namespace pagx

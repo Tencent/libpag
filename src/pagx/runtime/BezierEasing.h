@@ -29,7 +29,9 @@ namespace pagx {
  * accuracy is well below the millisecond range needed for keyframe interpolation.
  *
  * Input progress outside [0,1] short-circuits to the curve endpoints: values <= 0 return 0 and
- * values >= 1 return 1. The returned value is also clamped to [0,1].
+ * values >= 1 return 1. Control points are used as authored: x values outside [0,1] are not
+ * clamped, so existing documents keep their original evaluation; y values outside [0,1] express
+ * overshoot and anticipation. The returned value is not clamped.
  */
 double SolveBezierEasing(double p1x, double p1y, double p2x, double p2y, double input);
 

@@ -347,8 +347,8 @@ void PAGAnimator::extractAndWaitTask(std::unique_lock<std::mutex>& lock) {
   // Wait with a timeout to avoid blocking the caller thread indefinitely when the async flush task
   // is stuck (for example, when the hardware video decoder hangs inside the system layer). The task
   // remains active after a timeout so later updates cannot run concurrently with it.
-  static constexpr uint64_t TASK_WAIT_TIMEOUT_MS = 500;
-  if (!pendingTask->wait(TASK_WAIT_TIMEOUT_MS)) {
+  static constexpr uint64_t TASK_WAIT_TIMEOUT_US = 500 * 1000;
+  if (!pendingTask->wait(TASK_WAIT_TIMEOUT_US)) {
     LOGE(
         "PAGAnimator::extractAndWaitTask(): timed out waiting for the flush task, the task will "
         "finish in the background.");

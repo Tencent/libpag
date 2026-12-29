@@ -58,6 +58,8 @@ export default defineConfig({
         // CI runners have no GPU hardware; fall back to the SwiftShader WebGPU adapter.
         // Set CYPRESS_WEBGPU_SWIFTSHADER=1 to reproduce the CI adapter on any platform.
         if (process.platform === 'linux' || process.env.CYPRESS_WEBGPU_SWIFTSHADER === '1') {
+          // Opt in to software rendering only for tests that explicitly select SwiftShader.
+          launchOptions.args.push('--enable-unsafe-swiftshader');
           launchOptions.args.push('--use-webgpu-adapter=swiftshader');
           if (process.platform === 'darwin') {
             // SwiftShader is a Vulkan ICD, and Dawn's Vulkan backend sits behind a feature

@@ -55,7 +55,8 @@ test('Linux WebGPU uses a software adapter without changing the WebGL lane', fun
   const gpu = CreateHarness('webgpu');
   const launch = { args: [] };
   assert.equal(gpu.handlers.get('before:browser:launch')({ name: 'chrome', family: 'chromium' }, launch), launch);
-  assert.deepEqual(launch.args, ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader']);
+  assert.deepEqual(launch.args,
+    ['--enable-unsafe-webgpu', '--enable-unsafe-swiftshader', '--use-webgpu-adapter=swiftshader']);
   const gl = CreateHarness('webgl');
   const defaultLaunch = { args: [] };
   gl.handlers.get('before:browser:launch')({ name: 'electron', family: 'chromium' }, defaultLaunch);
@@ -68,12 +69,14 @@ test('Linux WebGPU uses a software adapter without changing the WebGL lane', fun
   const forcedLaunch = { args: [] };
   forced.handlers.get('before:browser:launch')({ name: 'chrome', family: 'chromium' }, forcedLaunch);
   assert.deepEqual(forcedLaunch.args,
-    ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan']);
+    ['--enable-unsafe-webgpu', '--enable-unsafe-swiftshader', '--use-webgpu-adapter=swiftshader',
+      '--enable-features=Vulkan']);
   const forcedLinux = CreateHarness('webgpu', 'linux', { CYPRESS_WEBGPU_SWIFTSHADER: '1' });
   const forcedLinuxLaunch = { args: [] };
   forcedLinux.handlers.get('before:browser:launch')({ name: 'chrome', family: 'chromium' },
     forcedLinuxLaunch);
-  assert.deepEqual(forcedLinuxLaunch.args, ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader']);
+  assert.deepEqual(forcedLinuxLaunch.args,
+    ['--enable-unsafe-webgpu', '--enable-unsafe-swiftshader', '--use-webgpu-adapter=swiftshader']);
 });
 
 test('WebGPU rejects unsupported launchers before running tests', function () {
