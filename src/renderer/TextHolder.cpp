@@ -22,11 +22,15 @@
 #include "pagx/runtime/MixUtils.h"
 #include "renderer/GlyphRunRenderer.h"
 #include "renderer/LayerBuilder.h"
+#include "tgfx/core/Path.h"
+#include "tgfx/core/Shape.h"
+#include "tgfx/layers/vectors/ShapePath.h"
 
 namespace pagx {
 
 void TextHolder::addEntry(Text* node, RuntimeTarget* target, const TextGlyphParams& glyph,
-                          const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop) {
+                          const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop,
+                          std::shared_ptr<tgfx::ShapePath> shapePath) {
   if (node == nullptr || target == nullptr) {
     return;
   }
@@ -37,6 +41,7 @@ void TextHolder::addEntry(Text* node, RuntimeTarget* target, const TextGlyphPara
   entry.inverseMatrix = inverseMatrix;
   entry.paddingLeft = paddingLeft;
   entry.paddingTop = paddingTop;
+  entry.shapePath = std::move(shapePath);
   entries.push_back(std::move(entry));
 }
 
@@ -172,6 +177,13 @@ void TextHolder::flush(FontConfig* fontConfig) {
     // does, so a reshaped TextBox child stays aligned with its box inset.
     ApplyPaddingToRuns(runs, entry.paddingLeft, entry.paddingTop);
     auto textBlob = GlyphRunRenderer::BuildTextBlobFromLayoutRuns(runs, entry.inverseMatrix);
+    if (entry.shapePath != nullptr) {
+      // Decorative text renders as a tgfx::ShapePath: rebuild its path from the reshaped blob
+      // while keeping the position set by x / y writers. A null blob or shape clears the path.
+      auto shape = textBlob != nullptr ? tgfx::Shape::MakeFrom(textBlob) : nullptr;
+      entry.shapePath->setPath(shape != nullptr ? shape->getPath() : tgfx::Path{});
+      continue;
+    }
     // Reshape in place: replace the existing tgfx::Text's blob rather than building a new object.
     // The render tree (parent VectorGroup / VectorLayer) and the binding both hold the same Text
     // object, so an in-place blob swap takes effect on the next draw without any reference sync.

@@ -21706,6 +21706,186 @@ PAGX_TEST(PAGXTest, PAGSceneViewModelReshapeUpdatesAndClearsClusterText) {
   EXPECT_EQ(runtimeText->textBlob(), nullptr);
 }
 
+// Decorative text (emitPdfText=false) renders as a tgfx::ShapePath while still carrying a
+// TextRuntimeTarget and TextHolder. ViewModel-driven shaping channels reshape on draw and rebuild
+// the same ShapePath's path in place, and x / y channels move its position.
+PAGX_TEST(PAGXTest, PAGSceneViewModelReshapeUpdatesDecorativeShapePath) {
+  auto doc = pagx::PAGXDocument::Make(640, 300);
+  ASSERT_NE(doc, nullptr);
+  const auto sansPath = ProjectPath::Absolute("resources/font/NotoSansSC-Regular.otf");
+  const auto serifPath = ProjectPath::Absolute("resources/font/NotoSerifSC-Regular.otf");
+  auto sansTypeface = tgfx::Typeface::MakeFromPath(sansPath);
+  auto serifTypeface = tgfx::Typeface::MakeFromPath(serifPath);
+  ASSERT_NE(sansTypeface, nullptr);
+  ASSERT_NE(serifTypeface, nullptr);
+  ASSERT_NE(sansTypeface->fontFamily(), serifTypeface->fontFamily());
+  pagx::FontConfig fontConfig;
+  fontConfig.registerFont(sansPath, 0, sansTypeface->fontFamily(), sansTypeface->fontStyle());
+  fontConfig.registerFont(serifPath, 0, serifTypeface->fontFamily(), serifTypeface->fontStyle());
+
+  auto* layer = doc->makeNode<pagx::Layer>("textLayer");
+  layer->width = 640;
+  layer->height = 300;
+  auto* text = doc->makeNode<pagx::Text>("vmText");
+  text->emitPdfText = false;
+  auto* fill = doc->makeNode<pagx::Fill>();
+  auto* solid = doc->makeNode<pagx::SolidColor>();
+  solid->color = {0.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = solid;
+  layer->contents = {text, fill};
+  doc->layers.push_back(layer);
+
+  auto* vm = doc->makeNode<pagx::ViewModel>("mainVM");
+  auto* titleProp = doc->makeNode<pagx::ViewModelProperty>();
+  titleProp->name = "title";
+  titleProp->propertyType = pagx::ViewModelPropertyType::String;
+  titleProp->defaultString = "Hello";
+  vm->properties.push_back(titleProp);
+  auto* sizeProp = doc->makeNode<pagx::ViewModelProperty>();
+  sizeProp->name = "size";
+  sizeProp->propertyType = pagx::ViewModelPropertyType::Number;
+  sizeProp->defaultNumber = 24;
+  vm->properties.push_back(sizeProp);
+  auto* spacingProp = doc->makeNode<pagx::ViewModelProperty>();
+  spacingProp->name = "spacing";
+  spacingProp->propertyType = pagx::ViewModelPropertyType::Number;
+  spacingProp->defaultNumber = 0;
+  vm->properties.push_back(spacingProp);
+  auto* familyProp = doc->makeNode<pagx::ViewModelProperty>();
+  familyProp->name = "family";
+  familyProp->propertyType = pagx::ViewModelPropertyType::String;
+  familyProp->defaultString = sansTypeface->fontFamily();
+  vm->properties.push_back(familyProp);
+  auto* xProp = doc->makeNode<pagx::ViewModelProperty>();
+  xProp->name = "posX";
+  xProp->propertyType = pagx::ViewModelPropertyType::Number;
+  xProp->defaultNumber = 10;
+  vm->properties.push_back(xProp);
+  auto* yProp = doc->makeNode<pagx::ViewModelProperty>();
+  yProp->name = "posY";
+  yProp->propertyType = pagx::ViewModelPropertyType::Number;
+  yProp->defaultNumber = 60;
+  vm->properties.push_back(yProp);
+  doc->viewModel = vm;
+
+  auto* textBind = doc->makeNode<pagx::DataBind>();
+  textBind->source = "$vm.title";
+  textBind->target = "@vmText";
+  textBind->channel = "text";
+  doc->dataBinds.push_back(textBind);
+  auto* sizeBind = doc->makeNode<pagx::DataBind>();
+  sizeBind->source = "$vm.size";
+  sizeBind->target = "@vmText";
+  sizeBind->channel = "fontSize";
+  doc->dataBinds.push_back(sizeBind);
+  auto* spacingBind = doc->makeNode<pagx::DataBind>();
+  spacingBind->source = "$vm.spacing";
+  spacingBind->target = "@vmText";
+  spacingBind->channel = "letterSpacing";
+  doc->dataBinds.push_back(spacingBind);
+  auto* familyBind = doc->makeNode<pagx::DataBind>();
+  familyBind->source = "$vm.family";
+  familyBind->target = "@vmText";
+  familyBind->channel = "fontFamily";
+  doc->dataBinds.push_back(familyBind);
+  auto* xBind = doc->makeNode<pagx::DataBind>();
+  xBind->source = "$vm.posX";
+  xBind->target = "@vmText";
+  xBind->channel = "x";
+  doc->dataBinds.push_back(xBind);
+  auto* yBind = doc->makeNode<pagx::DataBind>();
+  yBind->source = "$vm.posY";
+  yBind->target = "@vmText";
+  yBind->channel = "y";
+  doc->dataBinds.push_back(yBind);
+
+  doc->applyLayout(&fontConfig);
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_NE(scene, nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(640, 300);
+  ASSERT_NE(surface, nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+
+  auto* binding = scene->mutableBinding();
+  ASSERT_NE(binding, nullptr);
+  auto shapePath = binding->get<tgfx::ShapePath>(text);
+  ASSERT_NE(shapePath, nullptr);
+  ASSERT_FALSE(shapePath->path().isEmpty());
+  const auto initialPath = shapePath->path();
+  const float initialWidth = initialPath.getBounds().width();
+  EXPECT_GT(initialWidth, 0.0f);
+  EXPECT_NEAR(shapePath->position().x, 10.0f, 0.01f);
+  EXPECT_NEAR(shapePath->position().y, 60.0f, 0.01f);
+
+  auto viewModel = scene->viewModel();
+  ASSERT_NE(viewModel, nullptr);
+  auto titleValue = viewModel->propertyString("title");
+  auto sizeValue = viewModel->propertyNumber("size");
+  auto spacingValue = viewModel->propertyNumber("spacing");
+  auto familyValue = viewModel->propertyString("family");
+  auto posXValue = viewModel->propertyNumber("posX");
+  auto posYValue = viewModel->propertyNumber("posY");
+  ASSERT_NE(titleValue, nullptr);
+  ASSERT_NE(sizeValue, nullptr);
+  ASSERT_NE(spacingValue, nullptr);
+  ASSERT_NE(familyValue, nullptr);
+  ASSERT_NE(posXValue, nullptr);
+  ASSERT_NE(posYValue, nullptr);
+
+  titleValue->value("Hello World Extended");
+  ASSERT_TRUE(scene->draw(surface));
+  auto currentShapePath = binding->get<tgfx::ShapePath>(text);
+  ASSERT_NE(currentShapePath, nullptr);
+  EXPECT_EQ(currentShapePath, shapePath);
+  EXPECT_NE(shapePath->path(), initialPath);
+  const auto longTextPath = shapePath->path();
+  const float longTextWidth = longTextPath.getBounds().width();
+  EXPECT_GT(longTextWidth, initialWidth);
+
+  sizeValue->value(48.0f);
+  ASSERT_TRUE(scene->draw(surface));
+  currentShapePath = binding->get<tgfx::ShapePath>(text);
+  ASSERT_NE(currentShapePath, nullptr);
+  EXPECT_EQ(currentShapePath, shapePath);
+  EXPECT_NE(shapePath->path(), longTextPath);
+  const auto largeFontPath = shapePath->path();
+  const float largeFontWidth = largeFontPath.getBounds().width();
+  EXPECT_GT(largeFontWidth, longTextWidth);
+
+  spacingValue->value(8.0f);
+  ASSERT_TRUE(scene->draw(surface));
+  currentShapePath = binding->get<tgfx::ShapePath>(text);
+  ASSERT_NE(currentShapePath, nullptr);
+  EXPECT_EQ(currentShapePath, shapePath);
+  EXPECT_NE(shapePath->path(), largeFontPath);
+  const auto spacedPath = shapePath->path();
+  EXPECT_GT(spacedPath.getBounds().width(), largeFontWidth);
+
+  familyValue->value(serifTypeface->fontFamily());
+  ASSERT_TRUE(scene->draw(surface));
+  currentShapePath = binding->get<tgfx::ShapePath>(text);
+  ASSERT_NE(currentShapePath, nullptr);
+  EXPECT_EQ(currentShapePath, shapePath);
+  EXPECT_FALSE(shapePath->path().isEmpty());
+  EXPECT_NE(shapePath->path(), spacedPath);
+
+  posXValue->value(90.0f);
+  posYValue->value(110.0f);
+  ASSERT_TRUE(scene->draw(surface));
+  currentShapePath = binding->get<tgfx::ShapePath>(text);
+  ASSERT_NE(currentShapePath, nullptr);
+  EXPECT_EQ(currentShapePath, shapePath);
+  EXPECT_NEAR(shapePath->position().x, 90.0f, 0.01f);
+  EXPECT_NEAR(shapePath->position().y, 110.0f, 0.01f);
+
+  titleValue->value("");
+  ASSERT_TRUE(scene->draw(surface));
+  currentShapePath = binding->get<tgfx::ShapePath>(text);
+  ASSERT_NE(currentShapePath, nullptr);
+  EXPECT_EQ(currentShapePath, shapePath);
+  EXPECT_TRUE(shapePath->path().isEmpty());
+}
+
 PAGX_TEST(PAGXTest, TextBlobCacheDistinguishesSameGeometryDifferentTrustedSource) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   ASSERT_NE(doc, nullptr);

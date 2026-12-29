@@ -636,14 +636,17 @@ struct PathRuntimeTarget : RuntimeTarget {
   }
 };
 
-// Runtime target for a Text's tgfx::Text. Text-shaping channels (text / fontFamily / fontStyle /
+// Runtime target for a Text's bound object (tgfx::Text, or tgfx::ShapePath for decorative text
+// excluded from the PDF text layer). Text-shaping channels (text / fontFamily / fontStyle /
 // fontSize / letterSpacing / fauxBold / fauxItalic) are intercepted and forwarded to the shared
 // TextHolder, which records the change and reshapes once per draw. The x / y position channels
-// fall through to the base writer table (WriteTextX / WriteTextY) and mutate the tgfx::Text
-// directly, so position animation stays lightweight and independent of reshaping.
+// fall through to the base writer table (WriteTextX / WriteTextY or WriteShapePathX /
+// WriteShapePathY) and mutate the bound object directly, so position animation stays lightweight
+// and independent of reshaping.
 struct TextRuntimeTarget : RuntimeTarget {
   std::shared_ptr<TextHolder> holder = nullptr;
   Text* node = nullptr;
+  std::shared_ptr<tgfx::ShapePath> shapePath = nullptr;
 
   static bool IsShapingChannel(const std::string& channel) {
     return channel == "text" || channel == "fontFamily" || channel == "fontStyle" ||
@@ -1891,25 +1894,67 @@ class LayerBuilderContext {
     return true;
   }
 
+  static void WriteShapePathX(void* object, const KeyValue& value, float mix) {
+    auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    auto* shapePath = static_cast<tgfx::ShapePath*>(object);
+    auto pos = shapePath->position();
+    pos.x = MixFloat(pos.x, *v, mix);
+    shapePath->setPosition(pos);
+  }
+
+  static void WriteShapePathY(void* object, const KeyValue& value, float mix) {
+    auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    auto* shapePath = static_cast<tgfx::ShapePath*>(object);
+    auto pos = shapePath->position();
+    pos.y = MixFloat(pos.y, *v, mix);
+    shapePath->setPosition(pos);
+  }
+
+  static bool ReadShapePathX(const void* object, KeyValue* out) {
+    *out = KeyValue{static_cast<const tgfx::ShapePath*>(object)->position().x};
+    return true;
+  }
+
+  static bool ReadShapePathY(const void* object, KeyValue* out) {
+    *out = KeyValue{static_cast<const tgfx::ShapePath*>(object)->position().y};
+    return true;
+  }
+
   std::shared_ptr<tgfx::VectorElement> convertText(Text* node) {
     prepareTextBlobCached(node, tgfx::Matrix::I());
     auto textBlob = node->glyphData->textBlob;
-    if (textBlob == nullptr) {
-      return nullptr;
-    }
     if (!node->emitPdfText) {
-      auto shape = tgfx::Shape::MakeFrom(textBlob);
-      if (shape == nullptr) {
-        return nullptr;
-      }
-      auto path = shape->getPath();
-      if (path.isEmpty()) {
-        return nullptr;
-      }
+      // Decorative text renders as a ShapePath so it stays out of the PDF text layer, but still
+      // installs a TextRuntimeTarget so runtime text-shaping edits rebuild its path through the
+      // TextHolder.
       auto shapePath = tgfx::ShapePath::Make();
       shapePath->setPosition(ToTGFX(node->renderPosition()));
-      shapePath->setPath(std::move(path));
+      if (textBlob != nullptr) {
+        auto shape = tgfx::Shape::MakeFrom(textBlob);
+        if (shape != nullptr) {
+          shapePath->setPath(shape->getPath());
+        }
+      }
+      auto* target = static_cast<TextRuntimeTarget*>(
+          _result.binding.setTarget(node, std::unique_ptr<RuntimeTarget>(new TextRuntimeTarget())));
+      target->setObject(shapePath);
+      target->node = node;
+      target->shapePath = shapePath;
+      target->setWriter("x", WriteShapePathX);
+      target->setReader("x", ReadShapePathX);
+      target->setWriter("y", WriteShapePathY);
+      target->setReader("y", ReadShapePathY);
+      wireTextRuntime(node, target);
       return shapePath;
+    }
+    if (textBlob == nullptr) {
+      return nullptr;
     }
     auto tgfxText = tgfx::Text::Make(textBlob, node->glyphData->anchors);
     if (tgfxText) {
@@ -3561,12 +3606,14 @@ class RuntimeLayerBuilderContext : public LayerBuilderContext {
         inverse = it->second;
       }
       textBoxContext->holder->addEntry(node, target, MakeGlyphParams(node), inverse,
-                                       textBoxContext->paddingLeft, textBoxContext->paddingTop);
+                                       textBoxContext->paddingLeft, textBoxContext->paddingTop,
+                                       target->shapePath);
       target->holder = textBoxContext->holder;
     } else {
       // Standalone Text: its own holder, identity matrix, no padding.
       auto holder = std::make_shared<TextHolder>(MakeStandaloneParams(node));
-      holder->addEntry(node, target, MakeGlyphParams(node), tgfx::Matrix::I(), 0.0f, 0.0f);
+      holder->addEntry(node, target, MakeGlyphParams(node), tgfx::Matrix::I(), 0.0f, 0.0f,
+                       target->shapePath);
       _result.binding.registerTextHolder(holder);
       target->holder = holder;
     }
