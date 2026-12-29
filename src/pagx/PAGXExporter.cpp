@@ -2238,6 +2238,7 @@ static void WriteLayer(XMLBuilder& xml, const Layer* node, const Options& option
 
 std::string PAGXExporter::ToXML(const PAGXDocument& doc, const Options& options) {
   XMLBuilder xml(true);
+  xml.setFloatFormatter(FloatToString);
   xml.appendDeclaration();
 
   xml.openElement("pagx");

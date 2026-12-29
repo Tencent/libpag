@@ -20,6 +20,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <vector>
 #include "codec/utils/DecodeStream.h"
 #include "codec/utils/EncodeStream.h"
 #include "pagx/nodes/Keyframe.h"
@@ -29,6 +31,83 @@
 #include "pagx/types/Padding.h"
 
 namespace pagx {
+
+// Only use a packed column if the decoder's float multiplication returns every original
+// value. Check the signed range before converting: INT32_MAX rounds up to 2^31 as a float.
+inline bool TryQuantizePAGFloats(const std::vector<float>& values, float step,
+                                 std::vector<int32_t>* packed) {
+  packed->clear();
+  if (!(step > 0) || !std::isfinite(1.0f / step)) {
+    return false;
+  }
+  constexpr float lower = static_cast<float>(std::numeric_limits<int32_t>::min());
+  auto scale = 1.0f / step;
+  packed->reserve(values.size());
+  for (auto value : values) {
+    auto rounded = std::round(value * scale);
+    if (!(rounded >= lower && rounded < -lower) || rounded * step != value) {
+      return false;
+    }
+    packed->push_back(static_cast<int32_t>(rounded));
+  }
+  return true;
+}
+
+inline void WritePAGFloatColumn(pag::EncodeStream* stream, const std::vector<float>& values) {
+  for (auto value : values) {
+    if (!std::isfinite(value)) {
+      stream->context->throwException("non-finite float column value");
+      return;
+    }
+    stream->writeFloat(value);
+  }
+}
+
+// Gradient offsets (§9.1) share the count with the following color column. The high bit
+// is outside the 1024-stop limit, so old readers reject the extended form before allocation.
+static constexpr uint32_t kFloatStopOffsets = 1u << 31;
+static constexpr float kStopPrecision = 0.00002f;
+static constexpr uint32_t kMaxGradientStops = 1024;
+
+inline void WritePAGGradientOffsets(pag::EncodeStream* stream, const std::vector<float>& offsets) {
+  if (offsets.size() > kMaxGradientStops) {
+    stream->context->throwException("gradient stop count exceeds the spec limit");
+    return;
+  }
+  auto count = static_cast<uint32_t>(offsets.size());
+  std::vector<int32_t> packed;
+  if (TryQuantizePAGFloats(offsets, kStopPrecision, &packed)) {
+    stream->writeEncodedUint32(count);
+    stream->writeInt32List(packed.data(), count);
+    stream->alignWithBytes();
+  } else {
+    stream->writeEncodedUint32(count | kFloatStopOffsets);
+    WritePAGFloatColumn(stream, offsets);
+  }
+}
+
+inline bool ReadPAGGradientOffsets(pag::DecodeStream* stream, std::vector<float>* offsets) {
+  auto flags = stream->readEncodedUint32();
+  auto count = flags & ~kFloatStopOffsets;
+  if (count > kMaxGradientStops) {
+    stream->context->throwException("gradient stop count exceeds the spec limit");
+    return false;
+  }
+  offsets->resize(count);
+  if (flags & kFloatStopOffsets) {
+    for (auto& value : *offsets) {
+      value = stream->readFloat();
+      if (!std::isfinite(value) || stream->context->hasException()) {
+        stream->context->throwException("invalid gradient offset");
+        return false;
+      }
+    }
+  } else {
+    stream->readFloatList(offsets->data(), count, kStopPrecision);
+    stream->alignWithBytes();
+  }
+  return !stream->context->hasException();
+}
 
 // Value IO for the PAG v4 binary format (spec/pag_binary_spec.md §3). Varuints and
 // sign-in-LSB varints map onto the legacy stream helpers with identical semantics, so

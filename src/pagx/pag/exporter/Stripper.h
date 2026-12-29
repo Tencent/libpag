@@ -32,7 +32,9 @@ class Stripper {
   // Collects every id that must survive stripping: Layer ids (PAGLayer::id() is a public
   // API), ids referenced by animation objects and data binds (runtime string lookups),
   // Animation and StateMachine ids, and StateMachine input / state / region names.
-  static std::unordered_set<std::string> CollectRetainedIds(const PAGXDocument* document);
+  // Optionally records nonempty ImageRef ids in keyframe traversal order for image collection.
+  static std::unordered_set<std::string> CollectRetainedIds(
+      const PAGXDocument* document, std::vector<std::string>* imageIds = nullptr);
 
   // Removes data-* from every node except ViewModelProperty, the document root, and
   // ImagePattern (C27); clears sourceLine, import directives, and Font.file paths.

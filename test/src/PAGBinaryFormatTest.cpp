@@ -232,6 +232,98 @@ PAGX_TEST(PAGBinaryFormatTest, PathQuadStepExponent) {
   EXPECT_EQ(decoded->verbs(), path->verbs());
 }
 
+TEST(PAGLosslessTest, PathEncoding) {
+  auto doc = PAGXDocument::Make(100, 100);
+  auto* path = doc->makeNode<PathData>();
+  path->moveTo(-23.2670536f, -62.2322006f);
+  path->lineTo(842.100037f, -62.2322006f);
+  path->lineTo(842.100037f, 0.3210846f);
+  path->quadTo(0.003f, 3.1f, 5, 6);
+  path->cubicTo(5, 6, 8.70084953f, 1, 2, 3);
+  path->cubicTo(3, 4, 5.6789123f, 6, 5.6789123f, 6);
+  path->cubicTo(1, 2, 3, 4, 1e20f, -1e-20f);
+  path->close();
+  StreamContext context = {};
+  EncodeStream stream(&context);
+  WritePAGPath(&stream, path, 0);
+  auto bytes = stream.release();
+  ASSERT_GT(bytes->length(), 3u);
+  EXPECT_EQ(bytes->data()[2] & 15, 15);
+  auto* copy = doc->makeNode<PathData>();
+  DecodeStream reader(&context, bytes->data(), static_cast<uint32_t>(bytes->length()));
+  ASSERT_TRUE(ReadPAGPath(&reader, copy));
+  EXPECT_EQ(copy->verbs(), path->verbs());
+  ASSERT_EQ(copy->countPoints(), path->countPoints());
+  for (size_t i = 0; i < path->points().size(); ++i) {
+    EXPECT_EQ(copy->points()[i].x, path->points()[i].x);
+    EXPECT_EQ(copy->points()[i].y, path->points()[i].y);
+  }
+  StreamContext truncated = {};
+  DecodeStream shortReader(&truncated, bytes->data(), static_cast<uint32_t>(bytes->length() - 1));
+  EXPECT_FALSE(ReadPAGPath(&shortReader, doc->makeNode<PathData>()));
+}
+
+TEST(PAGLosslessTest, MixedPathColumns) {
+  auto doc = PAGXDocument::Make(100, 100);
+  auto* path = doc->makeNode<PathData>();
+  StreamContext context = {};
+  EncodeStream stream(&context);
+  for (auto x : {1.0f, 0.3210846f, 3.0f}) {
+    path->moveTo(x, 0);
+    WritePAGPath(&stream, path, 0);
+  }
+  auto bytes = stream.release();
+  DecodeStream reader(&context, bytes->data(), static_cast<uint32_t>(bytes->length()));
+  for (size_t i = 0; i < path->points().size(); ++i) {
+    auto* copy = doc->makeNode<PathData>();
+    ASSERT_TRUE(ReadPAGPath(&reader, copy));
+    ASSERT_EQ(copy->countPoints(), i + 1);
+    EXPECT_EQ(copy->points()[i].x, path->points()[i].x);
+  }
+  EXPECT_EQ(reader.bytesAvailable(), 0u);
+}
+
+TEST(PAGLosslessTest, GradientOffsetColumns) {
+  for (const std::vector<float>& offsets :
+       std::vector<std::vector<float>>{{}, {0, 0.5f, 1}, {0, 0.321084589f, 0.321084589f, 1}}) {
+    StreamContext context = {};
+    EncodeStream stream(&context);
+    WritePAGGradientOffsets(&stream, offsets);
+    stream.writeUint8(0x45);
+    auto bytes = stream.release();
+    if (offsets.size() < 4) {
+      EncodeStream legacy(&context);
+      auto count = static_cast<uint32_t>(offsets.size());
+      legacy.writeEncodedUint32(count);
+      legacy.writeFloatList(offsets.data(), count, 0.00002f);
+      legacy.alignWithBytes();
+      legacy.writeUint8(0x45);
+      auto old = legacy.release();
+      ASSERT_EQ(bytes->length(), old->length());
+      EXPECT_EQ(memcmp(bytes->data(), old->data(), old->length()), 0);
+    }
+    DecodeStream reader(&context, bytes->data(), static_cast<uint32_t>(bytes->length()));
+    std::vector<float> actual;
+    ASSERT_TRUE(ReadPAGGradientOffsets(&reader, &actual));
+    EXPECT_EQ(actual, offsets);
+    EXPECT_EQ(reader.readUint8(), 0x45);
+  }
+}
+
+TEST(PAGLosslessTest, InvalidGradientOffsets) {
+  for (auto count : {1025u, kFloatStopOffsets | 1025u, kFloatStopOffsets | 2u}) {
+    StreamContext context = {};
+    EncodeStream stream(&context);
+    stream.writeEncodedUint32(count);
+    stream.writeFloat(0.5f);
+    auto bytes = stream.release();
+    DecodeStream reader(&context, bytes->data(), static_cast<uint32_t>(bytes->length()));
+    std::vector<float> offsets;
+    EXPECT_FALSE(ReadPAGGradientOffsets(&reader, &offsets));
+    EXPECT_TRUE(context.hasException());
+  }
+}
+
 PAGX_TEST(PAGBinaryFormatTest, KeyframeBlock) {
   // spec §10.4 value block: 2 float keys, linear, times 0 and 30, values 1 and 0.5.
   StreamContext context = {};
@@ -255,6 +347,44 @@ PAGX_TEST(PAGBinaryFormatTest, KeyframeBlock) {
   EXPECT_EQ(decoded.times, block.times);
   EXPECT_EQ(decoded.interpolations, block.interpolations);
   EXPECT_EQ(decoded.floatValues, block.floatValues);
+}
+
+PAGX_TEST(PAGBinaryFormatTest, KeyframeExtendedTimes) {
+  for (const auto& times : std::vector<std::vector<Frame>>{{-37, -30, -2, 0},
+                                                           {-10, -10, -1},
+                                                           {0, Frame{1} << 32},
+                                                           {INT64_MIN, 0, INT64_MAX}}) {
+    StreamContext context = {};
+    EncodeStream stream(&context);
+    std::vector<KeyframeInterpolationType> modes(times.size(), KeyframeInterpolationType::Linear);
+    ASSERT_TRUE(WritePAGKeyframeTiming(&stream, times, modes));
+    auto bytes = stream.release();
+    DecodeStream legacy(&context, bytes->data(), static_cast<uint32_t>(bytes->length()));
+    // Older v4 channel readers reject counts above 65536 before allocating keys.
+    EXPECT_GT(legacy.readEncodedUint32(), 65536u);
+    DecodeStream reader(&context, bytes->data(), static_cast<uint32_t>(bytes->length()));
+    std::vector<Frame> decoded;
+    std::vector<KeyframeInterpolationType> interpolations;
+    ASSERT_TRUE(ReadPAGKeyframeTiming(&reader, &decoded, &interpolations, 65536));
+    EXPECT_EQ(decoded, times);
+    EXPECT_EQ(interpolations, modes);
+    EXPECT_EQ(reader.bytesAvailable(), 0u);
+  }
+}
+
+PAGX_TEST(PAGBinaryFormatTest, KeyframeInvalidOrigin) {
+  StreamContext context = {};
+  EncodeStream stream(&context);
+  stream.writeEncodedUint32(0x80000001u);
+  stream.writeUint8(0);
+  stream.writeEncodedUint64((uint64_t{1} << 63) + 1);
+  stream.writeEncodedUint64(0);
+  auto bytes = stream.release();
+  DecodeStream reader(&context, bytes->data(), static_cast<uint32_t>(bytes->length()));
+  std::vector<Frame> times;
+  std::vector<KeyframeInterpolationType> modes;
+  EXPECT_FALSE(ReadPAGKeyframeTiming(&reader, &times, &modes, 65536));
+  EXPECT_TRUE(context.hasException());
 }
 
 PAGX_TEST(PAGBinaryFormatTest, KeyframeBlockAllTypes) {

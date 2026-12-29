@@ -94,6 +94,36 @@ PAGX_TEST(PAGStripTest, CollectRetainedIds) {
   EXPECT_EQ(ids.count("photo"), 0u);
 }
 
+PAGX_TEST(PAGStripTest, ImageRefIds) {
+  auto doc = PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Resources>
+      <Image id="unused" source="unused.png"/>
+      <Image id="photo" source="photo.png"/>
+    </Resources>
+    <Layer id="target"/>
+    <Animations>
+      <Animation id="swap" duration="60" frameRate="60">
+        <Object target="target">
+          <Channel name="image" type="image">
+            <Key time="0" value="@photo"/>
+            <Key time="10" value="@"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(doc, nullptr);
+  std::vector<std::string> imageIds = {};
+  auto ids = Stripper::CollectRetainedIds(doc.get(), &imageIds);
+  EXPECT_EQ(imageIds, std::vector<std::string>{"photo"});
+  EXPECT_EQ(ids.count(""), 0u);
+  EXPECT_EQ(ids.count("unused"), 0u);
+  Stripper::Strip(doc.get());
+  auto* photo = doc->findNode("photo");
+  ASSERT_NE(photo, nullptr);
+  EXPECT_EQ(photo->id, "photo");
+}
+
 PAGX_TEST(PAGStripTest, StripMetadata) {
   auto doc = PAGXImporter::FromXML(StripSample);
   ASSERT_TRUE(doc != nullptr);

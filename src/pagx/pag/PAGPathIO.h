@@ -25,10 +25,7 @@
 
 namespace pagx {
 
-// Path IO for the PAG v4 binary format (spec/pag_binary_spec.md §7). The legacy layout is
-// kept (degenerate records + a packed point list) with two changes: records are 4 bits to
-// add Quad, and a per-path step exponent adapts the quantization step to the node's
-// maximum display scale.
+// Path IO (§7). Degenerate records are shared by grid and float coordinate columns.
 
 /**
  * Returns the step exponent for a path quantized at the given maximum display scale
@@ -39,8 +36,8 @@ uint8_t ComputeStepExponent(float maxDisplayScale);
 
 /**
  * Writes a PathData with the given step exponent (spec §7.2): verb count varuint, step
- * exponent u8, 4-bit records, byte alignment, then the coordinate list packed with a
- * 5-bit width prefix. Glyph outlines pass 0 (font units keep the 0.05 step).
+ * exponent u8, 4-bit records, byte alignment, then either packed grid coordinates or
+ * exact float32 coordinates (record prefix 15). Glyph outlines request exponent 0.
  */
 void WritePAGPath(pag::EncodeStream* stream, const PathData* path, uint8_t stepExponent);
 

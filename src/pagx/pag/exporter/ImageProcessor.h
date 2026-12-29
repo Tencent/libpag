@@ -40,11 +40,16 @@ struct ImageTableEntry {
   float scaleFactor = 1.0f;
   float offsetX = 0.0f;
   float offsetY = 0.0f;
+
+  bool hasValidTransform() const {
+    return scaleFactor > 0.0f && scaleFactor <= 1.0f && std::isfinite(1.0f / scaleFactor) &&
+           std::isfinite(offsetX) && std::isfinite(offsetY);
+  }
 };
 
 // Export-time image processing (design doc §4.5). Runs after layout flattening (T2) and
 // stripping (T3). Walks the document, computes each image's maximum display scale, and
-// produces the ImageTable entries with scaled, cropped, and re-encoded image data.
+// preserves the storage transform of each encoded payload.
 class ImageProcessor {
  public:
   struct Options {
@@ -53,10 +58,14 @@ class ImageProcessor {
     // animation-driven scale multiplier upper bound (>= 1) — the largest keyframe scale over
     // the node's static one. Null treats every animation as 1 (phase 1 behavior).
     std::function<float(Node* node)> animationScaleLookup = nullptr;
+    // ImageRef resources across all documents, in first-use order.
+    std::vector<Image*> channelImages = {};
   };
 
   struct Result {
     std::vector<ImageTableEntry> entries = {};
+    // Display estimates belong to the usage graph, never to the stored bitmap.
+    std::unordered_map<const Image*, float> maxDisplayScales = {};
     // Maps each Image node to its entry index in the entries vector (first-reference order).
     std::unordered_map<const Image*, uint32_t> imageIndices = {};
     // Warnings produced during processing.
@@ -64,10 +73,8 @@ class ImageProcessor {
   };
 
   /**
-   * Processes all Image nodes in the document: computes max display scale per image,
-   * scales down (factor = min(1, scale × 2.0)), crops transparent edges when every
-   * reference uses decal tiling, encodes as WebP q80, deduplicates identical content, and
-   * handles missing images with a warning.
+   * Collects image uses in first-reference order. Unchanged payloads retain their actual
+   * dimensions and storage mapping, regardless of the estimated display scale.
    */
   static Result Process(PAGXDocument* document, const Options* options = nullptr);
 

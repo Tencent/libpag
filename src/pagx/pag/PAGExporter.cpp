@@ -24,8 +24,6 @@
 #include <unordered_map>
 #include "pagx/FontRegistration.h"
 #include "pagx/PAGXDocument.h"
-#include "pagx/PAGXExporter.h"
-#include "pagx/PAGXImporter.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -98,7 +96,9 @@
 #include "pagx/nodes/ViewModelProperty.h"
 #include "pagx/pag/PAGAttributeIO.h"
 #include "pagx/pag/PAGDataTypes.h"
+#include "pagx/pag/PAGDocumentSnapshot.h"
 #include "pagx/pag/PAGFileHeader.h"
+#include "pagx/pag/PAGKeyframeIO.h"
 #include "pagx/pag/PAGPathIO.h"
 #include "pagx/pag/PAGTagHeader.h"
 #include "pagx/pag/TagCode.h"
@@ -131,6 +131,8 @@ struct StringTableBuilder {
 struct SubDocumentEntry {
   std::string name = {};
   std::shared_ptr<PAGXDocument> document = nullptr;
+  std::vector<Image*> localImages = {};
+  std::vector<Node*> retainedNodes = {};
 };
 
 // Shared encoding state threaded through all tag writers.
@@ -143,15 +145,16 @@ struct EncodeState {
   // Composition audio entries (spec 3.4): one ImageTable mediaType 4 entry per composition
   // carrying audio, referenced from the composition block.
   std::unordered_map<const Composition*, uint32_t> compositionAudioIndices;
-  // Shared-image placement (spec §5.3, §12): sharing is content-based — patterns referencing
-  // the same ImageTable entry (T4 already dedups identical bytes into one entry) share one
-  // ResourceBlock slot in first-reference order (sharedImageOrder holds the representative
-  // node per entry, entryResourceSlots maps the entry index to the 0-based slot); single-use
-  // entries are inlined at the referencing pattern's value-area end. Content-based counting
-  // keeps decode/re-encode byte-identical when the internal XML round trip splits a shared
-  // node into per-pattern nodes with equal bytes.
+  // Resource references are one-based. ImageRef needs distinct nodes for distinct ids,
+  // even when their bytes share one ImageTable entry.
   std::vector<Image*> sharedImageOrder;
-  std::unordered_map<uint32_t, uint32_t> entryResourceSlots;
+  std::unordered_map<const Image*, uint32_t> imageResourceRefs;
+
+  uint32_t imageResourceRef(const Image* image) const {
+    auto it = imageResourceRefs.find(image);
+    return it == imageResourceRefs.end() ? 0 : it->second;
+  }
+
   // Shared-font placement (spec §5.3): fonts referenced by two or more glyph runs go into the
   // ResourceBlock in first-reference order (sharedFontOrder), single-use fonts are inlined at
   // the referencing glyph run's value-area end. Fonts keep node identity through the XML round
@@ -172,10 +175,9 @@ struct EncodeState {
   int subDocNodeCount = 0;
   // Spec §5.1 node indices in emission order, backing NodeRef fields (Layer.mask).
   std::unordered_map<Node*, uint32_t> nodeIndices;
-  // Bare ids referenced by AnimationObject targets (spec §9.0): any node carrying one of
-  // these ids keeps it in the RetainedIdTable, whatever its type (Fill/Path/RangeSelector
-  // targets are not Layers). Root documents and sub-documents fill this independently.
-  std::unordered_set<std::string> animationTargetIds;
+  // Timeline blocks have no forward NodeRefs. Encode them during the index pass so the
+  // retained ids and the payload use exactly the same sequence of node occurrences.
+  std::unordered_map<Node*, std::unique_ptr<pag::ByteData>> timelineBlocks;
   // Shared-composition placement (spec §5.3): compositions referenced by two or more layers go
   // into the ResourceBlock in first-reference order; single-use compositions are inlined as a
   // CompositionBlock right after the referencing layer's LayerAttributes.
@@ -225,26 +227,6 @@ void CollectStringsFromColorSource(ColorSource* source, EncodeState* state) {
   }
 }
 
-// Collects the bare ids referenced by AnimationObject targets (spec §9.0). Targets may carry
-// a leading '@' (the runtime strips it at resolution), so both forms map to the bare id.
-void CollectAnimationTargetIds(const std::vector<Node*>& animations,
-                               std::unordered_set<std::string>* ids) {
-  for (auto* animationNode : animations) {
-    if (animationNode == nullptr || animationNode->nodeType() != NodeType::Animation) {
-      continue;
-    }
-    for (auto* object : static_cast<Animation*>(animationNode)->objects) {
-      auto target = object->target;
-      if (!target.empty() && target[0] == '@') {
-        target = target.substr(1);
-      }
-      if (!target.empty()) {
-        ids->insert(target);
-      }
-    }
-  }
-}
-
 // Interns every string an AnimationBlock or StateMachineBlock emits (spec §9.7): the node id
 // (kept by the RetainedIdTable), object targets, channel names and keyframe string values,
 // input/region/state/transition/condition strings. Must run before the StringTable is written
@@ -272,6 +254,11 @@ void CollectStringsFromAnimation(Node* node, EncodeState* state) {
           auto* typed = static_cast<TypedChannel<std::string>*>(channel);
           for (const auto& keyframe : typed->keyframes) {
             state->intern(keyframe.value);
+          }
+        } else if (channel->valueType() == ChannelValueType::ImageRef) {
+          auto* typed = static_cast<TypedChannel<ImageRef>*>(channel);
+          for (const auto& keyframe : typed->keyframes) {
+            state->intern(keyframe.value.id);
           }
         }
       }
@@ -467,6 +454,31 @@ void CollectStringsFromLayer(Layer* layer, EncodeState* state) {
 // Pass 2: tag writing.
 // ---------------------------------------------------------------------------
 
+void CollectDocumentStrings(PAGXDocument* doc, const std::vector<Node*>& retained,
+                            EncodeState* state) {
+  for (auto* layer : doc->layers) {
+    CollectStringsFromLayer(layer, state);
+  }
+  for (auto& node : doc->nodes) {
+    if (node->nodeType() == NodeType::Composition) {
+      auto* composition = static_cast<Composition*>(node.get());
+      for (auto* compLayer : composition->layers) {
+        CollectStringsFromLayer(compLayer, state);
+      }
+      for (auto* animationNode : composition->animations) {
+        CollectStringsFromAnimation(animationNode, state);
+      }
+    }
+  }
+  for (auto* animationNode : doc->animations) {
+    CollectStringsFromAnimation(animationNode, state);
+  }
+  CollectStringsFromViewModels(doc, state);
+  for (auto* node : retained) {
+    state->intern(node->id);
+  }
+}
+
 // Collects ImagePattern image references in traversal order (spec §5.3 first-reference
 // order). Every reference is appended, including repeats of the same node.
 void CollectImageReference(Element* element, std::vector<Image*>* references) {
@@ -546,16 +558,33 @@ void CollectFontReferencesFromLayer(Layer* layer, std::vector<Font*>* references
   }
 }
 
-// Collects composition references from layers (spec §5.3 first-reference order). Every
-// reference is appended, including repeats.
-void CollectCompositionReferencesFromLayer(Layer* layer, std::vector<Composition*>* references) {
-  if (layer->composition != nullptr) {
-    references->push_back(layer->composition);
-  }
-  for (auto* child : layer->children) {
-    CollectCompositionReferencesFromLayer(child, references);
-  }
+// External layers carry a wrapper for layout only. Serializing it as an internal
+// composition as well as a SubDocRef duplicates child animations in the parent.
+bool HasInternalComposition(const Layer* layer) {
+  return layer->composition != nullptr && layer->externalDoc == nullptr;
 }
+
+// Count each mount, but expand a definition only once. A shared parent's children are
+// serialized once regardless of how many times that parent is mounted.
+struct CompositionReferences {
+  std::vector<Composition*> order;
+  std::unordered_map<Composition*, size_t> counts;
+
+  void collect(Layer* layer) {
+    if (HasInternalComposition(layer)) {
+      auto* composition = layer->composition;
+      if (++counts[composition] == 1) {
+        order.push_back(composition);
+        for (auto* nested : composition->layers) {
+          collect(nested);
+        }
+      }
+    }
+    for (auto* child : layer->children) {
+      collect(child);
+    }
+  }
+};
 
 // Image tag (spec §9.1 #288): a single Fixed varuint — the ImageTable reference (1-based;
 // 0 = no data after a missing-image export warning). No exist bits.
@@ -570,18 +599,14 @@ void WriteImageTag(pag::EncodeStream* stream, Image* image, EncodeState* state) 
   WriteTag(stream, TagCode::Image, &content);
 }
 
-// Writes the columnar gradient stop tail (spec §9.1): stopCount varuint, one packed FloatList
-// of offsets (GRADIENT_PRECISION 0.00002), then byte-aligned colors.
+// Columnar gradient tail (§9.1): offsets followed by byte-aligned colors.
 void WriteGradientStops(pag::EncodeStream* tag, Gradient* gradient) {
-  auto stopCount = static_cast<uint32_t>(gradient->colorStops.size());
-  tag->writeEncodedUint32(stopCount);
   std::vector<float> offsets;
-  offsets.reserve(stopCount);
+  offsets.reserve(gradient->colorStops.size());
   for (auto* stop : gradient->colorStops) {
     offsets.push_back(stop->offset);
   }
-  tag->writeFloatList(offsets.data(), stopCount, 0.00002f);
-  tag->alignWithBytes();
+  WritePAGGradientOffsets(tag, offsets);
   for (auto* stop : gradient->colorStops) {
     WritePAGColor(tag, stop->color);
   }
@@ -737,13 +762,7 @@ bool WriteColorSourceInline(pag::EncodeStream* content, ColorSource* source, Enc
       auto* v = writer.valueStream();
       uint32_t imageRef = 0;
       if (hasImage) {
-        auto entryIt = state->imageIndices.find(pattern->image);
-        if (entryIt != state->imageIndices.end()) {
-          auto slotIt = state->entryResourceSlots.find(entryIt->second);
-          if (slotIt != state->entryResourceSlots.end()) {
-            imageRef = slotIt->second + 1;
-          }
-        }
+        imageRef = state->imageResourceRef(pattern->image);
         // imageRef 0 stays = the image is written inline at the value-area end below.
         v->writeEncodedUint32(imageRef);
       }
@@ -902,6 +921,26 @@ void WriteTextPathTag(pag::EncodeStream* stream, TextPath* textPath, EncodeState
     WriteTag(&content, TagCode::PathData, &pathTag);
   }
   WriteTag(stream, TagCode::TextPath, &content);
+}
+
+// RetainedIdTable (§9.0) is local to the current document's emission order.
+void WriteRetainedIdTable(pag::EncodeStream* stream, const std::vector<Node*>& retained,
+                          EncodeState* state) {
+  std::vector<std::pair<uint32_t, uint32_t>> entries;
+  for (auto* node : retained) {
+    auto it = state->nodeIndices.find(node);
+    if (it != state->nodeIndices.end()) {
+      entries.emplace_back(it->second + 1, state->intern(node->id));
+    }
+  }
+  std::sort(entries.begin(), entries.end());
+  pag::EncodeStream content(&state->streamContext);
+  content.writeEncodedUint32(static_cast<uint32_t>(entries.size()));
+  for (const auto& entry : entries) {
+    content.writeEncodedUint32(entry.first);
+    content.writeEncodedUint32(entry.second);
+  }
+  WriteTag(stream, TagCode::RetainedIdTable, &content);
 }
 
 // Writes a Fill tag. The content is the attribute block (colorRef varuint in the value area)
@@ -1656,63 +1695,94 @@ void WriteTextModifierTag(pag::EncodeStream* stream, TextModifier* modifier, Enc
 // 2-bit interpolations, frame times, per-type value list, then the packed bezier tail.
 // ---------------------------------------------------------------------------
 
+// Record nodes at the point of emission, including values that have no separate tag.
+// Inline values consume a slot per occurrence, independently of source pointer identity.
+struct TimelineEncoder {
+  EncodeState* encoder;
+  uint32_t* nextIndex;
+
+  void record(Node* node) {
+    if (node != nullptr) {
+      encoder->nodeIndices[node] = *nextIndex;
+    }
+    ++(*nextIndex);
+  }
+};
+
 // Appends one keyframe value to the tag (columnar lists that need a single call are
 // specialized below). Float/String/Color/Matrix are written per frame.
 template <typename T>
-void WriteSingleKeyValue(pag::EncodeStream* tag, const T& value, EncodeState* state);
+void WriteSingleKeyValue(pag::EncodeStream* tag, const T& value, TimelineEncoder* timeline);
 
 template <>
-void WriteSingleKeyValue<float>(pag::EncodeStream* tag, const float& value, EncodeState*) {
+void WriteSingleKeyValue<float>(pag::EncodeStream* tag, const float& value, TimelineEncoder*) {
   tag->writeFloat(value);
 }
 
 template <>
 void WriteSingleKeyValue<std::string>(pag::EncodeStream* tag, const std::string& value,
-                                      EncodeState* state) {
-  tag->writeEncodedUint32(state->intern(value));
+                                      TimelineEncoder* timeline) {
+  tag->writeEncodedUint32(timeline->encoder->intern(value));
 }
 
 template <>
-void WriteSingleKeyValue<Color>(pag::EncodeStream* tag, const Color& value, EncodeState*) {
+void WriteSingleKeyValue<ImageRef>(pag::EncodeStream* tag, const ImageRef& value,
+                                   TimelineEncoder* timeline) {
+  WriteSingleKeyValue(tag, value.id, timeline);
+}
+
+template <>
+void WriteSingleKeyValue<Color>(pag::EncodeStream* tag, const Color& value, TimelineEncoder*) {
   WritePAGColor(tag, value);
 }
 
 template <>
-void WriteSingleKeyValue<Matrix3D>(pag::EncodeStream* tag, const Matrix3D& value, EncodeState*) {
+void WriteSingleKeyValue<Matrix3D>(pag::EncodeStream* tag, const Matrix3D& value,
+                                   TimelineEncoder*) {
   WritePAGMatrix3D(tag, value);
 }
 
 template <>
-void WriteSingleKeyValue<PathData*>(pag::EncodeStream* tag, PathData* const& value, EncodeState*) {
+void WriteSingleKeyValue<PathData*>(pag::EncodeStream* tag, PathData* const& value,
+                                    TimelineEncoder* timeline) {
+  timeline->record(value);
   // Spec 6.1 columnar layout: one complete path (spec 7) per keyframe.
   WritePAGPath(tag, value, 0);
 }
 
 template <>
-void WriteSingleKeyValue<Matrix>(pag::EncodeStream* tag, const Matrix& value, EncodeState*) {
+void WriteSingleKeyValue<Matrix>(pag::EncodeStream* tag, const Matrix& value, TimelineEncoder*) {
   WritePAGMatrix(tag, value);
 }
 
+template <typename T>
+bool WriteChannelTiming(pag::EncodeStream* tag, const std::vector<Keyframe<T>>& keys) {
+  if (keys.size() > 65536) {
+    tag->context->throwException("channel keyframe count exceeds decoder capacity");
+    return false;
+  }
+  std::vector<Frame> times;
+  std::vector<KeyframeInterpolationType> interpolations;
+  times.reserve(keys.size());
+  interpolations.reserve(keys.size());
+  for (const auto& key : keys) {
+    times.push_back(key.time);
+    interpolations.push_back(key.interpolation);
+  }
+  return WritePAGKeyframeTiming(tag, times, interpolations);
+}
+
 // Writes the §8 keyframe column block of a typed channel: count, interpolation bits, frame
-// times, value list, bezier tail. ImageRef/Path/PAGImage channels have no phase-2 encoding yet
-// and are rejected by the caller before this runs.
+// times, value list, bezier tail.
 template <typename T>
 void WriteChannelKeyframes(pag::EncodeStream* tag, const TypedChannel<T>* channel,
-                           EncodeState* state) {
+                           TimelineEncoder* timeline) {
   const auto& keyframes = channel->keyframes;
-  auto count = static_cast<uint32_t>(keyframes.size());
-  tag->writeEncodedUint32(count);
-  for (const auto& keyframe : keyframes) {
-    tag->writeUBits(static_cast<uint32_t>(keyframe.interpolation), 2);
-  }
-  tag->alignWithBytes();
-  for (const auto& keyframe : keyframes) {
-    // Frame numbers are non-negative by spec; a negative time is clamped and reported by the
-    // timing validation that already runs on the animated clone.
-    tag->writeEncodedUint32(static_cast<uint32_t>(std::max<int64_t>(0, keyframe.time)));
+  if (!WriteChannelTiming(tag, keyframes)) {
+    return;
   }
   for (const auto& keyframe : keyframes) {
-    WriteSingleKeyValue(tag, keyframe.value, state);
+    WriteSingleKeyValue(tag, keyframe.value, timeline);
   }
   std::vector<float> bezierList = {};
   for (const auto& keyframe : keyframes) {
@@ -1731,16 +1801,10 @@ void WriteChannelKeyframes(pag::EncodeStream* tag, const TypedChannel<T>* channe
 // Int values are a single Int32List column (spec §8.1) and Bool values are a bit column.
 template <>
 void WriteChannelKeyframes<int>(pag::EncodeStream* tag, const TypedChannel<int>* channel,
-                                EncodeState*) {
+                                TimelineEncoder*) {
   const auto& keyframes = channel->keyframes;
-  auto count = static_cast<uint32_t>(keyframes.size());
-  tag->writeEncodedUint32(count);
-  for (const auto& keyframe : keyframes) {
-    tag->writeUBits(static_cast<uint32_t>(keyframe.interpolation), 2);
-  }
-  tag->alignWithBytes();
-  for (const auto& keyframe : keyframes) {
-    tag->writeEncodedUint32(static_cast<uint32_t>(std::max<int64_t>(0, keyframe.time)));
+  if (!WriteChannelTiming(tag, keyframes)) {
+    return;
   }
   std::vector<int32_t> values = {};
   values.reserve(keyframes.size());
@@ -1768,16 +1832,10 @@ void WriteChannelKeyframes<int>(pag::EncodeStream* tag, const TypedChannel<int>*
 
 template <>
 void WriteChannelKeyframes<bool>(pag::EncodeStream* tag, const TypedChannel<bool>* channel,
-                                 EncodeState*) {
+                                 TimelineEncoder*) {
   const auto& keyframes = channel->keyframes;
-  auto count = static_cast<uint32_t>(keyframes.size());
-  tag->writeEncodedUint32(count);
-  for (const auto& keyframe : keyframes) {
-    tag->writeUBits(static_cast<uint32_t>(keyframe.interpolation), 2);
-  }
-  tag->alignWithBytes();
-  for (const auto& keyframe : keyframes) {
-    tag->writeEncodedUint32(static_cast<uint32_t>(std::max<int64_t>(0, keyframe.time)));
+  if (!WriteChannelTiming(tag, keyframes)) {
+    return;
   }
   for (const auto& keyframe : keyframes) {
     tag->writeUBits(keyframe.value ? 1 : 0, 1);
@@ -1798,23 +1856,24 @@ void WriteChannelKeyframes<bool>(pag::EncodeStream* tag, const TypedChannel<bool
 }
 
 // Channel tag (spec §9.7 #482): name exist bit + StringRef, valueType u8, then the fixed
-// keyframe column block. ImageRef/Path/PAGImage channels warn and are skipped (phase-2 scope).
-void WriteChannelTag(pag::EncodeStream* stream, Channel* channel, EncodeState* state) {
+// keyframe column block. PAGImage is runtime-only.
+void WriteChannelTag(pag::EncodeStream* stream, Channel* channel, TimelineEncoder* timeline) {
   auto valueType = channel->valueType();
-  if (valueType == ChannelValueType::ImageRef || valueType == ChannelValueType::PAGImage) {
-    state->warn(PAGExportWarning::UnsupportedColorSource,
-                "channel value type has no binary encoding yet");
+  if (valueType == ChannelValueType::PAGImage) {
+    timeline->encoder->warn(PAGExportWarning::UnsupportedColorSource,
+                            "channel value type has no binary encoding yet");
     return;
   }
-  pag::EncodeStream tag(&state->streamContext);
+  timeline->record(channel);
+  pag::EncodeStream tag(&timeline->encoder->streamContext);
   {
-    PAGAttributeBlockWriter writer(&state->streamContext);
+    PAGAttributeBlockWriter writer(&timeline->encoder->streamContext);
     auto hasName = !channel->name.empty();
     writer.writeFlag(hasName);
     writer.writeFlag(true);  // valueType is always written (u8 in the value area)
     auto* v = writer.valueStream();
     if (hasName) {
-      v->writeEncodedUint32(state->intern(channel->name));
+      v->writeEncodedUint32(timeline->encoder->intern(channel->name));
     }
     v->writeUint8(static_cast<uint8_t>(valueType));
     auto block = writer.release();
@@ -1822,28 +1881,31 @@ void WriteChannelTag(pag::EncodeStream* stream, Channel* channel, EncodeState* s
   }
   switch (valueType) {
     case ChannelValueType::Float:
-      WriteChannelKeyframes(&tag, static_cast<TypedChannel<float>*>(channel), state);
+      WriteChannelKeyframes(&tag, static_cast<TypedChannel<float>*>(channel), timeline);
       break;
     case ChannelValueType::Bool:
-      WriteChannelKeyframes(&tag, static_cast<TypedChannel<bool>*>(channel), state);
+      WriteChannelKeyframes(&tag, static_cast<TypedChannel<bool>*>(channel), timeline);
       break;
     case ChannelValueType::Int:
-      WriteChannelKeyframes(&tag, static_cast<TypedChannel<int>*>(channel), state);
+      WriteChannelKeyframes(&tag, static_cast<TypedChannel<int>*>(channel), timeline);
       break;
     case ChannelValueType::String:
-      WriteChannelKeyframes(&tag, static_cast<TypedChannel<std::string>*>(channel), state);
+      WriteChannelKeyframes(&tag, static_cast<TypedChannel<std::string>*>(channel), timeline);
+      break;
+    case ChannelValueType::ImageRef:
+      WriteChannelKeyframes(&tag, static_cast<TypedChannel<ImageRef>*>(channel), timeline);
       break;
     case ChannelValueType::Color:
-      WriteChannelKeyframes(&tag, static_cast<TypedChannel<Color>*>(channel), state);
+      WriteChannelKeyframes(&tag, static_cast<TypedChannel<Color>*>(channel), timeline);
       break;
     case ChannelValueType::Matrix:
-      WriteChannelKeyframes(&tag, static_cast<TypedChannel<Matrix>*>(channel), state);
+      WriteChannelKeyframes(&tag, static_cast<TypedChannel<Matrix>*>(channel), timeline);
       break;
     case ChannelValueType::Path:
-      WriteChannelKeyframes(&tag, static_cast<TypedChannel<PathData*>*>(channel), state);
+      WriteChannelKeyframes(&tag, static_cast<TypedChannel<PathData*>*>(channel), timeline);
       break;
     case ChannelValueType::Matrix3D:
-      WriteChannelKeyframes(&tag, static_cast<TypedChannel<Matrix3D>*>(channel), state);
+      WriteChannelKeyframes(&tag, static_cast<TypedChannel<Matrix3D>*>(channel), timeline);
       break;
     default:
       break;
@@ -1854,15 +1916,16 @@ void WriteChannelTag(pag::EncodeStream* stream, Channel* channel, EncodeState* s
 // AnimationObjectBlock (spec §9.7 #481): AnimationObjectAttributes (492, target StringRef)
 // followed by Channel tags, End-terminated.
 void WriteAnimationObjectBlock(pag::EncodeStream* stream, AnimationObject* object,
-                               EncodeState* state) {
-  pag::EncodeStream content(&state->streamContext);
+                               TimelineEncoder* timeline) {
+  timeline->record(object);
+  pag::EncodeStream content(&timeline->encoder->streamContext);
   {
-    PAGAttributeBlockWriter writer(&state->streamContext);
+    PAGAttributeBlockWriter writer(&timeline->encoder->streamContext);
     auto hasTarget = !object->target.empty();
     writer.writeFlag(hasTarget);
     auto* v = writer.valueStream();
     if (hasTarget) {
-      v->writeEncodedUint32(state->intern(object->target));
+      v->writeEncodedUint32(timeline->encoder->intern(object->target));
     }
     auto block = writer.release();
     WritePAGTagHeader(&content, TagCode::AnimationObjectAttributes,
@@ -1870,7 +1933,7 @@ void WriteAnimationObjectBlock(pag::EncodeStream* stream, AnimationObject* objec
     content.writeBytes(const_cast<uint8_t*>(block->data()), static_cast<uint32_t>(block->length()));
   }
   for (auto* channel : object->channels) {
-    WriteChannelTag(&content, channel, state);
+    WriteChannelTag(&content, channel, timeline);
   }
   WritePAGTagHeader(&content, TagCode::End, 0);
   WriteTag(stream, TagCode::AnimationObjectBlock, &content);
@@ -1878,10 +1941,12 @@ void WriteAnimationObjectBlock(pag::EncodeStream* stream, AnimationObject* objec
 
 // AnimationBlock (spec §9.7 #480): AnimationAttributes (489: duration varuint, frameRate f32,
 // loop u8) followed by AnimationObjectBlocks, End-terminated.
-void WriteAnimationBlock(pag::EncodeStream* stream, Animation* animation, EncodeState* state) {
-  pag::EncodeStream content(&state->streamContext);
+void WriteAnimationBlock(pag::EncodeStream* stream, Animation* animation,
+                         TimelineEncoder* timeline) {
+  timeline->record(animation);
+  pag::EncodeStream content(&timeline->encoder->streamContext);
   {
-    PAGAttributeBlockWriter writer(&state->streamContext);
+    PAGAttributeBlockWriter writer(&timeline->encoder->streamContext);
     auto hasDuration = animation->duration != 0;
     auto hasFrameRate = animation->frameRate != 60.0f;
     auto hasLoop = animation->loop != LoopMode::Once;
@@ -1904,7 +1969,7 @@ void WriteAnimationBlock(pag::EncodeStream* stream, Animation* animation, Encode
     content.writeBytes(const_cast<uint8_t*>(block->data()), static_cast<uint32_t>(block->length()));
   }
   for (auto* object : animation->objects) {
-    WriteAnimationObjectBlock(&content, object, state);
+    WriteAnimationObjectBlock(&content, object, timeline);
   }
   WritePAGTagHeader(&content, TagCode::End, 0);
   WriteTag(stream, TagCode::AnimationBlock, &content);
@@ -1917,10 +1982,11 @@ void WriteAnimationBlock(pag::EncodeStream* stream, Animation* animation, Encode
 
 // TransitionCondition (488): inputName StringRef, op u8, valueBool BitFlag, valueNumber f32.
 void WriteTransitionConditionTag(pag::EncodeStream* stream, TransitionCondition* condition,
-                                 EncodeState* state) {
-  pag::EncodeStream content(&state->streamContext);
+                                 TimelineEncoder* timeline) {
+  timeline->record(condition);
+  pag::EncodeStream content(&timeline->encoder->streamContext);
   {
-    PAGAttributeBlockWriter writer(&state->streamContext);
+    PAGAttributeBlockWriter writer(&timeline->encoder->streamContext);
     auto hasInputName = !condition->inputName.empty();
     auto hasOp = condition->op != TransitionConditionOp::Equal;
     auto valueBool = condition->valueBool;
@@ -1931,7 +1997,7 @@ void WriteTransitionConditionTag(pag::EncodeStream* stream, TransitionCondition*
     writer.writeFlag(hasValueNumber);
     auto* v = writer.valueStream();
     if (hasInputName) {
-      v->writeEncodedUint32(state->intern(condition->inputName));
+      v->writeEncodedUint32(timeline->encoder->intern(condition->inputName));
     }
     if (hasOp) {
       v->writeUint8(static_cast<uint8_t>(condition->op));
@@ -1947,10 +2013,11 @@ void WriteTransitionConditionTag(pag::EncodeStream* stream, TransitionCondition*
 
 // StateTransition (487): attributes 491 followed by TransitionCondition tags, End-terminated.
 void WriteStateTransitionTag(pag::EncodeStream* stream, StateTransition* transition,
-                             EncodeState* state) {
-  pag::EncodeStream content(&state->streamContext);
+                             TimelineEncoder* timeline) {
+  timeline->record(transition);
+  pag::EncodeStream content(&timeline->encoder->streamContext);
   {
-    PAGAttributeBlockWriter writer(&state->streamContext);
+    PAGAttributeBlockWriter writer(&timeline->encoder->streamContext);
     auto hasFrom = !transition->from.empty();
     auto hasTo = !transition->to.empty();
     auto hasDuration = transition->duration != 0;
@@ -1971,10 +2038,10 @@ void WriteStateTransitionTag(pag::EncodeStream* stream, StateTransition* transit
     writer.writeFlag(pauseOnExit);
     auto* v = writer.valueStream();
     if (hasFrom) {
-      v->writeEncodedUint32(state->intern(transition->from));
+      v->writeEncodedUint32(timeline->encoder->intern(transition->from));
     }
     if (hasTo) {
-      v->writeEncodedUint32(state->intern(transition->to));
+      v->writeEncodedUint32(timeline->encoder->intern(transition->to));
     }
     if (hasDuration) {
       v->writeEncodedUint32(static_cast<uint32_t>(std::max<int64_t>(0, transition->duration)));
@@ -1999,7 +2066,7 @@ void WriteStateTransitionTag(pag::EncodeStream* stream, StateTransition* transit
     content.writeBytes(const_cast<uint8_t*>(block->data()), static_cast<uint32_t>(block->length()));
   }
   for (auto* condition : transition->conditions) {
-    WriteTransitionConditionTag(&content, condition, state);
+    WriteTransitionConditionTag(&content, condition, timeline);
   }
   WritePAGTagHeader(&content, TagCode::End, 0);
   WriteTag(stream, TagCode::StateTransition, &content);
@@ -2007,8 +2074,9 @@ void WriteStateTransitionTag(pag::EncodeStream* stream, StateTransition* transit
 
 // State (486): stateType is a fixed u8 (only Animation ships today); name and animationId are
 // StringRefs with exist bits.
-void WriteStateTag(pag::EncodeStream* stream, State* stateNode, EncodeState* state) {
-  PAGAttributeBlockWriter writer(&state->streamContext);
+void WriteStateTag(pag::EncodeStream* stream, State* stateNode, TimelineEncoder* timeline) {
+  timeline->record(stateNode);
+  PAGAttributeBlockWriter writer(&timeline->encoder->streamContext);
   auto hasName = !stateNode->name.empty();
   auto animationId = stateNode->stateType() == StateType::Animation
                          ? static_cast<AnimationState*>(stateNode)->animationId
@@ -2019,10 +2087,10 @@ void WriteStateTag(pag::EncodeStream* stream, State* stateNode, EncodeState* sta
   auto* v = writer.valueStream();
   v->writeUint8(static_cast<uint8_t>(stateNode->stateType()));
   if (hasName) {
-    v->writeEncodedUint32(state->intern(stateNode->name));
+    v->writeEncodedUint32(timeline->encoder->intern(stateNode->name));
   }
   if (hasAnimationId) {
-    v->writeEncodedUint32(state->intern(animationId));
+    v->writeEncodedUint32(timeline->encoder->intern(animationId));
   }
   auto block = writer.release();
   WritePAGTagHeader(stream, TagCode::State, static_cast<uint32_t>(block->length()));
@@ -2030,20 +2098,22 @@ void WriteStateTag(pag::EncodeStream* stream, State* stateNode, EncodeState* sta
 }
 
 // StateRegionBlock (485): attributes 490 (name, initialState) then States and Transitions.
-void WriteStateRegionBlock(pag::EncodeStream* stream, StateRegion* region, EncodeState* state) {
-  pag::EncodeStream content(&state->streamContext);
+void WriteStateRegionBlock(pag::EncodeStream* stream, StateRegion* region,
+                           TimelineEncoder* timeline) {
+  timeline->record(region);
+  pag::EncodeStream content(&timeline->encoder->streamContext);
   {
-    PAGAttributeBlockWriter writer(&state->streamContext);
+    PAGAttributeBlockWriter writer(&timeline->encoder->streamContext);
     auto hasName = !region->name.empty();
     auto hasInitialState = !region->initialState.empty();
     writer.writeFlag(hasName);
     writer.writeFlag(hasInitialState);
     auto* v = writer.valueStream();
     if (hasName) {
-      v->writeEncodedUint32(state->intern(region->name));
+      v->writeEncodedUint32(timeline->encoder->intern(region->name));
     }
     if (hasInitialState) {
-      v->writeEncodedUint32(state->intern(region->initialState));
+      v->writeEncodedUint32(timeline->encoder->intern(region->initialState));
     }
     auto block = writer.release();
     WritePAGTagHeader(&content, TagCode::StateRegionAttributes,
@@ -2051,10 +2121,10 @@ void WriteStateRegionBlock(pag::EncodeStream* stream, StateRegion* region, Encod
     content.writeBytes(const_cast<uint8_t*>(block->data()), static_cast<uint32_t>(block->length()));
   }
   for (auto* stateNode : region->states) {
-    WriteStateTag(&content, stateNode, state);
+    WriteStateTag(&content, stateNode, timeline);
   }
   for (auto* transition : region->transitions) {
-    WriteStateTransitionTag(&content, transition, state);
+    WriteStateTransitionTag(&content, transition, timeline);
   }
   WritePAGTagHeader(&content, TagCode::End, 0);
   WriteTag(stream, TagCode::StateRegionBlock, &content);
@@ -2063,8 +2133,9 @@ void WriteStateRegionBlock(pag::EncodeStream* stream, StateRegion* region, Encod
 // StateMachineInput (484): name StringRef, type u8 (fixed), defaultBool BitFlag,
 // defaultNumber f32.
 void WriteStateMachineInputTag(pag::EncodeStream* stream, StateMachineInput* input,
-                               EncodeState* state) {
-  PAGAttributeBlockWriter writer(&state->streamContext);
+                               TimelineEncoder* timeline) {
+  timeline->record(input);
+  PAGAttributeBlockWriter writer(&timeline->encoder->streamContext);
   auto hasName = !input->name.empty();
   auto defaultBool = input->defaultBool;
   auto hasDefaultNumber = input->defaultNumber != 0.0f;
@@ -2073,7 +2144,7 @@ void WriteStateMachineInputTag(pag::EncodeStream* stream, StateMachineInput* inp
   writer.writeFlag(hasDefaultNumber);
   auto* v = writer.valueStream();
   if (hasName) {
-    v->writeEncodedUint32(state->intern(input->name));
+    v->writeEncodedUint32(timeline->encoder->intern(input->name));
   }
   v->writeUint8(static_cast<uint8_t>(input->type));
   if (hasDefaultNumber) {
@@ -2086,16 +2157,38 @@ void WriteStateMachineInputTag(pag::EncodeStream* stream, StateMachineInput* inp
 
 // StateMachineBlock (483): inputs then regions, End-terminated.
 void WriteStateMachineBlock(pag::EncodeStream* stream, StateMachine* stateMachine,
-                            EncodeState* state) {
-  pag::EncodeStream content(&state->streamContext);
+                            TimelineEncoder* timeline) {
+  timeline->record(stateMachine);
+  pag::EncodeStream content(&timeline->encoder->streamContext);
   for (auto* input : stateMachine->inputs) {
-    WriteStateMachineInputTag(&content, input, state);
+    WriteStateMachineInputTag(&content, input, timeline);
   }
   for (auto* region : stateMachine->regions) {
-    WriteStateRegionBlock(&content, region, state);
+    WriteStateRegionBlock(&content, region, timeline);
   }
   WritePAGTagHeader(&content, TagCode::End, 0);
   WriteTag(stream, TagCode::StateMachineBlock, &content);
+}
+
+void PrepareTimeline(Node* node, EncodeState* state, uint32_t* index) {
+  TimelineEncoder timeline = {state, index};
+  pag::EncodeStream block(&state->streamContext);
+  if (node->nodeType() == NodeType::Animation) {
+    WriteAnimationBlock(&block, static_cast<Animation*>(node), &timeline);
+  } else if (node->nodeType() == NodeType::StateMachine) {
+    WriteStateMachineBlock(&block, static_cast<StateMachine*>(node), &timeline);
+  } else {
+    return;
+  }
+  state->timelineBlocks[node] = block.release();
+}
+
+void WriteTimeline(pag::EncodeStream* stream, Node* node, EncodeState* state) {
+  auto it = state->timelineBlocks.find(node);
+  if (it != state->timelineBlocks.end()) {
+    auto& block = it->second;
+    stream->writeBytes(block->data(), static_cast<uint32_t>(block->length()));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2189,13 +2282,7 @@ void WriteViewModelPropertyTag(pag::EncodeStream* stream, ViewModelProperty* pro
     }
     uint32_t imageRef = 0;
     if (hasDefaultImage) {
-      auto entryIt = state->imageIndices.find(property->defaultImage);
-      if (entryIt != state->imageIndices.end()) {
-        auto slotIt = state->entryResourceSlots.find(entryIt->second);
-        if (slotIt != state->entryResourceSlots.end()) {
-          imageRef = slotIt->second + 1;
-        }
-      }
+      imageRef = state->imageResourceRef(property->defaultImage);
       // imageRef 0 stays = the image is written inline at the value-area end below.
       v->writeEncodedUint32(imageRef);
     }
@@ -2226,10 +2313,7 @@ void WriteViewModelPropertyTag(pag::EncodeStream* stream, ViewModelProperty* pro
     content.writeBytes(const_cast<uint8_t*>(block->data()), static_cast<uint32_t>(block->length()));
   }
   if (property->defaultImage != nullptr) {
-    auto entryIt = state->imageIndices.find(property->defaultImage);
-    bool shared = entryIt != state->imageIndices.end() &&
-                  state->entryResourceSlots.count(entryIt->second) > 0;
-    if (!shared) {
+    if (state->imageResourceRef(property->defaultImage) == 0) {
       WriteImageTag(&content, property->defaultImage, state);
     }
   }
@@ -2301,23 +2385,6 @@ void WriteLayerTag(pag::EncodeStream* stream, Layer* layer, EncodeState* state);
 
 // CompositionBlock (spec §9.1 #297): DocumentAttributes (263: width/height, viewModel NodeRef)
 // followed by the composition's layer tags, animation and data-bind sections, End-terminated.
-// Collects the compositions reachable from a layer tree (layer->composition chains, recursing
-// into composition layers), used by the audio entry collection.
-void CollectCompositionsFromLayer(Layer* layer, std::vector<Composition*>* outCompositions) {
-  if (layer == nullptr) {
-    return;
-  }
-  if (layer->composition != nullptr) {
-    outCompositions->push_back(layer->composition);
-    for (auto* compLayer : layer->composition->layers) {
-      CollectCompositionsFromLayer(compLayer, outCompositions);
-    }
-  }
-  for (auto* child : layer->children) {
-    CollectCompositionsFromLayer(child, outCompositions);
-  }
-}
-
 void WriteCompositionBlock(pag::EncodeStream* stream, Composition* composition,
                            EncodeState* state) {
   pag::EncodeStream content(&state->streamContext);
@@ -2345,11 +2412,7 @@ void WriteCompositionBlock(pag::EncodeStream* stream, Composition* composition,
     WriteLayerTag(&content, compLayer, state);
   }
   for (auto* animationNode : composition->animations) {
-    if (animationNode->nodeType() == NodeType::Animation) {
-      WriteAnimationBlock(&content, static_cast<Animation*>(animationNode), state);
-    } else if (animationNode->nodeType() == NodeType::StateMachine) {
-      WriteStateMachineBlock(&content, static_cast<StateMachine*>(animationNode), state);
-    }
+    WriteTimeline(&content, animationNode, state);
   }
   for (auto* bind : composition->dataBinds) {
     WriteDataBindTag(&content, bind, state);
@@ -3158,7 +3221,7 @@ void WriteLayerTag(pag::EncodeStream* stream, Layer* layer, EncodeState* state) 
     writer.writeFlag(hasScrollRect);
     writer.writeFlag(hasMask);
     writer.writeFlag(hasMaskType);
-    writer.writeFlag(layer->composition != nullptr);
+    writer.writeFlag(HasInternalComposition(layer));
     auto subDocIt = state->layerSubDocRefs.find(layer);
     auto hasSubDocument = subDocIt != state->layerSubDocRefs.end();
     writer.writeFlag(hasSubDocument);
@@ -3198,7 +3261,7 @@ void WriteLayerTag(pag::EncodeStream* stream, Layer* layer, EncodeState* state) 
       }
       v->writeEncodedUint32(maskRef);
     }
-    if (layer->composition != nullptr) {
+    if (HasInternalComposition(layer)) {
       // ResourceRef: 0 = inline CompositionBlock after LayerAttributes, k = ResourceBlock k-1.
       uint32_t compositionRef = 0;
       auto compIt = state->compositionResourceSlots.find(layer->composition);
@@ -3266,7 +3329,7 @@ void WriteLayerTag(pag::EncodeStream* stream, Layer* layer, EncodeState* state) 
                          static_cast<uint32_t>(transformBlock->length()));
     }
   }
-  if (layer->composition != nullptr && state->compositionResourceSlots.find(layer->composition) ==
+  if (HasInternalComposition(layer) && state->compositionResourceSlots.find(layer->composition) ==
                                            state->compositionResourceSlots.end()) {
     WriteCompositionBlock(&content, layer->composition, state);
   }
@@ -3530,12 +3593,13 @@ void WriteExportReport(const PAGExportOptions& options, const PAGExportResult& r
 uint32_t InternSubDocument(const std::shared_ptr<PAGXDocument>& instance,
                            const std::string& refererName, EncodeState* state,
                            PAGExportResult* result) {
-  auto xmlKey = PAGXExporter::ToXML(*instance);
+  PAGDocumentSnapshot snapshot(instance.get());
+  auto xmlKey = snapshot.identity();
   auto existing = state->subDocIndexByKey.find(xmlKey);
   if (existing != state->subDocIndexByKey.end()) {
     return existing->second;
   }
-  auto templateDoc = PAGXImporter::FromXML(xmlKey);
+  auto templateDoc = snapshot.restore();
   if (templateDoc == nullptr) {
     // Unreachable in practice (the instance serializes fine by construction); keep the table
     // aligned with a stub entry so later indices stay correct.
@@ -3635,9 +3699,7 @@ void AssignColorSourceNodeIndices(ColorSource* color, EncodeState* state, uint32
     if (image == nullptr) {
       return;
     }
-    auto entryIt = state->imageIndices.find(image);
-    if (entryIt != state->imageIndices.end() &&
-        state->entryResourceSlots.count(entryIt->second) > 0) {
+    if (state->imageResourceRef(image) != 0) {
       return;
     }
     state->nodeIndices[image] = (*index)++;
@@ -3728,13 +3790,12 @@ void AssignElementNodeIndices(Element* element, EncodeState* state, uint32_t* in
   }
 }
 
-void AssignAnimationNodeIndices(Node* node, EncodeState* state, uint32_t* index);
 void AssignDataBindNodeIndices(Composition* composition, EncodeState* state, uint32_t* index);
 void AssignViewModelNodeIndices(PAGXDocument* document, EncodeState* state, uint32_t* index);
 
 void AssignLayerNodeIndices(Layer* layer, EncodeState* state, uint32_t* index) {
   state->nodeIndices[layer] = (*index)++;
-  if (layer->composition != nullptr &&
+  if (HasInternalComposition(layer) &&
       state->compositionResourceSlots.count(layer->composition) == 0) {
     // Inline composition: every referencing layer writes its own copy, so the subtree is
     // numbered at each reference position.
@@ -3744,7 +3805,7 @@ void AssignLayerNodeIndices(Layer* layer, EncodeState* state, uint32_t* index) {
       AssignLayerNodeIndices(compLayer, state, index);
     }
     for (auto* animationNode : composition->animations) {
-      AssignAnimationNodeIndices(animationNode, state, index);
+      PrepareTimeline(animationNode, state, index);
     }
     AssignDataBindNodeIndices(composition, state, index);
   }
@@ -3778,42 +3839,6 @@ void AssignLayerNodeIndices(Layer* layer, EncodeState* state, uint32_t* index) {
   }
 }
 
-// Numbers an animation or state machine subtree (spec §5.1), matching the decoder's makeNode
-// order inside the corresponding block: Animation -> objects -> channels; StateMachine ->
-// inputs -> regions -> states -> transitions -> conditions.
-void AssignAnimationNodeIndices(Node* node, EncodeState* state, uint32_t* index) {
-  if (node == nullptr) {
-    return;
-  }
-  if (node->nodeType() == NodeType::Animation) {
-    state->nodeIndices[node] = (*index)++;
-    for (auto* object : static_cast<Animation*>(node)->objects) {
-      state->nodeIndices[object] = (*index)++;
-      for (auto* channel : object->channels) {
-        state->nodeIndices[channel] = (*index)++;
-      }
-    }
-  } else if (node->nodeType() == NodeType::StateMachine) {
-    auto* stateMachine = static_cast<StateMachine*>(node);
-    state->nodeIndices[node] = (*index)++;
-    for (auto* input : stateMachine->inputs) {
-      state->nodeIndices[input] = (*index)++;
-    }
-    for (auto* region : stateMachine->regions) {
-      state->nodeIndices[region] = (*index)++;
-      for (auto* stateNode : region->states) {
-        state->nodeIndices[stateNode] = (*index)++;
-      }
-      for (auto* transition : region->transitions) {
-        state->nodeIndices[transition] = (*index)++;
-        for (auto* condition : transition->conditions) {
-          state->nodeIndices[condition] = (*index)++;
-        }
-      }
-    }
-  }
-}
-
 // Numbers a composition's DataBind nodes after its animation subtree, matching the
 // CompositionBlock emission order.
 void AssignDataBindNodeIndices(Composition* composition, EncodeState* state, uint32_t* index) {
@@ -3839,10 +3864,7 @@ void AssignViewModelNodeIndices(PAGXDocument* document, EncodeState* state, uint
     for (auto* property : static_cast<ViewModel*>(node.get())->properties) {
       state->nodeIndices[property] = (*index)++;
       if (property->defaultImage != nullptr) {
-        auto entryIt = state->imageIndices.find(property->defaultImage);
-        bool shared = entryIt != state->imageIndices.end() &&
-                      state->entryResourceSlots.count(entryIt->second) > 0;
-        if (!shared) {
+        if (state->imageResourceRef(property->defaultImage) == 0) {
           state->nodeIndices[property->defaultImage] = (*index)++;
         }
       }
@@ -4034,7 +4056,7 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
   std::vector<std::pair<Layer*, std::string>> restoredMaskIds = {};
   std::vector<std::pair<Layer*, std::string>> restoredDisplacementMapIds = {};
   std::vector<std::pair<PathData*, std::string>> restoredPathIds = {};
-  std::vector<std::pair<Image*, std::string>> restoredSequenceImageIds = {};
+  std::unordered_set<Composition*> externalWrappers = {};
   std::unordered_set<std::string> takenIds = {};
   for (auto& node : document->nodes) {
     if (node->nodeType() == NodeType::Font) {
@@ -4049,6 +4071,9 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
       }
     } else if (node->nodeType() == NodeType::Layer) {
       auto* layer = static_cast<Layer*>(node.get());
+      if (layer->externalDoc != nullptr && layer->composition != nullptr) {
+        externalWrappers.insert(layer->composition);
+      }
       if (!layer->id.empty()) {
         takenIds.insert(layer->id);
       }
@@ -4068,7 +4093,9 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
       takenIds.insert(font->id);
     } else if (node->nodeType() == NodeType::Composition) {
       auto* composition = static_cast<Composition*>(node.get());
-      if (!composition->id.empty()) {
+      // External wrappers are rebuilt by CollectSubDocumentReferences. Giving them
+      // synthetic ids would also copy child animations into the parent's id scope.
+      if (!composition->id.empty() || externalWrappers.count(composition) != 0) {
         continue;
       }
       restoredCompositionIds.push_back({composition, composition->id});
@@ -4142,25 +4169,8 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
       }
     }
   }
-  // Sequence images reference nothing by id in the authoring tree, but the XML hop must keep
-  // their sequence metadata: an id-less Image never reaches the Resources section and its
-  // pattern falls back to an anonymous data-URI image that loses the sequence attributes.
-  // Synthesize ids so each sequence image round trips as a resource.
-  for (auto& node : document->nodes) {
-    if (node->nodeType() != NodeType::Image) {
-      continue;
-    }
-    auto* image = static_cast<Image*>(node.get());
-    if (!image->isSequence || !image->id.empty()) {
-      continue;
-    }
-    restoredSequenceImageIds.push_back({image, image->id});
-    do {
-      image->id = "pag-v4-seqimg-" + std::to_string(synthIndex++);
-    } while (takenIds.count(image->id) > 0);
-    takenIds.insert(image->id);
-  }
-  auto xml = PAGXExporter::ToXML(*document);
+  PAGDocumentSnapshot snapshot(document.get());
+  const auto& xml = snapshot.xml;
   for (auto& restore : restoredFontIds) {
     restore.first->id = restore.second;
   }
@@ -4176,10 +4186,7 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
   for (auto& restore : restoredPathIds) {
     restore.first->id = restore.second;
   }
-  for (auto& restore : restoredSequenceImageIds) {
-    restore.first->id = restore.second;
-  }
-  auto doc = PAGXImporter::FromXML(xml);
+  auto doc = snapshot.restore();
   if (doc == nullptr) {
     return result;
   }
@@ -4230,35 +4237,95 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
     flattenOptions.geometryScaled = scaler;
     LayoutFlattener::Flatten(sub.document.get(), flattenOptions);
   }
-  auto retainedIds = Stripper::CollectRetainedIds(doc.get());
-  Stripper::StripMetadata(doc.get());
-  Stripper::StripIds(doc.get(), retainedIds);
-  Stripper::RemoveDeadNodes(doc.get(), retainedIds);
-  for (auto& sub : state->subDocuments) {
-    auto subRetainedIds = Stripper::CollectRetainedIds(sub.document.get());
-    Stripper::StripMetadata(sub.document.get());
-    Stripper::StripIds(sub.document.get(), subRetainedIds);
-    Stripper::RemoveDeadNodes(sub.document.get(), subRetainedIds);
-  }
   ImageProcessor::Options imageOptions = {};
+  auto stripAndCollectImages = [&](PAGXDocument* owner, std::vector<Image*>* images) {
+    std::vector<std::string> imageIds = {};
+    auto retainedIds = Stripper::CollectRetainedIds(owner, &imageIds);
+    Stripper::StripMetadata(owner);
+    Stripper::StripIds(owner, retainedIds);
+    Stripper::RemoveDeadNodes(owner, retainedIds);
+    std::unordered_set<std::string> seen = {};
+    for (const auto& id : imageIds) {
+      if (!seen.insert(id).second) {
+        continue;
+      }
+      auto* node = owner->findNode(id);
+      if (node == nullptr || node->nodeType() != NodeType::Image) {
+        PAGExportIssue issue = {};
+        issue.code = PAGExportWarning::MissingImage;
+        issue.message = "unresolved image keyframe reference: @" + id;
+        result.warnings.push_back(issue);
+        continue;
+      }
+      auto* image = static_cast<Image*>(node);
+      images->push_back(image);
+      imageOptions.channelImages.push_back(image);
+    }
+    // Use the same selection for stripping, string interning and the retained id table.
+    std::vector<Node*> retained = {};
+    for (auto& node : owner->nodes) {
+      if (!node->id.empty() && retainedIds.count(node->id)) {
+        retained.push_back(node.get());
+      }
+    }
+    return retained;
+  };
+  std::vector<Image*> channelImages = {};
+  auto retainedNodes = stripAndCollectImages(doc.get(), &channelImages);
+  for (auto& sub : state->subDocuments) {
+    sub.retainedNodes = stripAndCollectImages(sub.document.get(), &sub.localImages);
+  }
+  // Image defaults need payloads even if no pattern currently displays them. Keep sub-document
+  // defaults in local slots so the instance owns its image nodes when it is copied.
+  auto collectDefaults = [&](PAGXDocument* owner, std::vector<Image*>* localImages) {
+    std::unordered_set<Image*> seen;
+    if (localImages) {
+      seen.insert(localImages->begin(), localImages->end());
+    }
+    for (const auto& node : owner->nodes) {
+      if (node->nodeType() != NodeType::ViewModelProperty) {
+        continue;
+      }
+      auto* image = static_cast<ViewModelProperty*>(node.get())->defaultImage;
+      if (image && seen.insert(image).second) {
+        imageOptions.channelImages.push_back(image);
+        if (localImages) {
+          localImages->push_back(image);
+        }
+      }
+    }
+  };
+  for (auto& sub : state->subDocuments) {
+    collectDefaults(sub.document.get(), &sub.localImages);
+  }
+  std::unordered_set<Image*> reservedImages(imageOptions.channelImages.begin(),
+                                            imageOptions.channelImages.end());
+  collectDefaults(doc.get(), nullptr);
   AnimationScaleLookup animationScaleLookup = {doc.get()};
   imageOptions.animationScaleLookup = animationScaleLookup;
   auto imageResult = ImageProcessor::Process(doc.get(), &imageOptions);
   result.warnings.insert(result.warnings.end(), imageResult.warnings.begin(),
                          imageResult.warnings.end());
+  for (const auto& entry : imageResult.entries) {
+    if (!entry.hasValidTransform()) {
+      return result;
+    }
+  }
   state->imageEntries = std::move(imageResult.entries);
   state->imageIndices = std::move(imageResult.imageIndices);
-  // Composition audio tracks (spec 3.4) ride the same ImageTable as mediaType 4 entries. The
-  // walk covers the root document's compositions (nested through layer->composition chains);
-  // sub-document audio is a known gap pending a shared-entry use case.
+  // Shared definitions and audio entries follow the same first-reference order (§5.3).
   {
-    std::vector<Composition*> compositions = {};
-    for (auto* rootLayer : doc->layers) {
-      CollectCompositionsFromLayer(rootLayer, &compositions);
+    CompositionReferences references = {};
+    for (auto* layer : doc->layers) {
+      references.collect(layer);
     }
-    for (auto* composition : compositions) {
-      if (composition == nullptr || composition->audioData == nullptr ||
-          composition->audioData->empty()) {
+    for (auto* composition : references.order) {
+      if (references.counts.at(composition) >= 2) {
+        state->compositionResourceSlots[composition] =
+            static_cast<uint32_t>(state->sharedCompositionOrder.size());
+        state->sharedCompositionOrder.push_back(composition);
+      }
+      if (composition->audioData == nullptr || composition->audioData->empty()) {
         continue;
       }
       ImageTableEntry audioEntry = {};
@@ -4270,9 +4337,8 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
       state->imageEntries.push_back(std::move(audioEntry));
     }
   }
-  // Shared-image placement (spec §5.3): count references per ImageTable entry; entries
-  // referenced by two or more patterns go into the ResourceBlock (first-reference order),
-  // single-use entries are inlined at the referencing pattern's value-area end.
+  // Shared-image placement (spec §5.3): patterns and default images first, then
+  // channel resources in keyframe order.
   {
     std::vector<Image*> imageRefs = {};
     for (auto* layer : doc->layers) {
@@ -4310,33 +4376,31 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
         }
       }
     }
-    std::vector<Image*> entryFirstNode = {};
-    std::vector<int> entryRefCount = {};
+    // Anonymous patterns can share by content. Named channel images need their own
+    // resource slots, including when no pattern references them.
+    std::unordered_map<uint32_t, size_t> counts = {};
     for (auto* image : imageRefs) {
       auto it = state->imageIndices.find(image);
-      if (it == state->imageIndices.end()) {
-        continue;
+      if (it != state->imageIndices.end() && reservedImages.count(image) == 0) {
+        counts[it->second]++;
       }
-      if (it->second >= entryFirstNode.size()) {
-        entryFirstNode.resize(it->second + 1, nullptr);
-        entryRefCount.resize(it->second + 1, 0);
-      }
-      if (entryFirstNode[it->second] == nullptr) {
-        entryFirstNode[it->second] = image;
-      }
-      entryRefCount[it->second]++;
     }
+    std::unordered_map<uint32_t, uint32_t> sharedRefs = {};
     for (auto* image : imageRefs) {
       auto it = state->imageIndices.find(image);
-      if (it == state->imageIndices.end()) {
+      if (it == state->imageIndices.end() || reservedImages.count(image) || counts[it->second] < 2) {
         continue;
       }
-      if (entryRefCount[it->second] >= 2 &&
-          state->entryResourceSlots.find(it->second) == state->entryResourceSlots.end()) {
-        state->entryResourceSlots[it->second] =
-            static_cast<uint32_t>(state->sharedImageOrder.size());
-        state->sharedImageOrder.push_back(entryFirstNode[it->second]);
+      auto& ref = sharedRefs[it->second];
+      if (ref == 0) {
+        state->sharedImageOrder.push_back(image);
+        ref = static_cast<uint32_t>(state->sharedImageOrder.size());
       }
+      state->imageResourceRefs[image] = ref;
+    }
+    for (auto* image : channelImages) {
+      state->sharedImageOrder.push_back(image);
+      state->imageResourceRefs[image] = static_cast<uint32_t>(state->sharedImageOrder.size());
     }
   }
   // Shared-font placement (spec §5.3): count glyph-run references per font node; fonts
@@ -4371,88 +4435,10 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
       }
     }
   }
-  // Shared-composition placement (spec §5.3): count layer references per composition; two or
-  // more references go into the ResourceBlock in first-reference order.
-  {
-    std::vector<Composition*> compositionRefs = {};
-    for (auto* layer : doc->layers) {
-      CollectCompositionReferencesFromLayer(layer, &compositionRefs);
-    }
-    std::unordered_map<const Composition*, int> compositionCounts = {};
-    for (auto* composition : compositionRefs) {
-      compositionCounts[composition]++;
-    }
-    for (auto* composition : compositionRefs) {
-      if (compositionCounts[composition] >= 2 &&
-          state->compositionResourceSlots.find(composition) ==
-              state->compositionResourceSlots.end()) {
-        state->compositionResourceSlots[composition] =
-            static_cast<uint32_t>(state->sharedCompositionOrder.size());
-        state->sharedCompositionOrder.push_back(composition);
-      }
-    }
-  }
-  for (auto* layer : doc->layers) {
-    CollectStringsFromLayer(layer, state.get());
-  }
-  for (auto& node : doc->nodes) {
-    if (node->nodeType() == NodeType::Composition) {
-      auto* composition = static_cast<Composition*>(node.get());
-      for (auto* compLayer : composition->layers) {
-        CollectStringsFromLayer(compLayer, state.get());
-      }
-      for (auto* animationNode : composition->animations) {
-        CollectStringsFromAnimation(animationNode, state.get());
-      }
-    }
-  }
-  for (auto* animationNode : doc->animations) {
-    CollectStringsFromAnimation(animationNode, state.get());
-  }
-  CollectStringsFromViewModels(doc.get(), state.get());
-  CollectAnimationTargetIds(doc->animations, &state->animationTargetIds);
-  for (auto* bind : doc->dataBinds) {
-    auto target = bind->target;
-    if (!target.empty() && target[0] == '@') {
-      target = target.substr(1);
-    }
-    if (!target.empty()) {
-      state->animationTargetIds.insert(target);
-    }
-  }
-  for (auto& node : doc->nodes) {
-    if (node->nodeType() == NodeType::Composition) {
-      auto* composition = static_cast<Composition*>(node.get());
-      CollectAnimationTargetIds(composition->animations, &state->animationTargetIds);
-    }
-  }
-  // RetainedIdTable (spec §9.0) restores the ids the runtime resolves by string lookup: Layer
-  // ids feed PAGLayer::id() and animation targets, Animation ids feed timeline lookups. The ids
-  // must be interned before the StringTable is written.
-  for (auto& node : doc->nodes) {
-    if (!node->id.empty() && node->nodeType() == NodeType::Layer) {
-      state->intern(node->id);
-    } else if (!node->id.empty() && state->animationTargetIds.count(node->id) > 0) {
-      state->intern(node->id);
-    }
-  }
+  CollectDocumentStrings(doc.get(), retainedNodes, state.get());
   for (auto& sub : state->subDocuments) {
     state->intern(sub.name);
-    for (auto* layer : sub.document->layers) {
-      CollectStringsFromLayer(layer, state.get());
-    }
-    for (auto* animationNode : sub.document->animations) {
-      CollectStringsFromAnimation(animationNode, state.get());
-    }
-    CollectStringsFromViewModels(sub.document.get(), state.get());
-    std::unordered_set<std::string> subTargetIds = {};
-    CollectAnimationTargetIds(sub.document->animations, &subTargetIds);
-    for (auto& node : sub.document->nodes) {
-      if (!node->id.empty() &&
-          (node->nodeType() == NodeType::Layer || subTargetIds.count(node->id) > 0)) {
-        state->intern(node->id);
-      }
-    }
+    CollectDocumentStrings(sub.document.get(), sub.retainedNodes, state.get());
   }
   // Node indices (spec §5.1) back the NodeRef fields (Layer.mask): shared resources first,
   // then the document tree in emission pre-order.
@@ -4475,7 +4461,7 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
         AssignLayerNodeIndices(compLayer, state.get(), &nextIndex);
       }
       for (auto* animationNode : composition->animations) {
-        AssignAnimationNodeIndices(animationNode, state.get(), &nextIndex);
+        PrepareTimeline(animationNode, state.get(), &nextIndex);
       }
       AssignDataBindNodeIndices(composition, state.get(), &nextIndex);
     }
@@ -4483,7 +4469,7 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
       AssignLayerNodeIndices(layer, state.get(), &nextIndex);
     }
     for (auto* animationNode : doc->animations) {
-      AssignAnimationNodeIndices(animationNode, state.get(), &nextIndex);
+      PrepareTimeline(animationNode, state.get(), &nextIndex);
     }
     AssignViewModelNodeIndices(doc.get(), state.get(), &nextIndex);
   }
@@ -4531,46 +4517,12 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
       docContent.writeBytes(const_cast<uint8_t*>(block->data()),
                             static_cast<uint32_t>(block->length()));
     }
-    {
-      // RetainedIdTable (spec §9.0): nodes that keep their id after stripping because the
-      // runtime resolves them by string lookup. Layer ids feed PAGLayer::id(); Animation ids
-      // feed timeline lookups; every node referenced by an AnimationObject target keeps its id
-      // too (Fill/Path/RangeSelector targets are not Layers). Entries are
-      // {nodeIndex, idStringRef} in ascending nodeIndex order.
-      std::vector<std::pair<uint32_t, uint32_t>> idEntries = {};
-      for (auto& node : doc->nodes) {
-        if (node->id.empty()) {
-          continue;
-        }
-        auto type = node->nodeType();
-        if (type != NodeType::Layer && type != NodeType::Animation &&
-            type != NodeType::StateMachine && type != NodeType::ViewModel &&
-            type != NodeType::DataConverter && state->animationTargetIds.count(node->id) == 0) {
-          continue;
-        }
-        auto it = state->nodeIndices.find(node.get());
-        if (it != state->nodeIndices.end()) {
-          idEntries.push_back({it->second + 1, state->intern(node->id)});
-        }
-      }
-      std::sort(idEntries.begin(), idEntries.end());
-      pag::EncodeStream idContent(&state->streamContext);
-      idContent.writeEncodedUint32(static_cast<uint32_t>(idEntries.size()));
-      for (auto& entry : idEntries) {
-        idContent.writeEncodedUint32(entry.first);
-        idContent.writeEncodedUint32(entry.second);
-      }
-      WriteTag(&docContent, TagCode::RetainedIdTable, &idContent);
-    }
+    WriteRetainedIdTable(&docContent, retainedNodes, state.get());
     for (auto* layer : doc->layers) {
       WriteLayerTag(&docContent, layer, state.get());
     }
     for (auto* animationNode : doc->animations) {
-      if (animationNode->nodeType() == NodeType::Animation) {
-        WriteAnimationBlock(&docContent, static_cast<Animation*>(animationNode), state.get());
-      } else if (animationNode->nodeType() == NodeType::StateMachine) {
-        WriteStateMachineBlock(&docContent, static_cast<StateMachine*>(animationNode), state.get());
-      }
+      WriteTimeline(&docContent, animationNode, state.get());
     }
     WriteViewModelSection(&docContent, doc.get(), state.get());
     WritePAGTagHeader(&docContent, TagCode::End, 0);
@@ -4582,27 +4534,6 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
       pag::EncodeStream subContent(&state->streamContext);
       // varuint diagnosticName, then the sub-document's own block (spec §6.5).
       subContent.writeEncodedUint32(state->intern(sub.name));
-      {
-        PAGAttributeBlockWriter writer(&state->streamContext);
-        writer.writeFlag(true);   // width
-        writer.writeFlag(true);   // height
-        writer.writeFlag(false);  // dataKeys, phase 2
-        writer.writeFlag(false);  // dataValues, phase 2
-        auto hasViewModel = sub.document->viewModel != nullptr;
-        writer.writeFlag(hasViewModel);
-        auto* v = writer.valueStream();
-        v->writeFloat(sub.document->width);
-        v->writeFloat(sub.document->height);
-        if (hasViewModel) {
-          auto it = state->nodeIndices.find(sub.document->viewModel);
-          v->writeEncodedUint32(it != state->nodeIndices.end() ? it->second + 1 : 0);
-        }
-        auto block = writer.release();
-        WritePAGTagHeader(&subContent, TagCode::DocumentAttributes,
-                          static_cast<uint32_t>(block->length()));
-        subContent.writeBytes(const_cast<uint8_t*>(block->data()),
-                              static_cast<uint32_t>(block->length()));
-      }
       // Each sub-document carries its own §5.2 node numbering space: the decoder rebuilds the
       // index table from the sub-document's own read order, so its layers (and their mask
       // NodeRefs) must be numbered from zero here, isolated from the root document's indices.
@@ -4610,58 +4541,55 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
       // runs first inside the same swapped-namespace scope.
       {
         auto rootIndices = std::move(state->nodeIndices);
-        auto rootTargets = std::move(state->animationTargetIds);
         state->nodeIndices = {};
-        state->animationTargetIds = {};
-        CollectAnimationTargetIds(sub.document->animations, &state->animationTargetIds);
         uint32_t subIndex = 0;
+        // Sub-document ImageRef ids belong to the local node table. Its Image tags
+        // extend the shared image slots only while this document is being decoded.
+        auto imageRef = static_cast<uint32_t>(state->sharedImageOrder.size());
+        for (auto* image : sub.localImages) {
+          state->nodeIndices[image] = subIndex++;
+          state->imageResourceRefs[image] = ++imageRef;
+        }
         for (auto* layer : sub.document->layers) {
           AssignLayerNodeIndices(layer, state.get(), &subIndex);
         }
         for (auto* animationNode : sub.document->animations) {
-          AssignAnimationNodeIndices(animationNode, state.get(), &subIndex);
+          PrepareTimeline(animationNode, state.get(), &subIndex);
         }
         AssignViewModelNodeIndices(sub.document.get(), state.get(), &subIndex);
         {
-          std::vector<std::pair<uint32_t, uint32_t>> idEntries = {};
-          for (auto& node : sub.document->nodes) {
-            if (node->id.empty()) {
-              continue;
-            }
-            auto type = node->nodeType();
-            if (type != NodeType::Layer && type != NodeType::Animation &&
-                type != NodeType::StateMachine && type != NodeType::ViewModel &&
-                type != NodeType::DataConverter && state->animationTargetIds.count(node->id) == 0) {
-              continue;
-            }
-            auto it = state->nodeIndices.find(node.get());
-            if (it != state->nodeIndices.end()) {
-              idEntries.push_back({it->second + 1, state->intern(node->id)});
-            }
+          PAGAttributeBlockWriter writer(&state->streamContext);
+          writer.writeFlag(true);   // width
+          writer.writeFlag(true);   // height
+          writer.writeFlag(false);  // dataKeys, phase 2
+          writer.writeFlag(false);  // dataValues, phase 2
+          auto hasViewModel = sub.document->viewModel != nullptr;
+          writer.writeFlag(hasViewModel);
+          auto* v = writer.valueStream();
+          v->writeFloat(sub.document->width);
+          v->writeFloat(sub.document->height);
+          if (hasViewModel) {
+            auto it = state->nodeIndices.find(sub.document->viewModel);
+            v->writeEncodedUint32(it != state->nodeIndices.end() ? it->second + 1 : 0);
           }
-          std::sort(idEntries.begin(), idEntries.end());
-          pag::EncodeStream idContent(&state->streamContext);
-          idContent.writeEncodedUint32(static_cast<uint32_t>(idEntries.size()));
-          for (auto& entry : idEntries) {
-            idContent.writeEncodedUint32(entry.first);
-            idContent.writeEncodedUint32(entry.second);
-          }
-          WriteTag(&subContent, TagCode::RetainedIdTable, &idContent);
+          auto block = writer.release();
+          WritePAGTagHeader(&subContent, TagCode::DocumentAttributes,
+                            static_cast<uint32_t>(block->length()));
+          subContent.writeBytes(const_cast<uint8_t*>(block->data()),
+                                static_cast<uint32_t>(block->length()));
+        }
+        WriteRetainedIdTable(&subContent, sub.retainedNodes, state.get());
+        for (auto* image : sub.localImages) {
+          WriteImageTag(&subContent, image, state.get());
         }
         for (auto* layer : sub.document->layers) {
           WriteLayerTag(&subContent, layer, state.get());
         }
         for (auto* animationNode : sub.document->animations) {
-          if (animationNode->nodeType() == NodeType::Animation) {
-            WriteAnimationBlock(&subContent, static_cast<Animation*>(animationNode), state.get());
-          } else if (animationNode->nodeType() == NodeType::StateMachine) {
-            WriteStateMachineBlock(&subContent, static_cast<StateMachine*>(animationNode),
-                                   state.get());
-          }
+          WriteTimeline(&subContent, animationNode, state.get());
         }
         WriteViewModelSection(&subContent, sub.document.get(), state.get());
         state->nodeIndices = std::move(rootIndices);
-        state->animationTargetIds = std::move(rootTargets);
       }
       WritePAGTagHeader(&subContent, TagCode::End, 0);
       WriteTag(&tableContent, TagCode::SubDocument, &subContent);
@@ -4690,6 +4618,9 @@ PAGExportResult PAGExporter::ExportToPAG(std::shared_ptr<PAGXDocument> document,
     WriteTag(&body, TagCode::ImageTable, &imgContent);
   }
   WritePAGTagHeader(&body, TagCode::End, 0);
+  if (state->streamContext.hasException()) {
+    return result;
+  }
   auto bodyData = body.release();
   auto bodyLength = static_cast<uint32_t>(bodyData->length());
   if (bodyLength == 0) {

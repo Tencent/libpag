@@ -19,10 +19,10 @@
 #include "pagx/svg/SVGPathParser.h"
 #include <cctype>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include "base/utils/MathUtil.h"
+#include "pagx/utils/StringParser.h"
 
 namespace pagx {
 
@@ -35,32 +35,35 @@ std::string PathDataToSVGString(const PathData& pathData) {
   const auto& points = pathData.points();
   result.reserve(verbs.size() * 24);
 
-  char buf[128] = {};
   for (auto verb : verbs) {
-    const Point* pts = points.data() + pointIndex;
     switch (verb) {
       case PathVerb::Move:
-        snprintf(buf, sizeof(buf), "M%g %g", pts[0].x, pts[0].y);
-        result += buf;
+        result += 'M';
         break;
       case PathVerb::Line:
-        snprintf(buf, sizeof(buf), "L%g %g", pts[0].x, pts[0].y);
-        result += buf;
+        result += 'L';
         break;
       case PathVerb::Quad:
-        snprintf(buf, sizeof(buf), "Q%g %g %g %g", pts[0].x, pts[0].y, pts[1].x, pts[1].y);
-        result += buf;
+        result += 'Q';
         break;
       case PathVerb::Cubic:
-        snprintf(buf, sizeof(buf), "C%g %g %g %g %g %g", pts[0].x, pts[0].y, pts[1].x, pts[1].y,
-                 pts[2].x, pts[2].y);
-        result += buf;
+        result += 'C';
         break;
       case PathVerb::Close:
-        result += "Z";
+        result += 'Z';
         break;
     }
-    pointIndex += PathData::PointsPerVerb(verb);
+    // PAGX also uses this representation for the exporter's XML working copy.
+    auto count = PathData::PointsPerVerb(verb);
+    for (int i = 0; i < count; ++i) {
+      if (i > 0) {
+        result += ' ';
+      }
+      const auto& point = points[pointIndex++];
+      result += FloatToString(point.x);
+      result += ' ';
+      result += FloatToString(point.y);
+    }
   }
 
   return result;

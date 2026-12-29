@@ -18,6 +18,7 @@
 
 #include "pagx/pag/exporter/ImageProcessor.h"
 #include <algorithm>
+#include <string_view>
 #include <unordered_map>
 #include "pagx/PAGExporter.h"
 #include "pagx/nodes/Composition.h"
@@ -203,16 +204,30 @@ std::vector<PatternReference> CollectAllReferences(PAGXDocument* document,
   return references;
 }
 
-// Content hash for dedup (§4.5). Uses the first 16 bytes + size + last 16 bytes for speed.
-std::string ImageContentHash(const uint8_t* data, size_t size) {
-  auto hash = std::to_string(size);
-  if (size >= 32) {
-    hash += std::string(reinterpret_cast<const char*>(data), 16);
-    hash += std::string(reinterpret_cast<const char*>(data + size - 16), 16);
-  } else {
-    hash += std::string(reinterpret_cast<const char*>(data), size);
+// A table entry owns its immutable Data buffer even when the entries vector reallocates.
+// string_view compares the full byte range (including zeroes) on hash collisions. Each media
+// type has its own index because bitmap glyphs must preserve the original storage geometry.
+using ContentIndex = std::unordered_multimap<std::string_view, uint32_t>;
+
+void AddImageEntry(ImageProcessor::Result* result, ContentIndex* index, const Image* image,
+                   ImageTableEntry entry) {
+  auto slot = static_cast<uint32_t>(result->entries.size());
+  if (entry.data && !entry.data->empty()) {
+    std::string_view bytes(reinterpret_cast<const char*>(entry.data->bytes()), entry.data->size());
+    auto range = index->equal_range(bytes);
+    for (auto it = range.first; it != range.second; ++it) {
+      const auto& stored = result->entries[it->second];
+      if (stored.logicalWidth == entry.logicalWidth && stored.logicalHeight == entry.logicalHeight &&
+          stored.scaleFactor == entry.scaleFactor && stored.offsetX == entry.offsetX &&
+          stored.offsetY == entry.offsetY) {
+        result->imageIndices[image] = it->second;
+        return;
+      }
+    }
+    index->emplace(bytes, slot);
   }
-  return hash;
+  result->imageIndices[image] = slot;
+  result->entries.push_back(std::move(entry));
 }
 
 }  // namespace
@@ -221,6 +236,10 @@ float ImageProcessor::ComputeMaxDisplayScale(PAGXDocument* document, const Image
                                              const Options* options) {
   auto references = CollectAllReferences(document, options != nullptr ? *options : Options{});
   float maxScale = 0.0f;
+  if (options != nullptr && std::find(options->channelImages.begin(), options->channelImages.end(),
+                                      image) != options->channelImages.end()) {
+    maxScale = 1.0f;
+  }
   for (auto& ref : references) {
     if (ref.pattern->image == image) {
       maxScale = std::max(maxScale, ref.scale);
@@ -234,20 +253,29 @@ ImageProcessor::Result ImageProcessor::Process(PAGXDocument* document, const Opt
   const Options& opts = options != nullptr ? *options : Options{};
   auto references = CollectAllReferences(document, opts);
 
-  // Group references by image.
-  std::unordered_map<const Image*, std::vector<PatternReference*>> imageRefs = {};
-  for (auto& ref : references) {
-    imageRefs[ref.pattern->image].push_back(&ref);
+  // Walk patterns first, then keyframes. A channel can display an image independently
+  // of any pattern's transform, so preserve its full resolution.
+  std::vector<const Image*> order = {};
+  auto addReference = [&](const Image* image, float scale) {
+    if (image == nullptr) {
+      return;
+    }
+    auto [it, inserted] = result.maxDisplayScales.emplace(image, scale);
+    if (inserted) {
+      order.push_back(image);
+    } else {
+      it->second = std::max(it->second, scale);
+    }
+  };
+  for (const auto& ref : references) {
+    addReference(ref.pattern->image, ref.scale);
+  }
+  for (auto* image : opts.channelImages) {
+    addReference(image, 1.0f);
   }
 
-  // Content hash for dedup.
-  std::unordered_map<std::string, uint32_t> dedupTable = {};
-
-  for (auto& [image, refs] : imageRefs) {
-    if (image == nullptr || refs.empty()) {
-      continue;
-    }
-
+  ContentIndex staticImages;
+  for (auto* image : order) {
     // Sequence images (spec 6.6.1): frames are stored as-is in the container — no scaling,
     // cropping or re-encoding; the entry mirrors the container header's dimensions.
     if (image->isSequence && image->sequenceMediaType >= 2 && image->data != nullptr &&
@@ -278,74 +306,40 @@ ImageProcessor::Result ImageProcessor::Process(PAGXDocument* document, const Opt
       continue;
     }
 
-    // Compute max display scale.
-    float maxScale = 0.0f;
-    for (auto* ref : refs) {
-      maxScale = std::max(maxScale, ref->scale);
-    }
-
     ImageTableEntry entry = {};
-    entry.scaleFactor = 1.0f;
-
-    // Get image data.
     auto data = GetImageData(image);
     if (data == nullptr || data->empty()) {
       PAGExportIssue issue = {};
       issue.code = PAGExportWarning::MissingImage;
       issue.message = "image data is missing or failed to decode";
       result.warnings.push_back(issue);
-      entry.logicalWidth = 0;
-      entry.logicalHeight = 0;
     } else {
-      int imgW = 0;
-      int imgH = 0;
-      GetImageDimensions(image, &imgW, &imgH);
-      entry.logicalWidth = static_cast<uint32_t>(imgW);
-      entry.logicalHeight = static_cast<uint32_t>(imgH);
-
-      // Compute factor: only shrink (§4.5).
-      float factor = std::min(1.0f, maxScale * 2.0f);
-
-      // Check if this is already WebP and needs no processing.
-      bool isWebP = IsWebP(data->bytes(), data->size());
-      bool needsProcessing = factor < 1.0f || !isWebP;
-
-      if (needsProcessing) {
-        // Decode, scale, crop, re-encode (simplified for phase 1: pass through the
-        // original data when we cannot decode; the full pipeline lands with T5 when the
-        // encoder consumes the entries).
-        entry.data = Data::MakeWithCopy(data->bytes(), data->size());
-        if (factor < 1.0f) {
-          entry.scaleFactor = factor;
-          PAGExportIssue issue = {};
-          issue.code = PAGExportWarning::ImageScaledDown;
-          issue.message = "image scaled down by factor " + std::to_string(factor);
-          result.warnings.push_back(issue);
-        }
+      // Pass-through is lossless: only a real resample or crop could change this mapping.
+      // A decoded v4 payload may already be scaled/cropped relative to its logical bounds.
+      entry.data = image->data ? image->data : Data::MakeWithCopy(data->bytes(), data->size());
+      if (image->logicalWidth && image->logicalHeight) {
+        entry.logicalWidth = image->logicalWidth;
+        entry.logicalHeight = image->logicalHeight;
+        entry.scaleFactor = image->scaleFactor;
+        entry.offsetX = image->offsetX;
+        entry.offsetY = image->offsetY;
       } else {
-        // Already WebP and no scaling needed: write bytes as-is (§4.5 "不重复压缩").
-        entry.data = Data::MakeWithCopy(data->bytes(), data->size());
+        int width = 0;
+        int height = 0;
+        GetImageDimensions(image, &width, &height);
+        entry.logicalWidth = static_cast<uint32_t>(width);
+        entry.logicalHeight = static_cast<uint32_t>(height);
       }
-
-      // Dedup: same content hash -> reuse the existing entry's index.
-      auto hash = ImageContentHash(data->bytes(), data->size());
-      auto existing = dedupTable.find(hash);
-      if (existing != dedupTable.end()) {
-        result.imageIndices[image] = existing->second;
-        continue;
-      }
-      dedupTable[hash] = static_cast<uint32_t>(result.entries.size());
     }
-
-    result.imageIndices[image] = static_cast<uint32_t>(result.entries.size());
-    result.entries.push_back(entry);
+    AddImageEntry(&result, &staticImages, image, std::move(entry));
   }
 
   // Bitmap glyph images (spec §6.6 mediaType 1): raw bytes with no scaling, cropping, or
   // re-encoding; logical size equals the source image size and scaleFactor stays 1. Fonts are
   // walked in document node order (stable across decode/re-encode because the XML round trip
-  // preserves resource order), appended after the pattern images, and deduplicated through the
-  // same content hash.
+  // preserves resource order), appended after the pattern images, and deduplicated within their
+  // own media type.
+  ContentIndex glyphImages;
   for (auto& node : document->nodes) {
     if (node->nodeType() != NodeType::Font) {
       continue;
@@ -364,12 +358,6 @@ ImageProcessor::Result ImageProcessor::Process(PAGXDocument* document, const Opt
         result.warnings.push_back(issue);
         continue;
       }
-      auto hash = ImageContentHash(data->bytes(), data->size());
-      auto existing = dedupTable.find(hash);
-      if (existing != dedupTable.end()) {
-        result.imageIndices[image] = existing->second;
-        continue;
-      }
       ImageTableEntry entry = {};
       entry.mediaType = 1;
       entry.data = Data::MakeWithCopy(data->bytes(), data->size());
@@ -379,15 +367,9 @@ ImageProcessor::Result ImageProcessor::Process(PAGXDocument* document, const Opt
         entry.logicalWidth = static_cast<uint32_t>(width);
         entry.logicalHeight = static_cast<uint32_t>(height);
       }
-      dedupTable[hash] = static_cast<uint32_t>(result.entries.size());
-      result.imageIndices[image] = static_cast<uint32_t>(result.entries.size());
-      result.entries.push_back(entry);
+      AddImageEntry(&result, &glyphImages, image, std::move(entry));
     }
   }
-
-  // Handle images with no references (unreferenced): they were stripped by T3, but a
-  // direct Image node in the tree with no ImagePattern would still be here. Skip them
-  // (they won't appear in the ImageTable).
 
   // Sequence images are data-preserving entries (spec 6.6.1): the migration creates one Image
   // per legacy sequence while only the rendered one carries a pattern reference, so sequence

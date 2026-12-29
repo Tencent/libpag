@@ -92,16 +92,84 @@ static size_t ValueCount(const PAGKeyframeBlock& block, ChannelValueType type) {
   }
 }
 
-void WritePAGKeyframeBlock(pag::EncodeStream* stream, ChannelValueType type,
-                           const PAGKeyframeBlock& block) {
-  auto count = ValueCount(block, type);
-  stream->writeEncodedUint32(static_cast<uint32_t>(count));
-  for (auto interpolation : block.interpolations) {
+static constexpr uint32_t ExtendedTimes = 1u << 31;
+static constexpr uint32_t MaxKeyframes = 5184000;
+
+bool WritePAGKeyframeTiming(pag::EncodeStream* stream, const std::vector<Frame>& times,
+                            const std::vector<KeyframeInterpolationType>& interpolations) {
+  if (times.size() != interpolations.size() || times.size() > MaxKeyframes) {
+    stream->context->throwException("invalid keyframe column length");
+    return false;
+  }
+  // A sorted column fits the original uint32 encoding iff its endpoints do.
+  bool extended = !times.empty() && (times.front() < 0 || times.back() > UINT32_MAX);
+  auto count = static_cast<uint32_t>(times.size());
+  stream->writeEncodedUint32(extended ? count | ExtendedTimes : count);
+  for (auto interpolation : interpolations) {
     stream->writeUBits(static_cast<uint32_t>(interpolation), 2);
   }
   stream->alignWithBytes();
-  for (auto time : block.times) {
-    WritePAGFrame(stream, time);
+  uint64_t bias = 0;
+  if (extended) {
+    // Unsigned arithmetic also covers INT64_MIN and a span of UINT64_MAX frames.
+    if (times.front() < 0) {
+      bias = 0 - static_cast<uint64_t>(times.front());
+    }
+    stream->writeEncodedUint64(bias);
+  }
+  for (auto time : times) {
+    stream->writeEncodedUint64(static_cast<uint64_t>(time) + bias);
+  }
+  return !stream->context->hasException();
+}
+
+bool ReadPAGKeyframeTiming(pag::DecodeStream* stream, std::vector<Frame>* times,
+                           std::vector<KeyframeInterpolationType>* interpolations,
+                           uint32_t maxCount) {
+  auto header = stream->readEncodedUint32();
+  auto count = header & ~ExtendedTimes;
+  bool extended = (header & ExtendedTimes) != 0;
+  if (count > maxCount || count > stream->bytesAvailable() || (extended && count == 0)) {
+    stream->context->throwException("invalid channel keyframe count");
+    return false;
+  }
+  if (stream->context->hasException()) {
+    return false;
+  }
+  interpolations->resize(count);
+  for (auto& mode : *interpolations) {
+    mode = static_cast<KeyframeInterpolationType>(stream->readUBits(2));
+  }
+  stream->alignWithBytes();
+  auto bias = extended ? stream->readEncodedUint64() : 0;
+  if (bias > (uint64_t{1} << 63)) {
+    stream->context->throwException("keyframe origin out of range");
+    return false;
+  }
+  times->resize(count);
+  uint64_t previous = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    auto offset = stream->readEncodedUint64();
+    if (offset < previous || offset > static_cast<uint64_t>(INT64_MAX) + bias) {
+      stream->context->throwException("invalid keyframe offset");
+      return false;
+    }
+    (*times)[i] = offset < bias ? -1 - static_cast<Frame>(bias - offset - 1)
+                                : static_cast<Frame>(offset - bias);
+    previous = offset;
+  }
+  return !stream->context->hasException();
+}
+
+void WritePAGKeyframeBlock(pag::EncodeStream* stream, ChannelValueType type,
+                           const PAGKeyframeBlock& block) {
+  auto count = ValueCount(block, type);
+  if (count != block.times.size()) {
+    stream->context->throwException("invalid keyframe value count");
+    return;
+  }
+  if (!WritePAGKeyframeTiming(stream, block.times, block.interpolations)) {
+    return;
   }
   switch (type) {
     case ChannelValueType::Float:
@@ -175,30 +243,14 @@ bool ReadPAGKeyframeBlock(pag::DecodeStream* stream, ChannelValueType type,
     stream->context->throwException("invalid channel value type");
     return false;
   }
-  auto count = stream->readEncodedUint32();
-  // PathData nodes are document-owned and cannot be created here; keep the caller's
-  // pre-created nodes alive across the reset (spec §8.1 path column).
-  std::vector<PathData*> providedPaths = std::move(block->pathValues);
+  auto providedPaths = std::move(block->pathValues);
   block->clear();
-  block->times.resize(count);
-  block->interpolations.resize(count);
+  if (!ReadPAGKeyframeTiming(stream, &block->times, &block->interpolations, MaxKeyframes)) {
+    return false;
+  }
+  auto count = static_cast<uint32_t>(block->times.size());
   block->bezierOut.resize(count);
   block->bezierIn.resize(count);
-  for (uint32_t i = 0; i < count; i++) {
-    block->interpolations[i] = static_cast<KeyframeInterpolationType>(stream->readUBits(2));
-  }
-  stream->alignWithBytes();
-  Frame lastTime = 0;
-  for (uint32_t i = 0; i < count; i++) {
-    auto time = ReadPAGFrame(stream);
-    if (time < lastTime) {
-      // Non-decreasing times are a format invariant (spec §8); the caller drops the channel.
-      stream->context->throwException("keyframe times must be non-decreasing");
-      return false;
-    }
-    lastTime = time;
-    block->times[i] = time;
-  }
   switch (type) {
     case ChannelValueType::Float:
       block->floatValues.resize(count);

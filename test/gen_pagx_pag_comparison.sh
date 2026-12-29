@@ -70,16 +70,16 @@ if [ -n "$ONLY" ]; then
   SECTION_TITLES=("${FILTERED_TITLES[@]}")
 fi
 
-# Font files for pagx render (same registration as gen_html_comparison.sh) so both
-# columns measure text with the exact Arial typefaces on macOS.
+# Pass the same font files to layout at export and to both renderers. A --fallback
+# file registers as a primary font by family/style and joins the fallback chain.
 ARIAL_REGULAR="/System/Library/Fonts/Supplemental/Arial.ttf"
 ARIAL_BOLD="/System/Library/Fonts/Supplemental/Arial Bold.ttf"
 ARIAL_ITALIC="/System/Library/Fonts/Supplemental/Arial Italic.ttf"
 ARIAL_BOLD_ITALIC="/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf"
-RENDER_FONT_ARGS=()
+FONT_ARGS=()
 for f in "$ARIAL_REGULAR" "$ARIAL_BOLD" "$ARIAL_ITALIC" "$ARIAL_BOLD_ITALIC"; do
   if [ -f "$f" ]; then
-    RENDER_FONT_ARGS+=( --font "$f" )
+    FONT_ARGS+=( --fallback "$f" )
   fi
 done
 
@@ -133,7 +133,7 @@ for i in "${!SECTION_IDS[@]}"; do
     printf '%s\t%s\t%s\t%s\n' "$section" "${SECTION_TITLES[$i]}" "$name" "${SECTION_SRCDIRS[$i]}/$name.pagx" >> "$MANIFEST"
 
     # Column 1: PAGX direct render (external sub PAGX files load from its directory).
-    if ! "$PAGX_BIN" render --scale 2 "${RENDER_FONT_ARGS[@]}" \
+    if ! "$PAGX_BIN" render --scale 2 "${FONT_ARGS[@]}" \
         -o "$OUT_DIR/pagx-render/$section/$name.png" "$pagx" >/dev/null 2>&1; then
       rm -f "$OUT_DIR/pagx-render/$section/$name.png"
       section_failed=$((section_failed + 1))
@@ -141,14 +141,14 @@ for i in "${!SECTION_IDS[@]}"; do
     fi
 
     # Export to the v4 binary with a deterministic report, then render it (column 2).
-    if ! "$PAGX_BIN" export --input "$pagx" \
+    if ! "$PAGX_BIN" export --input "$pagx" "${FONT_ARGS[@]}" \
         --output "$OUT_DIR/pag/$section/$name.pag" \
         --report "$OUT_DIR/reports/$section/$name.json" >/dev/null 2>&1; then
       rm -f "$OUT_DIR/pag/$section/$name.pag" "$OUT_DIR/reports/$section/$name.json"
       section_failed=$((section_failed + 1))
       continue
     fi
-    if ! "$PAGX_BIN" render --scale 2 "${RENDER_FONT_ARGS[@]}" \
+    if ! "$PAGX_BIN" render --scale 2 "${FONT_ARGS[@]}" \
         -o "$OUT_DIR/pag-render/$section/$name.png" \
         "$OUT_DIR/pag/$section/$name.pag" >/dev/null 2>&1; then
       rm -f "$OUT_DIR/pag-render/$section/$name.png"

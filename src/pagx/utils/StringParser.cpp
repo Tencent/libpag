@@ -21,6 +21,8 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <unordered_map>
 #include "base/utils/Log.h"
 
@@ -702,38 +704,36 @@ std::vector<float> ParseFloatList(const std::string& str) {
 }
 
 std::string FloatToString(float value) {
-  if (std::isnan(value) || std::isinf(value)) {
+  if (!std::isfinite(value) || value == 0.0f) {
     return "0";
   }
-  if (value == 0.0f) {
-    return "0";
-  }
+  // Keep compact decimals when they survive the same strtof conversion as the importer.
+  // Six significant digits alone can move a layout boundary or a gradient endpoint.
   char buf[64] = {};
-  snprintf(buf, sizeof(buf), "%g", value);
-  std::string s(buf);
-  // %g may pick scientific notation for very large or very small magnitudes. Re-emit those
-  // in fixed form so the result always matches the schema's decimal patterns. We deliberately
-  // do NOT snap small magnitudes to zero here: even sub-pixel residuals (e.g. sin/cos of an
-  // angle that almost lines up with a multiple of pi/2) still round-trip through XML losslessly
-  // and changing them would alter rendered output for baseline-sensitive callers.
-  if (s.find('e') != std::string::npos || s.find('E') != std::string::npos) {
-    // Use 9 fractional digits: this matches FLT_DECIMAL_DIG, the minimum precision that
-    // guarantees every distinct float value serializes to a distinct decimal string and
-    // round-trips back to the same bit pattern. Fewer digits would collapse near-denormal
-    // values (e.g. 1e-30f) onto 0 after the scientific-notation branch is rewritten. Trailing
-    // zeros are stripped below so typical values stay short.
-    snprintf(buf, sizeof(buf), "%.9f", value);
-    s = buf;
-    auto dot = s.find('.');
-    if (dot != std::string::npos) {
-      auto last = s.find_last_not_of('0');
-      if (last == dot) {
-        last--;  // strip trailing dot
-      }
-      s = s.substr(0, last + 1);
+  constexpr int maxDigits = std::numeric_limits<float>::max_digits10;
+  int digits = std::numeric_limits<float>::digits10;
+  for (;; ++digits) {
+    snprintf(buf, sizeof(buf), "%.*g", digits, value);
+    if (digits == maxDigits || std::strtof(buf, nullptr) == value) {
+      break;
     }
   }
-  return s;
+  // PAGX decimal attributes do not allow exponents. The number of fractional digits
+  // depends on the exponent, including for subnormals near 1e-45.
+  auto exponent = std::strchr(buf, 'e');
+  if (exponent == nullptr) {
+    return buf;
+  }
+  int places = std::max(0, digits - 1 - std::atoi(exponent + 1));
+  snprintf(buf, sizeof(buf), "%.*f", places, value);
+  std::string result(buf);
+  if (places > 0) {
+    result.erase(result.find_last_not_of('0') + 1);
+    if (result.back() == '.') {
+      result.pop_back();
+    }
+  }
+  return result;
 }
 
 std::string CoordToString(float value) {

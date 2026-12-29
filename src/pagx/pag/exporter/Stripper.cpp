@@ -59,8 +59,10 @@ std::string ResolveTargetId(const std::string& target) {
   return target;
 }
 
-void CollectRetainedIdsFromAnimations(const std::vector<Node*>& animations,
-                                      std::unordered_set<std::string>* ids) {
+void CollectRetainedIdsFromAnimations(const PAGXDocument* owner,
+                                      const std::vector<Node*>& animations,
+                                      std::unordered_set<std::string>* ids,
+                                      std::vector<std::string>* imageIds) {
   for (auto* animationNode : animations) {
     if (animationNode == nullptr) {
       continue;
@@ -74,6 +76,24 @@ void CollectRetainedIdsFromAnimations(const std::vector<Node*>& animations,
         auto bare = ResolveTargetId(object->target);
         if (!bare.empty()) {
           ids->insert(bare);
+        }
+        // An external composition wrapper borrows the child document's animations.
+        // Resolve their image ids only when processing that document.
+        if (!owner->ownsNode(animation)) {
+          continue;
+        }
+        for (auto* channel : object->channels) {
+          if (channel->valueType() != ChannelValueType::ImageRef) {
+            continue;
+          }
+          for (const auto& key : static_cast<TypedChannel<ImageRef>*>(channel)->keyframes) {
+            if (!key.value.id.empty()) {
+              ids->insert(key.value.id);
+              if (imageIds != nullptr) {
+                imageIds->push_back(key.value.id);
+              }
+            }
+          }
         }
       }
     } else if (animationNode->nodeType() == NodeType::StateMachine) {
@@ -299,7 +319,8 @@ void CollectLayerIds(const std::vector<Layer*>& layers, std::unordered_set<std::
 }
 }  // namespace
 
-std::unordered_set<std::string> Stripper::CollectRetainedIds(const PAGXDocument* document) {
+std::unordered_set<std::string> Stripper::CollectRetainedIds(const PAGXDocument* document,
+                                                             std::vector<std::string>* imageIds) {
   std::unordered_set<std::string> ids = {};
   CollectLayerIds(document->layers, &ids);
   for (auto& node : document->nodes) {
@@ -308,7 +329,7 @@ std::unordered_set<std::string> Stripper::CollectRetainedIds(const PAGXDocument*
       CollectLayerIds(composition->layers, &ids);
     }
   }
-  CollectRetainedIdsFromAnimations(document->animations, &ids);
+  CollectRetainedIdsFromAnimations(document, document->animations, &ids, imageIds);
   CollectRetainedIdsFromDataBinds(document->dataBinds, &ids);
   // ViewModel and DataConverter ids feed the XML round trip's @refs (viewModel="...",
   // viewModelRef="...", dataConverter="...") and the binary RetainedIdTable; stripping them
@@ -322,7 +343,7 @@ std::unordered_set<std::string> Stripper::CollectRetainedIds(const PAGXDocument*
   for (auto& node : document->nodes) {
     if (node->nodeType() == NodeType::Composition) {
       auto* composition = static_cast<Composition*>(node.get());
-      CollectRetainedIdsFromAnimations(composition->animations, &ids);
+      CollectRetainedIdsFromAnimations(document, composition->animations, &ids, imageIds);
       CollectRetainedIdsFromDataBinds(composition->dataBinds, &ids);
     }
   }

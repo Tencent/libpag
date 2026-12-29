@@ -21,6 +21,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 #include "base/PAGTest.h"
@@ -28,6 +30,7 @@
 #include "pag/pag.h"
 #include "pagx/LegacyPAGImporter.h"
 #include "pagx/PAGAnimation.h"
+#include "pagx/PAGExporter.h"
 #include "pagx/PAGImage.h"
 #include "pagx/PAGImporter.h"
 #include "pagx/PAGScene.h"
@@ -422,6 +425,8 @@ bool RenderMigratedFrame(pagx::PAGScene* scene, const std::shared_ptr<pagx::PAGS
 }
 
 struct FrameDiff {
+  size_t differentPixels = 0;
+  size_t visiblePixels = 0;
   double diffPercent = 0.0;
   double visiblePercent = 0.0;
   int maxDelta = 0;
@@ -461,6 +466,8 @@ FrameDiff CompareFrames(const std::vector<uint8_t>& a, const std::vector<uint8_t
   }
   auto pixelCount = static_cast<double>(a.size()) / 4.0;
   result.diffPercent = 100.0 * static_cast<double>(diff) / pixelCount;
+  result.differentPixels = diff;
+  result.visiblePixels = visible;
   result.visiblePercent = 100.0 * static_cast<double>(visible) / pixelCount;
   return result;
 }
@@ -910,6 +917,96 @@ PAG_TEST(PAGMigrationEquivalenceTest, EditableContentSameOperation) {
   for (auto* sample : samples) {
     CompareEditableSample(pag::ProjectPath::Absolute(sample));
   }
+}
+
+// Compare the in-memory migration with the actual v4 file, independently of the legacy renderer.
+// Each row lists a sample and its expected frame count. Every sampled frame must be pixel-exact.
+PAG_TEST(PAGMigrationEquivalenceTest, V4RoundTrip) {
+  std::ifstream baseline(pag::ProjectPath::Absolute("test/baseline/pag_v4.txt"));
+  ASSERT_TRUE(baseline.is_open());
+  auto filter = getenv("PAG_EQ_ONLY");
+  int samples = 0;
+  int frames = 0;
+  int exact = 0;
+  int exactSamples = 0;
+  int visible = 0;
+  int clean = 0;
+  std::string line;
+  while (std::getline(baseline, line)) {
+    std::istringstream row(line);
+    std::string path;
+    ASSERT_TRUE(std::getline(row, path, '\t'));
+    if (filter && path.find(filter) == std::string::npos) {
+      continue;
+    }
+    SCOPED_TRACE(path);
+    int expectedFrames = 0;
+    ASSERT_TRUE(row >> expectedFrames);
+    ASSERT_TRUE(row.eof());
+    auto absolute = pag::ProjectPath::Absolute(path);
+    auto file = pag::File::Load(absolute);
+    ASSERT_NE(file, nullptr);
+    auto source = pagx::LegacyPAGImporter::Convert(file);
+    ASSERT_NE(source, nullptr);
+    auto output = testing::TempDir() + "pag_v4_roundtrip.pag";
+    auto result = pagx::PAGExporter::ExportToPAG(source, output);
+    ASSERT_TRUE(result.success);
+    pagx::PAGImportResult imported = {};
+    auto decoded = pagx::PAGImporter::LoadFromPAG(output, &imported);
+    std::remove(output.c_str());
+    ASSERT_NE(decoded, nullptr) << imported.error;
+    ASSERT_EQ(decoded->width, source->width);
+    ASSERT_EQ(decoded->height, source->height);
+    auto before = pagx::PAGScene::Make(source);
+    auto after = pagx::PAGScene::Make(decoded);
+    ASSERT_TRUE(before && after);
+    auto a = std::dynamic_pointer_cast<pagx::PAGAnimation>(before->getDefaultTimeline());
+    auto b = std::dynamic_pointer_cast<pagx::PAGAnimation>(after->getDefaultTimeline());
+    ASSERT_TRUE(a && b);
+    auto width = static_cast<int>(source->width);
+    auto height = static_cast<int>(source->height);
+    auto left = pagx::PAGSurface::MakeOffscreen(width, height);
+    auto right = pagx::PAGSurface::MakeOffscreen(width, height);
+    ASSERT_TRUE(left && right);
+    auto legacy = PAGFile::Load(absolute);
+    ASSERT_NE(legacy, nullptr);
+    auto rate = legacy->frameRate() > 0 ? legacy->frameRate() : 30.0f;
+    int count =
+        static_cast<int>(llround(static_cast<double>(legacy->duration()) * rate / 1000000.0));
+    int step = std::max(1, count / kMaxFramesPerSample);
+    ASSERT_EQ((count + step - 1) / step, expectedFrames);
+    int64_t previous = 0;
+    int visibleBefore = visible;
+    int exactBefore = exact;
+    std::vector<uint8_t> x, y;
+    for (int frame = 0; frame < count; frame += step) {
+      SCOPED_TRACE(frame);
+      auto time = static_cast<int64_t>(ceil(static_cast<double>(frame) / rate * 1000000.0));
+      ASSERT_TRUE(
+          RenderMigratedFrame(before.get(), left, a.get(), time - previous, width, height, &x));
+      ASSERT_TRUE(
+          RenderMigratedFrame(after.get(), right, b.get(), time - previous, width, height, &y));
+      previous = time;
+      ASSERT_EQ(x.size(), static_cast<size_t>(width) * height * 4);
+      ASSERT_EQ(y.size(), x.size());
+      auto diff = CompareFrames(x, y);
+      EXPECT_EQ(diff.differentPixels, 0u) << "max channel delta: " << diff.maxDelta
+                                         << ", visible pixels: " << diff.visiblePixels;
+      frames++;
+      exact += diff.maxDelta == 0;
+      visible += diff.maxDelta > VISIBLE_CHANNEL_DELTA;
+    }
+    samples++;
+    clean += visible == visibleBefore;
+    exactSamples += exact - exactBefore == expectedFrames;
+  }
+  EXPECT_GT(samples, 0);
+  if (!filter) {
+    EXPECT_EQ(samples, 166);
+    EXPECT_EQ(frames, 1032);
+  }
+  fprintf(stderr, "[v4-eq] clean=%d/%d exactSamples=%d exactFrames=%d/%d visibleFrames=%d\n", clean,
+          samples, exactSamples, exact, frames, visible);
 }
 
 PAG_TEST(PAGMigrationEquivalenceTest, AllSamples) {

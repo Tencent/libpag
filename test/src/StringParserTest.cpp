@@ -16,11 +16,24 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include "base/PAGTest.h"
 #include "pagx/utils/StringParser.h"
 
 namespace pag {
+
+CLI_TEST(StringParserTest, FloatDecimalRoundTrip) {
+  for (float v : {0.0f, 1.0f, 38.2075195f, -376.388672f, std::nextafter(1.0f, 0.0f),
+                  std::nextafter(1.0f, 2.0f), 1.0e-30f, -1.0e-12f, 12345678.0f,
+                  std::numeric_limits<float>::denorm_min(), std::numeric_limits<float>::max()}) {
+    auto decimal = pagx::FloatToString(v);
+    EXPECT_EQ(decimal.find_first_of("eE"), std::string::npos);
+    EXPECT_EQ(std::strtof(decimal.c_str(), nullptr), v) << decimal;
+  }
+  EXPECT_EQ(pagx::FloatToString(0.1f), "0.1");
+  EXPECT_EQ(pagx::FloatToString(-0.0f), "0");
+}
 
 // CssFloatToString: fixed 3-decimal-place format with trailing-zero stripping.
 // Used for every numeric CSS/HTML value other than px coordinates (which go through

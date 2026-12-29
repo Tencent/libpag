@@ -19,12 +19,17 @@
 #include "pagx/pag/PAGPathIO.h"
 #include <cmath>
 #include <vector>
+#include "pagx/pag/PAGDataTypes.h"
 
 namespace pagx {
 // Legacy quantization grid (0.05) shared with the old codec's spatial precision.
 static constexpr float kPathBaseStep = 0.05f;
 
-// Path records (spec §7.1), 4 bits each. Values 9-15 are reserved; readers reject them.
+// A leading reserved nibble selects a float column without enlarging the verb count.
+// Older readers reject this as an unknown record before interpreting any coordinates.
+static constexpr uint8_t kFloatPathPrefix = 15;
+
+// Path records (spec §7.1), 4 bits each.
 enum class PathRecord : uint8_t {
   Close = 0,
   Move = 1,
@@ -36,25 +41,6 @@ enum class PathRecord : uint8_t {
   Curve10 = 7,  // control2 equals the end point
   Curve11 = 8,
 };
-
-// Mirrors the legacy signed bit-length helper: two's complement width for a value,
-// including the sign bit, capped so the +1 for the sign still fits 32 bits.
-static uint8_t SignedBitLength(int32_t value) {
-  auto data = static_cast<uint32_t>(value < 0 ? -static_cast<int64_t>(value) : value);
-  uint8_t length = 32;
-  static const uint32_t mask = 1u << 31;
-  while (length > 1) {
-    if ((data & mask) != 0) {
-      break;
-    }
-    data <<= 1;
-    length--;
-  }
-  if (length >= 32) {
-    length = 31;
-  }
-  return static_cast<uint8_t>(length + 1);
-}
 
 uint8_t ComputeStepExponent(float maxDisplayScale) {
   if (maxDisplayScale <= 1.0f || std::isnan(maxDisplayScale)) {
@@ -156,29 +142,32 @@ void WritePAGPath(pag::EncodeStream* stream, const PathData* path, uint8_t stepE
   std::vector<float> coordinates = {};
   CollectPathRecords(path, &records, &coordinates);
 
+  auto step = std::ldexp(kPathBaseStep, -static_cast<int>(stepExponent));
+  std::vector<int32_t> packed;
+  auto useGrid = TryQuantizePAGFloats(coordinates, step, &packed);
   stream->writeUint8(stepExponent);
+  if (!useGrid) {
+    stream->writeUBits(kFloatPathPrefix, 4);
+  }
   for (auto record : records) {
     stream->writeUBits(record, 4);
   }
   stream->alignWithBytes();
-
-  auto scale = 1.0f / (kPathBaseStep * std::pow(2.0f, -static_cast<float>(stepExponent)));
-  std::vector<int32_t> quantized(coordinates.size());
-  uint8_t bitLength = 1;
-  for (size_t i = 0; i < coordinates.size(); i++) {
-    quantized[i] = static_cast<int32_t>(lroundf(coordinates[i] * scale));
-    auto length = SignedBitLength(quantized[i]);
-    if (bitLength < length) {
-      bitLength = length;
-    }
-  }
-  stream->writeUBits(static_cast<uint32_t>(bitLength - 1), 5);
-  for (auto value : quantized) {
-    stream->writeBits(value, bitLength);
+  if (useGrid) {
+    stream->writeInt32List(packed.data(), static_cast<uint32_t>(packed.size()));
+  } else {
+    WritePAGFloatColumn(stream, coordinates);
   }
 }
 
 static float ReadCoordinate(pag::DecodeStream* stream, uint8_t numBits, float step) {
+  if (numBits == 0) {
+    auto value = stream->readFloat();
+    if (!std::isfinite(value)) {
+      stream->context->throwException("non-finite path coordinate");
+    }
+    return value;
+  }
   return static_cast<float>(stream->readBits(numBits)) * step;
 }
 
@@ -191,14 +180,24 @@ bool ReadPAGPath(pag::DecodeStream* stream, PathData* path) {
     return true;
   }
   auto stepExponent = stream->readUint8();
-  auto step = kPathBaseStep * std::pow(2.0f, -static_cast<float>(stepExponent));
-  std::vector<uint8_t> records(verbCount, 0);
-  for (uint32_t i = 0; i < verbCount; i++) {
+  auto step = std::ldexp(kPathBaseStep, -static_cast<int>(stepExponent));
+  auto available = static_cast<uint64_t>(stream->bytesAvailable()) * 2;
+  auto first = stream->readUBits(4);
+  bool floatColumn = first == kFloatPathPrefix;
+  if (static_cast<uint64_t>(verbCount) + floatColumn > available) {
+    stream->context->throwException("truncated path records");
+    return false;
+  }
+  std::vector<uint8_t> records(verbCount);
+  if (!floatColumn) {
+    records[0] = static_cast<uint8_t>(first);
+  }
+  for (uint32_t i = floatColumn ? 0 : 1; i < verbCount; ++i) {
     records[i] = static_cast<uint8_t>(stream->readUBits(4));
   }
   stream->alignWithBytes();
 
-  auto numBits = stream->readUBits(5) + 1;
+  uint8_t numBits = floatColumn ? 0 : stream->readUBits(5) + 1;
   Point lastPoint = {};
   for (auto record : records) {
     if (stream->context->hasException()) {

@@ -31,6 +31,14 @@
 
 namespace pagx {
 
+// Shared column prefix for the runtime channel codec and standalone keyframe blocks.
+// The high bit of count signals an extended time column (spec §8).
+bool WritePAGKeyframeTiming(pag::EncodeStream* stream, const std::vector<Frame>& times,
+                            const std::vector<KeyframeInterpolationType>& interpolations);
+bool ReadPAGKeyframeTiming(pag::DecodeStream* stream, std::vector<Frame>* times,
+                           std::vector<KeyframeInterpolationType>* interpolations,
+                           uint32_t maxCount);
+
 // Keyframe block IO (spec/pag_binary_spec.md §8): the columnar layout used inside Channel
 // tags. One block per channel: key count varuint, 2-bit interpolation types, byte
 // alignment, varuint times, one value column per ChannelValueType, then the bezier handles
@@ -53,6 +61,7 @@ struct PAGKeyframeBlock {
   std::vector<uint32_t> stringIndices = {};
   std::vector<Color> colorValues = {};
   std::vector<Matrix> matrixValues = {};
+  // StringTable indices of ImageRef ids (spec §8.1).
   std::vector<uint32_t> imageIndices = {};
   std::vector<PathData*> pathValues = {};
   // Step exponent applied to every path value on write (spec §8.1; phase 2 bakes geometry

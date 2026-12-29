@@ -126,6 +126,129 @@ static std::vector<uint8_t> ReadFileBytes(const std::string& path) {
   return bytes;
 }
 
+PAGX_TEST(PAGImporterTest, ChannelTimeRoundTrip) {
+  auto doc = PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer id="box"><Rectangle size="40,40"/><Fill color="#FF0000"/></Layer>
+    <Animations><Animation id="fade" duration="30" frameRate="30">
+      <Object target="box"><Channel name="alpha" type="float">
+        <Key time="-37" value="0.1"/>
+        <Key time="-2" value="0.3" interpolation="linear"/>
+        <Key time="2" value="0.9"/>
+      </Channel></Object>
+    </Animation></Animations></pagx>)");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_TRUE(doc->errors.empty());
+  auto path = testing::TempDir() + "channel_times.pag";
+  ASSERT_TRUE(PAGExporter::ExportToPAG(doc, path).success);
+  auto copy = PAGImporter::LoadFromPAG(path);
+  std::remove(path.c_str());
+  ASSERT_NE(copy, nullptr);
+  ASSERT_EQ(copy->animations.size(), 1u);
+  auto* animation = static_cast<Animation*>(copy->animations[0]);
+  ASSERT_EQ(animation->objects.size(), 1u);
+  ASSERT_EQ(animation->objects[0]->channels.size(), 1u);
+  auto* channel = animation->objects[0]->channels[0];
+  ASSERT_EQ(channel->valueType(), ChannelValueType::Float);
+  const auto& keys = static_cast<TypedChannel<float>*>(channel)->keyframes;
+  ASSERT_EQ(keys.size(), 3u);
+  EXPECT_EQ(keys[0].time, -37);
+  EXPECT_EQ(keys[1].time, -2);
+  EXPECT_EQ(keys[2].time, 2);
+  EXPECT_FLOAT_EQ(std::get<float>(channel->evaluateAt(0)), 0.6f);
+}
+
+TEST(PAGLosslessTest, MigratedGeometry) {
+  // Compare the actual path and stop values without a GPU or any image tolerance.
+  auto geometry = [](const PAGXDocument& doc) {
+    std::vector<std::vector<float>> paths;
+    std::vector<float> offsets;
+    // The legacy importer also owns intermediate paths used to bake the final keyframes.
+    auto addPath = [&](const PathData* path) {
+      ASSERT_NE(path, nullptr);
+      auto& coordinates = paths.emplace_back();
+      for (const auto& point : path->points()) {
+        coordinates.push_back(point.x);
+        coordinates.push_back(point.y);
+      }
+    };
+    for (auto& node : doc.nodes) {
+      if (node->nodeType() == NodeType::Path) {
+        addPath(static_cast<Path*>(node.get())->data);
+      } else if (node->nodeType() == NodeType::Channel) {
+        auto* channel = static_cast<Channel*>(node.get());
+        if (channel->valueType() == ChannelValueType::Path) {
+          for (auto& key : static_cast<TypedChannel<PathData*>*>(channel)->keyframes) {
+            addPath(key.value);
+          }
+        }
+      } else if (node->nodeType() == NodeType::ColorStop) {
+        offsets.push_back(static_cast<ColorStop*>(node.get())->offset);
+      }
+    }
+    return std::make_pair(paths, offsets);
+  };
+  for (const auto* sample : {"apitest/poly_star_round_corner", "apitest/polygon_round_corner",
+                             "apitest/shape_transform_round_corner", "timestretch/scale",
+                             "timestretch/repeat", "timestretch/repeatInverted"}) {
+    SCOPED_TRACE(sample);
+    auto file = pag::File::Load(pag::ProjectPath::Absolute(std::string("resources/") + sample + ".pag"));
+    ASSERT_NE(file, nullptr);
+    auto doc = LegacyPAGImporter::Convert(file);
+    ASSERT_NE(doc, nullptr);
+    auto expected = geometry(*doc);
+    ASSERT_FALSE(expected.first.empty() && expected.second.empty());
+    auto output = testing::TempDir() + "v4_geometry_lossless.pag";
+    ASSERT_TRUE(PAGExporter::ExportToPAG(doc, output).success);
+    auto copy = PAGImporter::LoadFromPAG(output);
+    std::remove(output.c_str());
+    ASSERT_NE(copy, nullptr);
+    auto actual = geometry(*copy);
+    EXPECT_EQ(actual.first, expected.first);
+    EXPECT_EQ(actual.second, expected.second);
+  }
+}
+
+PAGX_TEST(PAGImporterTest, GeometryFloatRoundTrip) {
+  auto doc = PAGXDocument::Make(800, 600);
+  auto* layer = doc->makeNode<Layer>();
+  doc->layers.push_back(layer);
+  auto* rect = doc->makeNode<Rectangle>();
+  rect->size = {800, 600};
+  layer->contents.push_back(rect);
+  auto* gradient = doc->makeNode<LinearGradient>();
+  gradient->startPoint = {-376.388672f, -127.645447f};
+  gradient->endPoint = {423.611328f, -127.645447f};
+  auto* fill = doc->makeNode<Fill>();
+  fill->color = gradient;
+  auto* text = doc->makeNode<Text>();
+  text->text = "ABC";
+  text->firstBaseLine = 38.2075195f;
+  layer->contents.push_back(text);
+  layer->contents.push_back(fill);
+
+  auto check = [&](const std::shared_ptr<PAGXDocument>& copy) {
+    ASSERT_NE(copy, nullptr);
+    ASSERT_EQ(copy->layers.size(), 1u);
+    const auto& elements = copy->layers[0]->contents;
+    ASSERT_EQ(elements.size(), 3u);
+    ASSERT_EQ(elements[2]->nodeType(), NodeType::Fill);
+    auto* color = static_cast<Fill*>(elements[2])->color;
+    ASSERT_NE(color, nullptr);
+    ASSERT_EQ(color->nodeType(), NodeType::LinearGradient);
+    auto* decoded = static_cast<LinearGradient*>(color);
+    EXPECT_EQ(decoded->startPoint.x, gradient->startPoint.x);
+    EXPECT_EQ(decoded->startPoint.y, gradient->startPoint.y);
+    EXPECT_EQ(decoded->endPoint.x, gradient->endPoint.x);
+    ASSERT_EQ(elements[1]->nodeType(), NodeType::Text);
+    EXPECT_EQ(static_cast<Text*>(elements[1])->firstBaseLine, text->firstBaseLine);
+  };
+  check(PAGXImporter::FromXML(PAGXExporter::ToXML(*doc)));
+  auto path = testing::TempDir() + "pagx_geometry_float.pag";
+  ASSERT_TRUE(PAGExporter::ExportToPAG(doc, path).success);
+  check(PAGImporter::LoadFromPAG(path));
+  std::remove(path.c_str());
+}
+
 PAGX_TEST(PAGImporterTest, ExportDecodeRoundTrip) {
   auto doc = PAGXImporter::FromFile(
       pag::ProjectPath::Absolute("resources/pagx_to_pag/static_animated/pure_static.pagx"));
@@ -323,6 +446,199 @@ PAGX_TEST(PAGImporterTest, ImagePatternDecodeZeroCopy) {
   EXPECT_EQ(memcmp(decodedImage->data->bytes(), originalImage->data->bytes(),
                    originalImage->data->size()),
             0);
+}
+
+PAGX_TEST(PAGImporterTest, ImageRefChannelRoundTrip) {
+  auto doc = PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Resources>
+      <Image id="first" source="a.png"/>
+      <Image id="second" source="b.png"/>
+    </Resources>
+    <Layer id="target" width="100" height="100">
+      <Rectangle width="100" height="100"/>
+      <Fill color="#ffffff"/>
+    </Layer>
+    <Animations>
+      <Animation id="swap" duration="60" frameRate="60">
+        <Object target="target">
+          <Channel name="image" type="image">
+            <Key time="0" value="@second" interpolation="hold"/>
+            <Key time="10" value="@first" interpolation="hold"/>
+            <Key time="20" value="@second" interpolation="hold"/>
+            <Key time="30" value="@" interpolation="hold"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(doc, nullptr);
+  auto bytes =
+      ReadFileBytes(pag::ProjectPath::Absolute("resources/pagx_to_pag/resource/pag_logo.png"));
+  ASSERT_FALSE(bytes.empty());
+  for (auto id : {"first", "second"}) {
+    auto* image = doc->findNode<Image>(id);
+    ASSERT_NE(image, nullptr);
+    image->filePath.clear();
+    image->data = Data::MakeWithCopy(bytes.data(), bytes.size());
+  }
+  auto result = PAGExporter::ExportToPAG(doc, "/tmp/image_ref_rt1.pag");
+  ASSERT_TRUE(result.success);
+  EXPECT_TRUE(result.warnings.empty());
+  auto decoded = PAGImporter::LoadFromPAG("/tmp/image_ref_rt1.pag");
+  ASSERT_NE(decoded, nullptr);
+  auto* animation = decoded->findNode<Animation>("swap");
+  ASSERT_NE(animation, nullptr);
+  ASSERT_EQ(animation->objects.size(), 1u);
+  auto& channels = animation->objects[0]->channels;
+  ASSERT_EQ(channels.size(), 1u);
+  ASSERT_EQ(channels[0]->valueType(), ChannelValueType::ImageRef);
+  EXPECT_EQ(channels[0]->name, "image");
+  auto& keys = static_cast<TypedChannel<ImageRef>*>(channels[0])->keyframes;
+  std::vector<std::string> ids = {"second", "first", "second", ""};
+  ASSERT_EQ(keys.size(), ids.size());
+  for (size_t i = 0; i < ids.size(); ++i) {
+    EXPECT_EQ(keys[i].value.id, ids[i]);
+    EXPECT_EQ(keys[i].time, static_cast<Frame>(10 * i));
+    EXPECT_EQ(keys[i].interpolation, KeyframeInterpolationType::Hold);
+  }
+  auto* first = decoded->findNode<Image>("first");
+  auto* second = decoded->findNode<Image>("second");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_NE(first, second);
+  ASSERT_NE(first->data, nullptr);
+  EXPECT_EQ(first->data, second->data);
+  ASSERT_EQ(first->data->size(), bytes.size());
+  EXPECT_EQ(memcmp(first->data->bytes(), bytes.data(), bytes.size()), 0);
+  ASSERT_TRUE(PAGExporter::ExportToPAG(decoded, "/tmp/image_ref_rt2.pag").success);
+  EXPECT_EQ(ReadFileBytes("/tmp/image_ref_rt1.pag"), ReadFileBytes("/tmp/image_ref_rt2.pag"));
+}
+
+PAGX_TEST(PAGImporterTest, ImageRefSharedWithPattern) {
+  auto doc = PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Resources>
+      <Image id="photo" source="photo.png"/>
+      <ViewModel id="vm">
+        <Property name="cover" type="image" default="@photo"/>
+      </ViewModel>
+    </Resources>
+    <Layer id="target" width="100" height="100">
+      <Rectangle width="100" height="100"/>
+      <Fill><ImagePattern image="@photo"/></Fill>
+    </Layer>
+    <Animations>
+      <Animation id="swap" duration="60" frameRate="60">
+        <Object target="target">
+          <Channel name="image" type="image">
+            <Key time="0" value="@photo"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(doc, nullptr);
+  auto* image = doc->findNode<Image>("photo");
+  ASSERT_NE(image, nullptr);
+  auto bytes =
+      ReadFileBytes(pag::ProjectPath::Absolute("resources/pagx_to_pag/resource/pag_logo.png"));
+  ASSERT_FALSE(bytes.empty());
+  image->filePath.clear();
+  image->data = Data::MakeWithCopy(bytes.data(), bytes.size());
+  ASSERT_TRUE(PAGExporter::ExportToPAG(doc, "/tmp/image_ref_pattern.pag").success);
+  auto decoded = PAGImporter::LoadFromPAG("/tmp/image_ref_pattern.pag");
+  ASSERT_NE(decoded, nullptr);
+  auto* photo = decoded->findNode<Image>("photo");
+  ASSERT_NE(photo, nullptr);
+  ASSERT_EQ(decoded->layers.size(), 1u);
+  ASSERT_EQ(decoded->layers[0]->contents.size(), 2u);
+  auto* fill = static_cast<Fill*>(decoded->layers[0]->contents[1]);
+  ASSERT_NE(fill->color, nullptr);
+  ASSERT_EQ(fill->color->nodeType(), NodeType::ImagePattern);
+  EXPECT_EQ(static_cast<ImagePattern*>(fill->color)->image, photo);
+  auto* vm = decoded->findNode<ViewModel>("vm");
+  ASSERT_NE(vm, nullptr);
+  ASSERT_EQ(vm->properties.size(), 1u);
+  EXPECT_EQ(vm->properties[0]->defaultImage, photo);
+}
+
+PAGX_TEST(PAGImporterTest, ImageRefSubDocument) {
+  auto root = PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer composition="child.pagx"/>
+  </pagx>)");
+  auto child = PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Resources><Image id="photo" source="photo.png"/></Resources>
+    <Layer id="target" width="100" height="100"/>
+    <Animations>
+      <Animation id="swap" duration="60" frameRate="60">
+        <Object target="target">
+          <Channel name="image" type="image"><Key time="0" value="@photo"/></Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(root, nullptr);
+  ASSERT_NE(child, nullptr);
+  ASSERT_EQ(root->layers.size(), 1u);
+  auto* photo = child->findNode<Image>("photo");
+  ASSERT_NE(photo, nullptr);
+  auto bytes =
+      ReadFileBytes(pag::ProjectPath::Absolute("resources/pagx_to_pag/resource/pag_logo.png"));
+  ASSERT_FALSE(bytes.empty());
+  photo->filePath.clear();
+  photo->data = Data::MakeWithCopy(bytes.data(), bytes.size());
+  PAGXDocument::AttachExternalDocument(root.get(), root->layers[0], child);
+  auto result = PAGExporter::ExportToPAG(root, "/tmp/image_ref_child.pag");
+  ASSERT_TRUE(result.success);
+  EXPECT_TRUE(result.warnings.empty());
+  auto decoded = PAGImporter::LoadFromPAG("/tmp/image_ref_child.pag");
+  ASSERT_NE(decoded, nullptr);
+  ASSERT_EQ(decoded->layers.size(), 1u);
+  auto instance = decoded->layers[0]->externalDoc;
+  ASSERT_NE(instance, nullptr);
+  EXPECT_EQ(decoded->findNode("photo"), nullptr);
+  auto* restored = instance->findNode<Image>("photo");
+  ASSERT_NE(restored, nullptr);
+  ASSERT_NE(restored->data, nullptr);
+  ASSERT_EQ(restored->data->size(), bytes.size());
+  EXPECT_EQ(memcmp(restored->data->bytes(), bytes.data(), bytes.size()), 0);
+  ASSERT_TRUE(PAGExporter::ExportToPAG(decoded, "/tmp/image_ref_child2.pag").success);
+  EXPECT_EQ(ReadFileBytes("/tmp/image_ref_child.pag"), ReadFileBytes("/tmp/image_ref_child2.pag"));
+}
+
+PAGX_TEST(PAGImporterTest, ImageRefMissingResource) {
+  auto doc = PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer id="target"/>
+    <Animations>
+      <Animation id="swap" duration="60" frameRate="60">
+        <Object target="target">
+          <Channel name="image" type="image">
+            <Key time="0" value="@missing"/>
+            <Key time="10" value="@missing"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)");
+  ASSERT_NE(doc, nullptr);
+  auto result = PAGExporter::ExportToPAG(doc, "/tmp/image_ref_missing.pag");
+  ASSERT_TRUE(result.success);
+  ASSERT_EQ(result.warnings.size(), 1u);
+  EXPECT_EQ(result.warnings[0].code, PAGExportWarning::MissingImage);
+  auto decoded = PAGImporter::LoadFromPAG("/tmp/image_ref_missing.pag");
+  ASSERT_NE(decoded, nullptr);
+  auto* animation = decoded->findNode<Animation>("swap");
+  ASSERT_NE(animation, nullptr);
+  ASSERT_EQ(animation->objects.size(), 1u);
+  auto& channels = animation->objects[0]->channels;
+  ASSERT_EQ(channels.size(), 1u);
+  ASSERT_EQ(channels[0]->valueType(), ChannelValueType::ImageRef);
+  auto& keys = static_cast<TypedChannel<ImageRef>*>(channels[0])->keyframes;
+  ASSERT_EQ(keys.size(), 2u);
+  EXPECT_EQ(keys[0].value.id, "missing");
+  EXPECT_EQ(keys[1].value.id, "missing");
+  PAGExportOptions options = {};
+  options.strict = true;
+  EXPECT_FALSE(PAGExporter::ExportToPAG(doc, "/tmp/image_ref_strict.pag", options).success);
 }
 
 PAGX_TEST(PAGImporterTest, ImagePatternFieldsRoundTrip) {
@@ -1828,11 +2144,68 @@ PAGX_TEST(PAGImporterTest, StateMachineRoundTrip) {
   }
 }
 
+PAGX_TEST(PAGImporterTest, RejectInvalidImageStorage) {
+  auto doc = PAGXImporter::FromFile(
+      pag::ProjectPath::Absolute("resources/pagx_to_pag/resource/image_data_uri.pagx"));
+  ASSERT_NE(doc, nullptr);
+  auto* image = doc->findNode<Image>("inline");
+  ASSERT_NE(image, nullptr);
+  image->logicalWidth = 64;
+  image->logicalHeight = 64;
+  auto path = testing::TempDir() + "invalid_image_geometry.pag";
+  for (float scale : {0.0f, -0.1f, 2.0f, NAN, INFINITY}) {
+    image->scaleFactor = scale;
+    EXPECT_FALSE(PAGExporter::ExportToPAG(doc, path).success);
+  }
+  image->scaleFactor = 1.0f;
+  image->offsetX = NAN;
+  EXPECT_FALSE(PAGExporter::ExportToPAG(doc, path).success);
+}
+
+PAGX_TEST(PAGImporterTest, StoredImageGeometryRoundTrip) {
+  auto doc = PAGXImporter::FromFile(
+      pag::ProjectPath::Absolute("resources/pagx_to_pag/resource/image_data_uri.pagx"));
+  ASSERT_NE(doc, nullptr);
+  auto* image = doc->findNode<Image>("inline");
+  ASSERT_NE(image, nullptr);
+  ASSERT_NE(image->data, nullptr);
+  // This 64x64 payload represents a cropped 128x128 region of a larger logical image.
+  image->logicalWidth = 256;
+  image->logicalHeight = 192;
+  image->scaleFactor = 0.5f;
+  image->offsetX = 16.0f;
+  image->offsetY = 24.0f;
+  auto path = testing::TempDir() + "stored_image_geometry.pag";
+  for (int pass = 0; pass < 2; ++pass) {
+    auto result = PAGExporter::ExportToPAG(doc, path);
+    ASSERT_TRUE(result.success);
+    for (const auto& issue : result.warnings) {
+      EXPECT_NE(issue.code, PAGExportWarning::ImageScaledDown);
+    }
+    doc = PAGImporter::LoadFromPAG(path);
+    std::remove(path.c_str());
+    ASSERT_NE(doc, nullptr);
+    int images = 0;
+    for (const auto& node : doc->nodes) {
+      if (node->nodeType() != NodeType::Image) {
+        continue;
+      }
+      auto* stored = static_cast<Image*>(node.get());
+      ++images;
+      EXPECT_EQ(stored->logicalWidth, 256u);
+      EXPECT_EQ(stored->logicalHeight, 192u);
+      EXPECT_EQ(stored->scaleFactor, 0.5f);
+      EXPECT_EQ(stored->offsetX, 16.0f);
+      EXPECT_EQ(stored->offsetY, 24.0f);
+    }
+    EXPECT_EQ(images, 1);
+  }
+}
+
 PAGX_TEST(PAGImporterTest, ImageScaleKeyframeLookup) {
   // Keyframed image scale (design doc §12.2): the image shows at ~0.4x statically (38px box
   // over a 96px image) but a matrix animation doubles the layer transform, so the true max
-  // display scale is ~0.8 and the image must not be downscaled. With the animation lookup the
-  // scaleFactor stays 1; without it (phase 1 behavior) the static-only computation downscales.
+  // display scale is ~0.8. This estimate does not alter the storage transform of original bytes.
   auto doc = PAGXImporter::FromFile(
       pag::ProjectPath::Absolute("resources/pagx_to_pag/animation/image_scale_keyframes.pagx"));
   ASSERT_TRUE(doc != nullptr);
@@ -1847,8 +2220,7 @@ PAGX_TEST(PAGImporterTest, ImageScaleKeyframeLookup) {
   // scale only resolves once the layout is solved — re-measure the decoded tree first) with
   // a stub lookup that mirrors the exporter's functor for this document (the animation's
   // largest matrix keyframe has a singular value of 2 over the identity static, so the
-  // multiplier is 2): with it the scale factor must stay 1 (no downscale); without it the
-  // static-only computation downscales.
+  // multiplier is 2). Check the display estimate separately from the stored pixels.
   decoded->applyLayout();
   struct DoubledScaleLookup {
     float operator()(Node*) const {
@@ -1863,7 +2235,19 @@ PAGX_TEST(PAGImporterTest, ImageScaleKeyframeLookup) {
 
   auto resultWithout = ImageProcessor::Process(decoded.get());
   ASSERT_EQ(resultWithout.entries.size(), 1u);
-  EXPECT_LT(resultWithout.entries[0].scaleFactor, 1.0f);
+  ASSERT_EQ(resultWithout.imageIndices.size(), 1u);
+  auto* image = resultWithout.imageIndices.begin()->first;
+  auto staticScale = resultWithout.maxDisplayScales.at(image);
+  auto animatedScale = resultWith.maxDisplayScales.at(image);
+  EXPECT_LT(staticScale, 0.5f);
+  EXPECT_GT(animatedScale, 0.5f);
+  const auto& original = resultWithout.entries[0];
+  EXPECT_EQ(original.scaleFactor, 1.0f);
+  ASSERT_NE(image->data, nullptr);
+  ASSERT_NE(original.data, nullptr);
+  ASSERT_EQ(original.data->size(), image->data->size());
+  EXPECT_EQ(memcmp(original.data->bytes(), image->data->bytes(), image->data->size()), 0);
+  EXPECT_TRUE(resultWithout.warnings.empty());
 
   // Render equivalence through the runtime animation path (t=1 applies the 2x matrix).
   for (auto& timeText : std::vector<std::string>{"0", "1"}) {
@@ -2012,6 +2396,115 @@ PAGX_TEST(PAGImporterTest, BakedScaleKeyframeRoundTrip) {
     ASSERT_TRUE(surfaceB->readPixels(pixelsB.data(), static_cast<size_t>(width) * 4));
     EXPECT_EQ(memcmp(pixelsA.data(), pixelsB.data(), pixelsA.size()), 0) << " t=" << timeText;
   }
+}
+
+PAGX_TEST(PAGImporterTest, CompositionImageBindingRoundTrip) {
+  auto doc = PAGXImporter::FromXML(R"(<pagx width="64" height="64" viewModel="@vm">
+    <Resources>
+      <ImagePattern id="pattern"/>
+      <ViewModel id="vm"><Property name="photo" type="Image"/></ViewModel>
+      <Composition id="comp" width="64" height="64">
+        <Layer width="64" height="64">
+          <Rectangle position="32,32" size="64,64"/><Fill color="@pattern"/>
+        </Layer>
+        <DataBind source="$vm.photo" target="@pattern" channel="image"/>
+      </Composition>
+    </Resources>
+    <Layer id="pag-v4-image-0" composition="@comp"/>
+  </pagx>)");
+  ASSERT_NE(doc, nullptr);
+  auto* pattern = doc->findNode<ImagePattern>("pattern");
+  ASSERT_NE(pattern, nullptr);
+  ASSERT_NE(doc->viewModel, nullptr);
+  ASSERT_EQ(doc->viewModel->properties.size(), 1u);
+  auto bytes =
+      ReadFileBytes(pag::ProjectPath::Absolute("resources/pagx_to_pag/resource/pag_logo.png"));
+  ASSERT_FALSE(bytes.empty());
+  auto* image = doc->makeNode<Image>();
+  image->data = Data::MakeWithCopy(bytes.data(), bytes.size());
+  pattern->image = image;
+  doc->viewModel->properties[0]->defaultImage = image;
+  auto path = testing::TempDir() + "composition_image_bind.pag";
+  ASSERT_TRUE(PAGExporter::ExportToPAG(doc, path).success);
+  EXPECT_TRUE(image->id.empty());
+  auto decoded = PAGImporter::LoadFromPAG(path);
+  ASSERT_NE(decoded, nullptr);
+  ASSERT_NE(decoded->viewModel, nullptr);
+  ASSERT_EQ(decoded->viewModel->properties.size(), 1u);
+  auto* restored = decoded->viewModel->properties[0]->defaultImage;
+  auto* target = decoded->findNode<ImagePattern>("pattern");
+  EXPECT_NE(restored, nullptr);
+  ASSERT_NE(target, nullptr);
+  ASSERT_EQ(target->image, restored);
+  auto scene = PAGScene::Make(decoded);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_NE(scene->viewModel(), nullptr);
+  auto value = scene->viewModel()->propertyImage("photo");
+  ASSERT_NE(value, nullptr);
+  auto original = value->value();
+  ASSERT_NE(original, nullptr);
+  auto surface = PAGSurface::MakeOffscreen(64, 64);
+  ASSERT_NE(surface, nullptr);
+  std::vector<uint8_t> pixels(64 * 64 * 4);
+  ASSERT_TRUE(scene->draw(surface));
+  ASSERT_TRUE(surface->readPixels(pixels.data(), 64 * 4));
+  auto initial = pixels;
+  std::vector<uint8_t> clear(pixels.size());
+  ASSERT_NE(initial, clear);
+  value->value(nullptr);
+  ASSERT_TRUE(scene->draw(surface));
+  ASSERT_TRUE(surface->readPixels(pixels.data(), 64 * 4));
+  EXPECT_EQ(pixels, clear);
+  value->value(original);
+  ASSERT_TRUE(scene->draw(surface));
+  ASSERT_TRUE(surface->readPixels(pixels.data(), 64 * 4));
+  EXPECT_EQ(pixels, initial);
+  auto second = testing::TempDir() + "composition_image_bind_again.pag";
+  ASSERT_TRUE(PAGExporter::ExportToPAG(decoded, second).success);
+  EXPECT_EQ(ReadFileBytes(path), ReadFileBytes(second));
+}
+
+PAGX_TEST(PAGImporterTest, ExternalImageBindingRoundTrip) {
+  auto root = PAGXImporter::FromXML(R"(<pagx width="64" height="64">
+    <Layer composition="child.pagx"/>
+  </pagx>)");
+  auto child = PAGXImporter::FromXML(R"(<pagx width="64" height="64" viewModel="@vm">
+    <Resources>
+      <ViewModel id="vm"><Property name="photo" type="Image"/></ViewModel>
+    </Resources>
+    <Layer width="64" height="64">
+      <Rectangle position="32,32" size="64,64"/><Fill><ImagePattern id="pattern"/></Fill>
+    </Layer>
+    <DataBind source="$vm.photo" target="@pattern" channel="image"/>
+  </pagx>)");
+  ASSERT_NE(root, nullptr);
+  ASSERT_NE(child, nullptr);
+  ASSERT_NE(child->viewModel, nullptr);
+  ASSERT_EQ(child->viewModel->properties.size(), 1u);
+  ASSERT_NE(child->findNode<ImagePattern>("pattern"), nullptr);
+  auto bytes =
+      ReadFileBytes(pag::ProjectPath::Absolute("resources/pagx_to_pag/resource/pag_logo.png"));
+  ASSERT_FALSE(bytes.empty());
+  auto* image = child->makeNode<Image>();
+  image->data = Data::MakeWithCopy(bytes.data(), bytes.size());
+  child->viewModel->properties[0]->defaultImage = image;
+  PAGXDocument::AttachExternalDocument(root.get(), root->layers[0], child);
+  auto path = testing::TempDir() + "external_image_bind.pag";
+  ASSERT_TRUE(PAGExporter::ExportToPAG(root, path).success);
+  auto decoded = PAGImporter::LoadFromPAG(path);
+  ASSERT_NE(decoded, nullptr);
+  ASSERT_EQ(decoded->layers.size(), 1u);
+  auto instance = decoded->layers[0]->externalDoc;
+  ASSERT_NE(instance, nullptr);
+  EXPECT_EQ(decoded->findNode("pattern"), nullptr);
+  EXPECT_NE(instance->findNode<ImagePattern>("pattern"), nullptr);
+  ASSERT_NE(instance->viewModel, nullptr);
+  ASSERT_EQ(instance->viewModel->properties.size(), 1u);
+  auto* restored = instance->viewModel->properties[0]->defaultImage;
+  ASSERT_NE(restored, nullptr);
+  ASSERT_NE(restored->data, nullptr);
+  ASSERT_EQ(restored->data->size(), bytes.size());
+  EXPECT_EQ(memcmp(restored->data->bytes(), bytes.data(), bytes.size()), 0);
 }
 
 PAGX_TEST(PAGImporterTest, ViewModelDataBindRoundTrip) {
@@ -4085,9 +4578,14 @@ PAGX_TEST(PAGImporterTest, MaskPathExtensionsRoundTrip) {
   EXPECT_EQ(*holdPath, morphStart);
   channel->keyframes.back().value = morphEnd;
 
+  // The root's forward NodeRef crosses both inline path keys. Every encoded occurrence
+  // creates a node, even when the source path also belongs to a mask.
+  doc->viewModel = doc->makeNode<ViewModel>("afterKeys");
   ASSERT_TRUE(PAGExporter::ExportToPAG(doc, "/tmp/mask_path_ext.pag").success);
   auto decoded = PAGImporter::LoadFromPAG("/tmp/mask_path_ext.pag");
   ASSERT_TRUE(decoded != nullptr);
+  ASSERT_NE(decoded->viewModel, nullptr);
+  EXPECT_EQ(decoded->viewModel->id, "afterKeys");
   ASSERT_EQ(decoded->layers.size(), 1u);
   auto* dstLayer = decoded->layers[0];
   ASSERT_EQ(dstLayer->maskPaths.size(), 2u);
@@ -4737,6 +5235,49 @@ PAGX_TEST(PAGImporterTest, SharedFontRoundTripIdempotency) {
   auto bytes3 = ReadFileBytes("/tmp/shared_font_rt3.pag");
   ASSERT_EQ(bytes2.size(), bytes3.size());
   EXPECT_EQ(memcmp(bytes2.data(), bytes3.data(), bytes2.size()), 0);
+}
+
+PAGX_TEST(PAGImporterTest, NestedSharedCompositionRoundTrip) {
+  auto doc = PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Resources>
+      <Composition id="leaf" width="50" height="50">
+        <Layer id="paint" mask="@matte"/>
+        <Layer id="matte" visible="false"/>
+        <Animations><Animation id="fade" duration="60" frameRate="60">
+          <Object target="paint"><Channel name="alpha" type="float">
+            <Key time="0" value="1"/><Key time="60" value="0"/>
+          </Channel></Object>
+        </Animation></Animations>
+      </Composition>
+      <Composition id="branch" width="50" height="50">
+        <Layer id="first" composition="@leaf"/>
+      </Composition>
+      <Composition id="outer" width="100" height="100">
+        <Layer composition="@branch"/>
+        <Layer><Layer id="second" composition="@leaf" startTime="0.25"/></Layer>
+      </Composition>
+    </Resources>
+    <Layer composition="@outer"/>
+  </pagx>)");
+  ASSERT_NE(doc, nullptr);
+  auto path = testing::TempDir() + "nested_shared_composition.pag";
+  ASSERT_TRUE(PAGExporter::ExportToPAG(doc, path).success);
+  auto decoded = PAGImporter::LoadFromPAG(path);
+  ASSERT_NE(decoded, nullptr);
+  auto* first = decoded->findNode<Layer>("first");
+  auto* second = decoded->findNode<Layer>("second");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_NE(first->composition, nullptr);
+  ASSERT_EQ(first->composition, second->composition);
+  EXPECT_EQ(first->startTime, 0.0f);
+  EXPECT_EQ(second->startTime, 0.25f);
+  auto* leaf = first->composition;
+  ASSERT_EQ(leaf->layers.size(), 2u);
+  EXPECT_EQ(leaf->layers[0], decoded->findNode<Layer>("paint"));
+  EXPECT_EQ(leaf->layers[0]->mask, leaf->layers[1]);
+  ASSERT_EQ(leaf->animations.size(), 1u);
+  EXPECT_EQ(leaf->animations[0], decoded->findNode("fade"));
 }
 
 PAGX_TEST(PAGImporterTest, CompositionRoundTrip) {

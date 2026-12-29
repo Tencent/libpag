@@ -20,6 +20,7 @@
 #include <cstring>
 #include "base/PAGTest.h"
 #include "pagx/PAGXImporter.h"
+#include "pagx/nodes/Font.h"
 #include "pagx/nodes/Image.h"
 #include "pagx/pag/exporter/ImageProcessor.h"
 #include "pagx/types/Data.h"
@@ -122,6 +123,87 @@ PAGX_TEST(PAGImageProcessorTest, Deduplication) {
   auto result = ImageProcessor::Process(doc.get());
   // Two patterns share one image -> one ImageTable entry.
   EXPECT_LE(result.entries.size(), 1u);
+}
+
+PAGX_TEST(PAGImageProcessorTest, ChannelOnlyImages) {
+  auto doc = PAGXDocument::Make(100, 100);
+  auto* first = doc->makeNode<Image>("first");
+  auto* second = doc->makeNode<Image>("second");
+  first->filePath = pag::ProjectPath::Absolute("resources/pagx_to_pag/resource/pag_logo.png");
+  second->filePath = first->filePath;
+  ImageProcessor::Options options = {};
+  options.channelImages = {second, first, second};
+  auto result = ImageProcessor::Process(doc.get(), &options);
+  EXPECT_TRUE(result.warnings.empty());
+  ASSERT_EQ(result.entries.size(), 1u);
+  EXPECT_EQ(result.imageIndices.at(first), 0u);
+  EXPECT_EQ(result.imageIndices.at(second), 0u);
+  EXPECT_EQ(result.entries[0].scaleFactor, 1.0f);
+  EXPECT_EQ(ImageProcessor::ComputeMaxDisplayScale(doc.get(), first, &options), 1.0f);
+}
+
+PAGX_TEST(PAGImageProcessorTest, ImageContentIdentity) {
+  auto doc = PAGXDocument::Make(100, 100);
+  auto* first = doc->makeNode<Image>("first");
+  auto* second = doc->makeNode<Image>("second");
+  auto* duplicate = doc->makeNode<Image>("duplicate");
+  // Same length, prefix and suffix. Embedded zeroes must not terminate the comparison.
+  uint8_t bytes[64] = {};
+  first->data = Data::MakeWithCopy(bytes, sizeof(bytes));
+  bytes[32] = 1;
+  second->data = Data::MakeWithCopy(bytes, sizeof(bytes));
+  duplicate->data = Data::MakeWithCopy(bytes, sizeof(bytes));
+
+  ImageProcessor::Options options = {};
+  options.channelImages = {second, first, duplicate};
+  auto result = ImageProcessor::Process(doc.get(), &options);
+  ASSERT_EQ(result.entries.size(), 2u);
+  EXPECT_EQ(result.imageIndices.at(second), 0u);
+  EXPECT_EQ(result.imageIndices.at(first), 1u);
+  EXPECT_EQ(result.imageIndices.at(duplicate), 0u);
+  EXPECT_EQ(result.entries[0].data->bytes()[32], 1);
+  EXPECT_EQ(result.entries[1].data->bytes()[32], 0);
+}
+
+PAGX_TEST(PAGImageProcessorTest, BitmapGlyphContentIdentity) {
+  auto doc = PAGXDocument::Make(100, 100);
+  auto* picture = doc->makeNode<Image>("picture");
+  picture->filePath = pag::ProjectPath::Absolute("resources/pagx_to_pag/resource/pag_logo.png");
+  auto* font = doc->makeNode<Font>();
+  for (int i = 0; i < 2; ++i) {
+    auto* glyph = doc->makeNode<Glyph>();
+    glyph->image = doc->makeNode<Image>();
+    glyph->image->filePath = picture->filePath;
+    font->glyphs.push_back(glyph);
+  }
+  ImageProcessor::Options options = {};
+  options.channelImages = {picture};
+  auto result = ImageProcessor::Process(doc.get(), &options);
+  ASSERT_EQ(result.entries.size(), 2u);
+  EXPECT_EQ(result.entries[0].mediaType, 0);
+  EXPECT_EQ(result.entries[1].mediaType, 1);
+  EXPECT_EQ(result.imageIndices.at(picture), 0u);
+  for (auto* glyph : font->glyphs) {
+    EXPECT_EQ(result.imageIndices.at(glyph->image), 1u);
+  }
+}
+
+PAGX_TEST(PAGImageProcessorTest, StorageTransformIdentity) {
+  auto doc = PAGXDocument::Make(100, 100);
+  ImageProcessor::Options options = {};
+  for (float origin : {0.0f, 10.0f, 10.0f}) {
+    auto* image = doc->makeNode<Image>();
+    image->filePath = pag::ProjectPath::Absolute("resources/pagx_to_pag/resource/pag_logo.png");
+    image->logicalWidth = 1024;
+    image->logicalHeight = 1024;
+    image->offsetX = origin;
+    options.channelImages.push_back(image);
+  }
+  auto result = ImageProcessor::Process(doc.get(), &options);
+  ASSERT_EQ(result.entries.size(), 2u);
+  EXPECT_EQ(result.imageIndices.at(options.channelImages[0]), 0u);
+  EXPECT_EQ(result.imageIndices.at(options.channelImages[1]), 1u);
+  EXPECT_EQ(result.imageIndices.at(options.channelImages[2]), 1u);
 }
 
 PAGX_TEST(PAGImageProcessorTest, MissingImage) {

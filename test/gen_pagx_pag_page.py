@@ -60,11 +60,13 @@ def discover_sections():
     return sections
 
 
+# Both commands accept --fallback. A font file registers for family/style matching
+# and fallback, so layout at export uses the same faces as both renders.
 def font_args():
     args = []
     for f in ARIAL_FONTS:
         if os.path.isfile(f):
-            args += ['--font', f]
+            args += ['--fallback', f]
     return args
 
 
@@ -96,7 +98,7 @@ def process_sample(section, srcdir, name):
         return record
     record['pagx_png'] = os.path.relpath(pagx_png, OUT_DIR)
 
-    r = run([PAGX_BIN, 'export', '--input', src, '--output', pag_file])
+    r = run([PAGX_BIN, 'export', '--input', src, '--output', pag_file] + font_args())
     if r.returncode != 0:
         record['error'] = 'PAG export failed: ' + (r.stderr.strip().splitlines() or [''])[0]
         return record
@@ -106,14 +108,19 @@ def process_sample(section, srcdir, name):
         return record
     record['pag_png'] = os.path.relpath(pag_png, OUT_DIR)
 
-    a = np.array(Image.open(pagx_png).convert('RGBA')).astype(int)
-    b = np.array(Image.open(pag_png).convert('RGBA')).astype(int)
+    return compare_images(record, pagx_png, pag_png, diff_png)
+
+
+def compare_images(record, pagx_png, pag_png, diff_png):
+    # Count every changed PNG pixel, including alpha-only differences.
+    a = np.asarray(Image.open(pagx_png).convert('RGBA'), dtype=np.int16)
+    b = np.asarray(Image.open(pag_png).convert('RGBA'), dtype=np.int16)
     record['size'] = '%dx%d' % (a.shape[1], a.shape[0])
     if a.shape != b.shape:
         record['error'] = 'size mismatch: %dx%d vs %dx%d' % (
             a.shape[1], a.shape[0], b.shape[1], b.shape[0])
         return record
-    channel_diff = np.abs(a[:, :, :3] - b[:, :, :3]).max(axis=2)
+    channel_diff = np.abs(a - b).max(axis=2)
     exact = channel_diff > 0
     visible = channel_diff > 8
     record['exact'] = 100.0 * exact.mean()
@@ -275,7 +282,7 @@ body.only-diff .card[data-differs="0"] { display: none; }
 <header class="topbar"><div class="topbar-inner">
 <div class="title-row">
 <div class="title"><h1>PAGX / PAG v4 rendering comparison <span style="color:#64748b;font-weight:500">· __TOTAL__ samples</span></h1>
-<div class="sub">Left: PAGX native render &nbsp;|&nbsp; Middle: PAGX → PAG v4 binary, rendered back through the PAGX runtime (the legacy PAGPlayer cannot read v4 yet) &nbsp;|&nbsp; Right: amplified pixel diff (&times;32, transparent = identical).<br>exact = any byte differs (includes &plusmn;1 rounding noise) &nbsp;|&nbsp; diff &gt;8 = visually significant &nbsp;|&nbsp; max = worst single-pixel channel difference. __IDENTICAL__ identical, __ERRORS__ errors.</div></div>
+<div class="sub">Left: PAGX native render &nbsp;|&nbsp; Middle: PAGX → PAG v4 binary, rendered back through the PAGX runtime (the legacy PAGPlayer cannot read v4 yet) &nbsp;|&nbsp; Right: amplified pixel diff (&times;32, transparent = identical).<br>exact = any RGBA byte differs (includes &plusmn;1 rounding noise) &nbsp;|&nbsp; diff &gt;8 = visually significant &nbsp;|&nbsp; max = worst single-pixel channel difference. __IDENTICAL__ identical, __ERRORS__ errors.</div></div>
 <div class="controls">
 <label class="ctl"><input type="checkbox" id="diffToggle" checked>显示 Diff</label>
 <label class="ctl"><input type="checkbox" id="onlyDiffToggle">仅显示有差异</label>

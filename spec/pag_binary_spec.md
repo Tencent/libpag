@@ -154,7 +154,7 @@ type 1（扩展）  : colorSpace u8（0 = sRGB，1 = DisplayP3）+ RGBA 各 floa
 
 ### 3.9 帧时间（Frame）
 
-非负 int64 帧号，编码为 `varuint`（与旧 `WriteTime` 一致）。PAGX 的关键帧时间、动画时长均以帧为单位；
+动画时长为非负 int64，编码为 `varuint`。关键帧时刻为有符号 int64，列式编码见 §8。两者均以帧为单位。
 换算真实时间用所属 Animation 的 `frameRate`（float32，帧/秒）。时间锁定挂载的 `startTime`/`timeScale`
 字段（§6.3 规范扩展，三期）倾向用秒（float32），在三期详细设计时定稿。
 
@@ -227,12 +227,13 @@ Block 内容 := [属性区（如 §4，可选，由该 Block 的定义规定）]
 | 外部 Composition | SubDocRef | `varuint`：SubDocumentTable 序号 |
 | 图片数据 | ImageRef | `varuint`：k ≥ 1 = ImageTable 第 k−1 项；0 = 无图（缺失告警后的空 Image） |
 | 字符串（动画目标、通道名、id、data-* 等） | StringRef | `varuint`：StringTable 序号 |
-| 关键帧图片值（ImageRef 值类型） | ImageRef | 同"图片数据" |
+| 关键帧图片值（ImageRef 值类型） | StringRef | Image 节点的 id（不含 @），空字符串表示无图 |
 
 ### 5.3 内联与共享
 
 - 被两处及以上引用的颜色源、路径、图片、字体、内部 Composition 进 ResourceBlock；只用一处内联。
-- 规则只看引用次数，与原文件是否写 id 无关；统计在剥离后进行，结果确定。
+- 一般资源按剥离后的引用次数决定是否内联。ImageRef 关键帧不携带内联图片，因此它引用的 Image 即使只用一次也单独写为资源节点。
+- 先收集图案等静态引用，再按动画、对象、通道和关键帧的遍历顺序收集图片 id。同一文档内同一 id 只分配一个节点，重复引用复用该节点。不同 id 的节点可共享同一个 ImageTable 条目，id 由 RetainedIdTable 恢复。
 - 内联资源写在引用者 Tag 的固定位置（各 Tag 定义中标注"内联子 Tag"）；共享资源在 ResourceBlock 中
   按**首次引用顺序**排列。
 - ResourceBlock 内的 CompositionBlock 是完整块（含图层子 Tag 流）。
@@ -285,10 +286,11 @@ DocumentAttributes 属性块字段（声明顺序）：
 ```
 SubDocumentTable 内容 := SubDocument(261)…  End          （每项一个，顺序 = 首次引用顺序）
 SubDocument 内容 := varuint diagnosticName（StringRef，原始相对路径，仅诊断用）
-                    DocumentAttributes(263)  [RetainedIdTable(264)]  [子文档根图层…]  [时间线/VM（二期）]  End
+                    DocumentAttributes(263)  [RetainedIdTable(264)]  [Image(288)…]  [子文档根图层…]  [时间线/VM（二期）]  End
 ```
 
-- 同一外部文件只打包一份；引用 Layer 记 SubDocRef（§5.2）。
+- 同一外部文件只打包一份。引用 Layer 仅记录 SubDocRef（§5.2），不重复写入用于布局的内部组合。
+- 子文档内 ImageRef 引用的 Image 节点在本地保留 id 表后、图层前按首次引用顺序写入，参与子文档本地节点编号。其图片资源序号接在共享图片之后，仅在该子文档内有效。图片数据仍引用全局 ImageTable。
 - 解码时每个引用 Layer 各自解码一份独立 PAGXDocument（设计文档 §4.8），展开上限见 §11。
 
 ### 6.6 ImageTable（262）
@@ -301,11 +303,14 @@ varuint count
   byte[byteLength] data 图片/字形字节（一期不再重新编码已是 WebP 且无需缩放的图，§4.5）
   u32 logicalWidth      逻辑宽
   u32 logicalHeight     逻辑高
-  float32 scaleFactor   缩放因子（≤ 1；内容被缩小的比例）
+  float32 scaleFactor   实际存储缩放比例（0 < scaleFactor ≤ 1）
   float32 offsetX       内容偏移 X（裁掉透明边后的偏移）
   float32 offsetY       内容偏移 Y
 ```
 
+- 静态图片的缩放和偏移描述存储像素到逻辑图像的映射。未重采样、未裁剪的原图采用自然尺寸、比例 1、零偏移。
+  透传已有条目时保留原映射。显示尺寸估算不参与存储比例赋值。比例的倒数与偏移必须有限。
+  仅当字节、媒体类型、逻辑尺寸、缩放和偏移都相同时才能共用条目。
 - 位图字形条目不做缩放/裁边/转码，`scaleFactor = 1`、`offset = 0`，逻辑尺寸 = 原图尺寸。
 - Image 节点（Tag 288）通过 ImageRef 指向条目；渲染时按逻辑尺寸适配、以 1/scaleFactor 缩放并平移。
 - 媒体类型与各期实现范围：一期只产生 0/1；解码器遇到未知 mediaType 跳过该条目并告警，引用它的
@@ -355,8 +360,8 @@ varuint frameCount
 ## 7. 路径编码（PathData）
 
 编码 `pagx::PathData`（verbs + points）。沿用旧 `WritePath` 的"退化记录 + 打包点列"思路
-（`src/codec/DataTypes.cpp`），两处变化：记录位宽 3 → 4 位（新增 Quad），量化步长自适应
-（步长指数，设计文档 §4.7）。
+（`src/codec/DataTypes.cpp`），记录位宽为 4 位（含 Quad），网格步长由指数决定。
+网格无法无损表达时，整条路径改用原始 f32 坐标列。
 
 ### 7.1 记录类型（4 位）
 
@@ -371,17 +376,19 @@ varuint frameCount
 | 6 | Curve01 | 4 | 三次贝塞尔，control1 = 当前点：control2 + 终点 |
 | 7 | Curve10 | 4 | 三次贝塞尔，control2 = 终点：control1 + 终点 |
 | 8 | Curve11 | 6 | 三次贝塞尔：control1 + control2 + 终点 |
-| 9–15 | 保留 | — | 解码器按未知记录处理：丢弃该路径并告警 |
+| 9–14 | 保留 | — | 拒绝未知记录 |
+| 15 | FloatCoordinates | — | 仅允许在第一条记录前出现一次，不计入 numVerbs |
 
 ### 7.2 布局
 
 ```
 varuint numVerbs               动词数（0 = 空路径，到此结束）
 u8 stepExponent                量化步长指数 e，步长 = 0.05 × 2^(−e)（见下）
+[可选 4 位 0xF]               标记原始 f32 列，紧接第一条记录，不单独对齐
 [numVerbs × 4 位] 记录类型，按动词顺序 LSB-first 打包
 alignWithBytes
-[5 位] numBits − 1              坐标列表的打包位宽（Int32List 语义，§3.4）
-[N × numBits 位] 坐标，Bits 打包，值 = round(坐标 / 步长)
+无前缀时：[5 位 numBits − 1] [N × numBits 位有符号网格整数]（Int32List，§3.4）
+有前缀时：[N × f32]             小端，省略位宽，N 由记录推导
 ```
 
 - 坐标为**绝对坐标**，一维展开顺序 = 各记录按 §7.1 的坐标顺序串联。
@@ -389,16 +396,21 @@ alignWithBytes
   最大显示缩放 ≤ 1 时 e = 0，步长 0.05，与旧 PAG 完全一致；缩放 3 → e = 2 → 步长 0.0125。
   最大显示缩放含全部引用实例与关键帧（与图片缩放同一套计算）。
 - 字形轮廓（Font 内）按字体单位，固定 e = 0。
-- 一条路径内所有坐标共用一个 numBits；round 为四舍五入（`roundf`）。
+- 路径和渐变位置列均按 f32 计算。对每个有限值 v，以 q = roundf(v × (1 / 步长)) 试编码。
+  仅当整列 q 均可表示为 int32 且 f32(q) × 步长逐值等于 v 时，写原有打包列。
+  否则整列写原始 f32。网格列内所有值共用一个 numBits。
+- 此扩展保留 v4 文件头。旧读端遇到前缀 15 将拒绝未知记录，遇到 §9.1 扩展色标计数将拒绝超限数量。
+  新读端兼容已有网格列。历史文件中已量化的值需从原始 PAGX 重新导出才能恢复精度。
 
 ## 8. 关键帧编码（二期 Tag 使用，布局在此定稿）
 
 沿用旧格式列式布局（设计文档 §5.3），按 PAGX 点式关键帧实现：
 
 ```
-varuint numKeys                    关键帧数（上限见 §11）
+varuint32 countAndFlags            低 31 位为 numKeys，最高位标记扩展时间列
 [numKeys × 2 位] 插值类型           None=0 / Linear=1 / Bezier=2 / Hold=3
-[numKeys × varuint] 时间            帧号，必须非递减，否则丢弃该通道并告警
+[varuint64 bias]                    仅扩展时间列存在，未设置时视为 0
+[numKeys × varuint64] 时间偏移       offset = time + bias，必须非递减
 [numKeys × 值] 值列表               按 ChannelValueType 列式编码（§8.1）
 [FloatList(0.005)] 贝塞尔控制点     每个 Bezier 关键帧 4 个 float：bezierOut.x, bezierOut.y,
                                    bezierIn.x, bezierIn.y（按关键帧时间顺序）
@@ -406,6 +418,13 @@ varuint numKeys                    关键帧数（上限见 §11）
 
 插值类型位流写完后 `alignWithBytes()` 再写时间列表；贝塞尔列表以 5 位 numBits 前缀开始（§3.4），
 Tag 内容在字节边界结束。
+
+当所有时刻均在 [0, 2³²−1] 内时，写入原始计数和绝对帧号，字节与原 v4 一致。
+有负时刻或超出 uint32 范围时置计数最高位，bias = max(0, −首帧时刻)。
+偏移量用无符号 64 位计算，可覆盖 INT64_MIN 至 INT64_MAX 的完整跨度。
+读端必须先移除标志再检查数量上限，拒绝空扩展列、bias > 2⁶³、还原溢出和逆序。
+相同时刻保持原顺序。当前运行时单通道还受 65536 个键的实现上限约束。
+此扩展要求更新 v4 读端。旧版运行时将标记视为超限计数并拒绝文件，避免错误播放。
 
 ### 8.1 值类型的列式编码（ChannelValueType）
 
@@ -417,9 +436,10 @@ Tag 内容在字节边界结束。
 | String | numKeys × varuint（StringRef） |
 | Color | numKeys × 颜色（§3.7） |
 | Matrix | numKeys × 6 float32 |
-| ImageRef | numKeys × varuint（ImageTable 引用，0 = 无） |
+| ImageRef | numKeys × varuint（StringRef，0 基，空 id 也使用字符串表索引） |
 | Path（§6.1 规范扩展） | numKeys × PathData（§7，各自带完整头） |
 
+- ImageRef 的非空 id 在所属文档内解析。找不到对应 Image 时，导出器保留原 id 并报告 MissingImage，严格模式返回失败。
 - PAGImage 值只在运行时出现，不写入文件。
 - 贝塞尔控制点描述时间缓动（时间 → 进度），与值类型无关；颜色、矩阵等多分量值按同一进度逐分量插值。
 - 通道名（含 `point{i}.x/y` 动态名）原样存 StringTable。
@@ -436,7 +456,7 @@ Tag 内容在字节边界结束。
 - **固定字段（Fixed）**：无存在位、总是写值区（路径记录、计数字段、关键帧块等），表中标注 Fixed。
 - 可空指针（ColorSource*/Image*/Font*/DataConverter*/ViewModel*）：存在位表示"非空"，随后写引用。
 - **内联资源子 Tag 位置**：属性 Tag 写在值区末尾（多个内联按引用字段出现顺序）；Block 写在属性子 Tag 之后、内容子 Tag 之前。
-- **保留 id 表（RetainedIdTable，TagCode 264）**：节点 Tag 不携带 id 字段。剥离后仍需按字符串查找的节点（Layer id、动画/DataBind 目标、Animation/StateMachine id，§5.2）由该表统一记录。每个文档（根文档与每个 SubDocument）各一张：`varuint count` + count × { `varuint nodeIndex`, `varuint id`(StringRef) }，按 nodeIndex 升序。解码器据此恢复 findNode 语义。AnimationObject.target、DataBind.target、Timeline.animationId、State.animationId 等按字符串原样存储（StringRef），运行时查这张表。
+- **保留 id 表（RetainedIdTable，TagCode 264）**：节点 Tag 不携带 id 字段。剥离后仍需按字符串查找的节点（Layer id、动画/DataBind 目标、ImageRef 引用的图片 id、Animation/StateMachine id，§5.2）由该表统一记录。每个文档（根文档与每个 SubDocument）各一张：`varuint count` + count × { `varuint nodeIndex`, `varuint id`(StringRef) }，按 nodeIndex 升序。解码器据此恢复 findNode 语义。AnimationObject.target、DataBind.target、Timeline.animationId、State.animationId 等按字符串原样存储（StringRef），运行时查这张表。
 - 引用编码汇总：ResourceRef（varuint，0 = 内联，k = 资源表第 k−1 项）、NodeRef（varuint，0 = 无，k = 本文档节点序号 k−1）、SubDocRef（varuint，SubDocumentTable 序号，0 基）、StringRef、ImageTableRef（varuint，0 = 无数据）。
 - PAGX 头文件枚举为隐式赋值（声明顺序）；§9.10 的数值是**二进制格式的固定映射**，与后续头文件改动解耦。
 - NodeRef 使用处：Layer.mask、ViewModelProperty.dataConverter、ViewModelProperty.viewModelRef。
@@ -460,8 +480,9 @@ Tag 内容在字节边界结束。
 公共字段（跟在各自身有字段之后）：
 - matrix：存在位 + 6×f32（默认单位阵）
 - fitsToGeometry：显式 bool（默认 true）
-- stopCount：varuint（Fixed，0 合法）
-- stopOffsets：FloatList(GRADIENT_PRECISION 0.00002)，count = stopCount（列式，§4.7）
+- countAndFlags 为 varuint32，低 31 位是 stopCount（0–1024），最高位标记原始 f32 位置列。
+- stopOffsets 按 §7.2 选择编码。标记为 0 时沿用 FloatList(0.00002) 并对齐到字节，空列也保留位宽。
+  标记为 1 时直接写 stopCount 个小端 f32，无位宽前缀。各类渐变共用此布局。
 - stopColors：stopCount × §3.7 颜色（列式，不用存在位）
 
 **295 ImagePattern**

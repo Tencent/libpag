@@ -47,6 +47,12 @@ class XMLBuilder {
     _tags.reserve(32);
   }
 
+  // Dialects with round-trip requirements can share their compound-value formatter
+  // with scalar and percentage attributes.
+  void setFloatFormatter(std::string (*formatter)(float)) {
+    _formatFloat = formatter;
+  }
+
   //--- XML Declaration -------------------------------------------------------
 
   XMLBuilder& appendDeclaration(bool standalone = false) {
@@ -95,7 +101,7 @@ class XMLBuilder {
     _buf += ' ';
     _buf += name;
     _buf += "=\"";
-    _buf += formatFloat(value);
+    _buf += _formatFloat(value);
     _buf += '"';
     return *this;
   }
@@ -170,7 +176,7 @@ class XMLBuilder {
       _buf += ' ';
       _buf += name;
       _buf += "=\"";
-      _buf += formatFloat(percentValue);
+      _buf += _formatFloat(percentValue);
       _buf += "%\"";
     } else if (!std::isnan(absoluteValue)) {
       addRequiredAttribute(name, absoluteValue);
@@ -302,6 +308,7 @@ class XMLBuilder {
   }
 
  private:
+  std::string (*_formatFloat)(float) = formatFloat;
   std::string _buf;
   std::vector<std::string> _tags;
   bool _prettyPrint;

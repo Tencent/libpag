@@ -21,8 +21,6 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include "pagx/PAGXExporter.h"
-#include "pagx/PAGXImporter.h"
 #include "pagx/nodes/Animation.h"
 #include "pagx/nodes/AnimationObject.h"
 #include "pagx/nodes/AnimationTimeline.h"
@@ -93,7 +91,9 @@
 #include "pagx/nodes/ViewModelProperty.h"
 #include "pagx/pag/PAGAttributeIO.h"
 #include "pagx/pag/PAGDataTypes.h"
+#include "pagx/pag/PAGDocumentSnapshot.h"
 #include "pagx/pag/PAGFileHeader.h"
+#include "pagx/pag/PAGKeyframeIO.h"
 #include "pagx/pag/PAGPathIO.h"
 #include "pagx/pag/PAGTagHeader.h"
 #include "pagx/pag/SequenceCodec.h"
@@ -212,6 +212,16 @@ void ReadSingleKeyValue<std::string>(pag::DecodeStream* tag, std::string* value,
 }
 
 template <>
+void ReadSingleKeyValue<ImageRef>(pag::DecodeStream* tag, ImageRef* value, DecodeContext* context) {
+  auto index = tag->readEncodedUint32();
+  if (index >= context->strings.size()) {
+    PAGThrowError(tag->context, "image keyframe string index out of range");
+    return;
+  }
+  value->id = context->getString(index);
+}
+
+template <>
 void ReadSingleKeyValue<Color>(pag::DecodeStream* tag, Color* value, DecodeContext*) {
   *value = ReadPAGColor(tag);
 }
@@ -264,23 +274,30 @@ static void ReadBezierTail(pag::DecodeStream* tag, std::vector<Keyframe<T>>* key
   }
 }
 
+template <typename T>
+bool ReadChannelTiming(pag::DecodeStream* tag, std::vector<Keyframe<T>>* keys) {
+  std::vector<Frame> times;
+  std::vector<KeyframeInterpolationType> interpolations;
+  if (!ReadPAGKeyframeTiming(tag, &times, &interpolations, 65536)) {
+    return false;
+  }
+  keys->resize(times.size());
+  for (size_t i = 0; i < times.size(); ++i) {
+    (*keys)[i].time = times[i];
+    (*keys)[i].interpolation = interpolations[i];
+  }
+  return true;
+}
+
 // Reads the §8 keyframe column block into a typed channel.
 template <typename T>
 void ReadChannelKeyframes(pag::DecodeStream* tag, TypedChannel<T>* channel,
                           DecodeContext* context) {
-  auto count = tag->readEncodedUint32();
-  if (count > 65536) {
-    PAGThrowError(tag->context, "channel keyframe count exceeds the spec limit");
+  std::vector<Keyframe<T>> keyframes;
+  if (!ReadChannelTiming(tag, &keyframes)) {
     return;
   }
-  std::vector<Keyframe<T>> keyframes(count);
-  for (uint32_t i = 0; i < count; i++) {
-    keyframes[i].interpolation = static_cast<KeyframeInterpolationType>(tag->readUBits(2));
-  }
-  tag->alignWithBytes();
-  for (uint32_t i = 0; i < count; i++) {
-    keyframes[i].time = static_cast<Frame>(tag->readEncodedUint32());
-  }
+  auto count = static_cast<uint32_t>(keyframes.size());
   for (uint32_t i = 0; i < count; i++) {
     ReadSingleKeyValue(tag, &keyframes[i].value, context);
   }
@@ -291,19 +308,11 @@ void ReadChannelKeyframes(pag::DecodeStream* tag, TypedChannel<T>* channel,
 // Int values arrive as one Int32List column (spec §8.1).
 template <>
 void ReadChannelKeyframes<int>(pag::DecodeStream* tag, TypedChannel<int>* channel, DecodeContext*) {
-  auto count = tag->readEncodedUint32();
-  if (count > 65536) {
-    PAGThrowError(tag->context, "channel keyframe count exceeds the spec limit");
+  std::vector<Keyframe<int>> keyframes;
+  if (!ReadChannelTiming(tag, &keyframes)) {
     return;
   }
-  std::vector<Keyframe<int>> keyframes(count);
-  for (uint32_t i = 0; i < count; i++) {
-    keyframes[i].interpolation = static_cast<KeyframeInterpolationType>(tag->readUBits(2));
-  }
-  tag->alignWithBytes();
-  for (uint32_t i = 0; i < count; i++) {
-    keyframes[i].time = static_cast<Frame>(tag->readEncodedUint32());
-  }
+  auto count = static_cast<uint32_t>(keyframes.size());
   if (count > 0) {
     std::vector<int32_t> values(count, 0);
     tag->readInt32List(values.data(), count);
@@ -319,19 +328,11 @@ void ReadChannelKeyframes<int>(pag::DecodeStream* tag, TypedChannel<int>* channe
 template <>
 void ReadChannelKeyframes<bool>(pag::DecodeStream* tag, TypedChannel<bool>* channel,
                                 DecodeContext*) {
-  auto count = tag->readEncodedUint32();
-  if (count > 65536) {
-    PAGThrowError(tag->context, "channel keyframe count exceeds the spec limit");
+  std::vector<Keyframe<bool>> keyframes;
+  if (!ReadChannelTiming(tag, &keyframes)) {
     return;
   }
-  std::vector<Keyframe<bool>> keyframes(count);
-  for (uint32_t i = 0; i < count; i++) {
-    keyframes[i].interpolation = static_cast<KeyframeInterpolationType>(tag->readUBits(2));
-  }
-  tag->alignWithBytes();
-  for (uint32_t i = 0; i < count; i++) {
-    keyframes[i].time = static_cast<Frame>(tag->readEncodedUint32());
-  }
+  auto count = static_cast<uint32_t>(keyframes.size());
   for (uint32_t i = 0; i < count; i++) {
     keyframes[i].value = tag->readUBits(1) != 0;
   }
@@ -374,6 +375,11 @@ Channel* ReadChannelTag(pag::DecodeStream* tagStream, DecodeContext* context) {
       channel->name = name;
       ReadChannelKeyframes(tagStream, static_cast<TypedChannel<std::string>*>(channel), context);
       break;
+    case ChannelValueType::ImageRef:
+      channel = context->document->makeNode<TypedChannel<ImageRef>>();
+      channel->name = name;
+      ReadChannelKeyframes(tagStream, static_cast<TypedChannel<ImageRef>*>(channel), context);
+      break;
     case ChannelValueType::Color:
       channel = context->document->makeNode<TypedChannel<Color>>();
       channel->name = name;
@@ -395,8 +401,6 @@ Channel* ReadChannelTag(pag::DecodeStream* tagStream, DecodeContext* context) {
       ReadChannelKeyframes(tagStream, static_cast<TypedChannel<Matrix3D>*>(channel), context);
       break;
     default:
-      // ImageRef/PAGImage channels have no binary encoding yet; a file carrying them cannot
-      // have been produced by this encoder, so the channel is skipped with an error.
       PAGThrowError(tagStream->context, "channel value type has no binary encoding yet");
       return nullptr;
   }
@@ -536,6 +540,8 @@ ViewModelProperty* ReadViewModelPropertyTag(pag::DecodeStream* tagStream, Decode
     if (imageHeader.code == TagCode::Image) {
       property->defaultImage = ReadImageTag(&imageBytes, context);
     }
+  } else if (imageRef > 0 && imageRef <= context->resourceImages.size()) {
+    property->defaultImage = context->resourceImages[imageRef - 1];
   }
   return property;
 }
@@ -841,6 +847,10 @@ void ReadImageTable(pag::DecodeStream* tagStream, size_t contentFileOffset,
     entry.scaleFactor = tagStream->readFloat();
     entry.offsetX = tagStream->readFloat();
     entry.offsetY = tagStream->readFloat();
+    if (entry.mediaType == 0 && !entry.hasValidTransform()) {
+      PAGThrowError(tagStream->context, "invalid static image storage transform");
+      return;
+    }
   }
 }
 
@@ -898,21 +908,15 @@ Path* ReadPathTag(pag::DecodeStream* tagStream, DecodeContext* context) {
   return path;
 }
 
-// Reads the columnar gradient stop tail (spec §9.1): stopCount varuint, one packed
-// FloatList of offsets, then byte-aligned colors.
+// Columnar gradient tail (§9.1): offsets followed by byte-aligned colors.
 void ReadGradientStops(pag::DecodeStream* tagStream, Gradient* gradient, DecodeContext* context) {
-  auto stopCount = tagStream->readEncodedUint32();
-  if (stopCount > 1024) {
-    // Spec §11 limit; a larger count cannot be trusted to be well-formed input.
-    PAGThrowError(tagStream->context, "gradient stop count exceeds the spec limit");
+  std::vector<float> offsets;
+  if (!ReadPAGGradientOffsets(tagStream, &offsets)) {
     return;
   }
-  std::vector<float> offsets(stopCount, 0.0f);
-  tagStream->readFloatList(offsets.data(), stopCount, 0.00002f);
-  tagStream->alignWithBytes();
-  for (uint32_t i = 0; i < stopCount; i++) {
+  for (auto offset : offsets) {
     auto* stop = context->document->makeNode<ColorStop>();
-    stop->offset = offsets[i];
+    stop->offset = offset;
     stop->color = ReadPAGColor(tagStream);
     gradient->colorStops.push_back(stop);
   }
@@ -2553,7 +2557,7 @@ std::shared_ptr<PAGXDocument> MakeSubDocumentInstance(uint32_t index,
     } while (takenIds.count(layer->mask->id) > 0);
     takenIds.insert(layer->mask->id);
   }
-  auto instance = PAGXImporter::FromXML(PAGXExporter::ToXML(*entry.document));
+  auto instance = PAGDocumentSnapshot(entry.document.get()).restore();
   if (instance == nullptr) {
     return nullptr;
   }
@@ -2624,6 +2628,7 @@ void ReadSubDocument(pag::DecodeStream* tagStream, DecodeContext* context) {
   std::vector<std::pair<PAGXDocument*, uint32_t>> subViewModelRefs = {};
   auto savedDocument = context->document;
   context->document = entry.document.get();
+  auto sharedImageCount = context->resourceImages.size();
   while (true) {
     auto header = ReadPAGTagHeader(tagStream);
     if (header.code == TagCode::End) break;
@@ -2646,6 +2651,8 @@ void ReadSubDocument(pag::DecodeStream* tagStream, DecodeContext* context) {
         auto idRef = tagBytes.readEncodedUint32();
         retainedIds.push_back({nodeIndex, context->getString(idRef)});
       }
+    } else if (header.code == TagCode::Image) {
+      context->resourceImages.push_back(ReadImageTag(&tagBytes, context));
     } else if (header.code == TagCode::LayerBlock) {
       auto* layer = context->document->makeNode<Layer>();
       ReadLayerBlockContent(&tagBytes, layer, context, &pendingRefs, &pendingMaskRefs,
@@ -2672,6 +2679,7 @@ void ReadSubDocument(pag::DecodeStream* tagStream, DecodeContext* context) {
       }
     }
   }
+  context->resourceImages.resize(sharedImageCount);
   context->document = savedDocument;
   // The sub-document's node list is complete at this point, so its viewModel pointer restores
   // inline (the root document defers because its attributes are read before later blocks).

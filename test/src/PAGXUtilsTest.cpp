@@ -2433,6 +2433,20 @@ PAGX_TEST(PAGXUtilsTest, SVGPathParser_ToSVGStringAllVerbs) {
   EXPECT_NE(out.find("Z"), std::string::npos);
 }
 
+TEST(PAGLosslessTest, SVGPathCoordinates) {
+  auto original = pagx::PathDataFromSVGString(
+      "M-23.2670536 -62.2322006L842.100037 0.000000123456789Q0.3210846 4 5 6"
+      "C-8.70084953 -54.5742989 8.70084953 -54.5742989 23.2670536 -62.2322006Z");
+  auto copy = pagx::PathDataFromSVGString(pagx::PathDataToSVGString(original));
+  ASSERT_EQ(original.verbs().size(), 5u);
+  EXPECT_EQ(copy.verbs(), original.verbs());
+  ASSERT_EQ(copy.points().size(), original.points().size());
+  for (size_t i = 0; i < original.points().size(); ++i) {
+    EXPECT_EQ(copy.points()[i].x, original.points()[i].x);
+    EXPECT_EQ(copy.points()[i].y, original.points()[i].y);
+  }
+}
+
 PAGX_TEST(PAGXUtilsTest, SVGPathParser_ToSVGStringRoundTripPreservesGeometry) {
   auto original = pagx::PathDataFromSVGString("M5 10 L20 30 L40 60 Z");
   auto serialized = pagx::PathDataToSVGString(original);
