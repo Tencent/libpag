@@ -26,7 +26,9 @@
 #include <vector>
 #include "base/utils/MathUtil.h"
 #include "pagx/TextLayout.h"
+#include "pagx/html/HTMLResourceLocator.h"
 #include "pagx/html/HTMLWriter.h"
+#include "pagx/html/d2c/D2CColorBinding.h"
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/utils/MemZipWriter.h"
 #endif
@@ -98,26 +100,17 @@ bool HTMLWriterContext::writeResource(const std::string& relativePath, const voi
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   if (ec) {
-    if (errorMsg) {
-      *errorMsg = "failed to create directory: " + dir;
-    }
+    if (resourceError.empty()) resourceError = "failed to create directory: " + dir;
+    if (errorMsg) *errorMsg = resourceError;
     return false;
   }
-  std::ofstream f(dir + "/" + name, std::ios::binary);
-  if (!f.is_open()) {
-    if (errorMsg) {
-      *errorMsg = "failed to open output file: " + dir + "/" + name;
-    }
-    return false;
-  }
-  f.write(reinterpret_cast<const char*>(bytes), static_cast<std::streamsize>(size));
-  if (!f.good()) {
-    if (errorMsg) {
-      *errorMsg = "write error after opening file: " + dir + "/" + name;
-    }
-    return false;
-  }
-  return true;
+  std::string error;
+  if (Publish(std::filesystem::path(dir) / name,
+              std::string_view(static_cast<const char*>(bytes), size), &error))
+    return true;
+  if (resourceError.empty()) resourceError = error;
+  if (errorMsg) *errorMsg = error;
+  return false;
 }
 
 //==============================================================================
@@ -165,6 +158,29 @@ std::string ColorToRGBA(const Color& color, float extra) {
   ColorToRGB(color, r, g, b);
   return "rgba(" + std::to_string(r) + "," + std::to_string(g) + "," + std::to_string(b) + "," +
          CssFloatToString(a) + ")";
+}
+
+std::string HTMLWriterContext::boundColor(const Node* owner, const Node* source, const Color& color,
+                                          float alpha) const {
+  if (colorBindings) {
+    auto binding = d2c::ColorBinding::Read(owner, source);
+    if (binding)
+      return preserveColorFallbacks ? binding.cssValue(alpha)
+                                    : binding.withFallback(ColorToRGBA(color), alpha);
+  }
+  return ColorToRGBA(color, alpha);
+}
+
+std::string HTMLWriterContext::colorDeclaration(const char* name, const Node* owner,
+                                                const Node* source, const Color& color,
+                                                float alpha) const {
+  if (preserveColorFallbacks) {
+    if (auto binding = d2c::ColorBinding::Read(owner, source)) {
+      auto [key, value] = binding.cssProperty(name, alpha);
+      return ";" + key + ":" + value;
+    }
+  }
+  return std::string(";") + name + ":" + boundColor(owner, source, color, alpha);
 }
 
 //==============================================================================
@@ -293,25 +309,41 @@ std::shared_ptr<tgfx::Data> GetImageBytes(const Image* image) {
 
 }  // namespace
 
+std::string HTMLWriterContext::writeImageAsset(const Image* image, const uint8_t* bytes, size_t size,
+                                              std::string* error) {
+  auto cached = externalImageAssets.find(image);
+  if (cached != externalImageAssets.end()) return staticImgUrlPrefix + cached->second;
+  auto mime = DetectImageMime(bytes, size);
+  if (!mime) return {};
+  auto stem = zipWriter
+                  ? nextId("img")
+                  : "img-" + StableId(std::string_view(reinterpret_cast<const char*>(bytes), size));
+  auto name = stem + "." + ImageMimeToExtension(mime);
+  if (!writeResource(name, bytes, size, &resourceError)) {
+    if (error) *error = resourceError;
+    return {};
+  }
+  externalImageAssets.emplace(image, name);
+  return staticImgUrlPrefix + name;
+}
+
 std::string GetImageSrc(const Image* image, HTMLWriterContext* ctx) {
-  if (ctx != nullptr && ctx->zipWriter != nullptr) {
+  if (!image) return {};
+  if (!image->data && image->filePath.rfind("hash:", 0) == 0) {
+    if (ctx && ctx->report) {
+      auto key = image->filePath;
+      for (auto* instance : ctx->instances) key += " / " + instance->id;
+      if (ctx->activeLayer) key += " / " + ctx->activeLayer->id;
+      if (ctx->missingImages.insert(key).second)
+        ctx->report->diagnostics.push_back("missing image: " + key);
+    }
+    return {};
+  }
+  if (ctx && (ctx->zipWriter || (ctx->resources && ctx->resources->supplied(image)))) {
     auto cached = ctx->externalImageAssets.find(image);
-    if (cached != ctx->externalImageAssets.end()) {
-      return ctx->staticImgUrlPrefix + cached->second;
-    }
+    if (cached != ctx->externalImageAssets.end()) return ctx->staticImgUrlPrefix + cached->second;
     auto bytes = GetImageBytes(image);
-    if (bytes && bytes->size() > 0) {
-      auto mime = DetectImageMime(bytes->bytes(), bytes->size());
-      if (mime != nullptr) {
-        std::string filename = ctx->nextId("img") + "." + ImageMimeToExtension(mime);
-        std::string error;
-        if (ctx->writeResource(filename, bytes->bytes(), bytes->size(), &error)) {
-          ctx->externalImageAssets[image] = filename;
-          return ctx->staticImgUrlPrefix + filename;
-        }
-      }
-    }
-    return {};  // No bytes readable or unrecognized format → empty src degrade
+    return bytes ? ctx->writeImageAsset(image, bytes->bytes(), bytes->size(), nullptr) : std::string{};
   }
   if (image->data) {
     auto mime = DetectImageMime(image->data->bytes(), image->data->size());
@@ -376,7 +408,7 @@ std::pair<int, int> GetImageNativeSize(const Image* image) {
 // CSS Gradient Stops
 //==============================================================================
 
-std::string CSSStops(const std::vector<ColorStop*>& stops) {
+std::string CSSStops(const std::vector<ColorStop*>& stops, const HTMLWriterContext* ctx) {
   if (stops.empty()) {
     return "transparent,transparent";
   }
@@ -392,7 +424,8 @@ std::string CSSStops(const std::vector<ColorStop*>& stops) {
     return "transparent,transparent";
   }
   if (stops.size() == 1) {
-    auto c = ColorToRGBA(firstValid->color);
+    auto c = ctx ? ctx->boundColor(firstValid, nullptr, firstValid->color)
+                 : ColorToRGBA(firstValid->color);
     auto pct = CssFloatToString(firstValid->offset * 100.0f);
     return c + " " + pct + "%," + c + " " + pct + "%";
   }
@@ -407,7 +440,7 @@ std::string CSSStops(const std::vector<ColorStop*>& stops) {
       r += ',';
     }
     first = false;
-    r += ColorToRGBA(stops[i]->color);
+    r += ctx ? ctx->boundColor(stops[i], nullptr, stops[i]->color) : ColorToRGBA(stops[i]->color);
     r += ' ';
     r += CssFloatToString(stops[i]->offset * 100.0f);
     r += '%';

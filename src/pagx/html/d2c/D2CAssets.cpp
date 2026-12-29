@@ -1,0 +1,41 @@
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+//  Tencent is pleased to support the open source community by making libpag available.
+//
+//  Copyright (C) 2026 Tencent. All rights reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
+//  except in compliance with the License. You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  unless required by applicable law or agreed to in writing, software distributed under the
+//  license is distributed on an "as is" basis, without warranties or conditions of any kind,
+//  either express or implied. see the license for the specific language governing permissions
+//  and limitations under the license.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+#include "pagx/html/d2c/D2CEmitter.h"
+#include "pagx/html/HTMLResourceLocator.h"
+#include "pagx/html/HTMLWriter.h"
+#include "pagx/nodes/Image.h"
+
+namespace pagx::d2c {
+std::string Assets::resolve(const Image* image) {
+  if (!image || !error.empty()) return {};
+  auto [it, inserted] = images.emplace(image, "");
+  if (!inserted) return it->second;
+  auto data = context.resources->imageBytes(image, &error);
+  if (!data) return {};
+  if (context.resources->supplied(image)) {
+    auto [asset, first] = externalURLs.try_emplace(data.get());
+    if (first) asset->second = context.writeImageAsset(image, data->bytes(), data->size(), &error);
+    it->second = asset->second;
+  } else {
+    it->second = GetImageSrc(image, &context);
+    error = context.zipWriteError;
+  }
+  return it->second;
+}
+}  // namespace pagx::d2c

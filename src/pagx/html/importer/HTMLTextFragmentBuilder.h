@@ -132,7 +132,8 @@ class HTMLTextFragmentBuilder {
    *  second time would repeat every box-level diagnostic for the same element. */
   Layer* convertPAGXTextHost(const std::shared_ptr<DOMNode>& element,
                              const HTMLInheritedStyle& inherited,
-                             const HTMLBoxAttributes& containerBox);
+                             const HTMLBoxAttributes& containerBox,
+                             const std::shared_ptr<DOMNode>& innerBox = nullptr);
 
   /** Builds a `Text` element from a fragment. Exposed so the synthetic anonymous-text-leaf
    *  path in `HTMLParserContext` can reuse it. */
@@ -158,11 +159,10 @@ class HTMLTextFragmentBuilder {
   void applyPagxTextMetadata(TextFragment& frag, const DOMNode* element);
 
   /** Shared emission path for both data-pagx-text host shapes (span host and container host).
-   *  Always produces a bare `<Text>+<Fill>` pair — the WOFF2 span's `line-height:1` is a visual
-   *  implementation detail and must not force a TextBox. */
+   *  Only an explicitly marked source TextBox wraps the restored text and paint. */
   Layer* buildPAGXTextHost(const std::shared_ptr<DOMNode>& element,
                            const std::vector<TextFragment>& fragments, const HTMLBoxAttributes& box,
-                           const HTMLInheritedStyle& inherited);
+                           const HTMLInheritedStyle& inherited, const DOMNode* innerBox = nullptr);
 
   /** Derives the two whitespace-handling flags from a CSS `white-space` value:
    *  `outCollapseWhitespace` is false for `pre` / `pre-wrap` (source spaces kept verbatim),

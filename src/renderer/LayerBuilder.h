@@ -407,6 +407,12 @@ class LayerBuilder {
    */
   static std::shared_ptr<tgfx::Layer> Build(PAGXDocument* document);
 
+  // A shared Composition can produce several tgfx layers for the same source node. Retain
+  // every occurrence in build order when a caller needs to sample a specific instance.
+  using LayerInstanceMap =
+      std::unordered_map<const Layer*, std::vector<std::shared_ptr<tgfx::Layer>>>;
+  static std::shared_ptr<tgfx::Layer> Build(PAGXDocument* document, LayerInstanceMap* instances);
+
   /**
    * Builds a layer tree and returns a mapping from PAGX Layer nodes to tgfx::Layer objects. This
    * mapping allows callers to look up the rendered layer for any PAGX Layer node.

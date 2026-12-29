@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -49,6 +50,20 @@ struct ExportOptions {
   std::vector<std::string> inputFiles = {};
   std::string outputFile = {};
   std::string format = {};
+  std::string htmlProfile = {};
+  HTMLD2COptions d2c = {};
+  HTMLRasterBounds rasterBounds = {};
+  bool htmlReport = false;
+  bool htmlArtboards = false;
+  bool htmlSourceMap = false;
+  std::optional<HTMLLayoutMode> htmlLayout;
+  std::optional<HTMLTextMode> htmlText;
+  std::optional<HTMLGraphicsMode> htmlGraphics;
+  bool htmlSemantics = false;
+  bool htmlControls = false;
+  bool htmlBindings = false;
+  bool htmlFitSet = false;
+  bool htmlCullSet = false;
   int svgIndent = 2;
   bool svgNoXmlDeclaration = false;
   bool textToPath = false;
@@ -106,6 +121,31 @@ constexpr const char* kSVGUsage = R"(SVG options:
 )";
 
 constexpr const char* kHTMLUsage = R"(HTML options:
+  --html-profile <profile>    fidelity (default) or d2c (editable responsive HTML)
+  --html-layout <mode>        source (default) or infer conservative Flex layouts
+  --html-text <mode>          preserve (default), editable or authored
+  --html-graphics <mode>      render (default) or handoff asset slots
+  --html-semantics            Use semantic HTML for recognized layers
+  --html-controls             Recognize form controls
+  --html-color-bindings       Enable authored CSS color variables
+  --html-scope <id>           Isolate an embedded fragment with an ASCII identifier
+  --html-cull                 Omit provably covered static siblings
+  --html-source-map           Include design definitions and per-instance references
+  --html-artboards             Export one HTML document per discovered artboard
+  --html-frame <name>         Select matching design frames by exact name
+  --html-frame-index <n>      Select one frame by its one-based scene index
+  --html-fit <mode>           none (default), auto, rem, vw, scale or zoom
+  --html-no-cull              Keep fully covered sibling layers
+  --html-min-raster-scale <n> Guaranteed minimum raster pixels/design px for D2C scale fit
+  --html-keep-decor           Keep supported decorative layers as HTML/CSS
+  --html-icon-max <px>        Largest dimension of an icon placeholder (default: 160)
+  --html-svg-icons            Emit supported vectors as reusable SVG symbols
+  --html-assets <directory>   Resolve hash: images from this directory
+  --html-templates            Include templates for repeated component instances
+  --html-names                Include source layer names and page coordinates
+  --html-webfont <provider>   none (default) or google
+  --html-font-css <url>       Include an HTTP(S) font stylesheet
+  --html-report               Print frame dimensions, element counts and diagnostics
   --html-animations           Export the document's animations as CSS @keyframes and
                               animation declarations (default: static frame)
 
@@ -278,6 +318,92 @@ static int ParseVideoOption(int argc, char* argv[], int* index, ExportOptions* o
   return 0;
 }
 
+static bool ParseHTMLOption(int argc, char* argv[], int& i, ExportOptions& options) {
+  const std::string arg = argv[i];
+  auto& d = options.d2c;
+  if (arg == "--html-animations") options.htmlExportAnimations = true;
+  else if (arg == "--html-source-map")
+    options.htmlSourceMap = true;
+  else if (arg == "--html-artboards")
+    options.htmlArtboards = true;
+  else if (arg == "--html-semantics")
+    options.htmlSemantics = true;
+  else if (arg == "--html-controls")
+    options.htmlControls = true;
+  else if (arg == "--html-color-bindings")
+    options.htmlBindings = true;
+  else if (arg == "--html-cull" || arg == "--html-no-cull") {
+    options.htmlCullSet = true;
+    d.cullOccluded = arg == "--html-cull";
+  } else if (arg == "--html-keep-decor")
+    d.keepDecor = true;
+  else if (arg == "--html-svg-icons")
+    d.svgIcons = true;
+  else if (arg == "--html-templates")
+    d.templates = true;
+  else if (arg == "--html-names")
+    d.names = true;
+  else if (arg == "--html-report")
+    options.htmlReport = true;
+  else {
+    if (i + 1 >= argc || std::string(argv[i + 1]).rfind("--", 0) == 0) return false;
+    const std::string value = argv[++i];
+    if (arg == "--html-profile") {
+      if (value != "d2c" && value != "fidelity") return false;
+      options.htmlProfile = value;
+    } else if (arg == "--html-layout") {
+      if (value == "source") options.htmlLayout = HTMLLayoutMode::Source;
+      else if (value == "infer")
+        options.htmlLayout = HTMLLayoutMode::Infer;
+      else
+        return false;
+    } else if (arg == "--html-text") {
+      if (value == "preserve") options.htmlText = HTMLTextMode::Preserve;
+      else if (value == "editable")
+        options.htmlText = HTMLTextMode::Editable;
+      else if (value == "authored")
+        options.htmlText = HTMLTextMode::Authored;
+      else
+        return false;
+    } else if (arg == "--html-graphics") {
+      if (value == "render") options.htmlGraphics = HTMLGraphicsMode::Render;
+      else if (value == "handoff")
+        options.htmlGraphics = HTMLGraphicsMode::Handoff;
+      else
+        return false;
+    } else if (arg == "--html-scope") {
+      d.scopeId = value;
+    } else if (arg == "--html-frame")
+      d.frameName = value;
+    else if (arg == "--html-frame-index") {
+      long n = 0;
+      if (!ParseIntOption(argv[i], 1, std::numeric_limits<long>::max(), &n)) return false;
+      d.frameIndex = static_cast<size_t>(n);
+    } else if (arg == "--html-fit") {
+      options.htmlFitSet = true;
+      static const std::map<std::string, HTMLD2CFit> fits = {
+          {"auto", HTMLD2CFit::Auto},   {"rem", HTMLD2CFit::Rem},   {"vw", HTMLD2CFit::Vw},
+          {"scale", HTMLD2CFit::Scale}, {"zoom", HTMLD2CFit::Zoom}, {"none", HTMLD2CFit::None}};
+      auto it = fits.find(value);
+      if (it == fits.end()) return false;
+      d.fit = it->second;
+    } else if (arg == "--html-webfont") {
+      if (value != "none" && value != "google") return false;
+      d.googleFonts = value == "google";
+    } else if (arg == "--html-min-raster-scale")
+      return ParseFloatOption(argv[i], 0, false, &options.rasterBounds.minimumScale);
+    else if (arg == "--html-icon-max")
+      return ParseFloatOption(argv[i], 0, false, &d.iconMax);
+    else if (arg == "--html-assets")
+      d.assetsDirectory = value;
+    else if (arg == "--html-font-css")
+      d.fontCSS = value;
+    else
+      return false;
+  }
+  return true;
+}
+
 static int ResolveExportOptions(ExportOptions* options) {
   if (options->inputFiles.empty()) {
     std::cerr << "pagx export: error: missing --input file\n";
@@ -344,7 +470,14 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
       i++;
       continue;
     }
-    if (arg == "--input" && i + 1 < argc) {
+    if (arg.rfind("--html-", 0) == 0) {
+      if (!ParseHTMLOption(argc, argv, i, *options)) {
+        std::cerr << "pagx export: invalid option or value for " << arg << "\n";
+        return 1;
+      }
+      htmlFlagUsed = arg;
+      MarkNonVideoOption(options, arg.c_str());
+    } else if (arg == "--input" && i + 1 < argc) {
       options->inputFiles.emplace_back(argv[++i]);
     } else if (arg == "--output" && i + 1 < argc) {
       options->outputFile = argv[++i];
@@ -360,10 +493,6 @@ static int ParseOptions(int argc, char* argv[], ExportOptions* options) {
       options->svgIndent = static_cast<int>(value);
       svgFlagUsed = arg;
       MarkNonVideoOption(options, "--svg-indent");
-    } else if (arg == "--html-animations") {
-      options->htmlExportAnimations = true;
-      htmlFlagUsed = arg;
-      MarkNonVideoOption(options, arg.c_str());
     } else if (arg == "--svg-no-xml-declaration") {
       options->svgNoXmlDeclaration = true;
       svgFlagUsed = arg;
@@ -636,21 +765,31 @@ static int ExportToHTML(const ExportOptions& options) {
   for (auto& error : document->errors) {
     PrintDiagnostic("pagx export", error);
   }
-  if (!PrepareDocumentForRendering(document.get(), nullptr, "pagx export")) {
-    return 1;
-  }
-  std::string outputViewError;
-  if (!CheckOutputViewExportSupport(*document, "HTML", &outputViewError)) {
-    std::cerr << "pagx export: error: " << outputViewError << "\n";
-    return 1;
-  }
-
-  pagx::HTMLExportOptions htmlOptions = {};
+  const auto importWarnings = document->errors.size();
 
   std::string errorMsg;
+  auto request = HTMLExportRequest::D2C(options.d2c);
+  if (options.htmlProfile != "d2c") {
+    request.graphics = HTMLGraphicsMode::Render;
+    request.layout = HTMLLayoutMode::Source;
+    request.text = HTMLTextMode::Preserve;
+    request.semantics = options.htmlSemantics;
+    request.controls = options.htmlControls;
+    request.colorBindings = options.htmlBindings;
+    request.artboards = options.htmlArtboards;
+    request.sourceMap = options.htmlSourceMap;
+    if (!options.htmlFitSet) request.fit = HTMLD2CFit::None;
+    if (!options.htmlCullSet) request.cullOccluded = false;
+  }
+  if (options.htmlLayout) request.layout = *options.htmlLayout;
+  if (options.htmlText) request.text = *options.htmlText;
+  if (options.htmlGraphics) request.graphics = *options.htmlGraphics;
+  HTMLD2CReport report;
+  std::vector<std::string> written;
   std::vector<std::string> warnings;
-  auto written = HTMLExporter::ToFile(*document, options.outputFile, htmlOptions,
-                                      options.htmlExportAnimations, &errorMsg, &warnings);
+  bool ok = HTMLExporter::ToFiles(*document, options.outputFile, request, options.rasterBounds,
+                                  options.htmlExportAnimations, &written,
+                                  options.htmlReport ? &report : nullptr, &errorMsg, &warnings);
   constexpr char kHtmlWarningPrefix[] = "HTMLExporter: ";
   for (auto& warning : warnings) {
     if (warning.compare(0, sizeof(kHtmlWarningPrefix) - 1, kHtmlWarningPrefix) == 0) {
@@ -658,13 +797,44 @@ static int ExportToHTML(const ExportOptions& options) {
     }
     PrintWarning("pagx export", warning);
   }
-  if (!written) {
-    std::cerr << "pagx export: error: " << (errorMsg.empty() ? "export failed" : errorMsg) << "\n";
-    return 1;
+  for (size_t i = importWarnings; i < document->errors.size(); ++i) {
+    PrintDiagnostic("pagx export", document->errors[i]);
   }
-
-  std::cout << "pagx export: wrote " << options.outputFile << "\n";
-  return 0;
+  for (auto& file : written) std::cout << "pagx export: wrote " << file << "\n";
+  if (options.htmlReport) {
+    std::cout << "positioning-conflicts=" << report.positioningConflicts
+              << " occluded=" << report.occluded << "\n";
+    for (auto& f : report.frames) {
+      const char* fit = "none";
+      switch (f.fit) {
+        case HTMLD2CFit::Rem:
+          fit = "rem";
+          break;
+        case HTMLD2CFit::Vw:
+          fit = "vw";
+          break;
+        case HTMLD2CFit::Scale:
+          fit = "scale";
+          break;
+        case HTMLD2CFit::Zoom:
+          fit = "zoom";
+          break;
+        default:
+          break;
+      }
+      std::cout << "frame=" << f.name << " width=" << f.width << " height=" << f.height
+                << " fit=" << fit << " css=" << f.cssClasses << " placeholders=" << f.placeholders
+                << " symbols=" << f.svgSymbols << " templates=" << f.templates
+                << " svg-fallbacks=" << f.svgFallbacks << "\n";
+      for (auto& t : f.tags) std::cout << t.first << '=' << t.second << ' ';
+      std::cout << "\n";
+      for (auto& msg : f.diagnostics) std::cout << "  " << msg << "\n";
+    }
+  }
+  if (!ok) {
+    std::cerr << "pagx export: error: " << (errorMsg.empty() ? "export failed" : errorMsg) << "\n";
+  }
+  return ok ? 0 : 1;
 }
 
 static int ExportToPPT(const ExportOptions& options) {

@@ -1091,7 +1091,8 @@ class LayerBuilderContext {
     return layer;
   }
 
-  std::shared_ptr<tgfx::Layer> build(const PAGXDocument& document) {
+  std::shared_ptr<tgfx::Layer> build(const PAGXDocument& document,
+                                     LayerBuilder::LayerInstanceMap* instances = nullptr) {
     _document = &document;
     // Build layer tree.
     auto rootLayer = tgfx::Layer::Make();
@@ -1104,6 +1105,9 @@ class LayerBuilderContext {
       }
     }
     resolvePendingMasks();
+    if (instances) {
+      *instances = std::move(_tgfxLayersByPagxLayer);
+    }
     return rootLayer;
   }
 
@@ -3417,8 +3421,7 @@ class LayerBuilderContext {
     }
   }
 
-  std::unordered_map<const Layer*, std::vector<std::shared_ptr<tgfx::Layer>>>
-      _tgfxLayersByPagxLayer = {};
+  LayerBuilder::LayerInstanceMap _tgfxLayersByPagxLayer = {};
   struct PathCacheKey {
     const PathData* data;
     float scale;
@@ -3534,6 +3537,14 @@ class RuntimeLayerBuilderContext : public LayerBuilderContext {
 // Public API implementation
 
 std::shared_ptr<tgfx::Layer> LayerBuilder::Build(PAGXDocument* document) {
+  return Build(document, nullptr);
+}
+
+std::shared_ptr<tgfx::Layer> LayerBuilder::Build(PAGXDocument* document,
+                                                 LayerInstanceMap* instances) {
+  if (instances) {
+    instances->clear();
+  }
   if (document == nullptr) {
     return nullptr;
   }
@@ -3544,7 +3555,7 @@ std::shared_ptr<tgfx::Layer> LayerBuilder::Build(PAGXDocument* document) {
   }
 
   LayerBuilderContext context;
-  return context.build(*document);
+  return context.build(*document, instances);
 }
 
 LayerBuildResult LayerBuilder::BuildWithMap(PAGXDocument* document) {

@@ -682,7 +682,7 @@ static bool WriteColorAttribute(XMLBuilder& xml, const ColorSource* color) {
     xml.addAttribute("color", "@" + color->id);
     return false;
   }
-  if (color->nodeType() == NodeType::SolidColor) {
+  if (color->nodeType() == NodeType::SolidColor && color->customData.empty()) {
     auto solid = static_cast<const SolidColor*>(color);
     xml.addAttribute("color", ColorToHexString(solid->color, solid->color.alpha < 1.0f));
     return false;

@@ -24,6 +24,7 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include "pagx/HTMLD2COptions.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/types/Data.h"
 
@@ -110,10 +111,43 @@ static_assert(std::is_standard_layout<HTMLExportOptions>::value,
 static_assert(offsetof(HTMLExportOptions, structSize) == 0,
               "HTMLExportOptions::structSize must remain the first field.");
 
+enum class HTMLLayoutMode { Source, Infer };
+enum class HTMLTextMode { Preserve, Editable, Authored };
+enum class HTMLGraphicsMode { Render, Handoff };
+
+/**
+ * Optional host guarantees for responsive D2C output. A positive minimumScale is a lower
+ * bound on raster pixels per design unit on both axes at every supported scale, including
+ * embedding, zoom and device pixel ratio. Leave it at zero for unconstrained pages.
+ */
+struct HTMLRasterBounds {
+  float minimumScale = 0;
+};
+
+/** A composable HTML request for rendering or design handoff. */
+struct HTMLExportRequest : HTMLD2COptions {
+  HTMLExportOptions rendering = {};
+  HTMLGraphicsMode graphics = HTMLGraphicsMode::Render;
+  HTMLLayoutMode layout = HTMLLayoutMode::Source;
+  HTMLTextMode text = HTMLTextMode::Preserve;
+  bool semantics = false;
+  bool controls = false;
+  bool colorBindings = false;
+  bool artboards = false;
+  bool sourceMap = false;
+
+  HTMLExportRequest() {
+    fit = HTMLD2CFit::None;
+    cullOccluded = false;
+  }
+
+  static HTMLExportRequest D2C(const HTMLD2COptions& options = {});
+};
+
 /**
  * HTMLExporter converts a PAGXDocument into HTML/CSS/SVG format.
  * The output is a standalone HTML fragment intended to reproduce PAGX content in modern browsers,
- * except for the declared fallbacks below. Non-zero shadow-style spread is omitted with a warning.
+ * except for the declared fallbacks below. Non-zero inner shadow spread is omitted with a warning.
  * Self-contained effective TextureFilters are rasterized by default; identity filters and
  * backdrop-sampling subtrees use the documented feTurbulence approximation. Setting
  * HTMLExportOptions::bakeUnsupported=false selects that approximation for non-mask TextureFilters
@@ -277,6 +311,56 @@ class HTMLExporter {
   static std::shared_ptr<Data> ToData(PAGXDocument& document, const Options& options,
                                       bool exportAnimations, std::string* errorMsg = nullptr,
                                       std::vector<std::string>* warnings = nullptr);
+
+  /// Single-page requests reject ambiguous frame selections. ToFiles publishes matches in scene order.
+  static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
+                            HTMLOutputMode mode, const HTMLExportRequest& request,
+                            HTMLD2CReport* report, std::string* errorMsg);
+  static bool ToFile(PAGXDocument& document, const std::string& filePath,
+                     const HTMLExportRequest& request, HTMLD2CReport* report, std::string* errorMsg);
+  static bool ToFiles(PAGXDocument& document, const std::string& filePath,
+                      const HTMLExportRequest& request, std::vector<std::string>* writtenFiles,
+                      HTMLD2CReport* report, std::string* errorMsg);
+  static std::shared_ptr<Data> ToData(PAGXDocument& document, const HTMLExportRequest& request,
+                                      HTMLD2CReport* report, std::string* errorMsg);
+
+  /// These overloads keep the original request and report layouts unchanged.
+  static std::string ToHTML(PAGXDocument& document, const std::string& resourceDir,
+                            HTMLOutputMode mode, const HTMLExportRequest& request,
+                            const HTMLRasterBounds& bounds, HTMLD2CReport* report,
+                            std::string* errorMsg);
+  static bool ToFiles(PAGXDocument& document, const std::string& filePath,
+                      const HTMLExportRequest& request, const HTMLRasterBounds& bounds,
+                      std::vector<std::string>* writtenFiles, HTMLD2CReport* report,
+                      std::string* errorMsg);
+  static std::shared_ptr<Data> ToData(PAGXDocument& document, const HTMLExportRequest& request,
+                                      const HTMLRasterBounds& bounds, HTMLD2CReport* report,
+                                      std::string* errorMsg);
+
+  /// Renders selected pages with optional CSS animations and collects recoverable warnings.
+  static bool ToFiles(PAGXDocument& document, const std::string& filePath,
+                      const HTMLExportRequest& request, const HTMLRasterBounds& bounds,
+                      bool exportAnimations, std::vector<std::string>* writtenFiles,
+                      HTMLD2CReport* report, std::string* errorMsg,
+                      std::vector<std::string>* warnings);
+
+  /// Generates editable, responsive HTML for one design frame. resourceDir must be absolute.
+  static std::string ToD2CHTML(PAGXDocument& document, const std::string& resourceDir,
+                               HTMLOutputMode mode = HTMLOutputMode::Fragment,
+                               const HTMLD2COptions& options = {}, HTMLD2CReport* report = nullptr,
+                               std::string* errorMsg = nullptr);
+
+  /// Writes one document per matching frame. writtenFiles receives completed pages in scene order,
+  /// including pages already published when a later frame fails.
+  static bool ToD2CFiles(PAGXDocument& document, const std::string& filePath,
+                         const HTMLD2COptions& options = {},
+                         std::vector<std::string>* writtenFiles = nullptr,
+                         HTMLD2CReport* report = nullptr, std::string* errorMsg = nullptr);
+
+  /// Returns one complete D2C page and its resources as an in-memory ZIP.
+  static std::shared_ptr<Data> ToD2CData(PAGXDocument& document, const HTMLD2COptions& options = {},
+                                         HTMLD2CReport* report = nullptr,
+                                         std::string* errorMsg = nullptr);
 };
 
 }  // namespace pagx

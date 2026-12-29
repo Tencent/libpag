@@ -20,6 +20,7 @@
 #include <cmath>
 #include "base/utils/MathUtil.h"
 #include "pagx/html/HTMLWriter.h"
+#include "pagx/html/d2c/D2CColorBinding.h"
 #include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/ConicGradient.h"
 #include "pagx/nodes/DiamondGradient.h"
@@ -111,13 +112,14 @@ std::string HTMLWriter::buildLinearGradientCSS(const LinearGradient* g, float bo
         auto* firstStop = g->colorStops.front();
         auto* lastStop = g->colorStops.back();
         if (!firstStop || !lastStop) {
-          return "linear-gradient(" + CssFloatToString(ang) + "deg," + CSSStops(g->colorStops) +
-                 ")";
+          return "linear-gradient(" + CssFloatToString(ang) + "deg," +
+                 CSSStops(g->colorStops, _ctx) + ")";
         }
         std::string stops;
         size_t firstIndex = 0;
         if (startT > 0.0f) {
-          stops += ColorToRGBA(firstStop->color) + " 0%," + ColorToRGBA(firstStop->color) + " " +
+          stops += _ctx->boundColor(firstStop, nullptr, firstStop->color) + " 0%," +
+                   _ctx->boundColor(firstStop, nullptr, firstStop->color) + " " +
                    CssFloatToString(startT * 100.0f) + "%";
           float mapped0 = startT + g->colorStops[0]->offset * (endT - startT);
           if (std::abs(mapped0 - startT) <= GRADIENT_MAPPING_EPSILON) {
@@ -132,22 +134,22 @@ std::string HTMLWriter::buildLinearGradientCSS(const LinearGradient* g, float bo
           if (!stops.empty()) {
             stops += ",";
           }
-          stops +=
-              ColorToRGBA(g->colorStops[i]->color) + " " + CssFloatToString(mapped * 100.0f) + "%";
+          stops += _ctx->boundColor(g->colorStops[i], nullptr, g->colorStops[i]->color) + " " +
+                   CssFloatToString(mapped * 100.0f) + "%";
         }
         if (endT < 1.0f) {
           float mappedLast = startT + g->colorStops.back()->offset * (endT - startT);
           if (std::abs(mappedLast - endT) > GRADIENT_MAPPING_EPSILON) {
-            stops +=
-                "," + ColorToRGBA(lastStop->color) + " " + CssFloatToString(endT * 100.0f) + "%";
+            stops += "," + _ctx->boundColor(lastStop, nullptr, lastStop->color) + " " +
+                     CssFloatToString(endT * 100.0f) + "%";
           }
-          stops += "," + ColorToRGBA(lastStop->color) + " 100%";
+          stops += "," + _ctx->boundColor(lastStop, nullptr, lastStop->color) + " 100%";
         }
         return "linear-gradient(" + CssFloatToString(ang) + "deg," + stops + ")";
       }
     }
   }
-  return "linear-gradient(" + CssFloatToString(ang) + "deg," + CSSStops(g->colorStops) + ")";
+  return "linear-gradient(" + CssFloatToString(ang) + "deg," + CSSStops(g->colorStops, _ctx) + ")";
 }
 
 std::string HTMLWriter::buildRadialGradientCSS(const RadialGradient* g, float boxLeft, float boxTop,
@@ -173,10 +175,10 @@ std::string HTMLWriter::buildRadialGradientCSS(const RadialGradient* g, float bo
                           !FloatNearlyZero(boxWidth - boxHeight))) {
     return "radial-gradient(ellipse " + CssFloatToString(rx) + "px " + CssFloatToString(ry) +
            "px at " + CssFloatToString(c.x) + "px " + CssFloatToString(c.y) + "px," +
-           CSSStops(g->colorStops) + ")";
+           CSSStops(g->colorStops, _ctx) + ")";
   }
   return "radial-gradient(circle " + CssFloatToString(rx) + "px at " + CssFloatToString(c.x) +
-         "px " + CssFloatToString(c.y) + "px," + CSSStops(g->colorStops) + ")";
+         "px " + CssFloatToString(c.y) + "px," + CSSStops(g->colorStops, _ctx) + ")";
 }
 
 std::string HTMLWriter::buildConicGradientCSS(const ConicGradient* g, float boxLeft, float boxTop,
@@ -199,18 +201,18 @@ std::string HTMLWriter::buildConicGradientCSS(const ConicGradient* g, float boxL
   float sweepRange = g->endAngle - g->startAngle;
   if (FloatNearlyZero(sweepRange - 360.0f)) {
     return "conic-gradient(from " + CssFloatToString(cssStartAng) + "deg at " +
-           CssFloatToString(c.x) + "px " + CssFloatToString(c.y) + "px," + CSSStops(g->colorStops) +
-           ")";
+           CssFloatToString(c.x) + "px " + CssFloatToString(c.y) + "px," +
+           CSSStops(g->colorStops, _ctx) + ")";
   }
   float cssOrigin = 90.0f + matRotation;
   float cssEndAng = g->endAngle + 90.0f + matRotation;
   std::string firstColor = "transparent";
   std::string lastColor = "transparent";
   if (!g->colorStops.empty() && g->colorStops.front()) {
-    firstColor = ColorToRGBA(g->colorStops.front()->color);
+    firstColor = _ctx->boundColor(g->colorStops.front(), nullptr, g->colorStops.front()->color);
   }
   if (!g->colorStops.empty() && g->colorStops.back()) {
-    lastColor = ColorToRGBA(g->colorStops.back()->color);
+    lastColor = _ctx->boundColor(g->colorStops.back(), nullptr, g->colorStops.back()->color);
   }
   std::string stops;
   stops += lastColor + " " + CssFloatToString(cssOrigin) + "deg";
@@ -227,7 +229,7 @@ std::string HTMLWriter::buildConicGradientCSS(const ConicGradient* g, float boxL
       continue;
     }
     stops += ',';
-    stops += ColorToRGBA(g->colorStops[i]->color);
+    stops += _ctx->boundColor(g->colorStops[i], nullptr, g->colorStops[i]->color);
     float angle = cssStartAng + g->colorStops[i]->offset * sweepRange;
     stops += ' ' + CssFloatToString(angle) + "deg";
   }
@@ -252,10 +254,10 @@ std::string HTMLWriter::buildDiamondGradientCSS(const DiamondGradient* g, float 
   if (!FloatNearlyZero(rx - ry)) {
     return "radial-gradient(ellipse " + CssFloatToString(rx) + "px " + CssFloatToString(ry) +
            "px at " + CssFloatToString(c.x) + "px " + CssFloatToString(c.y) + "px," +
-           CSSStops(g->colorStops) + ")";
+           CSSStops(g->colorStops, _ctx) + ")";
   }
   return "radial-gradient(circle " + CssFloatToString(rx) + "px at " + CssFloatToString(c.x) +
-         "px " + CssFloatToString(c.y) + "px," + CSSStops(g->colorStops) + ")";
+         "px " + CssFloatToString(c.y) + "px," + CSSStops(g->colorStops, _ctx) + ")";
 }
 
 std::string HTMLWriter::colorToCSS(const ColorSource* src, float* outAlpha, float boxLeft,
@@ -355,6 +357,19 @@ std::string HTMLWriter::colorToSVGFill(const ColorSource* src, float* outAlpha, 
     }
     return "none";
   }
+  struct DefsScope {
+    HTMLBuilder*& sink;
+    HTMLBuilder* previous;
+    ~DefsScope() {
+      sink = previous;
+    }
+  } scope{_defs, _defs};
+  auto type = src->nodeType();
+  if (_ctx->localPaintDefs &&
+      (type == NodeType::LinearGradient || type == NodeType::RadialGradient ||
+       type == NodeType::ConicGradient || type == NodeType::DiamondGradient) &&
+      d2c::ColorBinding::HasBoundStop(static_cast<const Gradient*>(src)))
+    _defs = _ctx->localPaintDefs;
   if (src->nodeType() == NodeType::SolidColor) {
     auto sc = static_cast<const SolidColor*>(src);
     if (outAlpha) {
@@ -421,7 +436,7 @@ std::string HTMLWriter::colorToSVGFill(const ColorSource* src, float* outAlpha, 
     std::string cssGrad;
     if (FloatNearlyZero(sweepRange - 360.0f)) {
       cssGrad = "conic-gradient(from " + CssFloatToString(cssStartAng) + "deg at " + cxStr + " " +
-                cyStr + "," + CSSStops(g->colorStops) + ")";
+                cyStr + "," + CSSStops(g->colorStops, _ctx) + ")";
     } else {
       std::string stops;
       bool first = true;
@@ -433,7 +448,7 @@ std::string HTMLWriter::colorToSVGFill(const ColorSource* src, float* outAlpha, 
           stops += ',';
         }
         first = false;
-        stops += ColorToRGBA(g->colorStops[i]->color);
+        stops += _ctx->boundColor(g->colorStops[i], nullptr, g->colorStops[i]->color);
         float angle = cssStartAng + g->colorStops[i]->offset * sweepRange;
         stops += ' ' + CssFloatToString(angle) + "deg";
       }
@@ -473,8 +488,10 @@ std::string HTMLWriter::colorToSVGFill(const ColorSource* src, float* outAlpha, 
       _defs->openTag("stop");
       AddColorStopId(*_defs, *_ctx, stop);
       _defs->addAttr("offset", CssFloatToString(stop->offset));
-      _defs->addAttr("stop-color", ColorToSVGHex(stop->color));
-      if (stop->color.alpha < 1.0f) {
+      _defs->addAttr("stop-color", (_ctx->colorBindings && d2c::ColorBinding::Read(stop)
+                                        ? _ctx->boundColor(stop, nullptr, stop->color)
+                                        : ColorToSVGHex(stop->color)));
+      if (stop->color.alpha < 1.0f && !(_ctx->colorBindings && d2c::ColorBinding::Read(stop))) {
         _defs->addAttr("stop-opacity", CssFloatToString(stop->color.alpha));
       }
       _defs->closeTagSelfClosing();
@@ -604,8 +621,10 @@ void HTMLWriter::writeSVGGradientDefInto(HTMLBuilder& builder, const ColorSource
       builder.openTag("stop");
       AddColorStopId(builder, *_ctx, stop);
       builder.addAttr("offset", CssFloatToString(stop->offset));
-      builder.addAttr("stop-color", ColorToSVGHex(stop->color));
-      if (stop->color.alpha < 1.0f) {
+      builder.addAttr("stop-color", (_ctx->colorBindings && d2c::ColorBinding::Read(stop)
+                                         ? _ctx->boundColor(stop, nullptr, stop->color)
+                                         : ColorToSVGHex(stop->color)));
+      if (stop->color.alpha < 1.0f && !(_ctx->colorBindings && d2c::ColorBinding::Read(stop))) {
         builder.addAttr("stop-opacity", CssFloatToString(stop->color.alpha));
       }
       builder.closeTagSelfClosing();
@@ -638,8 +657,10 @@ void HTMLWriter::writeSVGGradientDefInto(HTMLBuilder& builder, const ColorSource
       builder.openTag("stop");
       AddColorStopId(builder, *_ctx, stop);
       builder.addAttr("offset", CssFloatToString(stop->offset));
-      builder.addAttr("stop-color", ColorToSVGHex(stop->color));
-      if (stop->color.alpha < 1.0f) {
+      builder.addAttr("stop-color", (_ctx->colorBindings && d2c::ColorBinding::Read(stop)
+                                         ? _ctx->boundColor(stop, nullptr, stop->color)
+                                         : ColorToSVGHex(stop->color)));
+      if (stop->color.alpha < 1.0f && !(_ctx->colorBindings && d2c::ColorBinding::Read(stop))) {
         builder.addAttr("stop-opacity", CssFloatToString(stop->color.alpha));
       }
       builder.closeTagSelfClosing();

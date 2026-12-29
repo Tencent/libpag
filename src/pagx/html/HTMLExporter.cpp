@@ -16,73 +16,28 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "pagx/HTMLExporter.h"
 #include <algorithm>
 #include <cctype>
-#include <cstddef>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include "pagx/PAGXExporter.h"
 #include "pagx/html/HTMLAnimationWriter.h"
 #include "pagx/html/HTMLBuilder.h"
+#include "pagx/html/HTMLPage.h"
+#include "pagx/html/HTMLResourceLocator.h"
+#include "pagx/html/HTMLStructure.h"
 #include "pagx/html/HTMLStyleExtractor.h"
 #include "pagx/html/HTMLTextureFilterRenderer.h"
 #include "pagx/html/HTMLWriter.h"
-#if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
-#include "pagx/utils/MemZipWriter.h"
-#endif
+#include "pagx/html/d2c/D2CEmitter.h"
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/utils/ExporterUtils.h"
-#include "pagx/utils/OutputView.h"
 #include "pagx/utils/StringParser.h"
 #include "pagx/utils/Woff2FontGenerator.h"
 
 namespace pagx {
-
-static bool PreserveResourceEntries(const std::filesystem::path& previous,
-                                    const std::filesystem::path& staged, std::error_code& error) {
-  std::filesystem::directory_iterator entries(previous, error);
-  if (error) {
-    return false;
-  }
-  const std::filesystem::directory_iterator end = {};
-  while (entries != end) {
-    const auto source = entries->path();
-    const auto destination = staged / source.filename();
-    const auto sourceStatus = entries->symlink_status(error);
-    if (error) {
-      return false;
-    }
-    const auto destinationStatus = std::filesystem::symlink_status(destination, error);
-    if (error == std::errc::no_such_file_or_directory) {
-      error.clear();
-    } else if (error) {
-      return false;
-    }
-    if (!std::filesystem::exists(destinationStatus)) {
-      std::filesystem::copy(
-          source, destination,
-          std::filesystem::copy_options::recursive | std::filesystem::copy_options::copy_symlinks,
-          error);
-      if (error) {
-        return false;
-      }
-    } else if (std::filesystem::is_directory(sourceStatus) &&
-               std::filesystem::is_directory(destinationStatus) &&
-               !PreserveResourceEntries(source, destination, error)) {
-      return false;
-    }
-    entries.increment(error);
-    if (error) {
-      return false;
-    }
-  }
-  return true;
-}
 
 //==============================================================================
 // Coordinate rounding
@@ -237,26 +192,18 @@ static std::string RoundCoordinatesInHTML(const std::string& html) {
 // ToHTML / ToFile
 //==============================================================================
 
-static std::string WrapAsHTMLDocument(const std::string& fragment, float width, float height) {
-  auto w = CssFloatToString(width);
-  auto h = CssFloatToString(height);
-  std::string bodyStyle = "margin:0;padding:0;width:" + w + "px;height:" + h +
-                          "px;overflow:auto;font-family:sans-serif";
-  std::string viewportStyle =
-      "position:relative;width:" + w + "px;height:" + h + "px;overflow:visible";
-  std::string result = "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n";
-  result += "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n";
-  // Keep the exported document at the composition's original size. Browsers expose the page
-  // scrollbars when the viewport is smaller, while the HTML subset parser still sees absolute
-  // body/canvas dimensions.
-  result += "<style>\n";
-  result += "html { margin:0;padding:0;min-width:" + w + "px;min-height:" + h + "px }\n";
-  result += "body { " + bodyStyle + " }\n";
-  result += "</style>\n</head>\n<body>\n";
-  result += "<div data-pagx-viewport style=\"" + viewportStyle + "\">\n";
-  result += fragment + "\n</div>\n";
-  result += "</body>\n</html>\n";
-  return result;
+static std::string FinishHTMLPage(const HTMLPageContent& page, HTMLOutputMode mode) {
+  if (mode == HTMLOutputMode::Fragment) {
+    auto contents = page.head + (page.head.empty() ? "" : "\n") + page.body;
+    return page.scopeAttribute.empty()
+               ? contents
+               : "<div" + page.scopeAttribute + ">\n" + contents + "</div>\n";
+  }
+  auto language = page.language.empty() ? "" : " lang=\"" + page.language + "\"";
+  return "<!DOCTYPE html>\n<html" + language +
+         ">\n<head>\n<meta charset=\"utf-8\"/>\n"
+         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n" +
+         page.head + "\n</head>\n<body>\n" + page.body + "\n</body>\n</html>\n";
 }
 
 namespace {
@@ -331,22 +278,38 @@ void CollectSharedMaskBakeScopes(const PAGXDocument& document, HTMLWriterContext
   }
 }
 
-std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter::Options& options,
-                      bool bakeUnsupported, HTMLWriterContext& ctx, bool exportAnimations,
-                      std::string* errorMsg = nullptr) {
-  if (!doc.isLayoutApplied()) {
-    doc.applyLayout();
+}  // namespace
+
+static HTMLPageContent BuildRenderedPage(PAGXDocument& doc, const d2c::Frame& frame,
+                                         HTMLOutputMode mode, const HTMLExportRequest& request,
+                                         HTMLWriterContext& ctx, d2c::Converter* converter,
+                                         HTMLD2CFrameReport& report, bool exportAnimations,
+                                         std::string* errorMsg) {
+  const auto options = NormalizeHTMLExportOptions(request.rendering);
+  ctx.colorBindings = request.colorBindings;
+  ctx.preserveColorFallbacks = request.colorBindings && request.graphics == HTMLGraphicsMode::Handoff;
+  ctx.svgSymbols = request.svgIcons;
+  const bool fragment = mode == HTMLOutputMode::Fragment;
+  ctx.scope = request.scopeId;
+  if (fragment && ctx.scope.empty() && (HTMLStructure::Enabled(request) || request.sourceMap)) {
+    ctx.scope = "p" + StableId(PAGXExporter::ToXML(doc) + "#" + std::to_string(frame.index));
   }
-  if (!doc.isLayoutApplied() || doc.hasUnresolvedImports()) {
-    return {};
+  std::optional<HTMLStructure> structure;
+  if (HTMLStructure::Enabled(request)) {
+    structure.emplace(doc, frame, request, converter, ctx);
+    ctx.structure = &*structure;
   }
+  ctx.pageRoot = frame.layer;
+  ctx.pageOrigin = {frame.bounds.x, frame.bounds.y};
+  ctx.docWidth = frame.bounds.width;
+  ctx.docHeight = frame.bounds.height;
+  ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
 
   HTMLAnimationSession animSession(doc, ctx, exportAnimations);
 
-  // Pre-pass: for every compatible PlusDarker Layer, render a cropped backdrop PNG with the layer
-  // temporarily hidden. The resulting base64 data URLs are consumed by writeLayer below to emit an
-  // SVG filter (feImage + feComposite arithmetic) that matches tgfx PlusDarker pixel-for-pixel.
-  HTMLPlusDarkerRenderer::RenderAll(doc, &ctx, ctx.plusDarkerBackdrops);
+  // Sample the preceding paint for each compatible PlusDarker occurrence on this page.
+  // The layer writer embeds each sample in its arithmetic SVG filter.
+  HTMLPlusDarkerRenderer::RenderAll(doc, &ctx);
 
   // Pre-pass: build WOFF2 fonts for embedded vector fonts. Each Font resource that contains
   // only vector glyphs (Glyph.path, no Glyph.image) is converted to a minimal OpenType-CFF
@@ -367,7 +330,7 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
       continue;
     }
     std::string fontId = ctx.nextId("f");
-    auto result = BuildWoff2FromFont(font, fontId);
+    auto result = BuildWoff2FromFont(font, fontId, structure ? structure->aliases(font) : nullptr);
     if (result.woff2Data.empty()) {
       continue;
     }
@@ -390,7 +353,7 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
   if (ctx.animationsActive) {
     HTMLTextureFilterRenderer::CollectAnimatedTextureLayers(doc, &ctx);
   }
-  if (bakeUnsupported) {
+  if (options.bakeUnsupported) {
     HTMLTextureFilterRenderer::RenderAll(doc, &ctx, ctx.rasterScale, &ctx.bakedTextureLayers);
   }
 
@@ -399,22 +362,27 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
   HTMLWriter writer(&defs, &ctx, &doc);
 
   // Root div
-  std::string rootStyle = "position:relative;width:" + CssFloatToString(doc.width) +
-                          "px;height:" + CssFloatToString(doc.height) + "px;overflow:hidden";
+  std::string rootStyle = "position:relative;width:" + CssFloatToString(ctx.docWidth) +
+                          "px;height:" + CssFloatToString(ctx.docHeight) + "px;overflow:hidden";
   html.openTag("div");
   html.addAttr("data-pagx-version", "1.0");
+
   html.addAttr("style", rootStyle);
   html.closeTagStart();
 
   // Render layers into body content
   HTMLBuilder body(1, 4096);
-  for (auto* layer : doc.layers) {
-    // A layer referenced as another layer's mask is a clip shape, not content. Importers keep it
-    // visible for downstream consumers, so the visibility check alone cannot skip it.
-    if (ctx.maskReferenceLayers.count(layer) != 0) {
-      continue;
+  if (frame.layer) {
+    writer.writeLayer(body, frame.layer);
+  } else {
+    for (size_t i = 0; i < doc.layers.size(); ++i) {
+      auto* layer = doc.layers[i];
+      if (structure) structure->beginChild(body, nullptr, i);
+      // A layer referenced as another layer's mask is a clip shape, not content. Importers keep it
+      // visible for downstream consumers, so the visibility check alone cannot skip it.
+      if (!ctx.maskReferenceLayers.count(layer)) writer.writeLayer(body, layer);
+      if (structure) structure->endChild(body, nullptr, i);
     }
-    writer.writeLayer(body, layer);
   }
   std::string bodyStr = body.release();
 
@@ -451,14 +419,6 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
     }
   }
 
-  // Insert @font-face rules for embedded WOFF2 fonts
-  if (!fontFaceRules.empty()) {
-    html.openTag("style");
-    html.closeTagStart();
-    html.addRawContent(fontFaceRules);
-    html.closeTag();  // </style>
-  }
-
   if (!animationCss.empty()) {
     html.openTag("style");
     html.closeTagStart();
@@ -467,338 +427,111 @@ std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter
   }
 
   html.addRawContent(bodyStr);
+  if (ctx.sources) html.addRawContent(ctx.sources->html());
 
   html.closeTag();  // </div>
 
   std::string nativeHTML = RoundCoordinatesInHTML(html.release());
 
+  HTMLPageContent page;
+  std::string sharedStyles;
   if (options.extractStyleSheet) {
-    nativeHTML = HTMLStyleExtractor::Extract(nativeHTML);
+    std::string selectorPrefix, classPrefix;
+    if (!ctx.scope.empty()) {
+      if (fragment) selectorPrefix = "[data-pagx-scope=\"" + ctx.scope + "\"] ";
+      else classPrefix = "pagx-" + ctx.scope + "-";
+    }
+    auto extracted = HTMLStyleExtractor::ExtractStyles(nativeHTML, selectorPrefix, classPrefix);
+    nativeHTML = std::move(extracted.markup);
+    sharedStyles = std::move(extracted.styleBlock);
+    report.cssClasses = extracted.classCount;
   }
 
-  std::string result = nativeHTML;
-
-  if (mode == HTMLOutputMode::FullDocument) {
-    result = WrapAsHTMLDocument(result, doc.width, doc.height);
+  auto w = CssFloatToString(ctx.docWidth), h = CssFloatToString(ctx.docHeight);
+  report.fit = request.fit == HTMLD2CFit::Auto
+                   ? (ctx.docWidth <= 750 ? HTMLD2CFit::Rem : HTMLD2CFit::Scale)
+                   : request.fit;
+  if (structure) nativeHTML += structure->finish();
+  if (request.googleFonts || !request.fontCSS.empty()) {
+    page.head += FontLinks(
+        request, structure ? structure->fontWeights : std::map<std::string, std::set<int>>{});
   }
-
-  return result;
+  if (report.fit != HTMLD2CFit::None) {
+    auto cap = (report.fit == HTMLD2CFit::Vw || report.fit == HTMLD2CFit::Rem)
+                   ? std::max(1.f, 750.f / ctx.docWidth)
+                   : 1.f;
+    auto unit = fragment ? "100cqw" : "100vw";
+    std::string measure =
+        "min(" + CssFloatToString(cap * 100) + "px,calc(" + unit + " * 100 / " + w + "))";
+    if (!fragment && report.fit == HTMLD2CFit::Rem) {
+      page.head += "<style>html{font-size:" + measure + "}</style>\n";
+      measure = "1rem";
+    }
+    page.body =
+        "<div data-pagx-fit=\"\" style=\"container-type:inline-size;overflow:hidden\">"
+        "<i aria-hidden=\"true\" style=\"position:absolute;visibility:hidden;width:" +
+        measure + "\"></i><div style=\"width:" + w + "px;transform-origin:0 0\">" + nativeHTML +
+        "</div><script>(function(){const host=document.currentScript.parentElement,"
+        "probe=host.firstElementChild,page=probe.nextElementSibling;function fit(){"
+        "const k=probe.getBoundingClientRect().width/100;" +
+        (report.fit == HTMLD2CFit::Scale ? std::string("page.style.transform='scale('+k+')';host."
+                                                       "style.height=page.offsetHeight*k+'px';")
+                                         : std::string("page.style.zoom=k;")) +
+        "}fit();if(window.ResizeObserver){const o=new "
+        "ResizeObserver(fit);o.observe(probe);o.observe(page)}"
+        "else addEventListener('resize',fit)})();</script></div>";
+    if (!fragment) page.head += "<style>body{margin:0;font-family:sans-serif}</style>";
+  } else if (!fragment) {
+    page.head += "<style>\nhtml { margin:0;padding:0;min-width:" + w + "px;min-height:" + h +
+                 "px }\nbody { margin:0;padding:0;width:" + w + "px;height:" + h +
+                 "px;overflow:auto;font-family:sans-serif }\n</style>";
+    page.body = "<div data-pagx-viewport=\"\" style=\"position:relative;width:" + w +
+                "px;height:" + h + "px;overflow:visible\">\n" + nativeHTML + "\n</div>";
+  } else
+    page.body = std::move(nativeHTML);
+  if (!fontFaceRules.empty()) page.head += "<style>\n" + fontFaceRules + "</style>\n";
+  page.head += sharedStyles;
+  if (!ctx.scope.empty()) {
+    auto attr = " data-pagx-scope=\"" + ctx.scope + "\"";
+    if (fragment) page.scopeAttribute = attr;
+    else
+      page.body = "<div" + attr + ">" + page.body + "</div>";
+  }
+  return page;
 }
 
-// Writes the document's assets into `writeDir` and returns the markup that references them under
-// `urlPrefix`. The two are separate so a caller can stage the assets somewhere else than where the
-// html will finally point.
-std::string BuildHTMLForDirectory(PAGXDocument& doc, const std::string& writeDir,
-                                  const std::string& urlPrefix, HTMLOutputMode mode,
-                                  const HTMLExporter::Options& options, bool exportAnimations,
-                                  bool bakeUnsupported, std::string* errorMsg = nullptr,
-                                  std::vector<std::string>* warnings = nullptr) {
-  HTMLWriterContext ctx;
-  ctx.docWidth = doc.width;
-  ctx.docHeight = doc.height;
-  ctx.staticImgDir = writeDir;
-  ctx.staticImgUrlPrefix = urlPrefix;
-  ctx.rasterScale = std::clamp(options.rasterScale, 0.01f, 4.0f);
-  ctx.warnings = warnings;
-
-  return BuildHTML(doc, mode, options, bakeUnsupported, ctx, exportAnimations, errorMsg);
-}
-
-HTMLExportOptions NormalizeHTMLExportOptions(const HTMLExportOptions& options) {
-  HTMLExportOptions result = {};
-  result.rasterScale =
-      ReadExportOption(options, offsetof(HTMLExportOptions, rasterScale), result.rasterScale);
-  result.extractStyleSheet = ReadExportOption(
-      options, offsetof(HTMLExportOptions, extractStyleSheet), result.extractStyleSheet);
-  result.bakeUnsupported = ReadExportOption(options, offsetof(HTMLExportOptions, bakeUnsupported),
-                                            result.bakeUnsupported);
-  return result;
-}
-
-}  // namespace
-
-std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
-                                 HTMLOutputMode mode, const Options& options, std::string* errorMsg,
-                                 std::vector<std::string>* warnings) {
-  return ToHTML(doc, resourceDir, mode, options, false, errorMsg, warnings);
-}
-
-std::string HTMLExporter::ToHTML(PAGXDocument& doc, const std::string& resourceDir,
-                                 HTMLOutputMode mode, const Options& options, bool exportAnimations,
-                                 std::string* errorMsg, std::vector<std::string>* warnings) {
-  if (!CheckOutputViewExportSupport(doc, "HTML", errorMsg)) {
-    return {};
-  }
-  if (resourceDir.empty()) {
-    if (errorMsg) {
-      *errorMsg = "resourceDir must not be empty.";
+std::string BuildHTML(PAGXDocument& doc, const d2c::Frame& frame, HTMLOutputMode mode,
+                      const HTMLExportRequest& request, HTMLWriterContext& ctx,
+                      d2c::Converter* converter, HTMLD2CFrameReport& report, bool exportAnimations,
+                      std::string* errorMsg) {
+  HTMLPageContent page;
+  // The complete authored handoff preset has a public component-class and asset-slot contract.
+  // Other combinations keep the native layer writer, including selectively requested slots.
+  if (request.graphics == HTMLGraphicsMode::Handoff && request.text == HTMLTextMode::Authored &&
+      request.layout == HTMLLayoutMode::Infer && request.semantics && request.controls &&
+      request.sourceMap && request.colorBindings) {
+    if (exportAnimations) {
+      ctx.addWarning(
+          "HTMLExporter: warning: CSS animations are unavailable for D2C handoff pages.");
     }
-    std::cerr << "HTMLExporter::ToHTML: resourceDir must not be empty. "
-                 "Use HTMLExporter::ToFile for automatic resource-directory derivation."
-              << std::endl;
-    return {};
-  }
-  if (!std::filesystem::path(resourceDir).is_absolute()) {
-    if (errorMsg) {
-      *errorMsg = "resourceDir must be an absolute path, got '" + resourceDir + "'.";
+    auto tree = converter->buildPage(frame, report);
+    d2c::SourceMap sources(converter->sourceRoot(frame.layer, report), doc.layers, *converter);
+    d2c::Assets assets(ctx);
+    d2c::Emitter handoff(request, report, assets, sources);
+    page = handoff.content(tree, mode);
+    if (!assets.error.empty()) ctx.resourceError = assets.error;
+  } else {
+    std::optional<d2c::SourceMap> sources;
+    if (request.sourceMap) {
+      sources.emplace(converter->sourceRoot(frame.layer, report), doc.layers, *converter);
+      ctx.sources = &*sources;
     }
-    std::cerr << "HTMLExporter::ToHTML: resourceDir must be an absolute path, got '" << resourceDir
-              << "'." << std::endl;
-    return {};
+    page = BuildRenderedPage(doc, frame, mode, request, ctx, converter, report, exportAnimations,
+                             errorMsg);
+    ctx.sources = nullptr;
+    if (page.body.empty()) return {};
   }
-  // Resolve symlinks to prevent path-traversal attacks via symlinked directories.
-  std::error_code canonEc;
-  auto canonicalDir = std::filesystem::weakly_canonical(resourceDir, canonEc);
-  if (canonEc) {
-    if (errorMsg) {
-      *errorMsg = "resourceDir path cannot be resolved: " + canonEc.message();
-    }
-    return {};
-  }
-  // Derive the URL prefix used by <img src=...> from the resource directory's basename. This
-  // assumes the caller will write the returned HTML string to a file located in resourceDir's
-  // parent directory (ToFile enforces this layout automatically).
-  auto resourceDirPath = std::filesystem::path(resourceDir);
-  std::string urlPrefix = resourceDirPath.filename().string();
-  if (!urlPrefix.empty()) {
-    urlPrefix += '/';
-  }
-
-  auto normalized = NormalizeHTMLExportOptions(options);
-  return BuildHTMLForDirectory(doc, resourceDir, urlPrefix, mode, normalized, exportAnimations,
-                               normalized.bakeUnsupported, errorMsg, warnings);
-}
-
-bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
-                          const Options& options, std::string* errorMsg,
-                          std::vector<std::string>* warnings) {
-  return ToFile(document, filePath, options, false, errorMsg, warnings);
-}
-
-bool HTMLExporter::ToFile(PAGXDocument& document, const std::string& filePath,
-                          const Options& options, bool exportAnimations, std::string* errorMsg,
-                          std::vector<std::string>* warnings) {
-  if (!CheckOutputViewExportSupport(document, "HTML", errorMsg)) {
-    return false;
-  }
-  // Derive the resource directory as a sibling of the HTML file named after its stem:
-  // "/tmp/abc.html" → resourceDir = "/tmp/abc".
-  auto htmlPath = std::filesystem::absolute(std::filesystem::path(filePath));
-  auto stem = htmlPath.stem().string();
-  if (stem.empty()) {
-    if (errorMsg) {
-      *errorMsg = "filePath must have a non-empty stem: " + filePath;
-    }
-    std::cerr << "HTMLExporter::ToFile: filePath must have a non-empty stem: " << filePath
-              << std::endl;
-    return false;
-  }
-  auto parentDir = htmlPath.parent_path();
-  auto resourceDir = parentDir / stem;
-
-  if (!parentDir.empty() && !std::filesystem::exists(parentDir)) {
-    std::error_code dirEc = {};
-    std::filesystem::create_directories(parentDir, dirEc);
-    if (dirEc) {
-      if (errorMsg) {
-        *errorMsg = "failed to create directory: " + parentDir.string();
-      }
-      return false;
-    }
-  }
-
-  // The export writes fonts and rasterized assets while it builds the markup, and it can still fail
-  // afterwards (a channel the animation writer cannot express). Staging the assets keeps such a
-  // failure from leaving a half-written resource folder next to the previous html, and from
-  // overwriting that folder's contents before the new html exists. The staging directory is a
-  // sibling of the final one, so moving it into place never crosses a filesystem.
-  auto stagingDir = parentDir / (stem + ".tmp");
-  auto backupDir = parentDir / (stem + ".bak");
-  auto htmlStaging = parentDir / (stem + ".html.tmp");
-  std::error_code ec = {};
-  // These three names belong to this export only while it runs. Something already sitting there was
-  // not produced by us, so removing it would delete a stranger's file; refusing is the safe answer.
-  for (const auto& reserved : {stagingDir, backupDir, htmlStaging}) {
-    if (std::filesystem::exists(reserved)) {
-      if (errorMsg) {
-        *errorMsg = "refusing to overwrite an existing path: " + reserved.string();
-      }
-      return false;
-    }
-  }
-
-  // ToFile always produces a full HTML document (standalone file needs DOCTYPE). The markup has to
-  // reference the final directory name, not the staging one.
-  auto normalized = NormalizeHTMLExportOptions(options);
-  auto html = BuildHTMLForDirectory(document, stagingDir.string(), stem + "/",
-                                    HTMLOutputMode::FullDocument, normalized, exportAnimations,
-                                    normalized.bakeUnsupported, errorMsg, warnings);
-  if (html.empty()) {
-    std::filesystem::remove_all(stagingDir, ec);
-    if (errorMsg && errorMsg->empty()) {
-      *errorMsg = "document produced no HTML output.";
-    }
-    return false;
-  }
-  {
-    // The previous html stays untouched until this one is complete: writing straight to `filePath`
-    // truncated it first, so a failure in the middle left the caller with neither version.
-    std::ofstream file(htmlStaging, std::ios::binary);
-    if (!file) {
-      std::error_code cleanupEc = {};
-      std::filesystem::remove_all(stagingDir, cleanupEc);
-      if (errorMsg) {
-        *errorMsg = "failed to write file: " + htmlStaging.string();
-      }
-      return false;
-    }
-    file.write(html.data(), static_cast<std::streamsize>(html.size()));
-    file.flush();
-    if (!file.good()) {
-      file.close();
-      std::error_code cleanupEc = {};
-      std::filesystem::remove(htmlStaging, cleanupEc);
-      std::filesystem::remove_all(stagingDir, cleanupEc);
-      if (errorMsg) {
-        *errorMsg = "write error after opening file: " + htmlStaging.string();
-      }
-      return false;
-    }
-  }
-
-  // A document that wrote no assets leaves no staging directory: keep whatever the previous export
-  // produced rather than creating an empty folder or deleting a folder this export never filled.
-  if (!std::filesystem::exists(stagingDir)) {
-    std::error_code publishEc = {};
-    std::filesystem::rename(htmlStaging, filePath, publishEc);
-    if (publishEc) {
-      std::error_code cleanupEc = {};
-      std::filesystem::remove(htmlStaging, cleanupEc);
-      if (errorMsg) {
-        *errorMsg = "failed to move the html into place: " + publishEc.message();
-      }
-      return false;
-    }
-    return true;
-  }
-  // Move the staged assets into place, keeping the previous folder until the new one is there.
-  const bool hadResources = std::filesystem::exists(resourceDir);
-  if (hadResources) {
-    // The directory is shared with whatever else the caller keeps there: this export only owns the
-    // files it just staged. Carrying the rest over keeps a `keep.txt` the user put beside the assets
-    // from disappearing because a new export happened.
-    std::error_code mergeEc = {};
-    if (!PreserveResourceEntries(resourceDir, stagingDir, mergeEc)) {
-      std::error_code cleanupEc = {};
-      std::filesystem::remove_all(stagingDir, cleanupEc);
-      std::filesystem::remove(htmlStaging, cleanupEc);
-      if (errorMsg) {
-        *errorMsg = "failed to preserve existing resources: " + mergeEc.message();
-      }
-      return false;
-    }
-    std::filesystem::rename(resourceDir, backupDir, ec);
-    if (ec) {
-      std::error_code cleanupEc = {};
-      std::filesystem::remove_all(stagingDir, cleanupEc);
-      std::filesystem::remove(htmlStaging, cleanupEc);
-      if (errorMsg) {
-        *errorMsg = "failed to replace the resource directory: " + ec.message();
-      }
-      return false;
-    }
-  }
-  std::filesystem::rename(stagingDir, resourceDir, ec);
-  if (ec) {
-    std::error_code restoreEc = {};
-    if (hadResources) {
-      std::filesystem::rename(backupDir, resourceDir, restoreEc);
-    }
-    std::error_code cleanupEc = {};
-    std::filesystem::remove_all(stagingDir, cleanupEc);
-    std::filesystem::remove(htmlStaging, cleanupEc);
-    if (errorMsg) {
-      *errorMsg = "failed to move the resource directory into place: " + ec.message();
-    }
-    return false;
-  }
-  // The markup is published last: until this point the previous html and its assets were both intact,
-  // so a failure here can put that pair back instead of leaving a new html next to old resources.
-  {
-    std::error_code publishEc = {};
-    std::filesystem::rename(htmlStaging, filePath, publishEc);
-    if (publishEc) {
-      std::error_code restoreEc = {};
-      std::filesystem::remove_all(resourceDir, restoreEc);
-      if (hadResources) {
-        std::filesystem::rename(backupDir, resourceDir, restoreEc);
-      }
-      std::error_code cleanupEc = {};
-      std::filesystem::remove(htmlStaging, cleanupEc);
-      if (errorMsg) {
-        *errorMsg = "failed to move the html into place: " + publishEc.message();
-      }
-      return false;
-    }
-  }
-  if (hadResources) {
-    std::error_code backupEc = {};
-    std::filesystem::remove_all(backupDir, backupEc);
-  }
-  return true;
-}
-
-std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
-                                           std::string* errorMsg,
-                                           std::vector<std::string>* warnings) {
-  return ToData(document, options, false, errorMsg, warnings);
-}
-
-std::shared_ptr<Data> HTMLExporter::ToData(PAGXDocument& document, const Options& options,
-                                           bool exportAnimations, std::string* errorMsg,
-                                           std::vector<std::string>* warnings) {
-  if (!CheckOutputViewExportSupport(document, "HTML", errorMsg)) {
-    return nullptr;
-  }
-#if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
-  auto normalized = NormalizeHTMLExportOptions(options);
-  MemZipWriter zipWriter;
-  HTMLWriterContext ctx;
-  ctx.docWidth = document.width;
-  ctx.docHeight = document.height;
-  ctx.zipWriter = &zipWriter;
-  ctx.staticImgUrlPrefix = "assets/";
-  ctx.rasterScale = std::clamp(normalized.rasterScale, 0.01f, 4.0f);
-  ctx.warnings = warnings;
-
-  auto html = BuildHTML(document, HTMLOutputMode::FullDocument, normalized,
-                        normalized.bakeUnsupported, ctx, exportAnimations, errorMsg);
-  if (html.empty()) {
-    if (errorMsg && errorMsg->empty()) {
-      *errorMsg = "document produced no HTML output.";
-    }
-    return nullptr;
-  }
-  if (!ctx.zipWriteError.empty()) {
-    if (errorMsg) {
-      *errorMsg = "failed to write resource into archive: " + ctx.zipWriteError;
-    }
-    return nullptr;
-  }
-  if (!zipWriter.write("index.html", html.data(), html.size(), errorMsg)) {
-    return nullptr;
-  }
-  return zipWriter.finish(errorMsg);
-#else
-  (void)document;
-  (void)options;
-  (void)warnings;
-  (void)exportAnimations;
-  if (errorMsg) {
-    *errorMsg = "HTML ZIP export requires PAG_BUILD_HTML or PAG_BUILD_PPT.";
-  }
-  return nullptr;
-#endif
+  return FinishHTMLPage(page, mode);
 }
 
 }  // namespace pagx

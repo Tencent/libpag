@@ -643,6 +643,7 @@ class PAGXDocument : public Node {
   friend class OutputViewValidationAccess;
   friend class detail::SpringRawMetadataAccess;
   friend class PAGXImporter;
+  friend class HTMLResourceLocator;
   friend class PAGXExporter;
   friend class TextLayoutContext;
   friend class PAGScene;

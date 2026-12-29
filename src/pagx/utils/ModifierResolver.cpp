@@ -105,7 +105,7 @@ static PathData* MakePathDataFromTGFX(PAGXDocument* doc, const tgfx::Path& tp) {
 // Without this, layoutBounds() reports an empty rect and any later modifier
 // that re-enters PrimitiveToTGFXPath sees renderScale()==0 — collapsing the
 // geometry to the origin and dropping the shape from the output.
-Element* ModifierResolver::makePathFromData(PathData* data) const {
+Path* ModifierResolver::makePathFromData(PathData* data) const {
   auto* p = _doc->makeNode<Path>();
   p->data = data;
   p->position = {0.0f, 0.0f};
@@ -320,6 +320,12 @@ static tgfx::Path PrimitiveToTGFXPath(const Element* el) {
     return ps->type == PolystarType::Polygon ? PolygonToTGFXPath(ps) : StarToTGFXPath(ps);
   }
   return tgfx::Path();
+}
+
+Path* ModifierResolver::transformGeometry(const Element* primitive, const Matrix& matrix) const {
+  auto path = PrimitiveToTGFXPath(primitive);
+  path.transform(ToTGFX(matrix));
+  return makePathFromData(MakePathDataFromTGFX(_doc, path));
 }
 
 //==============================================================================

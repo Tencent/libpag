@@ -17,11 +17,14 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/html/HTMLPlusDarkerRenderer.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <unordered_set>
 #include <vector>
 #include "base/utils/MathUtil.h"
+#include "pagx/HTMLD2COptions.h"
 #include "pagx/PAGXDocument.h"
 #include "pagx/html/HTMLWriter.h"
 #include "pagx/nodes/Layer.h"
@@ -42,23 +45,6 @@ using pag::FloatNearlyZero;
 
 namespace {
 
-// Recursively walks the layer tree, filling parentMap (layer -> its parent, nullptr for roots) and
-// collecting every layer whose blendMode is PlusDarker.
-void CollectPlusDarker(const std::vector<Layer*>& layers, const Layer* parent,
-                       std::unordered_map<const Layer*, const Layer*>& parentMap,
-                       std::vector<Layer*>& outList) {
-  for (auto* layer : layers) {
-    if (!layer) {
-      continue;
-    }
-    parentMap[layer] = parent;
-    if (layer->blendMode == BlendMode::PlusDarker) {
-      outList.push_back(layer);
-    }
-    CollectPlusDarker(layer->children, layer, parentMap, outList);
-  }
-}
-
 // Rejects layers whose semantics the feImage+arithmetic filter cannot express faithfully. These
 // fall back to the existing mix-blend-mode: darken approximation.
 bool CanHandle(const Layer* layer) {
@@ -75,7 +61,7 @@ bool CanHandle(const Layer* layer) {
     return false;
   }
   // Only pure translation is supported; rotation/scale/skew would require transforming the filter
-  // region and we don't do that this turn.
+  // region into the target coordinate system.
   const auto& m = layer->matrix;
   if (!FloatNearlyZero(m.a - 1.0f) || !FloatNearlyZero(m.d - 1.0f) || !FloatNearlyZero(m.b) ||
       !FloatNearlyZero(m.c)) {
@@ -84,49 +70,27 @@ bool CanHandle(const Layer* layer) {
   return true;
 }
 
-// Walks from `target` up its parent chain (using parentMap), accumulating each Layer's resolved
-// local transform and generated layout slot to produce screen-space CSS pixels. Returns false when
-// any ancestor carries a non-translation matrix (caller should fall back).
-bool ComputeScreenBounds(const Layer* target,
-                         const std::unordered_map<const Layer*, const Layer*>& parentMap,
-                         Rect* outBounds) {
-  Rect local = target->layoutBounds();
-  if (local.width <= 0 || local.height <= 0) {
+// LayerBuilder builds the whole document, including layers outside the chosen frame.
+bool CyclicReferences(const PAGXDocument& document) {
+  std::unordered_set<const Layer*> visited, active;
+  std::function<bool(const Layer*)> visit = [&](const Layer* layer) {
+    if (!layer || visited.count(layer)) return false;
+    if (!active.insert(layer).second) return true;
+    const auto hasCycle = [&](const auto& layers) {
+      return std::any_of(layers.begin(), layers.end(), visit);
+    };
+    if (hasCycle(layer->children) || (layer->composition && hasCycle(layer->composition->layers)) ||
+        (layer->externalDoc && hasCycle(layer->externalDoc->layers)))
+      return true;
+    active.erase(layer);
+    visited.insert(layer);
     return false;
-  }
-  auto targetMatrix = BuildLayerMatrix(target);
-  float x = targetMatrix.tx;
-  float y = targetMatrix.ty;
-  auto it = parentMap.find(target);
-  const Layer* cur = it != parentMap.end() ? it->second : nullptr;
-  while (cur != nullptr) {
-    const auto& m = cur->matrix;
-    if (!m.isIdentity() && (!FloatNearlyZero(m.a - 1.0f) || !FloatNearlyZero(m.d - 1.0f) ||
-                            !FloatNearlyZero(m.b) || !FloatNearlyZero(m.c))) {
-      return false;
-    }
-    if (HasLayer3DTransform(cur)) {
-      return false;
-    }
-    auto parentMatrix = BuildLayerMatrix(cur);
-    x += parentMatrix.tx;
-    y += parentMatrix.ty;
-    auto pit = parentMap.find(cur);
-    cur = pit != parentMap.end() ? pit->second : nullptr;
-  }
-  outBounds->x = x;
-  outBounds->y = y;
-  outBounds->width = local.width;
-  outBounds->height = local.height;
-  return true;
+  };
+  return std::any_of(document.layers.begin(), document.layers.end(), visit);
 }
 
-// Renders the whole document (with one Layer already flipped to visible=false) into a Surface
-// sized to `bw*rasterScale x bh*rasterScale`, translated so that screen-space (bx, by) maps to
-// (0,0) in the Surface. Returns the raw PNG bytes so the caller can embed them as a base64 data
-// URL in the generated HTML or write them out through the context.
-bool RenderCroppedBackdrop(const PAGXDocument& doc, tgfx::Context* ctx, float bx, float by,
-                           float bw, float bh, float rasterScale,
+bool RenderCroppedBackdrop(const std::shared_ptr<tgfx::Layer>& layer, tgfx::Context* ctx, float bx,
+                           float by, float bw, float bh, float rasterScale,
                            std::shared_ptr<tgfx::Data>* outEncoded) {
   if (bw <= 0 || bh <= 0) {
     return false;
@@ -136,22 +100,20 @@ bool RenderCroppedBackdrop(const PAGXDocument& doc, tgfx::Context* ctx, float bx
   if (pxW <= 0 || pxH <= 0) {
     return false;
   }
-  auto layer = LayerBuilder::Build(const_cast<PAGXDocument*>(&doc));
-  if (!layer) {
-    return false;
-  }
   // Apply (scale by rasterScale) composed with (translate by -bx,-by). Order matters: we want
   // the world-space point (bx, by) to land at Surface pixel (0, 0), then scale up.
   tgfx::Matrix transform = tgfx::Matrix::MakeScale(rasterScale);
   transform.preTranslate(-bx, -by);
-  layer->setMatrix(transform);
 
   auto surface = tgfx::Surface::Make(ctx, pxW, pxH);
   if (!surface) {
     return false;
   }
   tgfx::DisplayList displayList;
-  displayList.root()->addChild(layer);
+  auto crop = tgfx::Layer::Make();
+  crop->setMatrix(transform);
+  crop->addChild(layer);
+  displayList.root()->addChild(crop);
   displayList.render(surface.get(), false);
 
   tgfx::Bitmap bitmap(pxW, pxH, false, false);
@@ -172,52 +134,128 @@ bool RenderCroppedBackdrop(const PAGXDocument& doc, tgfx::Context* ctx, float bx
 
 }  // namespace
 
-void HTMLPlusDarkerRenderer::RenderAll(const PAGXDocument& doc, HTMLWriterContext* ctx,
-                                       std::unordered_map<const Layer*, PlusDarkerBackdrop>& out) {
-  std::unordered_map<const Layer*, const Layer*> parentMap;
-  std::vector<Layer*> candidates;
-  CollectPlusDarker(doc.layers, nullptr, parentMap, candidates);
-  if (candidates.empty()) {
+void HTMLPlusDarkerRenderer::RenderAll(PAGXDocument& doc, HTMLWriterContext* ctx) {
+  struct Candidate {
+    const Layer* layer;
+    std::vector<const Layer*> path;
+    bool compatible;
+  };
+  std::vector<Candidate> candidates;
+  std::vector<const Layer*> path;
+  std::unordered_set<const Layer*> active;
+  std::function<void(const Layer*, bool)> collect = [&](const Layer* l, bool compatible) {
+    if (!l || !l->visible || !active.insert(l).second) return;
+    if (l->blendMode == BlendMode::PlusDarker)
+      candidates.push_back({l, path, compatible && CanHandle(l)});
+    compatible = compatible && CanHandle(l) && l->alpha == 1 &&
+                 std::all_of(l->styles.begin(), l->styles.end(),
+                             [](const LayerStyle* s) {
+                               return s->nodeType() == NodeType::DropShadowStyle &&
+                                      s->blendMode == BlendMode::Normal;
+                             }) &&
+                 l->blendMode == BlendMode::Normal && !HasForegroundPainter(l->contents);
+    if (l->composition) {
+      path.push_back(l);
+      for (auto* c : l->composition->layers) collect(c, compatible);
+      path.pop_back();
+    }
+    for (auto* c : l->children) collect(c, compatible);
+    active.erase(l);
+  };
+  if (ctx->pageRoot) collect(ctx->pageRoot, true);
+  else
+    for (auto* layer : doc.layers) collect(layer, true);
+  if (candidates.empty()) return;
+  auto warn = [&](const Layer* l, const char* reason) {
+    if (ctx->report)
+      ctx->report->diagnostics.push_back("PlusDarker fallback: " + l->id + " (" + reason + ")");
+  };
+  if (CyclicReferences(doc)) {
+    for (auto& c : candidates) warn(c.layer, "cyclic layer reference");
     return;
   }
-
   pag::DeviceLockScope deviceLock;
   if (!deviceLock) {
+    for (auto& c : candidates) warn(c.layer, "render device unavailable");
     return;
   }
-  auto gpuCtx = deviceLock.context();
-
-  int idx = 0;
-  for (Layer* target : candidates) {
-    if (!CanHandle(target)) {
+  LayerBuilder::LayerInstanceMap instances;
+  auto page = LayerBuilder::Build(&doc, &instances);
+  if (!page) return;
+  if (ctx->pageRoot) {
+    const auto& roots = instances[ctx->pageRoot];
+    if (roots.empty()) return;
+    page = roots.front();
+    page->removeFromParent();
+    page->setMatrix(tgfx::Matrix::I());
+  }
+  size_t idx = 0;
+  for (auto& c : candidates) {
+    if (!c.compatible) {
+      warn(c.layer, "dependent ancestor or transform");
       continue;
     }
-    Rect screenBounds = {};
-    if (!ComputeScreenBounds(target, parentMap, &screenBounds)) {
-      continue;
-    }
-    // Round outward to integer CSS pixels so the cropped PNG fully contains the layer area.
-    float bx = std::floor(screenBounds.x);
-    float by = std::floor(screenBounds.y);
-    float bw = std::ceil(screenBounds.x + screenBounds.width) - bx;
-    float bh = std::ceil(screenBounds.y + screenBounds.height) - by;
-    if (bw <= 0 || bh <= 0) {
-      continue;
-    }
-
-    // RAII guard: restore visibility no matter how we exit this iteration.
-    struct VisibilityGuard {
-      Layer* layer;
-      bool previous;
-      ~VisibilityGuard() {
-        layer->visible = previous;
+    // Match the complete chain of composition instances inside this page.
+    std::shared_ptr<tgfx::Layer> target;
+    for (const auto& copy : instances[c.layer]) {
+      size_t remaining = c.path.size();
+      auto* ancestor = copy.get();
+      while (ancestor) {
+        if (remaining) {
+          const auto& owners = instances[c.path[remaining - 1]];
+          if (std::any_of(owners.begin(), owners.end(),
+                          [&](auto& p) { return p.get() == ancestor; }))
+            --remaining;
+        }
+        if (ancestor == page.get()) break;
+        ancestor = ancestor->parent();
       }
-    } guard{target, target->visible};
-    target->visible = false;
-
+      if (ancestor == page.get() && remaining == 0) {
+        target = copy;
+        break;
+      }
+    }
+    if (!target) {
+      warn(c.layer, "unresolved instance");
+      continue;
+    }
+    auto relative = target->getRelativeMatrix(page.get());
+    if (!relative.isTranslate()) {
+      warn(c.layer, "transformed backdrop");
+      continue;
+    }
+    auto bounds = c.layer->layoutBounds();
+    float bx = relative.getTranslateX(), by = relative.getTranslateY();
+    float bw = bounds.width, bh = bounds.height;
+    if (bw <= 0 || bh <= 0) continue;
+    struct Visibility {
+      std::vector<tgfx::Layer*> hidden;
+      void hide(tgfx::Layer* l) {
+        if (l->visible()) {
+          l->setVisible(false);
+          hidden.push_back(l);
+        }
+      }
+      ~Visibility() {
+        for (auto* l : hidden) l->setVisible(true);
+      }
+    } visibility;
+    visibility.hide(target.get());
+    for (auto* child = target.get(); child != page.get();) {
+      auto* parent = child->parent();
+      if (!parent) break;
+      const auto& children = parent->children();
+      auto it =
+          std::find_if(children.begin(), children.end(), [&](auto& p) { return p.get() == child; });
+      for (; it != children.end(); ++it)
+        if (it->get() != child) visibility.hide(it->get());
+      child = parent;
+    }
     std::string fileName = "pd_" + std::to_string(idx) + ".png";
     std::shared_ptr<tgfx::Data> encoded;
-    if (!RenderCroppedBackdrop(doc, gpuCtx, bx, by, bw, bh, ctx->rasterScale, &encoded)) {
+    if (!RenderCroppedBackdrop(page, deviceLock.context(), bx, by, bw, bh, ctx->rasterScale,
+                               &encoded)) {
+      warn(c.layer, "backdrop render failed");
       continue;
     }
 
@@ -233,14 +271,17 @@ void HTMLPlusDarkerRenderer::RenderAll(const PAGXDocument& doc, HTMLWriterContex
     }
 
     PlusDarkerBackdrop entry;
-    entry.filterId = "pagx_pd_" + std::to_string(idx);
+    entry.filterId =
+        (ctx->scope.empty() ? "" : ctx->scope + "-") + "pagx_pd_" + std::to_string(idx);
     entry.backdropDataURL =
         "data:image/png;base64," + Base64Encode(encoded->bytes(), encoded->size());
     entry.cropLeft = bx;
     entry.cropTop = by;
     entry.cropWidth = bw;
     entry.cropHeight = bh;
-    out[target] = std::move(entry);
+    auto key = c.path;
+    key.push_back(c.layer);
+    ctx->plusDarkerBackdrops.emplace(std::move(key), std::move(entry));
     idx++;
   }
 }

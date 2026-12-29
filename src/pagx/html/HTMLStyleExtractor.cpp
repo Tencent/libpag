@@ -313,6 +313,15 @@ static std::vector<StartTagInfo> Tokenize(const std::string& html) {
 struct CSSProperty {
   std::string name;
   std::string value;
+  // Compare and emit authored var() declarations verbatim, including colon spacing.
+  std::string authored = {};
+
+  const std::string& valueKey() const {
+    return authored.empty() ? value : authored;
+  }
+  std::string declaration(bool pretty = false) const {
+    return authored.empty() ? name + (pretty ? ": " : ":") + value : authored;
+  }
 };
 
 struct StyleEntry {
@@ -366,7 +375,8 @@ static std::vector<CSSProperty> ParseStyleProperties(const std::string& decodedS
       prop.name = TrimString(segment.substr(0, colonPos));
       prop.value = TrimString(segment.substr(colonPos + 1));
       if (prop.name.empty() || prop.value.empty()) continue;
-      props.push_back(prop);
+      if (prop.value.rfind("var(", 0) == 0) prop.authored = segment;
+      props.push_back(std::move(prop));
     }
   }
   // CSS cascade: when a property name is declared twice the last value wins. Writers may emit a
@@ -412,7 +422,7 @@ static PropertyClassification ClassifyGroupProperties(const std::vector<StyleEnt
   for (const auto* m : members) {
     std::unordered_map<std::string, std::string> map;
     for (const auto& p : m->properties) {
-      map[p.name] = p.value;
+      map[p.name] = p.valueKey();
     }
     memberMaps.push_back(map);
   }
@@ -421,7 +431,7 @@ static PropertyClassification ClassifyGroupProperties(const std::vector<StyleEnt
     bool allSame = true;
     for (size_t m = 1; m < members.size(); m++) {
       auto it = memberMaps[m].find(prop.name);
-      if (it == memberMaps[m].end() || it->second != prop.value) {
+      if (it == memberMaps[m].end() || it->second != prop.valueKey()) {
         allSame = false;
         break;
       }
@@ -640,7 +650,7 @@ static std::string BuildDeclarationsString(const std::vector<CSSProperty>& props
   std::string result;
   for (size_t i = 0; i < sorted.size(); i++) {
     if (i > 0) result += ';';
-    result += sorted[i].name + ':' + sorted[i].value;
+    result += sorted[i].declaration();
   }
   return result;
 }
@@ -658,8 +668,10 @@ static bool IsPosInsideRange(size_t pos, const std::vector<std::pair<size_t, siz
 // Extract
 //==============================================================================
 
-std::string HTMLStyleExtractor::Extract(const std::string& html) {
-  if (html.empty()) return html;
+ExtractedHTMLStyles HTMLStyleExtractor::ExtractStyles(const std::string& html,
+                                                     const std::string& selectorPrefix,
+                                                     const std::string& classPrefix) {
+  if (html.empty()) return {};
   auto tags = Tokenize(html);
 
   // Pre-build a set of positions that lie inside <foreignObject>…</foreignObject> blocks.
@@ -731,7 +743,7 @@ std::string HTMLStyleExtractor::Extract(const std::string& html) {
     tagToEntry[ti] = static_cast<int>(entries.size());
     entries.push_back(entry);
   }
-  if (entries.empty()) return html;
+  if (entries.empty()) return {html, {}, 0};
 
   // Intermediate: group by signature, classify, and assign class names.
   std::unordered_map<std::string, std::vector<int>> sigGroups;
@@ -807,7 +819,7 @@ std::string HTMLStyleExtractor::Extract(const std::string& html) {
           if (vi > 0) varyingKey += ';';
           for (const auto& p : entry.properties) {
             if (p.name == classification.varyingPropNames[vi]) {
-              varyingKey += p.value;
+              varyingKey += p.valueKey();
               break;
             }
           }
@@ -940,7 +952,7 @@ std::string HTMLStyleExtractor::Extract(const std::string& html) {
     }
     for (const auto& cn : classNames) {
       if (!classValue.empty()) classValue += " ";
-      classValue += cn;
+      classValue += classPrefix + cn;
     }
     if (!classValue.empty()) {
       output += " class=\"";
@@ -1023,21 +1035,27 @@ std::string HTMLStyleExtractor::Extract(const std::string& html) {
   }
   output.append(html, prev, html.size() - prev);
 
-  // Pass 3: insert <style> block before </head>. Skipped entirely when every class
-  // was inlined in Pass 1.5, so we never emit an empty <style></style>.
-  if (classRules.empty()) {
-    return output;
-  }
+  if (classRules.empty()) return {std::move(output), {}, 0};
   std::string styleBlock = "<style>\n";
   for (const auto& rule : classRules) {
-    styleBlock += "." + rule.className + " {\n";
+    styleBlock += selectorPrefix + "." + classPrefix + rule.className + " {\n";
     auto props = ParseStyleProperties(rule.declarations);
     for (const auto& p : props) {
-      styleBlock += "  " + p.name + ": " + p.value + ";\n";
+      styleBlock += "  " + p.declaration(true) + ";\n";
     }
     styleBlock += "}\n";
   }
   styleBlock += "</style>\n";
+  return {std::move(output), std::move(styleBlock), classRules.size()};
+}
+
+std::string HTMLStyleExtractor::Extract(const std::string& html, const std::string& scope,
+                                        size_t* classCount) {
+  auto extracted = ExtractStyles(html, scope);
+  if (classCount) *classCount = extracted.classCount;
+  auto& output = extracted.markup;
+  auto& styleBlock = extracted.styleBlock;
+  if (styleBlock.empty()) return std::move(output);
   size_t headEndPos = output.find("</head>");
   if (headEndPos != std::string::npos) {
     output.insert(headEndPos, styleBlock);
@@ -1049,7 +1067,7 @@ std::string HTMLStyleExtractor::Extract(const std::string& html) {
       output = styleBlock + output;
     }
   }
-  return output;
+  return std::move(output);
 }
 
 }  // namespace pagx

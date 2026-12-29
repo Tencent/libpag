@@ -22,7 +22,9 @@
 #include <vector>
 #include "base/utils/MathUtil.h"
 #include "pagx/html/FontSignature.h"
+#include "pagx/html/HTMLStructure.h"
 #include "pagx/html/HTMLWriter.h"
+#include "pagx/html/d2c/D2CSourceMap.h"
 #include "pagx/nodes/BackgroundBlurStyle.h"
 #include "pagx/nodes/BlurFilter.h"
 #include "pagx/nodes/DropShadowFilter.h"
@@ -76,7 +78,9 @@ static void AppendBoxShadow(std::string* boxShadowValue, const DropShadowStyle* 
     *boxShadowValue += ", ";
   }
   *boxShadowValue += CssFloatToString(shadow->offsetX) + "px " + CssFloatToString(shadow->offsetY) +
-                     "px " + CssFloatToString(shadow->blurX) + "px " + ColorToRGBA(shadow->color);
+                     "px " + CssFloatToString(shadow->blurX) + "px " +
+                     (shadow->spread ? CssFloatToString(shadow->spread) + "px " : "") +
+                     ColorToRGBA(shadow->color);
 }
 
 // Sentinel large value used to seed min/max accumulators when computing axis-aligned bounds.
@@ -1096,12 +1100,10 @@ void HTMLWriter::flattenGroup(HTMLBuilder& out, const Group* group, float alpha,
   stateGuard.savedGeos.insert(stateGuard.savedGeos.end(), groupGeos.begin(), groupGeos.end());
 }
 
-void HTMLWriter::appendTextBoxContainerStyle(std::string& style, const TextBox* tb,
-                                             const std::string& extraTransform) {
-  if (!_ctx->animationsActive) {
-    // The static picture keeps the form it had before this exporter learned to animate a TextBox:
-    // its container never carried the group matrix or the node alpha. Correcting that is a static
-    // change with its own baseline, so it stays out of the animation gate.
+static void AppendTextBoxContainerStyle(std::string& style, const TextBox* tb,
+                                        const std::string& extraTransform, bool animationsActive) {
+  if (!animationsActive) {
+    if (!extraTransform.empty()) style += ";transform:" + extraTransform;
     return;
   }
   // A TextBox is a Group, so its container carries the same two things writeGroup emits for a plain
@@ -1136,7 +1138,7 @@ void HTMLWriter::appendTextBoxContainerStyle(std::string& style, const TextBox* 
   }
 }
 
-void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
+std::string TextBoxLayoutCSS(const TextBox* tb, bool animationsActive) {
   // TextBox with child elements: render as a positioned container with text styling.
   auto tbBounds = tb->layoutBounds();
   auto tbPos = tb->renderPosition();
@@ -1222,7 +1224,7 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
     // is the order PAGX uses: the box shift sits inside the group's rotation/scale/anchor).
     anchorTransform = "translate(" + tx + "," + ty + ")";
   }
-  appendTextBoxContainerStyle(style, tb, anchorTransform);
+  AppendTextBoxContainerStyle(style, tb, anchorTransform, animationsActive);
   if (tb->paragraphAlign != ParagraphAlign::Near) {
     style += ";display:flex;flex-direction:column";
     if (tb->paragraphAlign == ParagraphAlign::Middle) {
@@ -1250,6 +1252,11 @@ void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
   } else if (tb->writingMode != WritingMode::Vertical) {
     style += ";white-space:nowrap";
   }
+  return style;
+}
+
+void HTMLWriter::renderTextBoxWithSpans(HTMLBuilder& out, const TextBox* tb) {
+  auto style = TextBoxLayoutCSS(tb, _ctx->animationsActive);
   // Defer the Overflow::Hidden emit until after tbSpans is collected: when the
   // TextBox has a known height and line-height we can translate tgfx's whole-line
   // drop semantics into CSS `-webkit-line-clamp`, which matches tgfx much more
@@ -1475,7 +1482,7 @@ void HTMLWriter::renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
   auto tbPos = tb->renderPosition();
   std::string style = "position:absolute;left:" + CssFloatToString(tbPos.x) +
                       "px;top:" + CssFloatToString(tbPos.y) + "px";
-  appendTextBoxContainerStyle(style, tb, std::string());
+  AppendTextBoxContainerStyle(style, tb, {}, _ctx->animationsActive);
   if (!std::isnan(tb->width)) {
     style += ";width:" + CssFloatToString(tb->width) + "px";
   }
@@ -1849,30 +1856,26 @@ static bool SubtreeHasBackgroundBlur(const Layer* layer, int depth) {
 // and every child's filter halo in the shadow source — producing a visibly stronger/larger
 // shadow, especially in nested DropShadow scenarios like drop_shadow_show_behind.pagx Row 2.
 struct ShadowShape {
-  float left = 0;
-  float top = 0;
-  float width = 0;
-  float height = 0;
-  // CSS border-radius value without the property name (e.g. "12px" or "50%"). Empty when the
-  // shape is a square-cornered Rectangle.
-  std::string radius;
-  bool valid = false;
+  Rect bounds = {};
+  float radius = 0;
+  bool ellipse = false;
 };
 
-static ShadowShape FindLayerShadowShape(const Layer* layer) {
-  ShadowShape s = {};
+static ShadowShape FindLayerShadowShape(const Layer* layer, bool requireSingleShape = false) {
   // The shadow source div is a solid-filled CSS box. This only makes sense when the layer has a
   // Fill — a stroke-only layer (e.g. game_hud circle outline) must not produce a filled shadow
   // div because that would paint a solid disc over the interior of the stroke shape.
   bool hasFill = false;
-  for (auto* e : layer->contents) {
-    if (e->nodeType() == NodeType::Fill) {
+  for (size_t i = 0; i < layer->contents.size(); ++i) {
+    if (layer->contents[i]->nodeType() == NodeType::Fill) {
       hasFill = true;
-      break;
+    } else if (requireSingleShape && i != 0) {
+      // A second primitive, stroke or path modifier changes the contour used for spread.
+      return {};
     }
   }
   if (!hasFill) {
-    return s;
+    return {};
   }
   for (auto* e : layer->contents) {
     if (e->nodeType() == NodeType::Rectangle) {
@@ -1881,15 +1884,8 @@ static ShadowShape FindLayerShadowShape(const Layer* layer) {
       if (bounds.isEmpty()) {
         continue;
       }
-      s.left = bounds.x;
-      s.top = bounds.y;
-      s.width = bounds.width;
-      s.height = bounds.height;
-      if (r->roundness > 0) {
-        s.radius = CssFloatToString(r->roundness) + "px";
-      }
-      s.valid = true;
-      return s;
+      auto radius = std::clamp(r->roundness, 0.f, std::min(bounds.width, bounds.height) * 0.5f);
+      return {bounds, radius, false};
     }
     if (e->nodeType() == NodeType::Ellipse) {
       auto el = static_cast<const Ellipse*>(e);
@@ -1897,19 +1893,13 @@ static ShadowShape FindLayerShadowShape(const Layer* layer) {
       if (bounds.isEmpty()) {
         continue;
       }
-      s.left = bounds.x;
-      s.top = bounds.y;
-      s.width = bounds.width;
-      s.height = bounds.height;
-      s.radius = "50%";
-      s.valid = true;
-      return s;
+      return {bounds, 0, true};
     }
     // Non-primitive geometry (Path, Polystar, Text fill, Group, etc.) cannot be rendered as a
     // simple CSS-styled div, so fall back to the SVG filter path.
-    return s;
+    return {};
   }
-  return s;
+  return {};
 }
 
 bool LayerFadesOnPaints(const Layer* layer) {
@@ -1999,7 +1989,9 @@ void HTMLWriter::emitBlendAndIsolation(std::string& style, const Layer* layer) {
   if (layer->blendMode != BlendMode::Normal) {
     bool emittedPlusDarkerFilter = false;
     if (layer->blendMode == BlendMode::PlusDarker) {
-      auto it = _ctx->plusDarkerBackdrops.find(layer);
+      auto occurrence = _ctx->instances;
+      occurrence.push_back(layer);
+      auto it = _ctx->plusDarkerBackdrops.find(occurrence);
       if (it != _ctx->plusDarkerBackdrops.end()) {
         emitPlusDarkerFilterDef(it->second);
         style += ";filter:url(#" + it->second.filterId + ")";
@@ -2050,7 +2042,8 @@ std::string HTMLWriter::emitDropShadowFilterDef(
   for (auto* ds : dropShadows) {
     signature += "|" + CssFloatToString(ds->offsetX) + "," + CssFloatToString(ds->offsetY) + "," +
                  CssFloatToString(ds->blurX) + "," + CssFloatToString(ds->blurY) + "," +
-                 ColorToRGBA(ds->color) + "," + (ds->showBehindLayer ? "1" : "0");
+                 CssFloatToString(ds->spread) + "," + ColorToRGBA(ds->color) + "," +
+                 (ds->showBehindLayer ? "1" : "0");
   }
   std::string fid = lookupFilterId(signature);
   if (fid.empty()) {
@@ -2081,8 +2074,18 @@ std::string HTMLWriter::emitDropShadowFilterDef(
       std::string blurResult = "blur" + suffix;
       std::string offsetResult = "off" + suffix;
       std::string shadowResult = "shadow" + suffix;
+      std::string input = "opaqueAlpha";
+      if (ds->spread != 0) {
+        _defs->openTag("feMorphology");
+        _defs->addAttr("in", input);
+        _defs->addAttr("operator", ds->spread > 0 ? "dilate" : "erode");
+        _defs->addAttr("radius", CssFloatToString(std::abs(ds->spread)));
+        input = "spread" + suffix;
+        _defs->addAttr("result", input);
+        _defs->closeTagSelfClosing();
+      }
       _defs->openTag("feGaussianBlur");
-      _defs->addAttr("in", "opaqueAlpha");
+      _defs->addAttr("in", input);
       _defs->addAttr("stdDeviation",
                      CssFloatToString(ds->blurX) + " " + CssFloatToString(ds->blurY));
       _defs->addAttr("result", blurResult);
@@ -2294,12 +2297,6 @@ void HTMLWriter::applyLayerStylesAndFilters(const Layer* layer,
 
       if (layerStyle->nodeType() == NodeType::DropShadowStyle) {
         auto shadow = static_cast<const DropShadowStyle*>(layerStyle);
-        if (shadow->spread != 0) {
-          _ctx->addWarning(
-              "HTMLExporter: warning: DropShadowStyle spread is not supported and was ignored on "
-              "layer '" +
-              (layer->id.empty() ? std::string("(unnamed)") : layer->id) + "'.");
-        }
         if (hasBlendMode) {
           if (!pendingFilterDropShadows.empty()) {
             std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
@@ -2327,7 +2324,7 @@ void HTMLWriter::applyLayerStylesAndFilters(const Layer* layer,
         if (!hasBlendMode && !shadow->showBehindLayer && shadow->blurX == shadow->blurY &&
             hasNestedDomContent) {
           std::string radius = LayerBoxShadowBorderRadius(layer);
-          if (!radius.empty() && FindLayerShadowShape(layer).valid) {
+          if (!radius.empty() && !FindLayerShadowShape(layer).bounds.isEmpty()) {
             if (!pendingFilterDropShadows.empty()) {
               std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
               if (!filterValues.empty()) filterValues += ' ';
@@ -2342,8 +2339,13 @@ void HTMLWriter::applyLayerStylesAndFilters(const Layer* layer,
           }
         }
         if (!hasBlendMode && shadow->showBehindLayer) {
-          ShadowShape shape = FindLayerShadowShape(layer);
-          if (shape.valid) {
+          const auto shape = FindLayerShadowShape(layer, shadow->spread != 0);
+          if (!shape.bounds.isEmpty()) {
+            const float width = shape.bounds.width + 2 * shadow->spread;
+            const float height = shape.bounds.height + 2 * shadow->spread;
+            if (width <= 0 || height <= 0) {
+              continue;
+            }
             if (!pendingFilterDropShadows.empty()) {
               std::string filterRef = emitDropShadowFilterDef(pendingFilterDropShadows);
               if (!filterValues.empty()) filterValues += ' ';
@@ -2351,14 +2353,21 @@ void HTMLWriter::applyLayerStylesAndFilters(const Layer* layer,
               pendingFilterDropShadows.clear();
             }
             std::string shadowStyle =
-                "position:absolute;left:" + CssFloatToString(shape.left + shadow->offsetX) +
-                "px;top:" + CssFloatToString(shape.top + shadow->offsetY) +
-                "px;width:" + CssFloatToString(shape.width) +
-                "px;height:" + CssFloatToString(shape.height) +
+                "position:absolute;left:" +
+                CssFloatToString(shape.bounds.x + shadow->offsetX - shadow->spread) +
+                "px;top:" + CssFloatToString(shape.bounds.y + shadow->offsetY - shadow->spread) +
+                "px;width:" + CssFloatToString(width) + "px;height:" + CssFloatToString(height) +
                 "px;background-color:" + ColorToRGBA(shadow->color);
-            if (!shape.radius.empty()) {
-              shadowStyle += ";border-radius:" + shape.radius;
+            if (shape.ellipse) {
+              shadowStyle += ";border-radius:50%";
+            } else if (shape.radius > 0) {
+              // tgfx offsets rounded corners concentrically and leaves sharp corners sharp.
+              const float radius =
+                  std::clamp(shape.radius + shadow->spread, 0.f, std::min(width, height) * 0.5f);
+              if (radius > 0) shadowStyle += ";border-radius:" + CssFloatToString(radius) + "px";
             }
+            // CSS filter:blur is Gaussian with the given radius; matches feGaussianBlur
+            // stdDeviation numerically when the values are equal.
             float blurAvg = (shadow->blurX + shadow->blurY) * 0.5f;
             if (blurAvg > 0) {
               shadowStyle += ";filter:blur(" + CssFloatToString(blurAvg) + "px)";
@@ -2368,18 +2377,13 @@ void HTMLWriter::applyLayerStylesAndFilters(const Layer* layer,
             if (idIt != _ctx->animation.shadowStyleIds.end()) {
               shadowId = idIt->second;
               HTMLWriterContext::AnimationState::ShadowBox box = {};
-              box.left = shape.left;
-              box.top = shape.top;
-              box.width = shape.width;
-              box.height = shape.height;
-              if (!shape.radius.empty()) {
-                box.hasRadius = true;
-                if (shape.radius.back() == '%') {
-                  box.radiusPercent = true;
-                } else {
-                  box.radius = std::strtof(shape.radius.c_str(), nullptr);
-                }
-              }
+              box.left = shape.bounds.x;
+              box.top = shape.bounds.y;
+              box.width = shape.bounds.width;
+              box.height = shape.bounds.height;
+              box.hasRadius = shape.ellipse || shape.radius > 0;
+              box.radiusPercent = shape.ellipse;
+              box.radius = shape.radius;
               _ctx->animation.shadowBoxes[shadow] = box;
             }
             pendingSiblingShadows.emplace_back(shadowId, std::move(shadowStyle));
@@ -2569,16 +2573,24 @@ HTMLWriter::LayerLayoutStyle HTMLWriter::buildLayerLayoutStyle(
     }
   } else {
     style += "position:absolute";
-    auto renderPos =
-        LayerPositionForCSS(layer, _ctx->animation.matrixDrivenLayers.count(layer) > 0 ||
-                                       _ctx->animation.poseDrivenLayers.count(layer) > 0);
+    bool animatedTransform = _ctx->animation.matrixDrivenLayers.count(layer) > 0 ||
+                             _ctx->animation.poseDrivenLayers.count(layer) > 0;
+    auto renderPos = layer == _ctx->pageRoot ? Point{-_ctx->pageOrigin.x, -_ctx->pageOrigin.y}
+                                             : LayerPositionForCSS(layer, animatedTransform);
+    // If the parent layer's div was shifted to cover Repeater union bounds, child layers need
+    // the inverse shift added to their own left/top so they still paint at the correct document
+    // position. Consume and clear the offset so it is not applied to grandchild layers.
     if (!FloatNearlyZero(_ctx->childLayerOffsetX) || !FloatNearlyZero(_ctx->childLayerOffsetY)) {
       renderPos.x += _ctx->childLayerOffsetX;
       renderPos.y += _ctx->childLayerOffsetY;
       _ctx->childLayerOffsetX = 0;
       _ctx->childLayerOffsetY = 0;
     }
-    std::string transform = LayerTransformCSS(layer);
+    std::string transform = layer == _ctx->pageRoot ? std::string{} : LayerTransformCSS(layer);
+    // `positionSet` becomes true after we emit `left/top`. The Repeater branch below may need
+    // to shift `renderPos` by the union-bounds offset (uL, uT) so the layer div extends into
+    // the negative quadrants of the layer origin (needed for stacking-context clipping like
+    // mix-blend-mode, which otherwise drops Repeater copies that live at negative x/y).
     bool positionSet = false;
     const Repeater* repeater = nullptr;
     for (auto* element : layer->contents) {
@@ -2779,7 +2791,7 @@ void HTMLWriter::writeLayerContent(HTMLBuilder& out, const Layer* layer, LayerCo
         shadowStyle += blendStr;
       }
       bool isUniformBlur = FloatNearlyZero(shadow->blurX - shadow->blurY);
-      if (isUniformBlur && shadow->showBehindLayer) {
+      if (isUniformBlur && shadow->showBehindLayer && shadow->spread == 0) {
         shadowStyle += ";filter:drop-shadow(" + CssFloatToString(shadow->offsetX) + "px " +
                        CssFloatToString(shadow->offsetY) + "px " + CssFloatToString(shadow->blurX) +
                        "px " + ColorToRGBA(shadow->color) + ")";
@@ -2795,8 +2807,16 @@ void HTMLWriter::writeLayerContent(HTMLBuilder& out, const Layer* layer, LayerCo
         _defs->addAttr("width", "200%");
         _defs->addAttr("height", "200%");
         _defs->closeTagStart();
+        if (shadow->spread != 0) {
+          _defs->openTag("feMorphology");
+          _defs->addAttr("in", "SourceGraphic");
+          _defs->addAttr("operator", shadow->spread > 0 ? "dilate" : "erode");
+          _defs->addAttr("radius", CssFloatToString(std::abs(shadow->spread)));
+          _defs->addAttr("result", "spread");
+          _defs->closeTagSelfClosing();
+        }
         _defs->openTag("feGaussianBlur");
-        _defs->addAttr("in", "SourceGraphic");
+        _defs->addAttr("in", shadow->spread ? "spread" : "SourceGraphic");
         _defs->addAttr("stdDeviation",
                        CssFloatToString(shadow->blurX) + " " + CssFloatToString(shadow->blurY));
         _defs->addAttr("result", "blur");
@@ -3039,7 +3059,8 @@ void HTMLWriter::writeLayerContent(HTMLBuilder& out, const Layer* layer, LayerCo
 }
 
 void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAlpha,
-                            bool distributeAlpha, bool isFlexItem, LayoutMode parentLayout) {
+                            bool distributeAlpha, bool isFlexItem, LayoutMode parentLayout,
+                            float leadingMargin) {
   RecursionGuard guard(_ctx);
   if (guard.overflowed()) {
     return;
@@ -3076,15 +3097,60 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     fadeScope.active = true;
   }
   RepeaterOffsetGuard offsetGuard(_ctx);
-  if (!layer->visible && _ctx->animation.visibleLayers.count(layer) == 0) {
-    out.openTag("div");
-    out.addAttr("style", "display:none");
-    if (!layer->id.empty()) {
-      out.addAttr("id", layer->id);
+  struct CurrentLayer {
+    HTMLWriterContext& ctx;
+    const Layer* previous;
+    HTMLBuilder* previousDefs;
+    ~CurrentLayer() {
+      ctx.activeLayer = previous;
+      ctx.localPaintDefs = previousDefs;
     }
+  } currentLayer{*_ctx, _ctx->activeLayer, _ctx->localPaintDefs};
+  _ctx->activeLayer = layer;
+  HTMLBuilder localDefs(0, 0);
+  if (_ctx->colorBindings) _ctx->localPaintDefs = &localDefs;
+  std::string margin;
+  if (leadingMargin < 0)
+    margin =
+        std::string(parentLayout == LayoutMode::Horizontal ? ";margin-left:" : ";margin-top:") +
+        d2c::Pixels(leadingMargin);
+  auto* structure = _ctx->structure;
+  auto emitLayerId = [&] {
+    if (!layer->id.empty()) {
+      std::string id = layer->id;
+      if (!_ctx->scope.empty()) {
+        id = _ctx->scope + "-" + id;
+        if (!_ctx->instances.empty()) id += "-" + _ctx->nextId("instance");
+      }
+      out.addAttr("id", id);
+      return id;
+    }
+    return std::string{};
+  };
+  if ((!layer->visible && _ctx->animation.visibleLayers.count(layer) == 0) ||
+      (structure && structure->omitted(layer))) {
+    out.openTag("div");
+    if (isFlexItem) {
+      auto bounds = layer->layoutBounds();
+      out.addAttr("aria-hidden", "true");
+      out.addAttr("style", "visibility:hidden;pointer-events:none;flex-shrink:0;width:" +
+                               d2c::Pixels(bounds.width) + ";height:" + d2c::Pixels(bounds.height) +
+                               margin);
+    } else
+      out.addAttr("style", "display:none");
+    emitLayerId();
     out.closeTagSelfClosing();
     return;
   }
+  struct ComponentCapture {
+    HTMLStructure* structure;
+    std::string id;
+    HTMLBuilder& out;
+    size_t start;
+    ~ComponentCapture() {
+      if (!id.empty()) structure->recordComponent(id, out, start);
+    }
+  } capture{structure, structure ? structure->component(layer) : "", out, out.size()};
 
   const auto bakedIterator = _ctx->bakedTextureLayers.find(layer);
   const BakedTextureLayer* bakedTexture =
@@ -3190,16 +3256,26 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     }
     style += "visibility:hidden";
   }
-  out.openTag("div");
-  // A Composition may be mounted more than once: each animated child Layer needs its own DOM id
-  // and timing even though all instances share the same source Layer node.
-  auto animatedId = _ctx->animation.scope != 0 ? _ctx->claimAnimatedDomId({layer}) : std::string{};
-  if (!animatedId.empty()) {
-    out.addAttr("id", animatedId);
+  style += margin;
+  const char* tag = structure ? structure->tag(layer) : "div";
+  if (_ctx->report) ++_ctx->report->tags[tag];
+  out.openTag(tag);
+  // Composition copies may have distinct animation targets. Keep the emitted id and
+  // tag facts in sync for scoped pages and semantic tags as well as ordinary divs.
+  auto tagId = _ctx->animation.scope != 0 ? _ctx->claimAnimatedDomId({layer}) : std::string{};
+  if (!tagId.empty()) {
+    out.addAttr("id", tagId);
+  } else {
+    tagId = emitLayerId();
+    if (_ctx->animationsActive && !tagId.empty() && tagId != layer->id) {
+      _ctx->animation.tags.push_back({layer, _ctx->animation.scope, tagId});
+    }
+  }
+  if (!tagId.empty() && _ctx->animationsActive) {
     // Whatever this tag's style says about its positioning is the fact the residual wrapper needs;
     // record it here rather than letting the animation pass read it back out of the markup.
-    auto& facts = _ctx->animation.tagFacts[animatedId];
-    facts.tagName = "div";
+    auto& facts = _ctx->animation.tagFacts[tagId];
+    facts.tagName = tag;
     facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
     // Where the residual group sits in the authored chain, so the frame can keep that order.
     bool sawAnimated = false;
@@ -3220,36 +3296,6 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     facts.residualPrecedesAnimated = residualBeforeAnimated;
     facts.hasPadding = style.find("padding") != std::string::npos;
     facts.isLayoutContainer = isFlexContainer;
-  } else {
-    // A plain document layer keeps its authored id: it is still a host the residual wrapper may need,
-    // so it gets the same record. Registration must not depend on the id having been claimed.
-    std::string tagId = animatedId;
-    if (tagId.empty() && !layer->id.empty()) {
-      out.addAttr("id", layer->id);
-      tagId = layer->id;
-    }
-    if (!tagId.empty()) {
-      auto& facts = _ctx->animation.tagFacts[tagId];
-      facts.tagName = "div";
-      facts.inlineAbsolute = style.find("position:absolute") != std::string::npos;
-      bool sawAnimated = false;
-      bool residualBeforeAnimated = false;
-      for (auto* filter : layer->filters) {
-        if (filter == nullptr) {
-          continue;
-        }
-        if (IsCssAnimatableFilter(filter)) {
-          sawAnimated = true;
-        } else if (!sawAnimated) {
-          residualBeforeAnimated = true;
-        } else {
-          facts.residualChainSplit = residualBeforeAnimated;
-        }
-      }
-      facts.residualPrecedesAnimated = residualBeforeAnimated;
-      facts.hasPadding = style.find("padding") != std::string::npos;
-      facts.isLayoutContainer = isFlexContainer;
-    }
   }
   if (!layer->name.empty()) {
     out.addAttr("data-name", layer->name);
@@ -3258,12 +3304,26 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
     // IsValidCustomDataKey() is enforced at import time, but programmatic PAGXDocument
     // construction can bypass that check. Re-validate here so a crafted key cannot inject
     // attribute boundary characters (", >, space) into the emitted HTML tag.
-    if (!IsValidCustomDataKey(key)) {
+    if (!IsValidCustomDataKey(key) ||
+        (_ctx->sources && (key == "pagx-owner" || key == "pagx-source-ref" ||
+                           key == "pagx-instance-path" || key == "comp-id"))) {
       continue;
     }
     out.addAttr(("data-" + key).c_str(), value);
   }
+  if (_ctx->sources) {
+    out.emitRaw(_ctx->sources->references(layer, _ctx->instances));
+    if (!layer->customData.count("node-id")) out.addAttr("data-node-id", layer->id);
+    auto component = layer->customData.find("component-id");
+    if (component != layer->customData.end()) out.addAttr("data-comp-id", component->second);
+  }
+  if (structure) {
+    if (!_ctx->sources && !layer->customData.count("node-id"))
+      out.addAttr("data-node-id", layer->id);
+    structure->host(out, layer, style, distributeAlpha ? parentAlpha : 1.f);
+  }
   out.addAttr("style", style);
+  if (structure && structure->writeLeaf(out, layer, distributeAlpha ? parentAlpha : 1.f)) return;
 
   bool hasContent = bakedTexture != nullptr || !layer->contents.empty() || !layer->children.empty();
   if (layer->composition) {
@@ -3291,6 +3351,12 @@ void HTMLWriter::writeLayer(HTMLBuilder& out, const Layer* layer, float parentAl
   contentState.fontHoisted = fontHoisted;
   writeLayerContent(out, layer, std::move(contentState));
 
+  if (localDefs.size()) {
+    out.addRawContent(
+        "<svg aria-hidden=\"true\" "
+        "style=\"position:absolute;width:0;height:0;overflow:hidden\"><defs>" +
+        localDefs.release() + "</defs></svg>\n");
+  }
   out.closeTag();
 }
 
@@ -3309,10 +3375,12 @@ void HTMLWriter::writeLayerInner(HTMLBuilder& out, const Layer* layer, float con
   writeLayerContents(out, layer, contentAlpha, childDistribute, LayerPlacement::Background);
 
   if (layer->composition) {
+    _ctx->instances.push_back(layer);
     // The guard restores the enclosing scope on every exit path, including early returns inside
     // writeComposition, so a nested slot cannot leak its scope to later siblings.
     HTMLWriterContext::AnimationScopeGuard scopeGuard(*_ctx, layer->composition, layer);
     writeComposition(out, layer->composition, contentAlpha, childDistribute);
+    _ctx->instances.pop_back();
   }
 
   // Restore childLayerOffset before each child writeLayer call: the offset is consumed (cleared)
@@ -3321,7 +3389,13 @@ void HTMLWriter::writeLayerInner(HTMLBuilder& out, const Layer* layer, float con
   // overwritten by recursive writeLayer calls inside nested Group/Composition processing.
   // savedChildLayerOffset* was set by the parent writeLayer immediately after computing the
   // Repeater union-bounds shift; for layers without a Repeater it is (0,0).
-  for (auto* child : layer->children) {
+  bool previousFlowItem = false;
+  const bool spaceArrangement = layer->arrangement == Arrangement::SpaceBetween ||
+                                layer->arrangement == Arrangement::SpaceAround ||
+                                layer->arrangement == Arrangement::SpaceEvenly;
+  for (size_t index = 0; index < layer->children.size(); ++index) {
+    auto* child = layer->children[index];
+    if (_ctx->structure) _ctx->structure->beginChild(out, layer, index);
     // The mask layer is authored as an invisible child of the layer it masks (the PAGX / HTML
     // importer attaches the rebuilt mask this way). It defines the clip shape, not visible content:
     // its geometry is already emitted into the CSS mask / <clipPath> def (see writeClipDef /
@@ -3330,6 +3404,7 @@ void HTMLWriter::writeLayerInner(HTMLBuilder& out, const Layer* layer, float con
     // content as an opaque patch. The node stays in `children` because the clip-def writer
     // (writeClipContent) and the tgfx bake path both still need it.
     if (child == layer->mask || _ctx->maskReferenceLayers.count(child) != 0) {
+      if (_ctx->structure) _ctx->structure->endChild(out, layer, index);
       continue;
     }
     bool childIsFlexItem = isFlexContainer && child->includeInLayout;
@@ -3340,7 +3415,10 @@ void HTMLWriter::writeLayerInner(HTMLBuilder& out, const Layer* layer, float con
     }
     _ctx->childLayerOffsetX = childOffX;
     _ctx->childLayerOffsetY = childOffY;
-    writeLayer(out, child, contentAlpha, childDistribute, childIsFlexItem, layer->layout);
+    float margin = previousFlowItem && childIsFlexItem && !spaceArrangement ? layer->gap : 0;
+    writeLayer(out, child, contentAlpha, childDistribute, childIsFlexItem, layer->layout, margin);
+    previousFlowItem |= childIsFlexItem;
+    if (_ctx->structure) _ctx->structure->endChild(out, layer, index);
   }
   _ctx->savedChildLayerOffsetX = 0;
   _ctx->savedChildLayerOffsetY = 0;

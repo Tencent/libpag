@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -45,7 +46,8 @@ struct Woff2FontResult {
  * Builds a WOFF2 font file from a PAGX Font node containing vector outlines or bitmap glyphs.
  * Returns an empty result if the font has no glyphs or contains incompatible glyph data.
  */
-Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId);
+Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId,
+                                   const std::map<uint32_t, uint16_t>* aliases = nullptr);
 
 /**
  * Resolves a winding-filled glyph path into a non-overlapping outline suitable for CFF

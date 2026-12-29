@@ -2877,7 +2877,7 @@ CLI_TEST(PAGXHtmlTest, CompositionLayerWithFilterKeepsDeclaredSize) {
 // Layer styles
 // =============================================================================
 
-CLI_TEST(PAGXHtmlTest, ShadowSpreadWarnings) {
+CLI_TEST(PAGXHtmlTest, DropShadowSpreadAndInnerShadowWarning) {
   for (const auto* spread : {"8", "-8", "0"}) {
     for (const auto* blend : {"normal", "multiply"}) {
       SCOPED_TRACE(std::string(spread) + " " + blend);
@@ -2892,15 +2892,73 @@ CLI_TEST(PAGXHtmlTest, ShadowSpreadWarnings) {
       if (std::string(spread) == "0") {
         EXPECT_TRUE(warnings.empty());
       } else {
-        ASSERT_EQ(warnings.size(), 2u);
+        if (std::string(blend) == "normal") {
+          auto width = std::string(spread) == "8" ? "96px" : "64px";
+          EXPECT_TRUE(html.find(std::string("width:") + width) != std::string::npos ||
+                      html.find(std::string("width: ") + width) != std::string::npos);
+        } else {
+          EXPECT_NE(
+              html.find(std::string(spread) == "8" ? "operator=\"dilate\"" : "operator=\"erode\""),
+              std::string::npos);
+          EXPECT_NE(html.find("radius=\"8\""), std::string::npos);
+        }
+        ASSERT_EQ(warnings.size(), 1u);
         EXPECT_EQ(warnings[0].rfind("HTMLExporter: warning:", 0), 0u);
-        EXPECT_EQ(warnings[1].rfind("HTMLExporter: warning:", 0), 0u);
-        EXPECT_NE(warnings[0].find("DropShadowStyle spread"), std::string::npos);
-        EXPECT_NE(warnings[1].find("InnerShadowStyle spread"), std::string::npos);
+        EXPECT_NE(warnings[0].find("InnerShadowStyle spread"), std::string::npos);
         EXPECT_NE(warnings[0].find("layer 'panel'"), std::string::npos);
-        EXPECT_NE(warnings[1].find("layer 'panel'"), std::string::npos);
       }
     }
+  }
+}
+
+CLI_TEST(PAGXHtmlTest, SiblingShadowUsesSpreadOutline) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto render = [&](const std::string& geometry, const std::string& spread) {
+    return LoadXMLAndConvert(
+        R"(<pagx width="200" height="140"><Layer id="panel">)" + geometry +
+            R"(<Fill color="#FFFFFF"/><DropShadowStyle color="#002244" spread=")" + spread +
+            R"("/><DropShadowStyle color="#993311"/></Layer></pagx>)",
+        options);
+  };
+  auto rectangle = [](const std::string& radius) {
+    return R"(<Rectangle position="40,30" size="80,60" roundness=")" + radius + R"("/>)";
+  };
+  struct Example {
+    std::string geometry, spread, width, height, radius;
+  };
+  for (const auto& sample : std::vector<Example>{
+           {rectangle("20"), "15", "110", "90", "35px"},
+           {rectangle("20"), "0", "80", "60", "20px"},
+           {rectangle("20"), "-8", "64", "44", "12px"},
+           {rectangle("20"), "-25", "30", "10", ""},
+           {rectangle("0"), "15", "110", "90", ""},
+           {rectangle("90"), "-8", "64", "44", "22px"},
+           {rectangle("3.5"), "1.25", "82.5", "62.5", "4.75px"},
+           {R"(<Ellipse position="40,30" size="80,60"/>)", "-8", "64", "44", "50%"},
+       }) {
+    SCOPED_TRACE(sample.geometry + " spread=" + sample.spread);
+    auto html = render(sample.geometry, sample.spread);
+    auto shadow = FindTagContaining(html, "background-color:#002244");
+    ASSERT_FALSE(shadow.empty());
+    EXPECT_NE(shadow.find("width:" + sample.width + "px"), std::string::npos);
+    EXPECT_NE(shadow.find("height:" + sample.height + "px"), std::string::npos);
+    if (sample.radius.empty()) {
+      EXPECT_EQ(shadow.find("border-radius:"), std::string::npos);
+    } else {
+      EXPECT_NE(shadow.find("border-radius:" + sample.radius), std::string::npos);
+    }
+  }
+  for (const auto* spread : {"-30", "-40"}) {
+    auto html = render(rectangle("20"), spread);
+    EXPECT_TRUE(FindTagContaining(html, "background-color:#002244").empty());
+    EXPECT_FALSE(FindTagContaining(html, "background-color:#993311").empty());
+    EXPECT_FALSE(FindTagContaining(html, "background-color:#FFFFFF").empty());
+  }
+  for (const auto* extra : {R"(<Ellipse size="8,8"/>)", R"(<Stroke width="4" color="#000000"/>)"}) {
+    auto html = render(rectangle("20") + extra, "15");
+    EXPECT_TRUE(FindTagContaining(html, "background-color:#002244").empty());
+    EXPECT_NE(html.find("operator=\"dilate\""), std::string::npos);
   }
 }
 
@@ -4214,6 +4272,34 @@ CLI_TEST(PAGXHtmlTest, ExportOptionsUseDeclaredStructSize) {
   ASSERT_FALSE(complete.empty());
   EXPECT_EQ(complete.find("<img"), std::string::npos) << complete;
   EXPECT_NE(complete.find("<feTurbulence"), std::string::npos) << complete;
+}
+
+CLI_TEST(PAGXHtmlTest, ScopedPageKeepsAnimationsAndSourceMap) {
+  auto doc = pagx::PAGXImporter::FromFile(
+      ProjectPath::Absolute("resources/pagx_to_html/animations/combo/01_layer_x_y.pagx"));
+  ASSERT_NE(doc, nullptr);
+  pagx::HTMLExportRequest request;
+  request.scopeId = "preview";
+  request.sourceMap = true;
+  request.rendering.extractStyleSheet = false;
+  const auto path = TempDir() + "/ScopedAnimation.html";
+  pagx::HTMLD2CReport report;
+  std::vector<std::string> written;
+  std::vector<std::string> warnings;
+  std::string error;
+  ASSERT_TRUE(pagx::HTMLExporter::ToFiles(*doc, path, request, {}, true, &written, &report, &error,
+                                          &warnings))
+      << error;
+  ASSERT_EQ(written.size(), 1u);
+  EXPECT_EQ(written.front(), path);
+  EXPECT_EQ(report.frames.size(), 1u);
+  EXPECT_TRUE(warnings.empty());
+  const auto html = ReadTextFile(path);
+  EXPECT_NE(html.find("@keyframes"), std::string::npos);
+  EXPECT_NE(html.find("data-pagx-source-map"), std::string::npos);
+  const auto tag = FindTagContaining(html, "id=\"preview-diagonalBox\"");
+  EXPECT_NE(tag.find("animation:"), std::string::npos) << tag;
+  EXPECT_NE(tag.find("data-pagx-source-ref="), std::string::npos) << tag;
 }
 
 CLI_TEST(PAGXHtmlTest, ExportToFile) {

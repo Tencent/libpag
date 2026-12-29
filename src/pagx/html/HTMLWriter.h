@@ -59,6 +59,12 @@ namespace pagx {
 class Animation;
 class AnimationObject;
 class Group;
+namespace d2c {
+class SourceMap;
+}
+class HTMLResourceLocator;
+class HTMLStructure;
+struct HTMLD2CFrameReport;
 struct LayerBuildResult;
 class MemZipWriter;
 class HTMLWriterContext;
@@ -87,7 +93,7 @@ void ColorToRGB(const Color& color, int& r, int& g, int& b);
 std::string ColorToHex(const Color& color);
 std::string ColorToSVGHex(const Color& color);
 std::string ColorToRGBA(const Color& color, float extra = 1.0f);
-std::string CSSStops(const std::vector<ColorStop*>& stops);
+std::string CSSStops(const std::vector<ColorStop*>& stops, const HTMLWriterContext* ctx = nullptr);
 std::string MatrixToCSS(const Matrix& m);
 std::string MatrixTransformToCSS(const Matrix& m);
 std::string Matrix3DToCSS(const Matrix3D& m);
@@ -98,6 +104,7 @@ std::string LayerTransformCSS(const Layer* layer);
 const char* AlignmentToCSS(Alignment alignment);
 const char* ArrangementToCSS(Arrangement arrangement);
 std::string PaddingToCSS(const Padding& padding);
+std::string TextBoxLayoutCSS(const TextBox* box, bool animationsActive = false);
 
 /**
  * Returns true if the text content's first strong directional character is RTL (Hebrew, Arabic,
@@ -275,6 +282,24 @@ std::string PaintOpacityDeclaration(const std::vector<std::string>& fadeVars, fl
 
 class HTMLWriterContext {
  public:
+  d2c::SourceMap* sources = nullptr;
+  std::vector<const Layer*> instances = {};
+  HTMLResourceLocator* resources = nullptr;
+  bool colorBindings = false;
+  bool preserveColorFallbacks = false;
+  bool svgSymbols = false;
+  HTMLBuilder* localPaintDefs = nullptr;
+  const Layer* activeLayer = nullptr;
+  std::string boundColor(const Node* owner, const Node* source, const Color& color,
+                         float alpha = 1.f) const;
+  std::string colorDeclaration(const char* name, const Node* owner, const Node* source,
+                               const Color& color, float alpha) const;
+  HTMLStructure* structure = nullptr;
+  HTMLD2CFrameReport* report = nullptr;
+  std::string scope = {};
+  std::unordered_set<std::string> missingImages = {};
+  const Layer* pageRoot = nullptr;
+  Point pageOrigin = {};
   // The single document-level answer to "is this export animating?". Set once by the animation
   // session, which decides it from the playable animations it indexed - including the ones that live
   // inside a Composition, and excluding the ones that cannot play.
@@ -285,9 +310,6 @@ class HTMLWriterContext {
   // a non-empty `animation.elementIds` (that set is only filled for non-Layer targets), which is what
   // the coalesced viewport and the `<path>` forcing need.
   bool animationsActive = false;
-  // Whether the export turns the document's authored animations into CSS. Off unless the caller
-  // asks for them: the importer defaults the same way, and a static frame is the historical
-  // output of every exporter entry point.
   // Fade variables of the layers that currently distribute their alpha to their paints, outermost
   // first. A paint multiplies all of them, so nested fading layers compound (R16).
   std::vector<std::string> fadeVars = {};
@@ -336,6 +358,9 @@ class HTMLWriterContext {
   bool writeResource(const std::string& relativePath, const void* bytes, size_t size,
                      std::string* errorMsg);
 
+  std::string writeImageAsset(const Image* image, const uint8_t* bytes, size_t size,
+                              std::string* error);
+  std::string resourceError = {};
   float rasterScale = 2.0f;
 
   // Cache: source absolute file path → assigned filename inside staticImgDir. Used by
@@ -349,11 +374,11 @@ class HTMLWriterContext {
   // at most once into the archive.
   std::unordered_map<const Image*, std::string> externalImageAssets = {};
 
-  // Per-plusDarker-Layer backdrop data registered by HTMLPlusDarkerRenderer before the writer
-  // walks the tree. When a Layer pointer is present here, the writer emits an SVG filter that
+  // Backdrops are keyed by the composition instance path and the PlusDarker layer.
+  // When the occurrence is present here, the writer emits an SVG filter that
   // composites the backdrop via feImage + feComposite arithmetic instead of the mix-blend-mode
   // approximation.
-  std::unordered_map<const Layer*, PlusDarkerBackdrop> plusDarkerBackdrops = {};
+  std::map<std::vector<const Layer*>, PlusDarkerBackdrop> plusDarkerBackdrops = {};
   std::unordered_map<const Layer*, BakedTextureLayer> bakedTextureLayers = {};
 
   // Shared PAGX -> tgfx build used by Texture rasterization and filter-region calculation.
@@ -722,7 +747,7 @@ class HTMLWriterContext {
   }
 
   std::string nextId(const std::string& prefix) {
-    return prefix + std::to_string(_id++);
+    return (scope.empty() ? "" : scope + "-") + prefix + std::to_string(_id++);
   }
 
   bool claimResourceName(const std::string& name) {
@@ -852,7 +877,7 @@ class HTMLWriter {
   // PAGX parent flex container.
   void writeLayer(HTMLBuilder& out, const Layer* layer, float parentAlpha = 1.0f,
                   bool distributeAlpha = false, bool isFlexItem = false,
-                  LayoutMode parentLayout = LayoutMode::None);
+                  LayoutMode parentLayout = LayoutMode::None, float leadingMargin = 0);
 
  private:
   friend struct ElementDispatchStateGuard;
@@ -1020,11 +1045,6 @@ class HTMLWriter {
   // are emitted inside the TextBox container instead of as stand-alone DOM wrappers.
   void renderTextBoxAsRichText(HTMLBuilder& out, const TextBox* tb,
                                const std::vector<RichTextSpan>& richTextSpans);
-  // Appends the group half of a TextBox container style: the transform (the TextBox's group matrix
-  // plus any placement translate the caller already needs) and the node alpha. Shared by both
-  // TextBox emission paths so they cannot drift apart.
-  void appendTextBoxContainerStyle(std::string& style, const TextBox* tb,
-                                   const std::string& extraTransform);
   // Flattens a Group's elements into inline geometry and painters. Saves the current
   // fill/stroke/trim/merge/textPath/textModifier state at entry and restores it on exit, so
   // the Group defines its own element scope. The `state` parameter is mutated during traversal

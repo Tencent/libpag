@@ -1,0 +1,365 @@
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+//  Tencent is pleased to support the open source community by making libpag available.
+//
+//  Copyright (C) 2026 Tencent. All rights reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
+//  except in compliance with the License. You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  unless required by applicable law or agreed to in writing, software distributed under the
+//  license is distributed on an "as is" basis, without warranties or conditions of any kind,
+//  either express or implied. see the license for the specific language governing permissions
+//  and limitations under the license.
+//
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+#include <algorithm>
+#include <cmath>
+#include "pagx/html/HTMLWriter.h"
+#include "pagx/html/d2c/D2CColorBinding.h"
+#include "pagx/html/d2c/D2CConverter.h"
+#include "pagx/nodes/BackgroundBlurStyle.h"
+#include "pagx/nodes/BlurFilter.h"
+#include "pagx/nodes/ColorMatrixFilter.h"
+#include "pagx/nodes/Composition.h"
+#include "pagx/nodes/DropShadowStyle.h"
+#include "pagx/nodes/Ellipse.h"
+#include "pagx/nodes/Fill.h"
+#include "pagx/nodes/ImagePattern.h"
+#include "pagx/nodes/InnerShadowStyle.h"
+#include "pagx/nodes/LinearGradient.h"
+#include "pagx/nodes/Path.h"
+#include "pagx/nodes/RadialGradient.h"
+#include "pagx/nodes/Rectangle.h"
+#include "pagx/nodes/SolidColor.h"
+#include "pagx/nodes/Stroke.h"
+#include "pagx/utils/StringParser.h"
+
+namespace pagx::d2c {
+namespace {
+void Append(std::string& out, const std::string& value, const char* delimiter = ", ") {
+  if (value.empty()) return;
+  if (!out.empty()) out += delimiter;
+  out += value;
+}
+const Gradient* AsGradient(const ColorSource* c) {
+  if (c && (c->nodeType() == NodeType::LinearGradient || c->nodeType() == NodeType::RadialGradient))
+    return static_cast<const Gradient*>(c);
+  return nullptr;
+}
+
+std::string Radii(std::array<float, 4> radii, float cap) {
+  for (auto& r : radii) r = std::clamp(r, 0.f, std::max(0.f, cap));
+  auto range = std::minmax_element(radii.begin(), radii.end());
+  if (*range.second == 0) return {};
+  if (*range.second - *range.first < 0.5f) return Pixels(radii[0]);
+  std::string result;
+  for (float r : radii) Append(result, Pixels(r), " ");
+  return result;
+}
+
+// nullopt means arbitrary path. An engaged empty string is a square-corner rectangle.
+std::optional<std::string> RoundRect(const Path* path, float w, float h) {
+  if (!path->data) return {};
+  auto& pts = path->data->points();
+  auto& verbs = path->data->verbs();
+  const float tol = 0.6f;
+  if (verbs.size() > 18 || pts.empty()) return {};
+  for (auto p : pts) {
+    if (p.x <= -tol || p.x >= w + tol || p.y <= -tol || p.y >= h + tol ||
+        std::min({std::abs(p.x), std::abs(p.x - w), std::abs(p.y), std::abs(p.y - h)}) >= tol)
+      return {};
+  }
+  std::vector<Point> ends;
+  size_t index = 0;
+  for (auto verb : verbs) {
+    if (verb == PathVerb::Close) continue;
+    if (verb == PathVerb::Quad) return {};
+    index += verb == PathVerb::Cubic ? 3 : 1;
+    if (index > pts.size()) return {};
+    ends.push_back(pts[index - 1]);
+  }
+  if (ends.size() < 4 || ends.size() > 16) return {};
+  std::array<float, 4> radii = {};
+  size_t i = 0;
+  for (Point corner : {Point{0, 0}, Point{w, 0}, Point{w, h}, Point{0, h}}) {
+    float r = INFINITY;
+    for (auto p : ends)
+      if (std::abs(p.y - corner.y) < tol) r = std::min(r, std::abs(p.x - corner.x));
+    radii[i++] = std::isfinite(r) && r >= tol ? r : 0;
+  }
+  return Radii(radii, std::min(w, h) / 2);
+}
+
+std::string MetadataRadius(const Path* path, float w, float h, bool covers) {
+  auto numbers = ParseFloatList(Metadata(path, "size"));
+  if (numbers.size() != 2 || numbers[0] <= 0 || numbers[1] <= 0) return {};
+  bool same = std::abs(numbers[0] - w) <= 1.5 && std::abs(numbers[1] - h) <= 1.5;
+  if (!same && !(covers && numbers[0] >= w - 0.5f && numbers[1] >= h - 0.5f)) return {};
+  auto value = ParseFloatList(Metadata(path, "corner-radius"));
+  if (value.empty() || value[0] <= 0) return {};
+  std::array<float, 4> radii;
+  radii.fill(value[0]);
+  if (Metadata(path, "rectangle-corner-radii-independent") == "true") {
+    int i = 0;
+    for (auto key : {"top-left", "top-right", "bottom-right", "bottom-left"}) {
+      auto v = ParseFloatList(Metadata(path, std::string("rectangle-") + key + "-corner-radius"));
+      if (v.size() == 1) radii[i] = v.front();
+      ++i;
+    }
+  }
+  return Radii(radii, std::min(numbers[0], numbers[1]) / 2);
+}
+void Fills(const std::vector<Element*>& elements, const Rect& box,
+           std::vector<std::string>& backgrounds) {
+  for (auto* e : elements)
+    if (e->nodeType() == NodeType::Fill) {
+      auto* f = static_cast<const Fill*>(e);
+      auto color = PaintValue(f, f->color, f->alpha, box);
+      if (!color.empty()) backgrounds.push_back(std::move(color));
+    }
+}
+void GroupPaint(const Group* group, const Rect& box, std::vector<std::string>& backgrounds,
+                std::string& radius, std::string& edges) {
+  const Element* geometry = nullptr;
+  for (auto* e : group->elements)
+    if (IsGeometry(e->nodeType())) {
+      if (geometry) return;
+      geometry = e;
+    }
+  if (!geometry) return;
+  auto rect = GeometryBounds(geometry);
+  if (!rect) return;
+  if (geometry->nodeType() == NodeType::Path) {
+    auto* p = static_cast<const Path*>(geometry);
+    auto* f = First<Fill>(group->elements, NodeType::Fill);
+    if (f) {
+      auto color = FirstColor(f, f->color, f->alpha);
+      std::string offset;
+      if (rect->height <= 2 && rect->x <= 1 && Right(*rect) >= box.width - 1) {
+        if (std::abs(Bottom(*rect) - box.height) <= 1) offset = "0 " + Pixels(-rect->height);
+        else if (std::abs(rect->y) <= 1)
+          offset = "0 " + Pixels(rect->height);
+      } else if (rect->width <= 2 && rect->y <= 1 && Bottom(*rect) >= box.height - 1) {
+        if (std::abs(Right(*rect) - box.width) <= 1) offset = Pixels(-rect->width) + " 0";
+        else if (std::abs(rect->x) <= 1)
+          offset = Pixels(rect->width) + " 0";
+      }
+      if (!offset.empty() && !color.empty()) {
+        Append(edges, "inset " + offset + " 0 0 " + color);
+        return;
+      }
+    }
+    auto rounded = RoundRect(p, box.width, box.height);
+    auto corners = rounded ? *rounded : MetadataRadius(p, box.width, box.height, false);
+    if (!rounded && corners.empty()) return;
+    if (radius.empty()) radius = corners;
+  } else if (geometry->nodeType() == NodeType::Rectangle && std::abs(rect->x) <= 1 &&
+             std::abs(rect->y) <= 1 && std::abs(rect->width - box.width) <= 1 &&
+             std::abs(rect->height - box.height) <= 1) {
+    auto r = static_cast<const Rectangle*>(geometry)->roundness;
+    if (r > 0 && radius.empty()) radius = Pixels(std::min({r, box.width / 2, box.height / 2}));
+  } else
+    return;
+  Fills(group->elements, box, backgrounds);
+}
+template <typename Shadow>
+std::string ShadowValue(const Shadow* s) {
+  auto color = PaintColor(s->color);
+  if (color.empty()) return {};
+  return Pixels(s->offsetX) + " " + Pixels(s->offsetY) + " " +
+         Pixels(2 * BlurRadius(s->blurX, s->blurY)) + " " + color;
+}
+void AddLayerEffects(Style& css, const Layer* l, const Layer* src, std::string shadows) {
+  std::string filters;
+  for (auto* layer : {l, src}) {
+    for (auto* e : layer->styles) {
+      if (e->nodeType() == NodeType::DropShadowStyle)
+        Append(shadows, ShadowValue(static_cast<const DropShadowStyle*>(e)));
+      if (e->nodeType() == NodeType::InnerShadowStyle) {
+        auto value = ShadowValue(static_cast<const InnerShadowStyle*>(e));
+        if (!value.empty()) Append(shadows, "inset " + value);
+      }
+      if (e->nodeType() == NodeType::BackgroundBlurStyle) {
+        auto* b = static_cast<const BackgroundBlurStyle*>(e);
+        auto r = BlurRadius(b->blurX, b->blurY);
+        if (r > 0) css["backdrop-filter"] = "blur(" + Pixels(r) + ")";
+      }
+    }
+    for (auto* e : layer->filters) {
+      if (e->nodeType() == NodeType::BlurFilter) {
+        auto* b = static_cast<const BlurFilter*>(e);
+        auto r = BlurRadius(b->blurX, b->blurY);
+        if (r > 0) Append(filters, "blur(" + Pixels(r) + ")", " ");
+      } else if (e->nodeType() == NodeType::ColorMatrixFilter) {
+        auto& m = static_cast<const ColorMatrixFilter*>(e)->matrix;
+        bool brightness = true;
+        for (size_t i = 0; i < m.size(); ++i) {
+          auto expected = (i == 0 || i == 6 || i == 12) ? m[0] : i == 18 ? 1.f : 0.f;
+          brightness = brightness && std::abs(m[i] - expected) < 0.001f;
+        }
+        if (brightness && std::abs(m[0] - 1) > 0.001f)
+          Append(filters, "brightness(" + Number(m[0], 3) + ")", " ");
+      }
+    }
+    if (l == src) break;
+  }
+  if (!shadows.empty()) css["box-shadow"] = std::move(shadows);
+  if (!filters.empty()) css["filter"] = std::move(filters);
+}
+}  // namespace
+
+const Layer* PaintSource(const Layer* l) {
+  if (l->composition && !l->composition->layers.empty() && l->contents.empty())
+    return l->composition->layers.front();
+  return l;
+}
+bool IsGeometry(NodeType type) {
+  return type == NodeType::Rectangle || type == NodeType::Ellipse || type == NodeType::Path;
+}
+const Element* FirstGeometry(const Layer* l) {
+  for (auto* e : l->contents)
+    if (IsGeometry(e->nodeType())) return e;
+  return nullptr;
+}
+float BlurRadius(float x, float y) {
+  return x > 0 && y > 0 ? (x + y) / 2 : std::max(x, y);
+}
+std::string PaintColor(const Color& color, float alpha) {
+  float a = color.alpha * alpha;
+  if (a <= 0) return {};
+  if (color.colorSpace != ColorSpace::SRGB) return ColorToRGBA(color, alpha);
+  if (a >= 1) return ColorToHexString(color);
+  int r, g, b;
+  ColorToRGB(color, r, g, b);
+  return "rgba(" + std::to_string(r) + "," + std::to_string(g) + "," + std::to_string(b) + "," +
+         Alpha(a) + ")";
+}
+std::string FirstColor(const Node* owner, const ColorSource* c, float alpha) {
+  if (auto binding = ColorBinding::Read(owner, c)) return binding.cssValue(alpha);
+  if (!c) return {};
+  if (c->nodeType() == NodeType::SolidColor)
+    return PaintColor(static_cast<const SolidColor*>(c)->color, alpha);
+  auto* grad = AsGradient(c);
+  if (grad && !grad->colorStops.empty()) {
+    auto* stop = grad->colorStops.front();
+    auto binding = ColorBinding::Read(stop);
+    return binding ? binding.cssValue(alpha) : PaintColor(stop->color, alpha);
+  }
+  return {};
+}
+std::string PaintValue(const Node* owner, const ColorSource* c, float alpha, const Rect& box) {
+  if (auto binding = ColorBinding::Read(owner, c)) return binding.cssValue(alpha);
+  auto* g = AsGradient(c);
+  if (!g || g->colorStops.empty()) return FirstColor(owner, c, alpha);
+  auto w = box.width, h = box.height;
+  float sx = g->fitsToGeometry ? w : 1.f, sy = g->fitsToGeometry ? h : 1.f;
+  double start = 0, step = 1;
+  std::string desc;
+  if (c->nodeType() == NodeType::LinearGradient) {
+    auto* l = static_cast<const LinearGradient*>(g);
+    auto a = g->matrix.mapPoint(l->startPoint), b = g->matrix.mapPoint(l->endPoint);
+    double dx = (b.x - a.x) * sx, dy = (b.y - a.y) * sy, len = std::hypot(dx, dy);
+    if (len < 1e-6 || w <= 0 || h <= 0) return FirstColor(owner, c, alpha);
+    auto angle = std::atan2(dx, -dy);
+    auto extent = std::abs(w * std::sin(angle)) + std::abs(h * std::cos(angle));
+    start = ((a.x * sx - w / 2) * dx + (a.y * sy - h / 2) * dy) / len / extent + 0.5;
+    step = len / extent;
+    desc = "linear-gradient(" + Number(std::fmod(angle * 180 / 3.141592653589793 + 360, 360), 1) +
+           "deg";
+  } else {
+    auto* radial = static_cast<const RadialGradient*>(g);
+    auto p = g->matrix.mapPoint(radial->center);
+    auto rx = std::hypot(g->matrix.a, g->matrix.b) * radial->radius * sx;
+    auto ry = std::hypot(g->matrix.c, g->matrix.d) * radial->radius * sy;
+    desc = "radial-gradient(" + Pixels(std::max(1.f, rx)) + " " + Pixels(std::max(1.f, ry)) +
+           " at " + Pixels(p.x * sx) + " " + Pixels(p.y * sy);
+  }
+  for (auto* stop : g->colorStops) {
+    auto binding = ColorBinding::Read(stop);
+    auto color = binding ? binding.cssValue(alpha) : PaintColor(stop->color, alpha);
+    desc += ", " + (color.empty() ? "transparent" : color) + " " +
+            Number(100 * (start + stop->offset * step), 1) + "%";
+  }
+  return desc + ")";
+}
+
+Style Converter::containerPaint(const Layer* l, const Rect& bounds, bool separatePaint) {
+  if (!separatePaint) return paint(l, bounds, false);
+  Style css;
+  AddLayerEffects(css, l, l, {});
+  return css;
+}
+
+Style Converter::paint(const Layer* l, const Rect& box, bool shape) {
+  auto* src = PaintSource(l);
+  Style css;
+  std::string shadows, edges, radius, clip;
+  std::vector<std::string> backgrounds;
+  auto w = box.width, h = box.height;
+  bool line = shape && std::min(w, h) <= 2;
+  auto* geo = FirstGeometry(src);
+  if (geo) {
+    if (geo->nodeType() == NodeType::Ellipse) radius = "50%";
+    else if (geo->nodeType() == NodeType::Rectangle) {
+      auto r = static_cast<const Rectangle*>(geo)->roundness;
+      if (r > 0) radius = Pixels(std::min({r, w / 2, h / 2}));
+    } else if (!line) {
+      auto* p = static_cast<const Path*>(geo);
+      auto round = RoundRect(p, w, h);
+      if (round) radius = *round;
+      else {
+        auto d = GetPathSVGString(p);
+        if (shape && !d.empty() && d.size() < 6000) clip = "path(\"" + d + "\")";
+        else
+          radius = MetadataRadius(p, w, h, First<Fill>(src->contents, NodeType::Fill) != nullptr);
+      }
+    }
+  }
+  Fills(src->contents, box, backgrounds);
+  if (!geo && !shape)
+    for (auto* e : src->contents)
+      if (e->nodeType() == NodeType::Group)
+        GroupPaint(static_cast<const Group*>(e), localBounds(l), backgrounds, radius, edges);
+  for (size_t i = backgrounds.size(); i > 0; --i) {
+    const auto& bg = backgrounds[i - 1];
+    Append(css["background"], i == 1 || bg.find("gradient(") != std::string::npos
+                                  ? bg
+                                  : "linear-gradient(" + bg + "," + bg + ")");
+  }
+  if (auto* fill = First<Fill>(src->contents, NodeType::Fill); fill && backgrounds.size() == 1) {
+    auto binding = ColorBinding::Read(fill, fill->color);
+    if (binding.property == "background-color") {
+      css.erase("background");
+      css.insert(binding.cssProperty("background-color", fill->alpha));
+    }
+  }
+  for (auto it = src->contents.rbegin(); it != src->contents.rend(); ++it)
+    if ((*it)->nodeType() == NodeType::Stroke) {
+      auto* s = static_cast<const Stroke*>(*it);
+      auto color = FirstColor(s, s->color, s->alpha);
+      if (color.empty() || s->width <= 0) continue;
+      if (line) css.emplace("background", color);
+      else if (!s->dashes.empty() && !css.count("outline")) {
+        css["outline"] = Pixels(s->width) + " dashed " + color;
+        css["outline-offset"] = Pixels(s->align == StrokeAlign::Outside  ? 0
+                                       : s->align == StrokeAlign::Center ? -s->width / 2
+                                                                         : -s->width);
+      } else
+        Append(shadows, std::string(s->align == StrokeAlign::Inside ? "inset " : "") + "0 0 0 " +
+                            Pixels(s->align == StrokeAlign::Center ? s->width / 2 : s->width) +
+                            " " + color);
+    }
+  Append(edges, shadows);
+  AddLayerEffects(css, l, src, std::move(edges));
+  if (!css.empty()) {
+    if (!radius.empty()) css["border-radius"] = radius;
+    if (!clip.empty()) css["clip-path"] = clip;
+  }
+  return css;
+}
+
+}  // namespace pagx::d2c

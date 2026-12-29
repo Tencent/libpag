@@ -813,6 +813,42 @@ static std::vector<uint8_t> BuildCmap(uint16_t numGlyphs) {
   return table;
 }
 
+// Format 12 can expose verified authored Unicode alongside the original private-use mapping.
+static std::vector<uint8_t> BuildFontCmap(uint16_t count,
+                                          const std::map<uint32_t, uint16_t>* aliases) {
+  if (!aliases || aliases->empty()) return BuildCmap(count);
+  auto mapping = *aliases;
+  for (uint32_t gid = 1; gid < count; ++gid) mapping[0xE000 + gid - 1] = gid;
+  struct Range {
+    uint32_t first, last, glyph;
+  };
+  std::vector<Range> ranges;
+  for (auto [cp, gid] : mapping) {
+    if (!ranges.empty() && cp == ranges.back().last + 1 &&
+        gid == ranges.back().glyph + cp - ranges.back().first)
+      ranges.back().last = cp;
+    else
+      ranges.push_back({cp, cp, gid});
+  }
+  std::vector<uint8_t> table;
+  WriteU16(table, 0);
+  WriteU16(table, 1);
+  WriteU16(table, 3);
+  WriteU16(table, 10);
+  WriteU32(table, 12);
+  WriteU16(table, 12);
+  WriteU16(table, 0);
+  WriteU32(table, 16 + static_cast<uint32_t>(ranges.size()) * 12);
+  WriteU32(table, 0);
+  WriteU32(table, static_cast<uint32_t>(ranges.size()));
+  for (const auto& range : ranges) {
+    WriteU32(table, range.first);
+    WriteU32(table, range.last);
+    WriteU32(table, range.glyph);
+  }
+  return table;
+}
+
 static std::vector<uint8_t> BuildHead(const FontExportMetrics& metrics, int16_t xMin, int16_t yMin,
                                       int16_t xMax, int16_t yMax, int16_t indexToLocFormat) {
   std::vector<uint8_t> table;
@@ -1229,7 +1265,8 @@ static std::vector<uint8_t> AssembleSFNT(std::vector<TableEntry>& tables, bool i
 
 // --- Public API ---
 
-Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId) {
+Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId,
+                                   const std::map<uint32_t, uint16_t>* aliases) {
   Woff2FontResult result;
   if (font == nullptr || font->glyphs.empty()) {
     return result;
@@ -1301,7 +1338,7 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId) 
 
     TableEntry cmapEntry;
     strcpy(cmapEntry.tag, "cmap");
-    cmapEntry.data = BuildCmap(numGlyphs);
+    cmapEntry.data = BuildFontCmap(numGlyphs, aliases);
     tables.push_back(std::move(cmapEntry));
 
     TableEntry glyfEntry;
@@ -1389,7 +1426,7 @@ Woff2FontResult BuildWoff2FromFont(const Font* font, const std::string& fontId) 
 
     TableEntry cmapEntry;
     strcpy(cmapEntry.tag, "cmap");
-    cmapEntry.data = BuildCmap(numGlyphs);
+    cmapEntry.data = BuildFontCmap(numGlyphs, aliases);
     tables.push_back(std::move(cmapEntry));
 
     TableEntry headEntry;

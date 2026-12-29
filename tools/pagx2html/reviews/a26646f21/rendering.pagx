@@ -1,0 +1,17 @@
+<pagx width="520" height="140">
+  <Layer name="TextBox" data-node-type="15" width="300" height="140">
+    <Layer id="copy" width="250" height="120">
+      <TextBox width="75" height="100" lineHeight="22">
+        <Text text="Alpha Beta Gamma Delta" fontFamily="Arial" fontSize="16"/>
+        <Fill color="#002244"/>
+      </TextBox>
+    </Layer>
+  </Layer>
+  <Layer name="Shadow" data-node-type="15" width="200" height="140" matrix="1,0,0,1,320,0">
+    <Layer id="panel" width="80" height="60" matrix="1,0,0,1,60,40">
+      <Rectangle position="40,30" size="80,60" roundness="20"/>
+      <Fill color="#FFFFFF"/>
+      <DropShadowStyle color="#002244" spread="15"/>
+    </Layer>
+  </Layer>
+</pagx>

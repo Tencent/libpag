@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>PAGX · HTML 导出评估</title>
+    <style>
+      :root {
+        font:
+          15px/1.6 Inter,
+          -apple-system,
+          BlinkMacSystemFont,
+          'PingFang SC',
+          'Microsoft YaHei',
+          sans-serif;
+        color: #182827;
+        background: #f4f6f4;
+        --line: #d5dfda;
+        --green: #006950;
+        --muted: #526862;
+        --paper: #fff;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+      }
+      main,
+      header > div {
+        max-width: 1420px;
+        margin: auto;
+        padding: 0 clamp(16px, 4vw, 64px);
+      }
+      header {
+        background: #112f2b;
+        color: #fff;
+        border-bottom: 4px solid #7fd7ac;
+        padding: 29px 0 25px;
+      }
+      h1 {
+        margin: 0;
+        font-size: clamp(26px, 3vw, 40px);
+        letter-spacing: -0.04em;
+      }
+      h2 {
+        font-size: 22px;
+        margin: 0 0 12px;
+      }
+      h3 {
+        font-size: 16px;
+        margin: 0 0 8px;
+      }
+      p {
+        margin: 8px 0;
+      }
+      #revision {
+        color: #c1d8cd;
+        font:
+          13px/1.5 ui-monospace,
+          monospace;
+      }
+      header nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 18px;
+        margin-top: 10px;
+      }
+      header nav a {
+        color: #dcf4e8;
+      }
+      main {
+        padding-bottom: 48px;
+      }
+      section,
+      details.panel {
+        background: var(--paper);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: clamp(15px, 2vw, 28px);
+        margin: 18px 0;
+      }
+      a,
+      button.link {
+        color: var(--green);
+        text-underline-offset: 0.2em;
+      }
+      button,
+      select {
+        font: inherit;
+      }
+      button,
+      select,
+      summary {
+        cursor: pointer;
+      }
+      button.link {
+        border: 0;
+        background: transparent;
+        padding: 0;
+        text-align: left;
+        text-decoration: underline;
+      }
+      summary {
+        font-weight: 650;
+        color: #234e42;
+      }
+      details[open] > summary {
+        margin-bottom: 12px;
+      }
+      code,
+      .num,
+      td:not(:first-child) {
+        font-variant-numeric: tabular-nums;
+      }
+      code {
+        font:
+          12px/1.6 ui-monospace,
+          monospace;
+        overflow-wrap: anywhere;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        white-space: nowrap;
+        font-size: 14px;
+      }
+      td,
+      th {
+        padding: 8px 11px;
+        border-bottom: 1px solid #e2e9e5;
+        text-align: right;
+      }
+      td:first-child,
+      th:first-child {
+        text-align: left;
+      }
+      th {
+        font-weight: 550;
+        color: var(--muted);
+        background: #f3f7f4;
+      }
+      tr.current td {
+        background: #e4f4eb;
+      }
+      .scroll {
+        overflow: auto;
+      }
+      .muted,
+      small {
+        color: var(--muted);
+      }
+      .warning {
+        background: #fff3da;
+        color: #75420a;
+        border-left: 3px solid #c08322;
+        padding: 7px 12px;
+      }
+      .summaryline {
+        display: flex;
+        gap: 18px;
+        flex-wrap: wrap;
+        align-items: baseline;
+      }
+      .summaryline strong {
+        font-size: 21px;
+      }
+      .choice {
+        display: flex;
+        align-items: end;
+        gap: 16px;
+        flex-wrap: wrap;
+        margin-bottom: 12px;
+      }
+      label {
+        display: grid;
+        gap: 2px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      select {
+        border: 1px solid #a5b8ad;
+        background: white;
+        color: #19392d;
+        border-radius: 5px;
+        padding: 6px 10px;
+        max-width: 100%;
+      }
+      .visual {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px;
+      }
+      .visual.head {
+        font-weight: 650;
+        font-size: 14px;
+        margin-top: 16px;
+        margin-bottom: 5px;
+      }
+      .strip {
+        max-height: 480px;
+        overflow: auto;
+        scrollbar-gutter: stable;
+        background: #edf2ef;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        align-items: start;
+      }
+      .strip img {
+        display: block;
+        width: 100%;
+        height: auto;
+        background: white;
+      }
+      .strip a {
+        display: block;
+      }
+      .strip span {
+        padding: 10px;
+      }
+      .doclinks {
+        line-height: 2.1;
+        overflow-wrap: anywhere;
+      }
+      .doclinks a {
+        margin-right: 14px;
+      }
+      .finding,
+      .repair {
+        border-top: 1px solid var(--line);
+        padding: 13px 0;
+      }
+      .finding h3,
+      .repair h3 {
+        margin: 0;
+      }
+      .location {
+        color: var(--muted);
+      }
+      .notice {
+        color: #813b16;
+      }
+      #method td {
+        text-align: left;
+        white-space: normal;
+      }
+      #method th {
+        text-align: left;
+        vertical-align: top;
+      }
+      ul {
+        padding-left: 22px;
+      }
+      .metrics {
+        margin-top: 12px;
+      }
+      .pair {
+        font-variant-numeric: tabular-nums;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      @media (max-width: 700px) {
+        .choice label {
+          width: 100%;
+        }
+        .visual {
+          gap: 3px;
+        }
+        .visual.head {
+          font-size: 12px;
+        }
+        .strip {
+          max-height: 360px;
+        }
+        .summaryline {
+          gap: 8px;
+        }
+        td,
+        th {
+          padding: 7px;
+        }
+        .panel {
+          overflow-wrap: anywhere;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>PAGX · HTML 导出评估</h1>
+        <div id="revision"></div>
+        <nav aria-label="报告导航">
+          <a href="#viewer">图像对照</a><a href="#boards">画板明细</a>
+          <a id="reviewLink" href="#review" hidden>提交审查</a>
+          <a id="repairLink" href="#repairs" hidden>修复方案</a><a href="#method">评估方法</a>
+        </nav>
+      </div>
+    </header>
+    <main>
+      <section>
+        <h2>评估结果</h2>
+        <div id="summary"></div>
+        <div class="scroll metrics">
+          <table>
+            <thead>
+              <tr>
+                <th>比较对象</th>
+                <th>可比画板</th>
+                <th>差异像素</th>
+                <th>差异率 · 按像素加权</th>
+                <th>RGB 平均绝对误差</th>
+              </tr>
+            </thead>
+            <tbody id="totals"></tbody>
+          </table>
+        </div>
+        <p id="rule" class="muted"></p>
+      </section>
+      <section id="review" hidden></section>
+      <section id="repairs" hidden></section>
+      <section id="boards">
+        <h2>画板明细</h2>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>输入 / 画板</th>
+                <th>截图尺寸</th>
+                <th>原图 ↔ 高保真</th>
+                <th>原图 ↔ 可编辑组合</th>
+                <th>原图 ↔ MJS</th>
+                <th>D2C ↔ MJS</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <div id="failures"></div>
+      </section>
+      <section id="viewer">
+        <h2>图像对照</h2>
+        <div class="choice">
+          <label>画板<select id="case"></select></label
+          ><label
+            >HTMLExporter 配置<select id="mode">
+              <option value="editable">可编辑组合</option>
+              <option value="fidelity">高保真</option>
+              <option value="d2c">D2C（与 MJS 同配置）</option>
+            </select></label
+          >
+        </div>
+        <div id="caseInfo"></div>
+        <div id="gallery"></div>
+        <div id="details"></div>
+      </section>
+      <details class="panel" id="method">
+        <summary>评估方法与运行环境</summary>
+        <div id="settings"></div>
+      </details>
+    </main>
+    <script id="data" type="application/json">
+      /* EVALUATION_DATA */
+    </script>
+    <script>
+      'use strict';
+      const run = JSON.parse(document.getElementById('data').textContent);
+      const el = (id) => document.getElementById(id);
+      const esc = (v) =>
+        String(v ?? '').replace(
+          /[&<>"']/g,
+          (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]
+        );
+      const href = (p) => p.split('/').map(encodeURIComponent).join('/');
+      const link = (p, s) => `<a href="${esc(href(p))}" target="_blank" rel="noopener">${esc(s)}</a>`;
+      const modes = {
+        original: '原图',
+        fidelity: '高保真',
+        editable: '可编辑组合',
+        d2c: 'D2C',
+        mjs: 'MJS',
+      };
+      const pct = (m) => (m?.pixels ? ((100 * m.changed) / m.pixels).toFixed(4) + '%' : '—');
+      const mae = (m) => (m?.pixels ? (m.absoluteRGB / (3 * m.pixels)).toFixed(3) : '—');
+      const pairs = [
+        'original-fidelity',
+        'original-editable',
+        'original-mjs',
+        'd2c-mjs',
+        'fidelity-editable',
+        'original-d2c',
+        'editable-mjs',
+        'fidelity-mjs',
+      ];
+      const pairName = (key) =>
+        key
+          .split('-')
+          .map((x) => modes[x])
+          .join(' ↔ ');
+      const caseName = (c) => c.file + ' / ' + (c.name || '（未命名）');
+      const docFor = (c) => run.documents.find((d) => d.file === c.file);
+      const complete = (c) =>
+        !c.errors.length && !docFor(c).errors.length && Object.keys(c.metrics || {}).length === 8;
+      const diagnostics = (c) =>
+        Object.values(c.captures || {}).some(
+          (v) => v.missingImages || v.failedFonts.length || v.warnings.length
+        );
+      const num = (n) => n.toLocaleString('zh-CN');
+      el('revision').textContent =
+        `${run.revision.slice(0, 12)}　·　${run.browser}　·　${new Date(run.created).toLocaleString('zh-CN')}`;
+      const hashed = run.documents.filter((d) => d.hashImages > 0);
+      el('summary').innerHTML =
+        `<div class="summaryline"><strong>${run.totalFiles} 份 PAGX</strong>${run.finished ? '' : `<span>已处理 ${run.documents.length} 份</span>`}<span>${run.cases.filter(complete).length} / ${run.cases.length} 张画板完成全部比较</span><span>${run.documents.filter((d) => d.errors.length).length} 份文件有执行错误</span></div>` +
+        (hashed.length
+          ? `<p class="warning">${hashed.length} 份输入含 ${hashed.reduce((a, d) => a + d.hashImages, 0)} 个 hash: 图片定义。本次未指定 hash 素材库。原生渲染和 HTML 中均缺失的内容也可能得到零差异。</p>`
+          : '');
+      el('totals').innerHTML = pairs
+        .map((key) => {
+          const items = run.cases.map((c) => c.metrics?.[key]).filter(Boolean);
+          const m = items.reduce(
+            (s, i) => ({
+              pixels: s.pixels + i.pixels,
+              changed: s.changed + i.changed,
+              absoluteRGB: s.absoluteRGB + i.absoluteRGB,
+            }),
+            { pixels: 0, changed: 0, absoluteRGB: 0 }
+          );
+          return `<tr><td>${pairName(key)}</td><td>${items.length}</td><td>${num(m.changed)}</td><td>${pct(m)}</td><td>${mae(m)}</td></tr>`;
+        })
+        .join('');
+      el('rule').textContent =
+        `白底合成后，任一 RGB 通道绝对差值大于 ${run.threshold}/255 的像素计入差异。平均绝对误差使用全部像素的三个通道，单位为 0–255 色阶。每一行仅汇总该对实际完成的画板。`;
+      if (run.review) {
+        const r = run.review;
+        el('reviewLink').hidden = false;
+        el('review').hidden = false;
+        el('review').innerHTML =
+          `<h2>提交审查</h2><p><code>${esc(r.start.slice(0, 12))} → ${esc(r.end.slice(0, 12))}</code></p>` +
+          r.findings
+            .map(
+              (f) =>
+                `<article class="finding"><h3>${esc(f.priority)} · ${esc(f.title)}</h3><div class="location"><code>${esc(f.location)}</code>　<code>${esc(f.commit)}</code></div><p>${esc(f.detail)}</p><small>${esc(f.evidence)}</small></article>`
+            )
+            .join('') +
+          '<p class="doclinks">' +
+          (r.visualReport ? link(r.visualReport, '查看审查用例的图像对照') : '') +
+          (r.files || []).map((f) => link('review/' + f.split('/').at(-1), f)).join(' ') +
+          '</p>' +
+          `<details><summary>${r.commits.length} 个提交的变化与验证范围</summary><ul>` +
+          r.commits.map((c) => `<li><code>${esc(c[0])}</code>　${esc(c[1])}</li>`).join('') +
+          '</ul><p>' +
+          esc(r.validation) +
+          '</p></details>';
+        const repairs = r.findings.filter((f) => f.repair?.steps?.length);
+        if (repairs.length) {
+          el('repairLink').hidden = false;
+          el('repairs').hidden = false;
+          el('repairs').innerHTML =
+            '<h2>修复方案与验收</h2>' +
+            repairs
+              .map((f) => {
+                const { steps, trial, acceptance } = f.repair;
+                return (
+                  `<article class="repair"><h3>${esc(f.priority)} · ${esc(f.title)}</h3><ol>` +
+                  steps.map((step) => `<li>${esc(step)}</li>`).join('') +
+                  '</ol>' +
+                  (trial ? `<p><b>局部验证</b>　${esc(trial)}</p>` : '') +
+                  (acceptance ? `<p><b>验收条件</b>　${esc(acceptance)}</p>` : '') +
+                  '</article>'
+                );
+              })
+              .join('') +
+            (r.repairValidation ? '<h3>回归顺序</h3><p>' + esc(r.repairValidation) + '</p>' : '');
+        }
+      }
+      el('rows').innerHTML = run.cases
+        .map(
+          (c, i) =>
+            `<tr><td><button type="button" class="link" data-board="${i}">${esc(caseName(c))}</button></td><td>${esc(c.size?.join(' × '))}</td>${['original-fidelity', 'original-editable', 'original-mjs', 'd2c-mjs'].map((k) => `<td>${pct(c.metrics?.[k])}</td>`).join('')}<td>${complete(c) ? (diagnostics(c) ? '有加载诊断' : '完整') : '未完整'}</td></tr>`
+        )
+        .join('');
+      el('failures').innerHTML = run.documents
+        .filter((d) => d.errors.length)
+        .map(
+          (d) =>
+            `<p class="warning">${esc(d.file)} · ${esc(d.errors.join(' / '))}<br>${Object.entries(d.logs)
+              .map(([k, p]) => link(p, modes[k] + ' 日志'))
+              .join('　')}</p>`
+        )
+        .join('');
+      el('case').innerHTML = run.cases
+        .map((c, i) => `<option value="${i}">${esc(caseName(c))}</option>`)
+        .join('');
+      const ranked = run.cases.filter((c) => c.metrics?.['original-editable']);
+      ranked.sort((a, b) => {
+        const x = a.metrics['original-editable'],
+          y = b.metrics['original-editable'];
+        return y.changed / y.pixels - x.changed / x.pixels;
+      });
+      if (ranked.length) {
+        const worst = ranked[0];
+        el('case').value = String(run.cases.indexOf(worst));
+        const note = document.createElement('p');
+        note.textContent = `可编辑组合相对原图的最高差异率为 ${pct(worst.metrics['original-editable'])}，见 ${caseName(worst)}。`;
+        el('summary').append(note);
+      }
+      function galleryRow(c, names, titles) {
+        const labels = names
+          .map(
+            (name, i) =>
+              `<div>${esc(titles[i])}${c.metrics?.[name] ? `<div class="pair">${pct(c.metrics[name])} · ${num(c.metrics[name].changed)} px</div>` : ''}</div>`
+          )
+          .join('');
+        const images = names
+          .map((name) => {
+            if (!c.images?.includes(name) && !c.metrics?.[name]) return '<span>无可比图像</span>';
+            const base = c.folder + '/' + name;
+            return `<a href="${esc(href(base + '.png'))}" target="_blank" rel="noopener"><img alt="${esc(caseName(c) + ' ' + name)}" src="${esc(href(base + '.thumb.png'))}"></a>`;
+          })
+          .join('');
+        return `<div class="visual head">${labels}</div><div class="visual strip">${images}</div>`;
+      }
+      function show() {
+        const index = Number(el('case').value),
+          c = run.cases[index];
+        if (!c) {
+          el('viewer').hidden = true;
+          return;
+        }
+        const mode = el('mode').value,
+          d = docFor(c);
+        Array.from(el('rows').rows).forEach((r, i) => r.classList.toggle('current', i === index));
+        const ref = c.reference
+          ? '外部参考 PNG'
+          : c.crop
+            ? '原图文档裁剪 (' + c.crop.join(', ') + ')'
+            : '原图未对齐';
+        el('caseInfo').innerHTML =
+          `<p>${esc(ref)}　·　${esc(c.size?.join(' × '))} px　·　DPR 1</p><p class="muted">每排三图可一起滚动。点击缩略图可查看原尺寸 PNG。差异图以洋红标出超过阈值的像素。</p>` +
+          c.errors.map((s) => `<p class="warning">${esc(s)}</p>`).join('');
+        const keys = ['original-' + mode, 'original-mjs', mode + '-mjs'];
+        el('gallery').innerHTML =
+          galleryRow(c, ['original', mode, 'mjs'], ['原图', 'HTMLExporter · ' + modes[mode], 'MJS']) +
+          galleryRow(c, keys, keys.map(pairName));
+        let links = [];
+        for (const k of [mode, 'mjs']) {
+          if (c.engines[k]) links.push(link(c.engines[k].html, modes[k] + ' HTML'));
+          if (d.logs[k]) links.push(link(d.logs[k], modes[k] + ' 日志'));
+        }
+        if (c.originalLog) links.push(link(c.originalLog, '原生渲染日志'));
+        if (c.metrics?.['fidelity-editable'])
+          links.push(link(c.folder + '/fidelity-editable.png', '高保真 ↔ 可编辑组合 diff'));
+        el('details').innerHTML =
+          `<p class="doclinks">${links.join(' ')}</p><details><summary>几何、资源与浏览器诊断</summary><p>文档 ${esc(d.canvas?.join(' × '))}，画板 ID <code>${esc(c.id || '—')}</code>，局部边界 ${esc(c.local?.join(', ') || '—')}。输入共 ${d.imageCount} 个图片定义，其中 ${d.hashImages} 个为 hash 引用。</p>` +
+          Object.entries(c.captures || {})
+            .map(
+              ([key, v]) =>
+                `<p><b>${modes[key]}</b>　页面根边界 ${esc(v.bounds.join(', '))}。可编辑节点 ${v.editable}，布局标记 ${v.layouts}，素材占位 ${v.slots}，浏览器缺图 ${v.missingImages}，字体错误 ${v.failedFonts.length}。${esc([...v.warnings, ...v.failedFonts].join(' / '))}</p>`
+            )
+            .join('') +
+          `<p>输入 SHA-256　<code>${esc(d.sha256)}</code></p></details>`;
+      }
+      el('case').onchange = show;
+      el('mode').onchange = show;
+      el('rows').onclick = (e) => {
+        const b = e.target.closest('[data-board]');
+        if (b) {
+          el('case').value = b.dataset.board;
+          show();
+          el('viewer').scrollIntoView();
+        }
+      };
+      show();
+      const settings = [
+        ['输入', run.input],
+        ['原图', run.originals || 'pagx render，按画板在原文档的坐标裁剪'],
+        ['HTMLExporter', run.pagx + ' · ' + run.pagxVersion + ' · SHA-256 ' + run.pagxSHA256],
+        ['MJS', run.mjs + ' · SHA-256 ' + run.mjsSHA256],
+        ['C++ 公共参数', run.cppFlags.join(' ')],
+        ...Object.entries(run.flags).map(([k, f]) => [modes[k], f.join(' ') || '默认绘制选项']),
+        ['MJS 参数', run.mjsFlags.join(' ')],
+        ['平台', run.platform + ' · Node ' + run.node + ' · Pillow ' + run.pillow],
+        ['浏览器', run.browser + ' · sRGB · DPR 1 · 设计视口，等待字体、图片解码与连续两帧绘制'],
+        ['源代码 HEAD', run.revision],
+      ];
+      el('settings').innerHTML =
+        '<p>原图衡量设计尺寸下的静态外观。同配置 D2C 比较还包括转译器的字体回退、语义布局与素材占位外观。相同像素可以来自相同的缺失资源。每次导出的配置、命令、哈希及浏览器诊断均可复核。</p><table>' +
+        settings.map(([k, v]) => `<tr><th>${esc(k)}</th><td><code>${esc(v)}</code></td></tr>`).join('') +
+        '</table><p>' +
+        link('results.json', '下载逐画板指标 JSON') +
+        '</p>';
+    </script>
+  </body>
+</html>

@@ -22,8 +22,10 @@
 #include <string>
 #include <vector>
 #include "base/utils/MathUtil.h"
+#include "pagx/HTMLD2COptions.h"
 #include "pagx/html/HTMLStaticImageRenderer.h"
 #include "pagx/html/HTMLWriter.h"
+#include "pagx/html/d2c/D2CColorBinding.h"
 #include "pagx/nodes/ConicGradient.h"
 #include "pagx/nodes/DiamondGradient.h"
 #include "pagx/nodes/Ellipse.h"
@@ -1371,10 +1373,20 @@ std::string HTMLWriter::getOrCreatePathDef(const std::string& d) {
     return it->second;
   }
   std::string id = _ctx->nextId("p");
+  if (_ctx->svgSymbols) {
+    _defs->openTag("symbol");
+    _defs->addAttr("id", id);
+    _defs->addAttr("overflow", "visible");
+    _defs->closeTagStart();
+  }
   _defs->openTag("path");
-  _defs->addAttr("id", id);
+  if (!_ctx->svgSymbols) _defs->addAttr("id", id);
   _defs->addAttr("d", d);
   _defs->closeTagSelfClosing();
+  if (_ctx->svgSymbols) {
+    _defs->closeTag();
+    if (_ctx->report) ++_ctx->report->svgSymbols;
+  }
   _ctx->pathDefIds[d] = id;
   return id;
 }
@@ -1388,6 +1400,11 @@ void HTMLWriter::applySVGFill(HTMLBuilder& out, const Fill* fill, float bboxX, f
   float alpha = 1.0f;
   std::string f =
       fill->color ? colorToSVGFill(fill->color, &alpha, bboxX, bboxY, bboxW, bboxH) : "#000000";
+  if (_ctx->colorBindings && fill->color && fill->color->nodeType() == NodeType::SolidColor &&
+      d2c::ColorBinding::Read(fill, fill->color)) {
+    f = _ctx->boundColor(fill, fill->color, static_cast<const SolidColor*>(fill->color)->color);
+    alpha = 1;
+  }
   out.addAttr("fill", f);
   float ea = alpha * fill->alpha;
   if (ea < 1.0f) {
@@ -1404,6 +1421,12 @@ void HTMLWriter::applySVGStroke(HTMLBuilder& out, const Stroke* stroke, float pa
   }
   float alpha = 1.0f;
   std::string s = stroke->color ? colorToSVGFill(stroke->color, &alpha) : "#000000";
+  if (_ctx->colorBindings && stroke->color && stroke->color->nodeType() == NodeType::SolidColor &&
+      d2c::ColorBinding::Read(stroke, stroke->color)) {
+    s = _ctx->boundColor(stroke, stroke->color,
+                         static_cast<const SolidColor*>(stroke->color)->color);
+    alpha = 1;
+  }
   out.addAttr("stroke", s);
   float ea = alpha * stroke->alpha;
   if (ea < 1.0f) {
@@ -1706,13 +1729,8 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
           alpha *= fill->alpha;
         }
       } else if (ct == NodeType::SolidColor) {
-        float ea = ca * fill->alpha;
-        if (ea < 1.0f) {
-          auto sc = static_cast<const SolidColor*>(fill->color);
-          style += ";background-color:" + ColorToRGBA(sc->color, fill->alpha);
-        } else {
-          style += ";background-color:" + css;
-        }
+        auto* solid = static_cast<const SolidColor*>(fill->color);
+        style += _ctx->colorDeclaration("background-color", fill, solid, solid->color, fill->alpha);
       } else {
         style += ";background-color:" + css;
       }

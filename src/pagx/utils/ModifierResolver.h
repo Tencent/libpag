@@ -25,6 +25,7 @@
 namespace pagx {
 
 class PathData;
+class Path;
 class RoundCorner;
 class TrimPath;
 
@@ -59,10 +60,13 @@ class ModifierResolver {
    */
   std::vector<Element*> resolve(const std::vector<Element*>& elements);
 
+  /// Bakes a primitive and its group transform into a path owned by the resolver's document.
+  Path* transformGeometry(const Element* primitive, const Matrix& matrix) const;
+
  private:
   PAGXDocument* _doc;
 
-  Element* makePathFromData(PathData* data) const;
+  Path* makePathFromData(PathData* data) const;
 
   Element* applyTrimToElement(Element* shape, const TrimPath* trim) const;
 

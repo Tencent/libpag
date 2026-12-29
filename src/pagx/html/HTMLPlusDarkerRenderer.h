@@ -49,21 +49,8 @@ struct PlusDarkerBackdrop {
  */
 class HTMLPlusDarkerRenderer {
  public:
-  /**
-   * For every compatible PlusDarker Layer found in doc, renders a cropped backdrop PNG and
-   * registers a PlusDarkerBackdrop keyed by the Layer pointer. The PNG is written to disk via
-   * ctx->writeResource on the legacy ToHTML path (zipWriter null) and skipped entirely on
-   * the ToData path (zipWriter non-null), where only the base64 backdropDataURL is consumed
-   * by the generated HTML. Layers that fail the compatibility check (filters, masks, 3D
-   * transforms, non-translation matrix, scroll rect) are silently skipped and the caller falls
-   * back to the mix-blend-mode: darken approximation.
-   *
-   * Temporarily flips layer->visible via const_cast to achieve "render doc minus layer"; the
-   * value is restored on every code path including early returns. The caller must not use the
-   * document concurrently during this call.
-   */
-  static void RenderAll(const PAGXDocument& doc, HTMLWriterContext* ctx,
-                        std::unordered_map<const Layer*, PlusDarkerBackdrop>& out);
+  // Samples preceding paint in the selected page for each compatible layer occurrence.
+  static void RenderAll(PAGXDocument& doc, HTMLWriterContext* ctx);
 };
 
 }  // namespace pagx

@@ -166,24 +166,6 @@ std::pair<float, float> ResolveCssTileSize(const std::string& sizeValue, float b
 // keeping the search bounded.
 constexpr int HTML_ROUND_IMAGE_MAX_WRAPPER_DEPTH = 3;
 
-// Returns the single non-blank-text element child of `parent` (skipping blank text
-// nodes), or nullptr when `parent` has zero or more than one element child, or any
-// non-blank text content. Used by `foldRoundedImageWrapper` to walk past intermediate
-// layout-only wrapper divs the html-snapshot pipeline inserts between an authored
-// `<div border-radius;overflow:hidden>` and the inner `<img>`.
-std::shared_ptr<DOMNode> FindSoleElementChild(const std::shared_ptr<DOMNode>& parent) {
-  std::shared_ptr<DOMNode> only = nullptr;
-  for (auto c = parent->getFirstChild(); c; c = c->getNextSibling()) {
-    if (c->type == DOMNodeType::Element) {
-      if (only) return nullptr;
-      only = c;
-    } else if (c->type == DOMNodeType::Text) {
-      if (!IsBlankText(c->name)) return nullptr;
-    }
-  }
-  return only;
-}
-
 // Tests whether `box` describes a `<div>` whose only role is to forward layout to its
 // child — i.e. it has no painting effect on its own. Such intermediate wrappers must be
 // stepped through by `foldRoundedImageWrapper` so a fold that conceptually applies the

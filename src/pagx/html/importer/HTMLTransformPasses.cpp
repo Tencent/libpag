@@ -1050,7 +1050,8 @@ void NormalizeChildren(const std::shared_ptr<DOMNode>& parent, HTMLTransformCont
   auto child = parent->firstChild;
   while (child) {
     auto next = child->nextSibling;
-    if (child->type == DOMNodeType::Element && !IsAllowedTag(child->name)) {
+    if (child->type == DOMNodeType::Element && !IsAllowedTag(child->name) &&
+        !IsEditableTextInput(*child)) {
       if (ctx.options().preserveUnknownElements) {
         // Convert to <div data-html-unknown="<tag>"> with original attributes preserved (best
         // effort — children retained but they may themselves be unsupported).

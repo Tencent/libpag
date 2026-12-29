@@ -125,6 +125,7 @@ FontFamilyToken ClassifyFontFamilyToken(const std::string& name);
 bool IsContainerTag(const std::string& tag);
 
 bool IsTextLeafTag(const std::string& tag);
+bool IsEditableTextInput(const DOMNode& node);
 
 bool IsInlineRunTag(const std::string& tag);
 
@@ -147,6 +148,9 @@ const std::unordered_map<std::string, std::unordered_map<std::string, std::strin
 ParsedElementDefaults();
 
 // ----- DOM helpers --------------------------------------------------------------------------
+
+// Returns the only element child, ignoring formatting whitespace. Mixed content cannot be folded.
+std::shared_ptr<DOMNode> FindSoleElementChild(const std::shared_ptr<DOMNode>& parent);
 
 // Lower-case the tag name of every element node in place. `depth` is internal recursion
 // bookkeeping; subtrees deeper than `MAX_HTML_RECURSION_DEPTH` are silently left alone to
