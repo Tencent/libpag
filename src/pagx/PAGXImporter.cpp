@@ -1065,6 +1065,7 @@ static Text* ParseText(const DOMNode* node, PAGXDocument* doc) {
   text->fauxItalic = GetBoolAttribute(node, "fauxItalic", Default<Text>().fauxItalic, doc);
   text->textAnchor = GET_ENUM(node, "textAnchor", "start", doc, TextAnchor);
   text->baseline = GET_ENUM(node, "baseline", "lineBox", doc, TextBaseline);
+  text->emitPdfText = GetBoolAttribute(node, "emitPdfText", Default<Text>().emitPdfText, doc);
 
   // Parse GlyphRun children for precomposition mode
   auto child = node->firstChild;
@@ -2470,6 +2471,70 @@ static std::vector<Point> ParseSemicolonSeparatedPoints(const std::string& str) 
   return result;
 }
 
+static bool ParseUint32List(const std::string& str, std::vector<uint32_t>* values) {
+  if (str.empty()) {
+    return false;
+  }
+  std::vector<uint32_t> result;
+  size_t tokenStart = 0;
+  while (true) {
+    size_t commaPos = str.find(',', tokenStart);
+    size_t tokenEnd = commaPos == std::string::npos ? str.size() : commaPos;
+    if (tokenEnd == tokenStart) {
+      return false;
+    }
+    uint64_t value = 0;
+    for (size_t i = tokenStart; i < tokenEnd; i++) {
+      unsigned char c = static_cast<unsigned char>(str[i]);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+      value = value * 10 + static_cast<uint64_t>(c - '0');
+      if (value > UINT32_MAX) {
+        return false;
+      }
+    }
+    result.push_back(static_cast<uint32_t>(value));
+    if (commaPos == std::string::npos) {
+      break;
+    }
+    tokenStart = commaPos + 1;
+  }
+  *values = std::move(result);
+  return true;
+}
+
+static bool ParseBase64StringList(const std::string& str, std::vector<std::string>* values) {
+  if (str.empty()) {
+    return false;
+  }
+  std::vector<std::string> result;
+  size_t tokenStart = 0;
+  while (true) {
+    size_t commaPos = str.find(',', tokenStart);
+    size_t tokenEnd = commaPos == std::string::npos ? str.size() : commaPos;
+    if (tokenEnd == tokenStart) {
+      result.emplace_back();
+    } else {
+      auto decoded = Base64Decode(std::string_view(str).substr(tokenStart, tokenEnd - tokenStart));
+      if (decoded == nullptr) {
+        return false;
+      }
+      if (decoded->empty()) {
+        result.emplace_back();
+      } else {
+        result.emplace_back(static_cast<const char*>(decoded->data()), decoded->size());
+      }
+    }
+    if (commaPos == std::string::npos) {
+      break;
+    }
+    tokenStart = commaPos + 1;
+  }
+  *values = std::move(result);
+  return true;
+}
+
 static GlyphRun* ParseGlyphRun(const DOMNode* node, PAGXDocument* doc) {
   auto run = makeNodeFromXML<GlyphRun>(node, doc);
   if (!run) {
@@ -2562,6 +2627,37 @@ static GlyphRun* ParseGlyphRun(const DOMNode* node, PAGXDocument* doc) {
       run->bounds = Rect::MakeXYWH(values[0], values[1], values[2], values[3]);
     } else {
       ReportError(doc, node, "Invalid 'bounds' value (expected 4 numbers).");
+    }
+  }
+
+  auto clusterTextStr = GetAttribute(node, "clusterText");
+  if (!clusterTextStr.empty()) {
+    auto decoded = Base64Decode(clusterTextStr);
+    if (decoded == nullptr) {
+      ReportError(doc, node, "Invalid Base64 value for 'clusterText' attribute.");
+    } else if (!decoded->empty()) {
+      run->clusterText.assign(static_cast<const char*>(decoded->data()), decoded->size());
+    }
+  }
+
+  auto clusterOffsetsStr = GetAttribute(node, "clusterOffsets");
+  if (!clusterOffsetsStr.empty()) {
+    std::vector<uint32_t> offsets;
+    if (ParseUint32List(clusterOffsetsStr, &offsets)) {
+      run->clusterOffsets = std::move(offsets);
+    } else {
+      ReportError(doc, node,
+                  "Invalid value '" + clusterOffsetsStr + "' for 'clusterOffsets' attribute.");
+    }
+  }
+
+  auto glyphUnicodeSequencesStr = GetAttribute(node, "glyphUnicodeSequences");
+  if (!glyphUnicodeSequencesStr.empty()) {
+    std::vector<std::string> sequences;
+    if (ParseBase64StringList(glyphUnicodeSequencesStr, &sequences)) {
+      run->glyphUnicodeSequences = std::move(sequences);
+    } else {
+      ReportError(doc, node, "Invalid Base64 value for 'glyphUnicodeSequences' attribute.");
     }
   }
 

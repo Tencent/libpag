@@ -19,6 +19,7 @@
 #ifdef PAG_USE_HARFBUZZ
 
 #include "TextShaper.h"
+#include <algorithm>
 #include <list>
 #include <map>
 #include <memory>
@@ -217,6 +218,48 @@ static std::vector<ShapedGlyph> ShapeRun(const std::string& text, size_t byteOff
     glyph.yOffset = static_cast<float>(positions[i].y_offset) * scale;
     glyph.font = font;
     result.push_back(glyph);
+  }
+
+  // Resolve each cluster's exclusive end from the next larger unique HarfBuzz cluster start of
+  // this itemization run, or the run end. RTL clusters descend and multi-glyph clusters repeat
+  // values, so match sorted unique starts without reordering glyphs; untrusted or unrepresentable
+  // bounds stay 0 and leave the glyph output unchanged.
+  const auto maxOffset = static_cast<size_t>(UINT32_MAX);
+  const bool runInText = byteOffset <= text.size() && byteLength <= text.size() - byteOffset;
+  const bool runRepresentable = byteOffset <= maxOffset && byteLength <= maxOffset - byteOffset;
+  if (runInText && runRepresentable) {
+    const auto runEnd = byteOffset + byteLength;
+    std::vector<uint32_t> clusterStarts = {};
+    clusterStarts.reserve(glyphCount);
+    bool clustersValid = true;
+    bool nonDecreasing = true;
+    bool nonIncreasing = true;
+    for (unsigned int i = 0; i < glyphCount; ++i) {
+      auto cluster = infos[i].cluster;
+      auto clusterOffset = static_cast<size_t>(cluster);
+      if (clusterOffset < byteOffset || clusterOffset >= runEnd) {
+        clustersValid = false;
+        break;
+      }
+      if (i > 0) {
+        auto previous = infos[i - 1].cluster;
+        if (cluster < previous) {
+          nonDecreasing = false;
+        } else if (cluster > previous) {
+          nonIncreasing = false;
+        }
+      }
+      clusterStarts.push_back(cluster);
+    }
+    if (clustersValid && (nonDecreasing || nonIncreasing)) {
+      std::sort(clusterStarts.begin(), clusterStarts.end());
+      clusterStarts.erase(std::unique(clusterStarts.begin(), clusterStarts.end()),
+                          clusterStarts.end());
+      for (auto& glyph : result) {
+        auto bound = std::upper_bound(clusterStarts.begin(), clusterStarts.end(), glyph.cluster);
+        glyph.clusterEnd = bound == clusterStarts.end() ? static_cast<uint32_t>(runEnd) : *bound;
+      }
+    }
   }
   return result;
 }
