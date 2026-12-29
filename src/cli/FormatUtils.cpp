@@ -19,9 +19,11 @@
 #include "cli/FormatUtils.h"
 #include <libxml/parser.h>
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "pagx/utils/StringParser.h"
 #include "pagx_xsd.h"
 
 namespace pagx::cli {
@@ -471,13 +473,19 @@ void WritePaddingAttr(std::ostream& os, const Padding& padding) {
 
 void WriteLayoutAttrs(std::ostream& os, LayoutMode layout, float gap, float flex,
                       const Padding& padding, Alignment alignment, Arrangement arrangement,
-                      bool includeInLayout, bool clipToBounds) {
+                      bool includeInLayout, bool clipToBounds, bool wrap, float lineGap) {
   auto* layoutName = LayoutModeName(layout);
   if (layoutName != nullptr) {
     os << " layout=\"" << layoutName << "\"";
   }
   if (gap != 0) {
-    os << " gap=\"" << static_cast<int>(gap) << "\"";
+    os << " gap=\"" << FloatToString(gap) << "\"";
+  }
+  if (wrap) {
+    os << " wrap=\"true\"";
+  }
+  if (!std::isnan(lineGap)) {
+    os << " lineGap=\"" << FloatToString(lineGap) << "\"";
   }
   if (flex != 0) {
     os << " flex=\"" << static_cast<int>(flex) << "\"";

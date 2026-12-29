@@ -75,11 +75,12 @@ const char* ArrangementName(Arrangement arrangement);
 /// zero. Uses 1-value, 2-value, or 4-value form depending on symmetry.
 void WritePaddingAttr(std::ostream& os, const Padding& padding);
 
-/// Writes layout-related attributes (layout, gap, flex, padding, alignment, arrangement,
-/// includeInLayout, clipToBounds) to the output stream. Only writes non-default values.
+/// Writes layout-related attributes (layout, gap, wrap, lineGap, flex, padding, alignment,
+/// arrangement, includeInLayout, clipToBounds) to the output stream. Only writes non-default values,
+/// preserving explicit lineGap=0 and fractional gap/lineGap values.
 void WriteLayoutAttrs(std::ostream& os, LayoutMode layout, float gap, float flex,
                       const Padding& padding, Alignment alignment, Arrangement arrangement,
-                      bool includeInLayout, bool clipToBounds);
+                      bool includeInLayout, bool clipToBounds, bool wrap, float lineGap);
 
 /// Writes a bounds attribute in "x,y,w,h" integer format to the output stream.
 void WriteBoundsAttr(std::ostream& os, float x, float y, float width, float height);

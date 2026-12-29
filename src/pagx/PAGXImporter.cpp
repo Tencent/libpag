@@ -532,6 +532,19 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
   ReadDimension(node, "height", &layer->height, &layer->percentHeight, doc);
   layer->layout = GET_ENUM(node, "layout", "none", doc, LayoutMode);
   layer->gap = GetFloatAttribute(node, "gap", Default<Layer>().gap, doc);
+  layer->wrap = GetBoolAttribute(node, "wrap", Default<Layer>().wrap, doc);
+  layer->lineGap = Default<Layer>().lineGap;
+  auto* lineGapStr = node->findAttribute("lineGap");
+  if (lineGapStr != nullptr && !lineGapStr->empty()) {
+    float lineGapValue = NAN;
+    if (ParseStrictFloat(*lineGapStr, &lineGapValue) && lineGapValue >= 0.0f) {
+      layer->lineGap = lineGapValue;
+    } else {
+      ReportError(doc, node,
+                  "Invalid value '" + *lineGapStr +
+                      "' for 'lineGap' attribute (expected a non-negative finite number).");
+    }
+  }
   layer->flex = GetFloatAttribute(node, "flex", Default<Layer>().flex, doc);
   layer->padding = GetPaddingAttribute(node, doc);
   layer->alignment = GET_ENUM(node, "alignment", "stretch", doc, Alignment);

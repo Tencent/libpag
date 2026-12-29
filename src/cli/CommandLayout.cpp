@@ -48,6 +48,8 @@ struct CheckRect {
 struct LayoutAttrs {
   LayoutMode layoutMode = LayoutMode::None;
   float gap = 0;
+  bool wrap = false;
+  float lineGap = NAN;
   float flex = 0;
   Padding padding = {};
   Alignment alignment = Alignment::Stretch;
@@ -132,6 +134,8 @@ static std::shared_ptr<CheckNode> BuildLayoutTree(const Layer* layer, float pare
 
   node->attrs.layoutMode = layer->layout;
   node->attrs.gap = layer->gap;
+  node->attrs.wrap = layer->wrap;
+  node->attrs.lineGap = layer->lineGap;
   node->attrs.flex = layer->flex;
   node->attrs.padding = layer->padding;
   node->attrs.alignment = layer->alignment;
@@ -192,7 +196,7 @@ static void PrintNodeXml(std::ostream& os, const CheckNode& node, int indent) {
   if (node.tagName == "Layer") {
     const auto& a = node.attrs;
     WriteLayoutAttrs(os, a.layoutMode, a.gap, a.flex, a.padding, a.alignment, a.arrangement,
-                     a.includeInLayout, a.clipToBounds);
+                     a.includeInLayout, a.clipToBounds, a.wrap, a.lineGap);
   }
 
   if (node.children.empty()) {

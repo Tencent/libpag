@@ -1329,12 +1329,11 @@ PAGX_TEST(PAGXLayoutReview, ClipPixels) {
   EXPECT_EQ(hits.front()->getNode(), fx.a);
 }
 
-
 namespace {
 
 size_t CountNonZero(const std::vector<uint8_t>& pixels) {
-  return static_cast<size_t>(std::count_if(pixels.begin(), pixels.end(),
-                                           [](uint8_t value) { return value != 0; }));
+  return static_cast<size_t>(
+      std::count_if(pixels.begin(), pixels.end(), [](uint8_t value) { return value != 0; }));
 }
 
 int PixelDiffCount(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
@@ -1766,8 +1765,7 @@ PAGX_TEST(PAGXLayoutReview, DriverRemovalAndPausedParentEdit) {
   // Removing only width keeps the height driver active and restores the authored width.
   {
     auto fx = MakeAnimatedLayoutDocument(true);
-    auto* object =
-        static_cast<pagx::Animation*>(fx.doc->animations.front())->objects.front();
+    auto* object = static_cast<pagx::Animation*>(fx.doc->animations.front())->objects.front();
     auto scene = pagx::PAGScene::Make(fx.doc);
     auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
     auto a = FindRuntimeLayer(scene->rootComposition(), fx.a);
@@ -1880,8 +1878,8 @@ PAGX_TEST(PAGXLayoutReview, LayoutSolveDeduplicationAndTextSync) {
   FindRuntimeLayer(scene->rootComposition(), fx.host)->getBounds();
   EXPECT_EQ(runtime->solveCount, 0);
   EXPECT_TRUE(runtime->hasActiveLayoutDrivers());
-  ASSERT_TRUE(scene->mutableBinding()->apply(fx.text, "text", pagx::KeyValue{std::string("Short")},
-                                             1.0f));
+  ASSERT_TRUE(
+      scene->mutableBinding()->apply(fx.text, "text", pagx::KeyValue{std::string("Short")}, 1.0f));
   FindRuntimeLayer(scene->rootComposition(), fx.host)->getBounds();
   EXPECT_EQ(runtime->solveCount, 1);
   EXPECT_GT(runtime->textLayoutCount, 0);
@@ -2045,8 +2043,7 @@ PAGX_TEST(PAGXLayoutReview, EmptyTextPlaceholdersInLayerGroupAndTextBox) {
     auto refreshedBox = scene->mutableBinding()->get<tgfx::VectorGroup>(box);
     ASSERT_TRUE(refreshedBox != nullptr);
     ASSERT_EQ(refreshedBox->elements().size(), 4u);
-    auto refreshedInner =
-        std::static_pointer_cast<tgfx::VectorGroup>(refreshedBox->elements()[2]);
+    auto refreshedInner = std::static_pointer_cast<tgfx::VectorGroup>(refreshedBox->elements()[2]);
     ASSERT_EQ(refreshedInner->elements().size(), 1u);
     EXPECT_EQ(refreshedInner->elements()[0].get(),
               scene->mutableBinding()->get<tgfx::Text>(groupEmpty).get());
@@ -2057,7 +2054,8 @@ PAGX_TEST(PAGXLayoutReview, EmptyTextPlaceholdersInLayerGroupAndTextBox) {
   ASSERT_TRUE(scene->mutableBinding()->apply(text2, "text", pagx::KeyValue{std::string("")}, 1.0f));
   FindRuntimeLayer(scene->rootComposition(), root)->getBounds();
   EXPECT_EQ(tgfxText2->textBlob(), nullptr);
-  ASSERT_TRUE(scene->mutableBinding()->apply(text2, "text", pagx::KeyValue{std::string("Two")}, 1.0f));
+  ASSERT_TRUE(
+      scene->mutableBinding()->apply(text2, "text", pagx::KeyValue{std::string("Two")}, 1.0f));
   FindRuntimeLayer(scene->rootComposition(), root)->getBounds();
   EXPECT_NE(tgfxText2->textBlob(), nullptr);
   EXPECT_EQ(scene->mutableBinding()->get<tgfx::Text>(text2).get(), tgfxText2.get());
@@ -2106,6 +2104,1051 @@ PAGX_TEST(PAGXLayoutReview, EmbeddedGlyphReflowClearAndRestore) {
   EXPECT_EQ(animated.text->text, "A");
   EXPECT_EQ(glyphData->layoutRuns.size(), sourceRuns);
   EXPECT_EQ(glyphData->textBlob, sourceBlob);
+}
+
+namespace {
+
+struct WrapKeyPoint {
+  double time;
+  double value;
+};
+
+double WrapLinearEval(const std::vector<WrapKeyPoint>& keys, double framePos) {
+  if (framePos <= keys.front().time) {
+    return keys.front().value;
+  }
+  for (size_t i = 0; i + 1 < keys.size(); i++) {
+    const auto& k0 = keys[i];
+    const auto& k1 = keys[i + 1];
+    if (framePos <= k1.time) {
+      double fraction = (framePos - k0.time) / (k1.time - k0.time);
+      return k0.value + (k1.value - k0.value) * fraction;
+    }
+  }
+  return keys.back().value;
+}
+
+int64_t WrapTimeUs(int frame) {
+  return static_cast<int64_t>(frame) * 1000000LL / 30;
+}
+
+std::string WrapWithoutAnimations(const std::string& xml) {
+  auto pos = xml.find("<Animations>");
+  if (pos == std::string::npos) {
+    return xml;
+  }
+  return xml.substr(0, pos) + "</pagx>";
+}
+
+const char* WrapK06AnimatedXml() {
+  return R"PAGX(<?xml version="1.0" encoding="UTF-8"?>
+<pagx width="320" height="180">
+  <Layer id="card" width="284">
+    <Rectangle id="background" width="100%" height="100%"/>
+    <Fill color="#FFFFFF"/>
+    <Layer id="flow" left="0" right="0" top="0" bottom="0"
+           layout="horizontal" wrap="true" gap="12" lineGap="14"
+           padding="16" alignment="center">
+      <Layer id="A" width="79" height="52">
+        <Rectangle width="100%" height="100%" roundness="12"/>
+        <Fill color="#FC593E"/>
+      </Layer>
+      <Layer id="B" width="96" height="52">
+        <Rectangle width="100%" height="100%"/>
+        <Fill color="#2758EB"/>
+      </Layer>
+      <Layer id="C" width="52" height="52">
+        <Rectangle width="100%" height="100%"/>
+        <Fill color="#08A58C"/>
+      </Layer>
+    </Layer>
+  </Layer>
+  <Animations>
+    <Animation id="resize" duration="60" frameRate="30" loop="once">
+      <Object target="A">
+        <Channel name="width" type="float">
+          <Key time="0" value="79" interpolation="linear"/>
+          <Key time="15" value="80" interpolation="linear"/>
+          <Key time="30" value="81" interpolation="linear"/>
+          <Key time="45" value="80" interpolation="linear"/>
+          <Key time="60" value="79"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>)PAGX";
+}
+
+const char* WrapK07AnimatedXml() {
+  return R"PAGX(<?xml version="1.0" encoding="UTF-8"?>
+<pagx width="320" height="180">
+  <Layer id="card" width="300">
+    <Rectangle id="background" width="100%" height="100%"/>
+    <Fill color="#FFFFFF"/>
+    <Layer id="flow" left="0" right="0" top="0" bottom="0"
+           layout="horizontal" wrap="true" gap="12" lineGap="14"
+           padding="16" alignment="center">
+      <Layer id="A" width="80" height="52">
+        <Rectangle width="100%" height="100%" roundness="12"/>
+        <Fill color="#FC593E"/>
+      </Layer>
+      <Layer id="B" width="96" height="52">
+        <Rectangle width="100%" height="100%"/>
+        <Fill color="#2758EB"/>
+      </Layer>
+      <Layer id="C" width="52" height="52">
+        <Rectangle width="100%" height="100%"/>
+        <Fill color="#08A58C"/>
+      </Layer>
+    </Layer>
+  </Layer>
+  <Animations>
+    <Animation id="resize" duration="60" frameRate="30" loop="once">
+      <Object target="A">
+        <Channel name="width" type="float">
+          <Key time="0" value="80" interpolation="linear"/>
+          <Key time="30" value="240" interpolation="linear"/>
+          <Key time="60" value="80"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>)PAGX";
+}
+
+struct WrapPixelDiff {
+  int diffPixels = 0;
+  int maxChannelDiff = 0;
+  int minX = -1;
+  int minY = -1;
+  int maxX = -1;
+  int maxY = -1;
+};
+
+WrapPixelDiff MeasureWrapDiff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
+                              int width, int height) {
+  WrapPixelDiff diff = {};
+  if (a.size() != b.size() || a.size() != static_cast<size_t>(width) * height * 4) {
+    diff.diffPixels = -1;
+    diff.maxChannelDiff = -1;
+    return diff;
+  }
+  for (int y = 0; y < height; y++) {
+    for (int x = 0; x < width; x++) {
+      size_t idx = (static_cast<size_t>(y) * width + x) * 4;
+      int pixelDelta = 0;
+      for (int c = 0; c < 4; c++) {
+        int delta = std::abs(static_cast<int>(a[idx + c]) - static_cast<int>(b[idx + c]));
+        pixelDelta = std::max(pixelDelta, delta);
+      }
+      if (pixelDelta > 0) {
+        diff.diffPixels++;
+        if (diff.minX < 0 || x < diff.minX) diff.minX = x;
+        if (diff.maxX < 0 || x > diff.maxX) diff.maxX = x;
+        if (diff.minY < 0 || y < diff.minY) diff.minY = y;
+        if (diff.maxY < 0 || y > diff.maxY) diff.maxY = y;
+      }
+      diff.maxChannelDiff = std::max(diff.maxChannelDiff, pixelDelta);
+    }
+  }
+  return diff;
+}
+
+std::string WrapDiffMessage(const WrapPixelDiff& d) {
+  return "diffPixels=" + std::to_string(d.diffPixels) +
+         " maxChannelDiff=" + std::to_string(d.maxChannelDiff) + " bbox=(" +
+         std::to_string(d.minX) + "," + std::to_string(d.minY) + ")-(" + std::to_string(d.maxX) +
+         "," + std::to_string(d.maxY) + ")";
+}
+
+enum class WrapRowShape { ABC, AB_C, A_BC };
+
+struct WrapExpectedFrame {
+  WrapRowShape shape = WrapRowShape::ABC;
+  int aRectWidth = 0;
+  int bX = 0;
+  int bY = 0;
+  int cX = 0;
+  int cY = 0;
+  int cardHeight = 0;
+  double aWidth = 0;
+};
+
+WrapExpectedFrame ComputeWrapExpected(bool k07, int frame) {
+  WrapExpectedFrame e = {};
+  int64_t timeUs = WrapTimeUs(frame);
+  double framePos = static_cast<double>(timeUs) * 30.0 / 1.0e6;
+  const std::vector<WrapKeyPoint> k6Keys = {{0, 79}, {15, 80}, {30, 81}, {45, 80}, {60, 79}};
+  const std::vector<WrapKeyPoint> k7Keys = {{0, 80}, {30, 240}, {60, 80}};
+  double aWidth = k07 ? WrapLinearEval(k7Keys, framePos) : WrapLinearEval(k6Keys, framePos);
+  e.aWidth = aWidth;
+  if (!k07) {
+    e.shape = (frame <= 15 || frame >= 45) ? WrapRowShape::ABC : WrapRowShape::AB_C;
+  } else {
+    if (frame <= 3 || frame >= 57) {
+      e.shape = WrapRowShape::ABC;
+    } else if ((frame >= 4 && frame <= 15) || (frame >= 45 && frame <= 56)) {
+      e.shape = WrapRowShape::AB_C;
+    } else {
+      e.shape = WrapRowShape::A_BC;
+    }
+  }
+  e.aRectWidth = static_cast<int>(std::ceil(aWidth));
+  e.bX = static_cast<int>(std::round(16.0 + aWidth + 12.0));
+  e.bY = 16;
+  e.cX = static_cast<int>(std::round(16.0 + aWidth + 12.0 + 96.0 + 12.0));
+  e.cY = 16;
+  if (e.shape == WrapRowShape::AB_C) {
+    e.cX = 16;
+    e.cY = 82;
+  } else if (e.shape == WrapRowShape::A_BC) {
+    e.bX = 16;
+    e.bY = 82;
+    e.cX = 124;
+    e.cY = 82;
+  }
+  e.cardHeight = e.shape == WrapRowShape::ABC ? 84 : 150;
+  return e;
+}
+
+std::vector<uint8_t> RenderDocPixels(const std::shared_ptr<pagx::PAGXDocument>& doc,
+                                     const std::shared_ptr<pagx::PAGSurface>& surface, int width,
+                                     int height) {
+  if (doc == nullptr || surface == nullptr) {
+    return {};
+  }
+  auto scene = pagx::PAGScene::Make(doc);
+  if (scene == nullptr || !scene->draw(surface)) {
+    return {};
+  }
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0);
+  if (!surface->readPixels(pixels.data(), width * 4)) {
+    return {};
+  }
+  return pixels;
+}
+
+std::string BuildWrapFixedReferenceXml(int cardWidth, const WrapExpectedFrame& e) {
+  std::string xml = "<pagx width=\"320\" height=\"180\"><Layer left=\"0\" top=\"0\" width=\"" +
+                    std::to_string(cardWidth) + "\" height=\"" + std::to_string(e.cardHeight) +
+                    "\"><Rectangle width=\"100%\" height=\"100%\"/><Fill color=\"#FFFFFF\"/>" +
+                    "<Layer left=\"0\" top=\"0\" width=\"" + std::to_string(cardWidth) +
+                    "\" height=\"" + std::to_string(e.cardHeight) + "\">" +
+                    "<Layer left=\"16\" top=\"16\" width=\"" + std::to_string(e.aRectWidth) +
+                    "\" height=\"52\"><Rectangle width=\"100%\" height=\"100%\" "
+                    "roundness=\"12\"/><Fill color=\"#FC593E\"/></Layer>" +
+                    "<Layer left=\"" + std::to_string(e.bX) + "\" top=\"" + std::to_string(e.bY) +
+                    "\" width=\"96\" height=\"52\"><Rectangle width=\"100%\" "
+                    "height=\"100%\"/><Fill color=\"#2758EB\"/></Layer>" +
+                    "<Layer left=\"" + std::to_string(e.cX) + "\" top=\"" + std::to_string(e.cY) +
+                    "\" width=\"52\" height=\"52\"><Rectangle width=\"100%\" "
+                    "height=\"100%\"/><Fill color=\"#08A58C\"/></Layer>" +
+                    "</Layer></Layer></pagx>";
+  return xml;
+}
+
+std::vector<uint8_t> RenderWrapFixedReference(int cardWidth, const WrapExpectedFrame& e,
+                                              const std::shared_ptr<pagx::PAGSurface>& surface) {
+  auto refDoc = pagx::PAGXImporter::FromXML(BuildWrapFixedReferenceXml(cardWidth, e));
+  if (refDoc == nullptr) {
+    return {};
+  }
+  refDoc->applyLayout();
+  return RenderDocPixels(refDoc, surface, 320, 180);
+}
+
+std::vector<uint8_t> RenderStaticWithLayerSize(const std::string& xml, const std::string& id,
+                                               float width, float height,
+                                               const std::shared_ptr<pagx::PAGSurface>& surface) {
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  if (doc == nullptr) {
+    return {};
+  }
+  auto* node = doc->findNode(id);
+  if (node == nullptr) {
+    return {};
+  }
+  auto* layer = static_cast<pagx::Layer*>(node);
+  if (!std::isnan(width)) {
+    layer->width = width;
+    layer->percentWidth = NAN;
+  }
+  if (!std::isnan(height)) {
+    layer->height = height;
+    layer->percentHeight = NAN;
+  }
+  doc->applyLayout();
+  return RenderDocPixels(doc, surface, static_cast<int>(doc->width), static_cast<int>(doc->height));
+}
+
+std::vector<uint8_t> DrawSceneAt(const std::shared_ptr<pagx::PAGScene>& scene,
+                                 const std::shared_ptr<pagx::PAGAnimation>& timeline,
+                                 int64_t timeUs, const std::shared_ptr<pagx::PAGSurface>& surface,
+                                 int width, int height) {
+  if (timeline != nullptr) {
+    timeline->setCurrentTime(timeUs);
+    timeline->apply();
+  }
+  if (scene == nullptr || surface == nullptr || !scene->draw(surface)) {
+    return {};
+  }
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0);
+  if (!surface->readPixels(pixels.data(), width * 4)) {
+    return {};
+  }
+  return pixels;
+}
+
+struct WrapSceneHandles {
+  std::shared_ptr<pagx::PAGXDocument> doc;
+  std::shared_ptr<pagx::PAGScene> scene;
+  std::shared_ptr<pagx::PAGAnimation> timeline;
+  std::shared_ptr<pagx::PAGSurface> surface;
+  const pagx::Layer* a = nullptr;
+  const pagx::Layer* b = nullptr;
+  const pagx::Layer* c = nullptr;
+  const pagx::Layer* flow = nullptr;
+  const pagx::Layer* card = nullptr;
+  const pagx::Rectangle* bg = nullptr;
+};
+
+WrapSceneHandles MakeWrapSceneHandles(const std::string& xml) {
+  WrapSceneHandles h;
+  h.doc = pagx::PAGXImporter::FromXML(xml);
+  if (h.doc == nullptr) {
+    return h;
+  }
+  EXPECT_TRUE(h.doc->errors.empty());
+  h.doc->applyLayout();
+  h.a = static_cast<const pagx::Layer*>(h.doc->findNode("A"));
+  h.b = static_cast<const pagx::Layer*>(h.doc->findNode("B"));
+  h.c = static_cast<const pagx::Layer*>(h.doc->findNode("C"));
+  h.flow = static_cast<const pagx::Layer*>(h.doc->findNode("flow"));
+  h.card = static_cast<const pagx::Layer*>(h.doc->findNode("card"));
+  h.bg = static_cast<const pagx::Rectangle*>(h.doc->findNode("background"));
+  h.scene = pagx::PAGScene::Make(h.doc);
+  if (h.scene != nullptr) {
+    h.timeline = std::static_pointer_cast<pagx::PAGAnimation>(h.scene->getDefaultTimeline());
+  }
+  h.surface = pagx::PAGSurface::MakeOffscreen(static_cast<int>(h.doc->width),
+                                              static_cast<int>(h.doc->height));
+  return h;
+}
+
+void VerifyWrapKSampleScene(bool k07, int frame, const WrapSceneHandles& h,
+                            const std::string& staticXml,
+                            const std::shared_ptr<pagx::PAGSurface>& refSurface) {
+  auto expected = ComputeWrapExpected(k07, frame);
+  auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(frame), h.surface, 320, 180);
+  ASSERT_EQ(pixels.size(), 320u * 180u * 4u) << "frame=" << frame;
+  ASSERT_GT(CountNonZero(pixels), size_t(1000)) << "blank frame=" << frame;
+
+  auto* binding = h.scene->mutableBinding();
+  auto tgfxFlow = binding->get<tgfx::Layer>(h.flow);
+  auto tgfxA = binding->get<tgfx::Layer>(h.a);
+  auto tgfxB = binding->get<tgfx::Layer>(h.b);
+  auto tgfxC = binding->get<tgfx::Layer>(h.c);
+  auto tgfxBg = binding->get<tgfx::Rectangle>(h.bg);
+  ASSERT_TRUE(tgfxFlow != nullptr && tgfxA != nullptr && tgfxB != nullptr && tgfxC != nullptr &&
+              tgfxBg != nullptr);
+  EXPECT_FLOAT_EQ(tgfxA->getRelativeMatrix(tgfxFlow.get()).getTranslateX(), 16.0f) << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxA->getRelativeMatrix(tgfxFlow.get()).getTranslateY(), 16.0f) << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxB->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+                  static_cast<float>(expected.bX))
+      << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxB->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+                  static_cast<float>(expected.bY))
+      << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxC->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+                  static_cast<float>(expected.cX))
+      << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxC->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+                  static_cast<float>(expected.cY))
+      << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxBg->size().height, static_cast<float>(expected.cardHeight)) << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxBg->size().width, k07 ? 300.0f : 284.0f) << "f=" << frame;
+
+  auto* runtime = h.scene->rootComposition()->layoutRuntime.get();
+  ASSERT_TRUE(runtime != nullptr);
+  float effectiveWidth = h.a->width;
+  auto it = runtime->inputs.find(h.a);
+  if (it != runtime->inputs.end() && !std::isnan(it->second.width)) {
+    effectiveWidth = it->second.width;
+  }
+  EXPECT_NEAR(effectiveWidth, expected.aWidth, 0.01) << "f=" << frame;
+
+  auto staticPixels = RenderStaticWithLayerSize(staticXml, "A", effectiveWidth, NAN, refSurface);
+  ASSERT_EQ(staticPixels.size(), pixels.size()) << "static render failed f=" << frame;
+  auto staticDiff = MeasureWrapDiff(pixels, staticPixels, 320, 180);
+  EXPECT_TRUE(staticDiff.diffPixels == 0 && staticDiff.maxChannelDiff == 0)
+      << "runtime vs static f=" << frame << " " << WrapDiffMessage(staticDiff);
+
+  auto refPixels = RenderWrapFixedReference(k07 ? 300 : 284, expected, refSurface);
+  ASSERT_EQ(refPixels.size(), pixels.size());
+  auto refDiff = MeasureWrapDiff(pixels, refPixels, 320, 180);
+  EXPECT_TRUE(refDiff.diffPixels == 0 && refDiff.maxChannelDiff == 0)
+      << "runtime vs independent ref f=" << frame << " " << WrapDiffMessage(refDiff);
+}
+
+std::string ReplaceWrapOnce(const std::string& text, const std::string& needle,
+                            const std::string& replacement) {
+  auto pos = text.find(needle);
+  if (pos == std::string::npos) {
+    return text;
+  }
+  return text.substr(0, pos) + replacement + text.substr(pos + needle.size());
+}
+
+}  // namespace
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapK06AllFramesAndNavigation) {
+  const std::string fixture = WrapK06AnimatedXml();
+  const std::string staticXml = WrapWithoutAnimations(fixture);
+  auto h = MakeWrapSceneHandles(fixture);
+  ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+  ASSERT_TRUE(h.a != nullptr && h.b != nullptr && h.c != nullptr && h.flow != nullptr);
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 180);
+  ASSERT_TRUE(refSurface != nullptr);
+
+  std::vector<int> frames;
+  for (int f = 0; f <= 60; f++) frames.push_back(f);
+  for (int f = 60; f >= 0; f--) frames.push_back(f);
+  const int jumps[] = {16, 15, 44, 45, 30, 16, 45, 15, 60, 0, 30, 15};
+  for (int f : jumps) frames.push_back(f);
+
+  for (int f : frames) {
+    VerifyWrapKSampleScene(false, f, h, staticXml, refSurface);
+    // Source document author fields, tree order and static layout results are never mutated.
+    EXPECT_FLOAT_EQ(h.a->width, 79.0f);
+    EXPECT_FLOAT_EQ(h.flow->layoutHeight, 84.0f);
+    ASSERT_EQ(h.flow->children.size(), 3u);
+    EXPECT_EQ(h.flow->children[0]->id, "A");
+    EXPECT_EQ(h.flow->children[1]->id, "B");
+    EXPECT_EQ(h.flow->children[2]->id, "C");
+  }
+
+  auto* runtime = h.scene->rootComposition()->layoutRuntime.get();
+  ASSERT_TRUE(runtime != nullptr);
+  DrawSceneAt(h.scene, h.timeline, WrapTimeUs(30), h.surface, 320, 180);
+  int solved = runtime->solveCount;
+  DrawSceneAt(h.scene, h.timeline, WrapTimeUs(30), h.surface, 320, 180);
+  EXPECT_EQ(runtime->solveCount, solved);
+  DrawSceneAt(h.scene, h.timeline, WrapTimeUs(31), h.surface, 320, 180);
+  EXPECT_EQ(runtime->solveCount, solved + 1);
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapK07AllFramesAndNavigation) {
+  const std::string fixture = WrapK07AnimatedXml();
+  const std::string staticXml = WrapWithoutAnimations(fixture);
+  auto h = MakeWrapSceneHandles(fixture);
+  ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+  ASSERT_TRUE(h.a != nullptr && h.flow != nullptr);
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 180);
+  ASSERT_TRUE(refSurface != nullptr);
+
+  std::vector<int> frames;
+  for (int f = 0; f <= 60; f++) frames.push_back(f);
+  for (int f = 60; f >= 0; f--) frames.push_back(f);
+  const int jumps[] = {15, 16, 44, 45, 3, 4, 56, 57, 0, 30, 60, 15, 45, 16, 3};
+  for (int f : jumps) frames.push_back(f);
+
+  for (int f : frames) {
+    VerifyWrapKSampleScene(true, f, h, staticXml, refSurface);
+    EXPECT_FLOAT_EQ(h.a->width, 80.0f);
+    EXPECT_FLOAT_EQ(h.flow->layoutHeight, 84.0f);
+  }
+
+  auto* runtime = h.scene->rootComposition()->layoutRuntime.get();
+  ASSERT_TRUE(runtime != nullptr);
+  DrawSceneAt(h.scene, h.timeline, WrapTimeUs(16), h.surface, 320, 180);
+  int solved = runtime->solveCount;
+  DrawSceneAt(h.scene, h.timeline, WrapTimeUs(16), h.surface, 320, 180);
+  EXPECT_EQ(runtime->solveCount, solved);
+}
+
+namespace {
+
+void VerifyWrapLiteralFrame(bool k07, int frame, int bX, int bY, int cX, int cY, float cardH) {
+  const std::string fixture = k07 ? WrapK07AnimatedXml() : WrapK06AnimatedXml();
+  const std::string staticXml = WrapWithoutAnimations(fixture);
+  auto h = MakeWrapSceneHandles(fixture);
+  ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 180);
+  ASSERT_TRUE(refSurface != nullptr);
+
+  auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(frame), h.surface, 320, 180);
+  ASSERT_EQ(pixels.size(), 320u * 180u * 4u);
+  auto* binding = h.scene->mutableBinding();
+  auto tgfxFlow = binding->get<tgfx::Layer>(h.flow);
+  auto tgfxB = binding->get<tgfx::Layer>(h.b);
+  auto tgfxC = binding->get<tgfx::Layer>(h.c);
+  auto tgfxBg = binding->get<tgfx::Rectangle>(h.bg);
+  ASSERT_TRUE(tgfxFlow != nullptr && tgfxB != nullptr && tgfxC != nullptr && tgfxBg != nullptr);
+
+  EXPECT_FLOAT_EQ(tgfxB->getRelativeMatrix(tgfxFlow.get()).getTranslateX(), static_cast<float>(bX))
+      << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxB->getRelativeMatrix(tgfxFlow.get()).getTranslateY(), static_cast<float>(bY))
+      << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxC->getRelativeMatrix(tgfxFlow.get()).getTranslateX(), static_cast<float>(cX))
+      << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxC->getRelativeMatrix(tgfxFlow.get()).getTranslateY(), static_cast<float>(cY))
+      << "f=" << frame;
+  EXPECT_FLOAT_EQ(tgfxBg->size().height, cardH) << "f=" << frame;
+
+  WrapExpectedFrame e = ComputeWrapExpected(k07, frame);
+  e.bX = bX;
+  e.bY = bY;
+  e.cX = cX;
+  e.cY = cY;
+  e.cardHeight = static_cast<int>(cardH);
+  auto refPixels = RenderWrapFixedReference(k07 ? 300 : 284, e, refSurface);
+  auto refDiff = MeasureWrapDiff(pixels, refPixels, 320, 180);
+  EXPECT_TRUE(refDiff.diffPixels == 0 && refDiff.maxChannelDiff == 0)
+      << "literal ref f=" << frame << " " << WrapDiffMessage(refDiff);
+
+  float effW = static_cast<float>(e.aWidth);
+  auto* runtime = h.scene->rootComposition()->layoutRuntime.get();
+  auto it = runtime->inputs.find(h.a);
+  if (it != runtime->inputs.end() && !std::isnan(it->second.width)) {
+    effW = it->second.width;
+  }
+  auto staticPixels = RenderStaticWithLayerSize(staticXml, "A", effW, NAN, refSurface);
+  auto staticDiff = MeasureWrapDiff(pixels, staticPixels, 320, 180);
+  EXPECT_TRUE(staticDiff.diffPixels == 0 && staticDiff.maxChannelDiff == 0)
+      << "literal static f=" << frame << " " << WrapDiffMessage(staticDiff);
+}
+
+}  // namespace
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapLiteralIntegerFrameTable) {
+  struct LiteralFrame {
+    int frame;
+    int bX;
+    int bY;
+    int cX;
+    int cY;
+    float cardH;
+  };
+  const LiteralFrame k6Table[] = {
+      {0, 107, 16, 215, 16, 84},  {15, 108, 16, 216, 16, 84}, {16, 108, 16, 16, 82, 150},
+      {30, 109, 16, 16, 82, 150}, {44, 108, 16, 16, 82, 150}, {45, 108, 16, 216, 16, 84},
+      {60, 107, 16, 215, 16, 84},
+  };
+  const LiteralFrame k7Table[] = {
+      {0, 108, 16, 216, 16, 84},  {3, 124, 16, 232, 16, 84},  {4, 129, 16, 16, 82, 150},
+      {15, 188, 16, 16, 82, 150}, {16, 16, 82, 124, 82, 150}, {30, 16, 82, 124, 82, 150},
+      {44, 16, 82, 124, 82, 150}, {45, 188, 16, 16, 82, 150}, {56, 129, 16, 16, 82, 150},
+      {57, 124, 16, 232, 16, 84}, {60, 108, 16, 216, 16, 84},
+  };
+
+  for (size_t i = 0; i < sizeof(k6Table) / sizeof(k6Table[0]); i++) {
+    VerifyWrapLiteralFrame(false, k6Table[i].frame, k6Table[i].bX, k6Table[i].bY, k6Table[i].cX,
+                           k6Table[i].cY, k6Table[i].cardH);
+  }
+  for (size_t i = 0; i < sizeof(k7Table) / sizeof(k7Table[0]); i++) {
+    VerifyWrapLiteralFrame(true, k7Table[i].frame, k7Table[i].bX, k7Table[i].bY, k7Table[i].cX,
+                           k7Table[i].cY, k7Table[i].cardH);
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapSameHeightMemberSwapAndLoopRepeat) {
+  const char* xml = R"PAGX(<pagx width="320" height="180">
+  <Layer id="card" width="300">
+    <Rectangle id="background" width="100%" height="100%"/><Fill color="#FFFFFF"/>
+    <Layer id="flow" left="0" right="0" top="0" bottom="0" layout="horizontal" wrap="true" gap="12" lineGap="14" padding="16" alignment="center">
+      <Layer id="A" width="160" height="52"><Rectangle width="100%" height="100%" roundness="12"/><Fill color="#FC593E"/></Layer>
+      <Layer id="B" width="96" height="52"><Rectangle width="100%" height="100%"/><Fill color="#2758EB"/></Layer>
+      <Layer id="C" width="52" height="52"><Rectangle width="100%" height="100%"/><Fill color="#08A58C"/></Layer>
+    </Layer>
+  </Layer>
+  <Animations><Animation id="resize" duration="30" frameRate="30" loop="loop">
+    <Object target="A"><Channel name="width" type="float">
+      <Key time="0" value="160" interpolation="linear"/><Key time="15" value="161" interpolation="linear"/><Key time="30" value="160" interpolation="linear"/>
+    </Channel></Object>
+  </Animation></Animations>
+</pagx>)PAGX";
+  std::string fixture(xml);
+  auto h = MakeWrapSceneHandles(fixture);
+  ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 180);
+  ASSERT_TRUE(refSurface != nullptr);
+  std::string staticXml = WrapWithoutAnimations(fixture);
+
+  struct Sample {
+    int64_t timeUs;
+    int aWidth;
+    int bX;
+    int bY;
+    int cX;
+    int cY;
+  };
+  const int64_t f15Us = WrapTimeUs(15);
+  const Sample samples[] = {
+      {0, 160, 188, 16, 16, 82},
+      {f15Us, 161, 16, 82, 124, 82},
+      {f15Us, 161, 16, 82, 124, 82},
+      {1000000, 160, 188, 16, 16, 82},
+      {1000000 + f15Us, 161, 16, 82, 124, 82},
+      {f15Us, 161, 16, 82, 124, 82},
+      {0, 160, 188, 16, 16, 82},
+  };
+  for (const auto& s : samples) {
+    auto pixels = DrawSceneAt(h.scene, h.timeline, s.timeUs, h.surface, 320, 180);
+    ASSERT_EQ(pixels.size(), 320u * 180u * 4u);
+    auto* binding = h.scene->mutableBinding();
+    auto tgfxFlow = binding->get<tgfx::Layer>(h.flow);
+    auto tgfxBg = binding->get<tgfx::Rectangle>(h.bg);
+    ASSERT_TRUE(tgfxFlow != nullptr && tgfxBg != nullptr);
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.b)->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+        static_cast<float>(s.bX));
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.b)->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+        static_cast<float>(s.bY));
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.c)->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+        static_cast<float>(s.cX));
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.c)->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+        static_cast<float>(s.cY));
+    // Parent height stays 150 and row count stays 2 across A=160 -> 161, yet B/C must move.
+    EXPECT_FLOAT_EQ(tgfxBg->size().height, 150.0f);
+
+    WrapExpectedFrame e = ComputeWrapExpected(true, 0);
+    e.aWidth = s.aWidth;
+    e.aRectWidth = s.aWidth;
+    e.bX = s.bX;
+    e.bY = s.bY;
+    e.cX = s.cX;
+    e.cY = s.cY;
+    e.cardHeight = 150;
+    auto refPixels = RenderWrapFixedReference(300, e, refSurface);
+    auto refDiff = MeasureWrapDiff(pixels, refPixels, 320, 180);
+    EXPECT_TRUE(refDiff.diffPixels == 0 && refDiff.maxChannelDiff == 0)
+        << "t=" << s.timeUs << " " << WrapDiffMessage(refDiff);
+
+    auto staticPixels =
+        RenderStaticWithLayerSize(staticXml, "A", static_cast<float>(s.aWidth), NAN, refSurface);
+    auto staticDiff = MeasureWrapDiff(pixels, staticPixels, 320, 180);
+    EXPECT_TRUE(staticDiff.diffPixels == 0 && staticDiff.maxChannelDiff == 0)
+        << "static t=" << s.timeUs << " " << WrapDiffMessage(staticDiff);
+    EXPECT_FLOAT_EQ(h.a->width, 160.0f);
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapTwoScenesIsolatedPlayback) {
+  auto doc = pagx::PAGXImporter::FromXML(WrapK06AnimatedXml());
+  ASSERT_TRUE(doc != nullptr);
+  doc->applyLayout();
+  auto scene1 = pagx::PAGScene::Make(doc);
+  auto scene2 = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene1 != nullptr && scene2 != nullptr);
+  auto t1 = std::static_pointer_cast<pagx::PAGAnimation>(scene1->getDefaultTimeline());
+  auto t2 = std::static_pointer_cast<pagx::PAGAnimation>(scene2->getDefaultTimeline());
+  ASSERT_TRUE(t1 != nullptr && t2 != nullptr);
+  auto s1 = pagx::PAGSurface::MakeOffscreen(320, 180);
+  auto s2 = pagx::PAGSurface::MakeOffscreen(320, 180);
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 180);
+  ASSERT_TRUE(s1 != nullptr && s2 != nullptr && refSurface != nullptr);
+
+  auto* a = static_cast<pagx::Layer*>(doc->findNode("A"));
+  auto* flow = static_cast<pagx::Layer*>(doc->findNode("flow"));
+  ASSERT_TRUE(a != nullptr && flow != nullptr);
+  const float sourceFlowStaticHeight = flow->layoutHeight;
+  EXPECT_FLOAT_EQ(sourceFlowStaticHeight, 84.0f);
+
+  const int f1s[] = {0, 15, 30, 16, 45, 44, 30, 15, 0, 30};
+  const int f2s[] = {30, 45, 0, 44, 15, 16, 45, 30, 60, 16};
+  for (int i = 0; i < 10; i++) {
+    t1->setCurrentTime(WrapTimeUs(f1s[i]));
+    t1->apply();
+    t2->setCurrentTime(WrapTimeUs(f2s[i]));
+    t2->apply();
+    ASSERT_TRUE(scene1->draw(s1));
+    ASSERT_TRUE(scene2->draw(s2));
+    std::vector<uint8_t> p1(320 * 180 * 4, 0);
+    std::vector<uint8_t> p2(320 * 180 * 4, 0);
+    ASSERT_TRUE(s1->readPixels(p1.data(), 320 * 4));
+    ASSERT_TRUE(s2->readPixels(p2.data(), 320 * 4));
+
+    auto ref1 = RenderWrapFixedReference(284, ComputeWrapExpected(false, f1s[i]), refSurface);
+    auto ref2 = RenderWrapFixedReference(284, ComputeWrapExpected(false, f2s[i]), refSurface);
+    auto d1 = MeasureWrapDiff(p1, ref1, 320, 180);
+    auto d2 = MeasureWrapDiff(p2, ref2, 320, 180);
+    EXPECT_TRUE(d1.diffPixels == 0 && d1.maxChannelDiff == 0)
+        << "instance1 i=" << i << " f=" << f1s[i] << " " << WrapDiffMessage(d1);
+    EXPECT_TRUE(d2.diffPixels == 0 && d2.maxChannelDiff == 0)
+        << "instance2 i=" << i << " f=" << f2s[i] << " " << WrapDiffMessage(d2);
+
+    EXPECT_FLOAT_EQ(a->width, 79.0f);
+    EXPECT_FLOAT_EQ(a->layoutBounds().width, 79.0f);
+    EXPECT_FLOAT_EQ(flow->layoutHeight, sourceFlowStaticHeight);
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapVerticalHeightDriverAndMirror) {
+  const char* xml = R"PAGX(<pagx width="360" height="360">
+  <Layer id="card" height="268">
+    <Rectangle id="background" width="100%" height="100%"/><Fill color="#FFFFFF"/>
+    <Layer id="flow" left="0" right="0" top="0" bottom="0" layout="vertical" wrap="true" gap="12" lineGap="14" padding="16" alignment="center">
+      <Layer id="A" width="40" height="80"/>
+      <Layer id="B" width="30" height="90"/>
+      <Layer id="C" width="30" height="40"/>
+    </Layer>
+  </Layer>
+  <Animations><Animation id="resize" duration="60" frameRate="30" loop="once">
+    <Object target="A"><Channel name="height" type="float">
+      <Key time="0" value="80" interpolation="linear"/><Key time="15" value="82" interpolation="linear"/>
+      <Key time="30" value="90" interpolation="linear"/><Key time="60" value="80"/>
+    </Channel></Object>
+  </Animation></Animations>
+</pagx>)PAGX";
+  std::string fixture(xml);
+  auto h = MakeWrapSceneHandles(fixture);
+  ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+  h.surface = pagx::PAGSurface::MakeOffscreen(360, 360);
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(360, 360);
+  ASSERT_TRUE(h.surface != nullptr && refSurface != nullptr);
+  std::string staticXml = WrapWithoutAnimations(fixture);
+
+  struct Sample {
+    int frame;
+    int aH;
+    int bX;
+    int bY;
+    int cX;
+    int cY;
+    int bgW;
+  };
+  const Sample samples[] = {
+      {0, 80, 21, 108, 21, 210, 72},  {15, 82, 21, 110, 21, 212, 72},
+      {30, 90, 21, 118, 70, 16, 116}, {60, 80, 21, 108, 21, 210, 72},
+      {30, 90, 21, 118, 70, 16, 116}, {0, 80, 21, 108, 21, 210, 72},
+  };
+  for (const auto& s : samples) {
+    auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(s.frame), h.surface, 360, 360);
+    ASSERT_EQ(pixels.size(), 360u * 360u * 4u);
+    auto* binding = h.scene->mutableBinding();
+    auto tgfxFlow = binding->get<tgfx::Layer>(h.flow);
+    auto tgfxBg = binding->get<tgfx::Rectangle>(h.bg);
+    ASSERT_TRUE(tgfxFlow != nullptr && tgfxBg != nullptr);
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.a)->getRelativeMatrix(tgfxFlow.get()).getTranslateX(), 16.0f);
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.a)->getRelativeMatrix(tgfxFlow.get()).getTranslateY(), 16.0f);
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.b)->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+        static_cast<float>(s.bX));
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.b)->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+        static_cast<float>(s.bY));
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.c)->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+        static_cast<float>(s.cX));
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.c)->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+        static_cast<float>(s.cY));
+    EXPECT_FLOAT_EQ(tgfxBg->size().width, static_cast<float>(s.bgW));
+    EXPECT_FLOAT_EQ(tgfxBg->size().height, 268.0f);
+
+    auto staticPixels =
+        RenderStaticWithLayerSize(staticXml, "A", NAN, static_cast<float>(s.aH), refSurface);
+    ASSERT_EQ(staticPixels.size(), pixels.size());
+    auto diff = MeasureWrapDiff(pixels, staticPixels, 360, 360);
+    EXPECT_TRUE(diff.diffPixels == 0 && diff.maxChannelDiff == 0)
+        << "vertical f=" << s.frame << " " << WrapDiffMessage(diff);
+    EXPECT_FLOAT_EQ(h.a->height, 80.0f);
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapContainerWidthDriverRelayout) {
+  const char* xml = R"PAGX(<pagx width="360" height="240">
+  <Layer id="card" width="320">
+    <Rectangle id="background" width="100%" height="100%"/><Fill color="#FFFFFF"/>
+    <Layer id="flow" left="0" top="0" width="292" layout="horizontal" wrap="true" gap="12" lineGap="14" padding="16" alignment="center">
+      <Layer id="A" width="81" height="52"><Rectangle width="100%" height="100%" roundness="12"/><Fill color="#FC593E"/></Layer>
+      <Layer id="B" width="96" height="52"><Rectangle width="100%" height="100%"/><Fill color="#2758EB"/></Layer>
+      <Layer id="C" width="52" height="52"><Rectangle width="100%" height="100%"/><Fill color="#08A58C"/></Layer>
+    </Layer>
+  </Layer>
+  <Animations><Animation id="resize" duration="60" frameRate="30" loop="once">
+    <Object target="flow"><Channel name="width" type="float">
+      <Key time="0" value="292" interpolation="linear"/><Key time="30" value="200" interpolation="linear"/><Key time="60" value="292"/>
+    </Channel></Object>
+  </Animation></Animations>
+</pagx>)PAGX";
+  std::string fixture(xml);
+  auto h = MakeWrapSceneHandles(fixture);
+  ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+  h.surface = pagx::PAGSurface::MakeOffscreen(360, 240);
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(360, 240);
+  ASSERT_TRUE(h.surface != nullptr && refSurface != nullptr);
+  std::string staticXml = WrapWithoutAnimations(fixture);
+
+  struct Sample {
+    int frame;
+    int flowW;
+    int bX;
+    int bY;
+    int cX;
+    int cY;
+    int cardH;
+  };
+  const Sample samples[] = {
+      {0, 292, 109, 16, 217, 16, 84},  {30, 200, 16, 82, 124, 82, 150},
+      {15, 246, 109, 16, 16, 82, 150}, {45, 246, 109, 16, 16, 82, 150},
+      {60, 292, 109, 16, 217, 16, 84}, {30, 200, 16, 82, 124, 82, 150},
+      {0, 292, 109, 16, 217, 16, 84},
+  };
+  for (const auto& s : samples) {
+    auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(s.frame), h.surface, 360, 240);
+    ASSERT_EQ(pixels.size(), 360u * 240u * 4u);
+    auto* binding = h.scene->mutableBinding();
+    auto tgfxFlow = binding->get<tgfx::Layer>(h.flow);
+    auto tgfxBg = binding->get<tgfx::Rectangle>(h.bg);
+    ASSERT_TRUE(tgfxFlow != nullptr && tgfxBg != nullptr);
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.b)->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+        static_cast<float>(s.bX));
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.b)->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+        static_cast<float>(s.bY));
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.c)->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+        static_cast<float>(s.cX));
+    EXPECT_FLOAT_EQ(
+        binding->get<tgfx::Layer>(h.c)->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+        static_cast<float>(s.cY));
+    EXPECT_FLOAT_EQ(tgfxBg->size().height, static_cast<float>(s.cardH));
+    EXPECT_FLOAT_EQ(tgfxBg->size().width, 320.0f);
+
+    auto staticPixels =
+        RenderStaticWithLayerSize(staticXml, "flow", static_cast<float>(s.flowW), NAN, refSurface);
+    ASSERT_EQ(staticPixels.size(), pixels.size());
+    auto diff = MeasureWrapDiff(pixels, staticPixels, 360, 240);
+    EXPECT_TRUE(diff.diffPixels == 0 && diff.maxChannelDiff == 0)
+        << "flow.width f=" << s.frame << " " << WrapDiffMessage(diff);
+    EXPECT_FLOAT_EQ(h.flow->width, 292.0f);
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapClipAndTransformSiblingRelayout) {
+  const int frames[] = {0, 15, 16, 30, 44, 45, 60, 45, 30, 15, 0};
+
+  // Derived clip on the wrap container itself tracks 84 <-> 150 every frame.
+  {
+    std::string fixture = ReplaceWrapOnce(WrapK06AnimatedXml(), "wrap=\"true\"",
+                                          "wrap=\"true\" clipToBounds=\"true\"");
+    ASSERT_NE(fixture.find("clipToBounds=\"true\""), std::string::npos);
+    std::string staticXml = WrapWithoutAnimations(fixture);
+    auto h = MakeWrapSceneHandles(fixture);
+    ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+    auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 180);
+    ASSERT_TRUE(refSurface != nullptr);
+    for (int frame : frames) {
+      auto expected = ComputeWrapExpected(false, frame);
+      auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(frame), h.surface, 320, 180);
+      ASSERT_EQ(pixels.size(), 320u * 180u * 4u);
+      auto tgfxFlow = h.scene->mutableBinding()->get<tgfx::Layer>(h.flow);
+      ASSERT_TRUE(tgfxFlow != nullptr);
+      EXPECT_FLOAT_EQ(tgfxFlow->scrollRect().width(), 284.0f);
+      EXPECT_FLOAT_EQ(tgfxFlow->scrollRect().height(), static_cast<float>(expected.cardHeight));
+
+      float effW = static_cast<float>(expected.aWidth);
+      auto* runtime = h.scene->rootComposition()->layoutRuntime.get();
+      auto it = runtime->inputs.find(h.a);
+      if (it != runtime->inputs.end() && !std::isnan(it->second.width)) effW = it->second.width;
+      auto staticPixels = RenderStaticWithLayerSize(staticXml, "A", effW, NAN, refSurface);
+      auto diff = MeasureWrapDiff(pixels, staticPixels, 320, 180);
+      EXPECT_TRUE(diff.diffPixels == 0 && diff.maxChannelDiff == 0)
+          << "clip f=" << frame << " " << WrapDiffMessage(diff);
+    }
+  }
+
+  // Sibling B carries its own authored offset and rotation: layout slots ignore them.
+  {
+    std::string fixture =
+        ReplaceWrapOnce(WrapK06AnimatedXml(), "<Layer id=\"B\" width=\"96\" height=\"52\">",
+                        "<Layer id=\"B\" width=\"96\" height=\"52\" x=\"5\" rotation=\"10\">");
+    ASSERT_NE(fixture.find("rotation=\"10\""), std::string::npos);
+    std::string staticXml = WrapWithoutAnimations(fixture);
+    auto h = MakeWrapSceneHandles(fixture);
+    ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+    auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 180);
+    ASSERT_TRUE(refSurface != nullptr);
+    for (int frame : frames) {
+      auto expected = ComputeWrapExpected(false, frame);
+      auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(frame), h.surface, 320, 180);
+      ASSERT_EQ(pixels.size(), 320u * 180u * 4u);
+      auto* binding = h.scene->mutableBinding();
+      auto tgfxFlow = binding->get<tgfx::Layer>(h.flow);
+      auto tgfxC = binding->get<tgfx::Layer>(h.c);
+      ASSERT_TRUE(tgfxFlow != nullptr && tgfxC != nullptr);
+      EXPECT_FLOAT_EQ(tgfxC->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+                      static_cast<float>(expected.cX));
+      EXPECT_FLOAT_EQ(tgfxC->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+                      static_cast<float>(expected.cY));
+
+      float effW = static_cast<float>(expected.aWidth);
+      auto* runtime = h.scene->rootComposition()->layoutRuntime.get();
+      auto it = runtime->inputs.find(h.a);
+      if (it != runtime->inputs.end() && !std::isnan(it->second.width)) effW = it->second.width;
+      auto staticPixels = RenderStaticWithLayerSize(staticXml, "A", effW, NAN, refSurface);
+      auto diff = MeasureWrapDiff(pixels, staticPixels, 320, 180);
+      EXPECT_TRUE(diff.diffPixels == 0 && diff.maxChannelDiff == 0)
+          << "transform sibling f=" << frame << " " << WrapDiffMessage(diff);
+    }
+  }
+
+  // A mask straddling the wrap container keeps applying cleanly across row count changes.
+  {
+    std::string fixture = ReplaceWrapOnce(
+        WrapK06AnimatedXml(), "<Layer id=\"card\" width=\"284\">",
+        "<Layer id=\"wrapMask\" visible=\"false\"><Rectangle left=\"10\" top=\"10\" width=\"220\" "
+        "height=\"120\" roundness=\"16\"/><Fill color=\"#FFFFFF\"/></Layer><Layer id=\"card\" "
+        "width=\"284\" mask=\"@wrapMask\">");
+    ASSERT_NE(fixture.find("mask=\"@wrapMask\""), std::string::npos);
+    std::string staticXml = WrapWithoutAnimations(fixture);
+    auto h = MakeWrapSceneHandles(fixture);
+    ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+    auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 180);
+    ASSERT_TRUE(refSurface != nullptr);
+    for (int frame : frames) {
+      auto expected = ComputeWrapExpected(false, frame);
+      auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(frame), h.surface, 320, 180);
+      ASSERT_EQ(pixels.size(), 320u * 180u * 4u);
+      EXPECT_GT(CountNonZero(pixels), size_t(10000));
+
+      float effW = static_cast<float>(expected.aWidth);
+      auto* runtime = h.scene->rootComposition()->layoutRuntime.get();
+      auto it = runtime->inputs.find(h.a);
+      if (it != runtime->inputs.end() && !std::isnan(it->second.width)) effW = it->second.width;
+      auto staticPixels = RenderStaticWithLayerSize(staticXml, "A", effW, NAN, refSurface);
+      auto diff = MeasureWrapDiff(pixels, staticPixels, 320, 180);
+      EXPECT_TRUE(diff.diffPixels == 0 && diff.maxChannelDiff == 0)
+          << "mask f=" << frame << " " << WrapDiffMessage(diff);
+    }
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapTextBoxChildRelayoutMatchesStatic) {
+  const char* xml = R"PAGX(<pagx width="320" height="180">
+  <Layer id="card" width="284">
+    <Rectangle id="background" width="100%" height="100%"/><Fill color="#FFFFFF"/>
+    <Layer id="flow" left="0" right="0" top="0" bottom="0" layout="horizontal" wrap="true" gap="12" lineGap="14" padding="16" alignment="center">
+      <Layer id="A" width="79" height="52"><Rectangle width="100%" height="100%" roundness="12"/><Fill color="#FC593E"/></Layer>
+      <Layer id="B" width="96">
+        <TextBox width="100%" wordWrap="true" lineHeight="18">
+          <Text text="Wrap words inside box B with text" fontFamily="Arial" fontSize="14"/>
+          <Fill color="#111111"/>
+        </TextBox>
+      </Layer>
+      <Layer id="C" width="52" height="52"><Rectangle width="100%" height="100%"/><Fill color="#08A58C"/></Layer>
+    </Layer>
+  </Layer>
+  <Animations><Animation id="resize" duration="60" frameRate="30" loop="once">
+    <Object target="A"><Channel name="width" type="float">
+      <Key time="0" value="79" interpolation="linear"/><Key time="15" value="80" interpolation="linear"/>
+      <Key time="30" value="81" interpolation="linear"/><Key time="45" value="80" interpolation="linear"/>
+      <Key time="60" value="79"/>
+    </Channel></Object>
+  </Animation></Animations>
+</pagx>)PAGX";
+  std::string fixture(xml);
+  auto h = MakeWrapSceneHandles(fixture);
+  ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 180);
+  ASSERT_TRUE(refSurface != nullptr);
+  std::string staticXml = WrapWithoutAnimations(fixture);
+  const float sourceFlowH = h.flow->layoutHeight;
+
+  const int frames[] = {0, 15, 16, 30, 44, 45, 60, 44, 30, 16, 15, 0};
+  for (int frame : frames) {
+    auto expected = ComputeWrapExpected(false, frame);
+    auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(frame), h.surface, 320, 180);
+    ASSERT_EQ(pixels.size(), 320u * 180u * 4u);
+    EXPECT_GT(CountNonZero(pixels), size_t(10000));
+
+    auto* binding = h.scene->mutableBinding();
+    auto tgfxFlow = binding->get<tgfx::Layer>(h.flow);
+    auto tgfxC = binding->get<tgfx::Layer>(h.c);
+    ASSERT_TRUE(tgfxFlow != nullptr && tgfxC != nullptr);
+
+    float effW = static_cast<float>(expected.aWidth);
+    auto* runtime = h.scene->rootComposition()->layoutRuntime.get();
+    auto it = runtime->inputs.find(h.a);
+    if (it != runtime->inputs.end() && !std::isnan(it->second.width)) effW = it->second.width;
+
+    auto staticDoc = pagx::PAGXImporter::FromXML(staticXml);
+    ASSERT_TRUE(staticDoc != nullptr);
+    auto* staticA = static_cast<pagx::Layer*>(staticDoc->findNode("A"));
+    auto* staticC = static_cast<pagx::Layer*>(staticDoc->findNode("C"));
+    ASSERT_TRUE(staticA != nullptr && staticC != nullptr);
+    staticA->width = effW;
+    staticDoc->applyLayout();
+    EXPECT_FLOAT_EQ(tgfxC->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+                    staticC->layoutBounds().x);
+    EXPECT_FLOAT_EQ(tgfxC->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+                    staticC->layoutBounds().y);
+    auto staticPixels = RenderDocPixels(staticDoc, refSurface, 320, 180);
+    ASSERT_EQ(staticPixels.size(), pixels.size());
+    auto diff = MeasureWrapDiff(pixels, staticPixels, 320, 180);
+    EXPECT_TRUE(diff.diffPixels == 0 && diff.maxChannelDiff == 0)
+        << "textbox f=" << frame << " " << WrapDiffMessage(diff);
+    EXPECT_FLOAT_EQ(h.flow->layoutHeight, sourceFlowH);
+    EXPECT_FLOAT_EQ(h.a->width, 79.0f);
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapChannelsRejectedByRuntimeBinding) {
+  std::string fixture = ReplaceWrapOnce(
+      WrapK06AnimatedXml(), "    </Animation>",
+      "      <Object target=\"flow\"><Channel name=\"lineGap\" type=\"float\"><Key time=\"0\" "
+      "value=\"40\" interpolation=\"linear\"/><Key time=\"60\" value=\"80\"/></Channel><Channel "
+      "name=\"wrap\" type=\"bool\"><Key time=\"0\" value=\"false\"/><Key time=\"60\" "
+      "value=\"false\"/></Channel></Object>\n    </Animation>");
+  ASSERT_NE(fixture.find("name=\"lineGap\""), std::string::npos);
+  ASSERT_NE(fixture.find("name=\"wrap\""), std::string::npos);
+  auto h = MakeWrapSceneHandles(fixture);
+  ASSERT_TRUE(h.scene != nullptr && h.timeline != nullptr);
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 180);
+  ASSERT_TRUE(refSurface != nullptr);
+  const std::string cleanStaticXml = WrapWithoutAnimations(WrapK06AnimatedXml());
+
+  const int frames[] = {0, 30, 60, 30, 0};
+  for (int frame : frames) {
+    auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(frame), h.surface, 320, 180);
+    ASSERT_EQ(pixels.size(), 320u * 180u * 4u);
+    EXPECT_TRUE(h.flow->wrap);
+    EXPECT_FLOAT_EQ(h.flow->lineGap, 14.0f);
+
+    auto expected = ComputeWrapExpected(false, frame);
+    auto* binding = h.scene->mutableBinding();
+    auto tgfxFlow = binding->get<tgfx::Layer>(h.flow);
+    auto tgfxC = binding->get<tgfx::Layer>(h.c);
+    ASSERT_TRUE(tgfxFlow != nullptr && tgfxC != nullptr);
+    EXPECT_FLOAT_EQ(tgfxC->getRelativeMatrix(tgfxFlow.get()).getTranslateX(),
+                    static_cast<float>(expected.cX));
+    EXPECT_FLOAT_EQ(tgfxC->getRelativeMatrix(tgfxFlow.get()).getTranslateY(),
+                    static_cast<float>(expected.cY));
+
+    float effW = static_cast<float>(expected.aWidth);
+    auto* runtime = h.scene->rootComposition()->layoutRuntime.get();
+    auto it = runtime->inputs.find(h.a);
+    if (it != runtime->inputs.end() && !std::isnan(it->second.width)) effW = it->second.width;
+    auto staticPixels = RenderStaticWithLayerSize(cleanStaticXml, "A", effW, NAN, refSurface);
+    auto diff = MeasureWrapDiff(pixels, staticPixels, 320, 180);
+    EXPECT_TRUE(diff.diffPixels == 0 && diff.maxChannelDiff == 0)
+        << "unwritable channel f=" << frame << " " << WrapDiffMessage(diff);
+  }
+
+  auto* binding = h.scene->mutableBinding();
+  EXPECT_FALSE(binding->apply(h.flow, "wrap", pagx::KeyValue(false), 1.0f));
+  EXPECT_FALSE(binding->apply(h.flow, "lineGap", pagx::KeyValue(40.0f), 1.0f));
+  pagx::KeyValue out;
+  EXPECT_FALSE(binding->read(h.flow, "lineGap", &out));
+  EXPECT_TRUE(h.flow->wrap);
+  EXPECT_FLOAT_EQ(h.flow->lineGap, 14.0f);
 }
 
 #endif  // PAG_TEST_ACCESS_PRIVATE

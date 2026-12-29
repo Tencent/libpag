@@ -325,6 +325,24 @@ class Layer : public Node, public LayoutNode {
   float gap = 0.0f;
 
   /**
+   * Whether a horizontal or vertical container layout wraps child layers onto additional lines
+   * (horizontal wraps downward, vertical wraps into columns to the right). Only takes effect when
+   * `layout` is Horizontal or Vertical. The default value is false (single line). This is a static
+   * layout input and is neither animatable nor data-bindable.
+   */
+  bool wrap = false;
+
+  /**
+   * The spacing between adjacent wrapped lines (or columns) along the cross axis. When NaN (the
+   * default), the effective line gap follows `max(0, gap)` and is computed during layout. An
+   * explicit finite non-negative value (including 0 and a value equal to `gap`) is a fixed line
+   * gap and is preserved even when wrapping is off. The spacing is counted once between adjacent
+   * lines only, never on an empty flow or after the last line. Only takes effect when `wrap` is true
+   * and `layout` is Horizontal or Vertical. Neither animatable nor data-bindable.
+   */
+  float lineGap = NAN;
+
+  /**
    * The flex grow factor for this layer within a container layout. When a child has no explicit
    * main-axis size: flex=0 (default) uses content-measured size; flex>0 distributes remaining space
    * proportionally among flex children by weight. Ignored when an explicit width/height is set.
@@ -425,6 +443,8 @@ class Layer : public Node, public LayoutNode {
   Layer() = default;
 
   void performContainerLayout(LayoutContext* context);
+  void performWrapContainerLayout(LayoutContext* context, float* contentMainSize,
+                                  float* contentCrossSize);
   void updateScrollRect();
   void updateScrollRect(LayoutContext* context);
 

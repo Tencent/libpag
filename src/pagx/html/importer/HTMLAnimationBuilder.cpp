@@ -726,7 +726,7 @@ SolidColor* FindSolidFillInElements(const std::vector<Element*>& elements, int e
 //
 // `outer` keeps the parent-facing slot (width/height/percent/positional-constraints/flex,
 // `includeInLayout`) and the existing `id` used by alpha targets and external references.
-// All other state — internal layout (layout/gap/padding/alignment/arrangement),
+// All other state — internal layout (layout/gap/wrap/lineGap/padding/alignment/arrangement),
 // transform / visibility / compositing (matrix/matrix3D/anchor/anchorZ/blendMode/visible/
 // antiAlias/groupOpacity/passThroughBackground), content/styles/filters/children/composition,
 // clip/mask state — is moved to `inner`. `anchor` / `anchorZ` travel with the pose: the pivot is
@@ -745,11 +745,15 @@ Layer* SplitForTransformAnimation(Layer* outer, PAGXDocument* document,
 
   inner->layout = outer->layout;
   inner->gap = outer->gap;
+  inner->wrap = outer->wrap;
+  inner->lineGap = outer->lineGap;
   inner->padding = outer->padding;
   inner->alignment = outer->alignment;
   inner->arrangement = outer->arrangement;
   outer->layout = LayoutMode::None;
   outer->gap = 0.0f;
+  outer->wrap = false;
+  outer->lineGap = NAN;
   outer->padding = {};
   outer->alignment = Alignment::Stretch;
   outer->arrangement = Arrangement::Start;

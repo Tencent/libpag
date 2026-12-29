@@ -1432,6 +1432,9 @@ bool CanAbsorbFillingChild(const Layer* parent, const Layer* child,
   if (UsesOwnGeometryMask(parent)) {
     return false;  // glass masks with the parent's own geometry, which absorbing would grow
   }
+  if (parent->wrap || !std::isnan(parent->lineGap) || child->wrap || !std::isnan(child->lineGap)) {
+    return false;
+  }
   if (!child->children.empty()) {
     return false;  // only leaf payload wrappers; child layers would need layout re-parenting
   }
@@ -1495,6 +1498,8 @@ void AbsorbFillingChild(Layer* parent, Layer* child) {
   parent->children.clear();
   parent->layout = LayoutMode::None;
   parent->gap = 0.0f;
+  parent->wrap = false;
+  parent->lineGap = NAN;
   parent->alignment = Alignment::Stretch;
   parent->arrangement = Arrangement::Start;
 }

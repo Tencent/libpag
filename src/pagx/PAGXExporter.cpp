@@ -1889,6 +1889,10 @@ void PAGXSerializer::writeLayer(const Layer* node) {
     xml.addAttribute("layout", LayoutModeToString(node->layout));
   }
   xml.addAttribute("gap", node->gap, Default<Layer>().gap);
+  xml.addAttribute("wrap", node->wrap, Default<Layer>().wrap);
+  if (std::isfinite(node->lineGap) && node->lineGap >= 0.0f) {
+    xml.addOptionalAttribute("lineGap", node->lineGap);
+  }
   xml.addAttribute("flex", node->flex, Default<Layer>().flex);
   if (!node->padding.isZero()) {
     xml.addAttribute("padding", PaddingToString(node->padding));

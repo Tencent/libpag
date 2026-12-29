@@ -1430,6 +1430,16 @@ static void DetectIneffectiveLayoutAttrs(const Layer* layer, bool parentHasLayou
                     "gap has no effect without layout. "
                     "Fix: add layout=\"horizontal\" or layout=\"vertical\", or remove gap");
     }
+    if (layer->wrap) {
+      AddDiagnostic(diagnostics, layer->sourceLine,
+                    "wrap has no effect without layout. "
+                    "Fix: add layout=\"horizontal\" or layout=\"vertical\", or remove wrap");
+    }
+    if (!std::isnan(layer->lineGap)) {
+      AddDiagnostic(diagnostics, layer->sourceLine,
+                    "lineGap has no effect without layout. "
+                    "Fix: add layout=\"horizontal\" or layout=\"vertical\", or remove lineGap");
+    }
     if (layer->alignment != Alignment::Stretch) {
       AddDiagnostic(diagnostics, layer->sourceLine,
                     "alignment has no effect without layout. "
@@ -2566,6 +2576,64 @@ static void DetectContainerOverflow(const Layer* parentLayer,
   float paddingStart = horizontal ? parentLayer->padding.left : parentLayer->padding.top;
   float paddingEnd = horizontal ? parentLayer->padding.right : parentLayer->padding.bottom;
   float availableMain = parentMainSize - paddingStart - paddingEnd;
+
+  if (parentLayer->wrap) {
+    std::vector<float> itemMains;
+    bool hasFlex = false;
+    for (auto* child : parentLayer->children) {
+      if (!child->includeInLayout) {
+        continue;
+      }
+      float childExplicitMain = horizontal ? child->width : child->height;
+      float childPercentMain = horizontal ? child->percentWidth : child->percentHeight;
+      if (!std::isnan(childExplicitMain)) {
+        itemMains.push_back(childExplicitMain);
+      } else if (!std::isnan(childPercentMain)) {
+        itemMains.push_back(std::max(0.0f, std::ceil(availableMain * childPercentMain / 100.0f)));
+      } else if (child->flex > 0) {
+        hasFlex = true;
+      } else {
+        auto childBounds = child->layoutBounds();
+        itemMains.push_back(horizontal ? childBounds.width : childBounds.height);
+      }
+    }
+    if (hasFlex) {
+      return;
+    }
+    std::vector<std::pair<size_t, size_t>> lines;
+    float usedMain = 0.0f;
+    float safeAvailableMain = std::max(0.0f, availableMain);
+    for (size_t i = 0; i < itemMains.size(); i++) {
+      float itemMain = itemMains[i];
+      if (lines.empty() || usedMain + parentLayer->gap + itemMain > safeAvailableMain) {
+        lines.emplace_back(i, 1);
+        usedMain = itemMain;
+      } else {
+        lines.back().second += 1;
+        usedMain += parentLayer->gap + itemMain;
+      }
+    }
+    static constexpr float WRAP_TOLERANCE = 0.5f;
+    for (const auto& lineRange : lines) {
+      size_t start = lineRange.first;
+      size_t count = lineRange.second;
+      float lineSum = 0.0f;
+      for (size_t k = 0; k < count; k++) {
+        lineSum += itemMains[start + k];
+      }
+      float lineGapSum = parentLayer->gap * static_cast<float>(count > 1 ? count - 1 : 0);
+      float lineRequired = lineSum + lineGapSum;
+      if (lineRequired > availableMain + WRAP_TOLERANCE) {
+        AddDiagnostic(diagnostics, parentLayer->sourceLine,
+                      "children overflow parent: wrapped line total " +
+                          std::to_string(static_cast<int>(lineRequired)) + "px exceeds available " +
+                          std::to_string(static_cast<int>(availableMain)) + "px" +
+                          (count == 1 ? " (oversized item)" : "") +
+                          ". Fix: reduce child size, gap, or widen parent");
+      }
+    }
+    return;
+  }
 
   float totalFixed = 0;
   size_t visibleCount = 0;
