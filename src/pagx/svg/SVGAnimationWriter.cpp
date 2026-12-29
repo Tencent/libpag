@@ -70,10 +70,9 @@
 #include "pagx/utils/StringParser.h"
 #include "pagx/utils/StrokeGeometryUtils.h"
 #include "pagx/utils/TextUtils.h"
+#include "pagx/utils/VectorGeometryUtils.h"
 #include "pagx/xml/XMLBuilder.h"
 #include "tgfx/core/PathGeometry.h"
-#include "vector/PathAlgorithms.h"
-#include "vector/PolystarGeometry.h"
 #include "vector/RepeaterGeometry.h"
 
 namespace pagx {
@@ -531,38 +530,34 @@ bool ResolveTiming(const SVGAnimationBinding& binding, SmilTiming* timing) {
   return ResolveTiming(SVGTrackCompiler::Clock(binding), timing);
 }
 
-bool ResolveStrokeDashState(const Stroke* stroke, float width,
-                            tgfx::evaluation::DashPatternResult* result,
-                            tgfx::evaluation::DashPattern* pattern) {
+bool ResolveStrokeDashState(const Stroke* stroke, float width, pagx::DashPatternResult* result,
+                            pagx::DashPattern* pattern) {
   if (stroke == nullptr || result == nullptr || pattern == nullptr) {
     return false;
   }
   *pattern = {};
-  *result = tgfx::evaluation::ResolveDashPattern(
-      stroke->dashes, width, stroke->cap == LineCap::Square, stroke->dashAdaptive, pattern);
-  return *result != tgfx::evaluation::DashPatternResult::Invalid;
+  *result = pagx::ResolveDashPattern(stroke->dashes, width, stroke->cap == LineCap::Square,
+                                     stroke->dashAdaptive, pattern);
+  return *result != pagx::DashPatternResult::Invalid;
 }
 
-bool SameStrokeDashState(tgfx::evaluation::DashPatternResult leftResult,
-                         const tgfx::evaluation::DashPattern& left,
-                         tgfx::evaluation::DashPatternResult rightResult,
-                         const tgfx::evaluation::DashPattern& right) {
+bool SameStrokeDashState(pagx::DashPatternResult leftResult, const pagx::DashPattern& left,
+                         pagx::DashPatternResult rightResult, const pagx::DashPattern& right) {
   return leftResult == rightResult && left.mode == right.mode && left.intervals == right.intervals;
 }
 
-std::string StrokeDashArrayValue(tgfx::evaluation::DashPatternResult result,
-                                 const tgfx::evaluation::DashPattern& pattern, bool* valid) {
+std::string StrokeDashArrayValue(pagx::DashPatternResult result, const pagx::DashPattern& pattern,
+                                 bool* valid) {
   if (valid == nullptr) {
     return {};
   }
   *valid = false;
-  if (result == tgfx::evaluation::DashPatternResult::NoCutout ||
-      result == tgfx::evaluation::DashPatternResult::NoDash) {
+  if (result == pagx::DashPatternResult::NoCutout || result == pagx::DashPatternResult::NoDash) {
     *valid = true;
     return "none";
   }
-  if (result != tgfx::evaluation::DashPatternResult::Pattern ||
-      pattern.mode != tgfx::evaluation::DashMode::Fixed || pattern.intervals.empty()) {
+  if (result != pagx::DashPatternResult::Pattern || pattern.mode != pagx::DashMode::Fixed ||
+      pattern.intervals.empty()) {
     return {};
   }
   std::string value;
@@ -764,9 +759,9 @@ bool BuildFixedStrokeDashSequence(const SVGAnimationWriter* writer, const Stroke
     return false;
   }
   // Negative sentinel disables square-cap merging so the shared resolver exposes every gap intact.
-  tgfx::evaluation::DashPattern rawPattern = {};
-  if (tgfx::evaluation::ResolveDashPattern(stroke->dashes, -1.0f, true, false, &rawPattern) !=
-      tgfx::evaluation::DashPatternResult::Pattern) {
+  pagx::DashPattern rawPattern = {};
+  if (pagx::ResolveDashPattern(stroke->dashes, -1.0f, true, false, &rawPattern) !=
+      pagx::DashPatternResult::Pattern) {
     return false;
   }
   std::vector<float> gaps;
@@ -851,8 +846,8 @@ bool BuildFixedStrokeDashSequence(const SVGAnimationWriter* writer, const Stroke
     if (!EvaluateStrokeWidthAtTick(binding->channel, clock, tick, &width)) {
       return false;
     }
-    tgfx::evaluation::DashPatternResult result = tgfx::evaluation::DashPatternResult::Invalid;
-    tgfx::evaluation::DashPattern pattern = {};
+    pagx::DashPatternResult result = pagx::DashPatternResult::Invalid;
+    pagx::DashPattern pattern = {};
     if (!ResolveStrokeDashState(stroke, width, &result, &pattern)) {
       return false;
     }
@@ -4021,13 +4016,12 @@ bool SVGAnimationWriter::HasPainterAnimates(const Fill* fill, const Stroke* stro
     const auto widthChange = ClassifyStrokeDashWidth(stroke);
     suppressWidth = widthChange == SVGStrokeDashWidthChange::FixedUnsupported;
     if (widthChange == SVGStrokeDashWidthChange::AdaptiveConflict) {
-      tgfx::evaluation::DashPatternResult templateResult =
-          tgfx::evaluation::DashPatternResult::Invalid;
-      tgfx::evaluation::DashPattern templatePattern = {};
+      pagx::DashPatternResult templateResult = pagx::DashPatternResult::Invalid;
+      pagx::DashPattern templatePattern = {};
       suppressWidth =
           ResolveStrokeDashState(stroke, stroke->width, &templateResult, &templatePattern) &&
-          !(templateResult == tgfx::evaluation::DashPatternResult::Pattern &&
-            templatePattern.mode == tgfx::evaluation::DashMode::Adaptive);
+          !(templateResult == pagx::DashPatternResult::Pattern &&
+            templatePattern.mode == pagx::DashMode::Adaptive);
     }
   }
   const auto* bindings = BindingsFor(stroke);
@@ -4053,10 +4047,10 @@ SVGStrokeDashWidthChange SVGAnimationWriter::ClassifyStrokeDashWidth(const Strok
   if (binding == nullptr || binding->channel == nullptr || binding->animation == nullptr) {
     return SVGStrokeDashWidthChange::None;
   }
-  tgfx::evaluation::DashPatternResult templateResult = tgfx::evaluation::DashPatternResult::Invalid;
-  tgfx::evaluation::DashPattern templatePattern = {};
+  pagx::DashPatternResult templateResult = pagx::DashPatternResult::Invalid;
+  pagx::DashPattern templatePattern = {};
   if (!ResolveStrokeDashState(stroke, stroke->width, &templateResult, &templatePattern) ||
-      templateResult == tgfx::evaluation::DashPatternResult::NoDash) {
+      templateResult == pagx::DashPatternResult::NoDash) {
     return SVGStrokeDashWidthChange::None;
   }
   SVGInterval range = {};
@@ -4065,10 +4059,10 @@ SVGStrokeDashWidthChange SVGAnimationWriter::ClassifyStrokeDashWidth(const Strok
     return stroke->dashAdaptive ? SVGStrokeDashWidthChange::AdaptiveConflict
                                 : SVGStrokeDashWidthChange::FixedUnsupported;
   }
-  tgfx::evaluation::DashPatternResult lowResult = tgfx::evaluation::DashPatternResult::Invalid;
-  tgfx::evaluation::DashPattern lowPattern = {};
-  tgfx::evaluation::DashPatternResult highResult = tgfx::evaluation::DashPatternResult::Invalid;
-  tgfx::evaluation::DashPattern highPattern = {};
+  pagx::DashPatternResult lowResult = pagx::DashPatternResult::Invalid;
+  pagx::DashPattern lowPattern = {};
+  pagx::DashPatternResult highResult = pagx::DashPatternResult::Invalid;
+  pagx::DashPattern highPattern = {};
   if (!ResolveStrokeDashState(stroke, static_cast<float>(range.low), &lowResult, &lowPattern) ||
       !ResolveStrokeDashState(stroke, static_cast<float>(range.high), &highResult, &highPattern)) {
     return stroke->dashAdaptive ? SVGStrokeDashWidthChange::AdaptiveConflict
@@ -10525,7 +10519,7 @@ struct PolystarRecordedPoint {
   float y = 0;
 };
 
-class PolystarOutlineRecorder : public tgfx::evaluation::PolystarPathWriter {
+class PolystarOutlineRecorder : public pagx::PolystarPathWriter {
  public:
   std::vector<PolystarRecordedPoint> points = {};
   bool unsupportedCurve = false;
@@ -10548,7 +10542,7 @@ bool RecordPolystarStraightOutline(const Polystar* star, float outerRadius, floa
   if (star == nullptr || recorder == nullptr) {
     return false;
   }
-  tgfx::evaluation::PolystarGeometry geometry = {};
+  pagx::PolystarGeometry geometry = {};
   geometry.polygon = star->type == PolystarType::Polygon;
   geometry.pointCount = star->pointCount;
   geometry.rotation = star->rotation;
@@ -10560,7 +10554,7 @@ bool RecordPolystarStraightOutline(const Polystar* star, float outerRadius, floa
   geometry.center = {0.0f, 0.0f};
   geometry.scale = 1.0f;
   geometry.forceCurves = false;
-  return tgfx::evaluation::BuildPolystarOutline(geometry, recorder) && !recorder->unsupportedCurve;
+  return pagx::BuildPolystarOutline(geometry, recorder) && !recorder->unsupportedCurve;
 }
 
 struct PolystarLinearPoint {
@@ -10766,7 +10760,7 @@ bool BuildExactPolystarRadiusSequence(const Polystar* star,
       !InitExactChannelState(innerBinding, star->innerRadius, &innerState)) {
     return false;
   }
-  const double minExtent = static_cast<double>(tgfx::evaluation::ResolvePolystarRadius(0.0f, 1.0f));
+  const double minExtent = static_cast<double>(pagx::ResolvePolystarRadius(0.0f, 1.0f));
   if (!std::isfinite(minExtent) || minExtent <= 0.0) {
     return false;
   }
