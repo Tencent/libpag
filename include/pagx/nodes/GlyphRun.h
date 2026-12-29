@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 #include "pagx/nodes/Node.h"
 #include "pagx/types/Point.h"
@@ -102,6 +103,22 @@ class GlyphRun : public Node {
    * first GlyphRun of each Text element carries the bounds for the entire text block.
    */
   Rect bounds = {};
+
+  /** UTF-8 run source from actual layout clusters, serialized as Base64 in the clusterText XML
+   * attribute; empty when unavailable. */
+  std::string clusterText = {};
+
+  /** Per-glyph UTF-8 byte offsets into clusterText, parallel to glyphs: one offset per glyph on a
+   * UTF-8 code point boundary, minimum 0, equal offsets forming contiguous groups, and the order
+   * of distinct groups unrestricted; empty when unavailable. Serialized as comma-separated decimal
+   * integers in the clusterOffsets XML attribute. */
+  std::vector<uint32_t> clusterOffsets = {};
+
+  /** Per-glyph static UTF-8 Unicode sequence confirmed by the producer, excluding attached
+   * separators and ambiguous clusters. When non-empty, has one entry per glyph; an empty table or
+   * empty slot means unknown. Serialized in the glyphUnicodeSequences XML attribute as
+   * comma-separated Base64 UTF-8 tokens, one per glyph. */
+  std::vector<std::string> glyphUnicodeSequences = {};
 
   NodeType nodeType() const override {
     return NodeType::GlyphRun;

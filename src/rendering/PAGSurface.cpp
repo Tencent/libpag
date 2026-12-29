@@ -36,7 +36,7 @@
 
 namespace pag {
 
-static void SubmitRecording(tgfx::Context* context, std::unique_ptr<tgfx::Recording> recording,
+static bool SubmitRecording(tgfx::Context* context, std::unique_ptr<tgfx::Recording> recording,
                             BackendSemaphore* signalSemaphore) {
   tgfx::BackendSemaphore semaphore = {};
   // PAG's public BackendSemaphore currently exposes only OpenGL sync objects. Request a native
@@ -49,9 +49,13 @@ static void SubmitRecording(tgfx::Context* context, std::unique_ptr<tgfx::Record
   canSignalNative = false;
 #endif
   auto* requestedSemaphore = signalSemaphore != nullptr && canSignalNative ? &semaphore : nullptr;
+  const bool hadRecording = recording != nullptr;
   auto submitted = context->submit(std::move(recording), false, requestedSemaphore);
+  if (hadRecording && !submitted) {
+    return false;
+  }
   if (requestedSemaphore == nullptr || !submitted) {
-    return;
+    return true;
   }
   // The context assigns a semaphore only when the target batch was submitted and its signal was
   // encoded. Every tgfx backend enum is listed explicitly so adding a new backend without handling
@@ -74,6 +78,7 @@ static void SubmitRecording(tgfx::Context* context, std::unique_ptr<tgfx::Record
       // The context submitted the batch without producing a usable signal.
       break;
   }
+  return true;
 }
 
 static ReadbackStatus ToPAGReadbackStatus(tgfx::ReadbackStatus status) {
@@ -383,8 +388,14 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
   auto needsPresentationCopy = drawable->needsPresentationCopy();
   auto recording = context->flush();
   cache->detachFromContext();
-  SubmitRecording(context, std::move(recording), needsPresentationCopy ? nullptr : signalSemaphore);
+  const bool submitted = SubmitRecording(context, std::move(recording),
+                                         needsPresentationCopy ? nullptr : signalSemaphore);
   cache->checkSequenceDecodeFailure();
+  if (!submitted) {
+    contentVersion = 0;
+    unlockContext();
+    return false;
+  }
   if (cache->hasSequenceFramePending() || cache->hasSequenceFrameUnavailable() ||
       (cache->requiresStrictSequencePublication() && cache->hasSequenceDecodeFailure())) {
     unlockContext();
@@ -398,7 +409,11 @@ bool PAGSurface::draw(RenderCache* cache, std::shared_ptr<Graphic> graphic,
   }
   if (needsPresentationCopy) {
     // Create the caller-owned semaphore only for an accepted window-copy submission.
-    SubmitRecording(context, context->flush(), signalSemaphore);
+    if (!SubmitRecording(context, context->flush(), signalSemaphore)) {
+      contentVersion = 0;
+      unlockContext();
+      return false;
+    }
   }
   contentVersion = cache->getContentVersion();
   drawable->present(context);
