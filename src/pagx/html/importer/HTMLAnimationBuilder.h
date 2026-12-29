@@ -22,6 +22,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include "pagx/html/importer/HTMLPaintTargets.h"
 #include "pagx/html/importer/HTMLTransform3D.h"
 #include "pagx/nodes/Animation.h"
 
@@ -52,6 +53,11 @@ struct CssKeyframesRule;
  */
 class HTMLAnimationBuilder {
  public:
+  /** Whether the first supported animation overrides inherited text color. */
+  static bool AnimatesTextColor(
+      const std::unordered_map<std::string, std::string>& style,
+      const std::unordered_map<std::string, html::CssKeyframesRule>& keyframes);
+
   HTMLAnimationBuilder(HTMLDiagnosticSink& sink, HTMLValueParser& valueParser,
                        HTMLIdAllocator& idAllocator);
 
@@ -68,7 +74,8 @@ class HTMLAnimationBuilder {
    * reference it.
    */
   bool buildForElement(const std::unordered_map<std::string, std::string>& resolvedStyle,
-                       Layer* layer, const HTMLTransformReference& reference);
+                       Layer* layer, const HTMLPaintTargets& paints = {},
+                       const HTMLTransformReference& reference = {});
 
   /**
    * Builds and registers animations for a single inline-SVG shape (`<path>`, `<rect>`, …) that
@@ -106,6 +113,8 @@ class HTMLAnimationBuilder {
                            bool needsTrailingBaseline);
   void setAnimationTiming(Animation* animation, LoopMode loopMode, Frame durationFrames,
                           Frame delayFrames, bool needsTrailingBaseline, Frame originalDelayFrames);
+  void emitColor(Animation* animation, std::vector<Keyframe<Color>>& keys, SolidColor* target,
+                 const char* property, const std::string& fillMode, bool loopOnce, Frame activeEnd);
   void addAnimation(Animation* animation, Frame originalDelayFrames);
 
   HTMLDiagnosticSink& _diagnostics;

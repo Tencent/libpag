@@ -73,12 +73,17 @@ class HTMLDiagnosticSink {
     return _hadHardError;
   }
 
+  const std::string& firstError() const {
+    return _firstError;
+  }
+
  private:
   void push(std::string message);
 
   bool _strict = false;
   PAGXDocument* _document = nullptr;
   std::vector<std::string> _pending = {};
+  std::string _firstError;
   bool _hadHardError = false;
 };
 

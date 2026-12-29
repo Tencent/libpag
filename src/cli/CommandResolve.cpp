@@ -18,6 +18,7 @@
 
 #include "cli/CommandResolve.h"
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -170,15 +171,16 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
 
   ImportResult result;
   std::string resolvedFromDesc;
+  const bool useViewport = layer->importDirective.useSVGViewport;
 
   if (hasImportSource) {
     auto filePath = JoinPath(baseDir, layer->importDirective.source);
     result = ImportFile(filePath, layer->importDirective.format, formatOptions, layer->width,
-                        layer->height);
+                        layer->height, HTMLSource::Page, useViewport);
     resolvedFromDesc = layer->importDirective.source;
   } else {
     result = ImportString(layer->importDirective.content, layer->importDirective.format,
-                          formatOptions, layer->width, layer->height);
+                          formatOptions, layer->width, layer->height, useViewport);
     resolvedFromDesc = "inline svg";
   }
 
@@ -296,9 +298,7 @@ static bool ResolveOneLayer(Layer* layer, const std::string& baseDir,
   doc->adoptNodes(*svgDoc);
 
   // Clear import fields and set resolved marker.
-  layer->importDirective.source.clear();
-  layer->importDirective.format.clear();
-  layer->importDirective.content.clear();
+  layer->importDirective = {};
   layer->importDirective.resolvedFrom = resolvedFromDesc;
 
   return true;
@@ -387,6 +387,7 @@ static void DropUnresolvedInLayers(const std::vector<Layer*>& layers, int& dropp
       layer->importDirective.source.clear();
       layer->importDirective.content.clear();
       layer->importDirective.format.clear();
+      layer->importDirective.useSVGViewport = false;
       droppedCount++;
     }
     DropUnresolvedInLayers(layer->children, droppedCount);
@@ -462,7 +463,7 @@ int RunResolve(int argc, char* argv[]) {
   }
 
   auto xml = PAGXExporter::ToXML(*doc);
-  std::ofstream out(options.outputFile);
+  std::ofstream out(std::filesystem::u8path(options.outputFile));
   if (!out.is_open()) {
     std::cerr << "pagx resolve: error: failed to write '" << options.outputFile << "'\n";
     return 1;

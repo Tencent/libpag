@@ -129,3 +129,4 @@ export function parseNumber(
 export function isHttpUrl(s: string): boolean {
   return /^https?:\/\//i.test(s);
 }
+export const TRANSPARENT_PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=';

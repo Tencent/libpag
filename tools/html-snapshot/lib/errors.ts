@@ -20,6 +20,13 @@ export interface ChildProcessErrorInit {
   stderr?: string;
 }
 
+export class SnapshotRestorationError extends Error {
+  constructor(restoreError: unknown, operationError?: unknown) {
+    super('Snapshot page restoration failed', { cause: operationError ?? restoreError });
+    this.name = 'SnapshotRestorationError';
+  }
+}
+
 export class ChildProcessError extends Error {
   code: number | null;
   stderr: string;

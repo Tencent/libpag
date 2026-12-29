@@ -12,7 +12,7 @@
  *   node summary.js [--out <dir>] [--title <t>] <label> [<label> ...]
  *
  * Example:
- *   node summary.js --out out html-cases html-cli html-websites html-generated
+ *   node summary.js --out out html-cases html-cli html-ui html-websites html-generated
  */
 
 const fs = require('fs');
@@ -200,6 +200,7 @@ const LOOSE_TOLERANCE = { ssim: 0.05, pd: 0.05, rgb: 5.0 };
 const CORPUS_TOLERANCE = {
   'html-cases': DEFAULT_TOLERANCE,
   'html-cli': DEFAULT_TOLERANCE,
+  'html-ui': DEFAULT_TOLERANCE,
   'html-websites': LOOSE_TOLERANCE,
   'html-generated': LOOSE_TOLERANCE,
 };
@@ -263,8 +264,10 @@ function printGate(results) {
 }
 
 function writeBaseline(file, summaries) {
-  const prev = loadBaseline(file) || {};
-  const corpora = {};
+  const prev = fs.existsSync(file) ? loadBaseline(file) : {};
+  if (!prev) throw new Error('Cannot update an unreadable HTML evaluation baseline');
+  // A run for one named corpus must preserve the other independently verified means.
+  const corpora = { ...prev.corpora };
   for (const s of summaries) {
     const prevEntry = (prev.corpora && prev.corpora[s.label]) || {};
     corpora[s.label] = {
@@ -326,6 +329,12 @@ function main() {
     if (!opts.baseline) {
       console.error('summary: --update-baseline requires --baseline <file>');
       process.exit(2);
+    }
+    const missingMetrics = allRows.some(row =>
+      ![row.ssim, row.pixelDiffRatio, row.meanRgbDelta].every(value => Number.isFinite(num(value))));
+    if (missingMetrics || summaries.length !== opts.labels.length || summaries.some(s => !s.cases || s.errored)) {
+      console.error('summary: refusing to update baseline from incomplete reports');
+      process.exit(1);
     }
     writeBaseline(opts.baseline, summaries);
     return;

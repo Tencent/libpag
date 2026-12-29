@@ -25,12 +25,14 @@
 #include <utility>
 #include <vector>
 #include "base/utils/MathUtil.h"
+#include "pagx/html/importer/HTMLAnimationBuilder.h"
 #include "pagx/html/importer/HTMLCssCascade.h"
 #include "pagx/html/importer/HTMLDetail.h"
 #include "pagx/html/importer/HTMLDiagnosticSink.h"
 #include "pagx/html/importer/HTMLTransform3D.h"
 #include "pagx/html/importer/HTMLValueParser.h"
 #include "pagx/utils/CSSFontStyle.h"
+#include "pagx/utils/StringParser.h"
 #include "pagx/xml/XMLDOM.h"
 
 namespace pagx {
@@ -114,19 +116,84 @@ void HTMLStyleCascade::setFontFaceNameSink(FontFaceNameThunk thunk, void* userDa
   _fontFaceNameUserData = userData;
 }
 
+void HTMLStyleCascade::markFontFaceUsable(size_t index) {
+  if (index >= _fontFaces.size()) {
+    return;
+  }
+  // Only the descriptors selection reads are kept: a source may be a multi-megabyte base64 data
+  // URI, and copying one per usable face would hold it twice for the whole parse.
+  html::CssFontFaceRule face = {};
+  face.family = _fontFaces[index].family;
+  face.weight = _fontFaces[index].weight;
+  face.style = _fontFaces[index].style;
+  _usableFontFaces.push_back(std::move(face));
+}
+
+void HTMLStyleCascade::applyFontFaceSelection(HTMLInheritedStyle& out) {
+  if (_usableFontFaces.empty() || out.primaryFontFamily.empty()) {
+    return;
+  }
+  html::CssFontFaceMatch match = {};
+  if (!html::SelectFontFace(_usableFontFaces, out.primaryFontFamily, out.fontRequest, match)) {
+    return;
+  }
+  // The label names what the text renders with: the heavier of the request and the face's weight —
+  // a request lighter than the only face is lifted to it, while a heavier request is kept because a
+  // browser synthesises bold on top of a Regular-only family. An upright request takes the face's
+  // own slant (a family that only ships an italic face renders italic), while a slanted request
+  // keeps the authored slant: `fauxItalic` asks the renderer to synthesise it when the family has
+  // no slanted face. The width stays at 100% because a `@font-face` rule declares no width
+  // descriptor, so the label never names a width the loaded file may not provide.
+  CSSFontStyle label = {};
+  label.weight = std::max(out.fontRequest.weight, match.style.weight);
+  label.slant = out.fauxItalic ? out.fontRequest.slant : match.style.slant;
+  out.fontStyleName = FontStyleRequestName(label);
+}
+
 void HTMLStyleCascade::applyFontFaceNames(HTMLInheritedStyle& out,
                                           const HTMLInheritedStyle& parent) {
-  if (_fontFaceNameThunk == nullptr || out.primaryFontFamily.empty()) {
+  if (out.primaryFontFamily.empty()) {
     return;
   }
-  // The parent's pair was already normalised, so a child that neither changed the family nor the
-  // weight inherits it as-is. Only a pair this element actually introduced needs the platform
-  // lookup, which keeps the one-lookup-per-distinct-pair cost.
-  if (out.primaryFontFamily == parent.primaryFontFamily &&
-      out.fontStyleName == parent.fontStyleName) {
+  if (_fontFaceNameThunk && !parent.fontReplaced &&
+      out.primaryFontFamily == parent.primaryFontFamily &&
+      out.fontRequest.weight == parent.fontRequest.weight &&
+      out.fontRequest.width == parent.fontRequest.width &&
+      out.fontRequest.slant == parent.fontRequest.slant) {
+    out.fontStyleName = parent.fontStyleName;
     return;
   }
-  _fontFaceNameThunk(_fontFaceNameUserData, out.primaryFontFamily, out.fontStyleName);
+  applyFontFaceSelection(out);
+  if (!_fontFaceNameThunk) return;
+  _fontFaceNameThunk(_fontFaceNameUserData, out.primaryFontFamily, out.fontStyleName,
+                     out.fontRequest);
+}
+
+std::string HTMLStyleCascade::selectPrimaryFontFamily(
+    const std::vector<std::string>& authoredFamilies,
+    const std::vector<std::string>& genericFamilies, const std::string& fallback) {
+  if (_fontAvailabilityThunk == nullptr) {
+    return fallback;
+  }
+  // An authored family always outranks a generic: `system-ui, ..., "PingFang SC", ..., sans-serif`
+  // must not collapse to whatever face the import platform treats as its UI or default sans
+  // ("Helvetica" on macOS, "DejaVu Sans" on Linux) — that name need not exist on the consuming
+  // machine and hides every later CSS fallback. The generic wins only when no authored family is
+  // installed here, which is what the CSS cascade does, since the generic sits at the tail of the
+  // stack. Within a group the first resolvable family wins, so a leading family the renderer would
+  // silently substitute (a hidden system font such as "SF Mono") is skipped in favour of a later
+  // one that does resolve (e.g. "Menlo" for a `monospace` stack).
+  for (const auto& family : authoredFamilies) {
+    if (_fontAvailabilityThunk(_fontAvailabilityUserData, family)) {
+      return family;
+    }
+  }
+  for (const auto& family : genericFamilies) {
+    if (_fontAvailabilityThunk(_fontAvailabilityUserData, family)) {
+      return family;
+    }
+  }
+  return fallback;
 }
 
 void HTMLStyleCascade::collectStyles(const std::shared_ptr<DOMNode>& head) {
@@ -158,13 +225,17 @@ void HTMLStyleCascade::parseStyleBlock(const std::shared_ptr<DOMNode>& styleNode
   }
   std::vector<std::string> droppedAtRules;
   std::vector<CssKeyframesRule> keyframesRules;
-  auto rules = TokenizeStyleSheet(textChild->name, droppedAtRules, keyframesRules);
+  std::vector<CssFontFaceRule> fontFaceRules;
+  auto rules = TokenizeStyleSheet(textChild->name, droppedAtRules, keyframesRules, fontFaceRules);
   for (auto& at : droppedAtRules) {
     _diagnostics.warn("html: at-rule '" + at + "' not supported in <style>; dropped");
   }
   // Keep `@keyframes` so the animation builder can map them onto PAGX animations (see §13).
   for (auto& kf : keyframesRules) {
     _keyframes[kf.name] = std::move(kf);
+  }
+  for (auto& fontFace : fontFaceRules) {
+    _fontFaces.push_back(std::move(fontFace));
   }
   for (auto& rule : rules) {
     if (rule.declarations.empty()) continue;
@@ -255,6 +326,52 @@ std::string HTMLStyleCascade::getStyleProperty(const std::shared_ptr<DOMNode>& n
   return fallback;
 }
 
+bool HTMLStyleCascade::BuildFontMap(const std::vector<HTMLImporter::FontReplacement>& entries,
+                                    FontMap& map, std::string* error) {
+  map.clear();
+  if (error) error->clear();
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto& entry = entries[i];
+    auto fail = [&](const char* reason) {
+      map.clear();
+      if (error) *error = "font replacement #" + std::to_string(i + 1) + ": " + reason;
+      return false;
+    };
+    auto families = html::ParseFontFamilyTokens(entry.families);
+    if (families.empty()) return fail("empty source family list");
+    if (!std::isfinite(entry.weight) || entry.weight < 1 || entry.weight > 1000)
+      return fail("weight must be finite and in [1, 1000]");
+    if (entry.style != "normal" && entry.style != "italic" && entry.style != "oblique")
+      return fail("style must be normal, italic or oblique");
+    if (Trim(entry.targetFamily).empty() || Trim(entry.targetStyle).empty())
+      return fail("missing target family or style");
+    for (auto& family : families) family = ToLower(family);
+    FontKey key = {std::move(families), entry.weight, entry.style};
+    if (!map.emplace(std::move(key), std::make_pair(entry.targetFamily, entry.targetStyle)).second)
+      return fail("duplicate source family list, weight and style");
+  }
+  return true;
+}
+
+bool HTMLStyleCascade::applyFontReplacement(HTMLInheritedStyle& style) {
+  if (_fontReplacements.empty()) return false;
+  auto families = html::ParseFontFamilyTokens(style.fontFamily);
+  for (auto& family : families) family = ToLower(family);
+  auto cssWeight = ToLower(style.fontWeight);
+  float weight = cssWeight.empty() || cssWeight == "normal" ? 400
+                 : cssWeight == "bold"                      ? 700
+                                       : std::strtof(cssWeight.c_str(), nullptr);
+  auto slant = ToLower(style.fontStyle);
+  slant = slant.find("oblique") == 0 ? "oblique" : slant == "italic" ? "italic" : "normal";
+  auto match = _fontReplacements.find({std::move(families), weight, slant});
+  if (match == _fontReplacements.end()) return false;
+  style.primaryFontFamily = match->second.first;
+  style.fontStyleName = match->second.second;
+  style.fauxBold = false;
+  style.fauxItalic = false;
+  return true;
+}
+
 HTMLInheritedStyle HTMLStyleCascade::resolveInheritedStyle(const std::shared_ptr<DOMNode>& element,
                                                            const HTMLInheritedStyle& parent,
                                                            bool recordFontFallbacks) {
@@ -265,19 +382,30 @@ HTMLInheritedStyle HTMLStyleCascade::resolveInheritedStyle(const std::shared_ptr
   out.parentCamera.localOrigin.x = NAN;
   out.parentCamera.localOrigin.y = NAN;
   const auto& props = getResolvedStyle(element);
-  CopyProperty(props, "color", out.color);
+  auto color = props.count("color") ? ToLower(Trim(props.at("color"))) : std::string();
+  if (!color.empty() && color != "inherit" && color != "unset" && color != "currentcolor") {
+    out.color = color == "initial" ? HTML_DEFAULT_TEXT_COLOR : props.at("color");
+    out.colorOwner = nullptr;
+  }
+  if ((props.count("animation") || props.count("animation-name")) &&
+      HTMLAnimationBuilder::AnimatesTextColor(props, _keyframes)) {
+    out.colorOwner = element.get();
+  }
   CopyProperty(props, "font-family", out.fontFamily);
-  // Re-parse the CSS font-family stack only when the raw value actually changed at this
-  // element. The cascade (`out = parent`) already carries the parent's parsed stack
-  // through unchanged in the common case where descendants inherit verbatim.
-  if (out.fontFamily != parent.fontFamily ||
+  // A replacement may have changed the parent's resolved family without changing its CSS.
+  // Rebuild from source CSS so an unmatched child cannot inherit the mapped family.
+  if (!_fontReplacements.empty() || out.fontFamily != parent.fontFamily ||
       (parent.fontFamilyChain.empty() && !out.fontFamily.empty())) {
     out.fontFamilyChain.clear();
     out.primaryFontFamily.clear();
+    // Families the page named, and the faces its generic keywords map to, kept apart so the
+    // primary pick below can prefer the former.
+    std::vector<std::string> authoredFamilies = {};
+    std::vector<std::string> genericFamilies = {};
     auto tokens = html::ParseFontFamilyTokens(out.fontFamily);
     for (auto& token : tokens) {
-      std::string resolved = html::ResolveGenericFontFamily(token);
-      if (resolved.empty()) {
+      auto classified = html::ClassifyFontFamilyToken(token);
+      if (classified.resolved.empty()) {
         // Recognised generic with no concrete mapping on this platform (cursive,
         // fantasy, ...). Drop with a single diagnostic so a stack like
         // `cursive, "Foo"` still falls through to "Foo".
@@ -285,23 +413,16 @@ HTMLInheritedStyle HTMLStyleCascade::resolveInheritedStyle(const std::shared_ptr
                           "' not mapped on this platform; dropped");
         continue;
       }
-      out.fontFamilyChain.push_back(resolved);
+      out.fontFamilyChain.push_back(classified.resolved);
+      if (classified.isGeneric) {
+        genericFamilies.push_back(classified.resolved);
+      } else {
+        authoredFamilies.push_back(classified.resolved);
+      }
     }
     if (!out.fontFamilyChain.empty()) {
-      // Default to the stack's first concrete family, then prefer the first family the renderer
-      // can actually resolve. A leading family that the renderer would silently substitute (a
-      // hidden system font such as "SF Mono", or any font absent on this machine) is skipped so
-      // the later CSS fallbacks that DO resolve (e.g. "Menlo" for a `monospace` stack) win —
-      // matching the browser cascade instead of collapsing to the default proportional face.
-      out.primaryFontFamily = out.fontFamilyChain.front();
-      if (_fontAvailabilityThunk != nullptr) {
-        for (const auto& family : out.fontFamilyChain) {
-          if (_fontAvailabilityThunk(_fontAvailabilityUserData, family)) {
-            out.primaryFontFamily = family;
-            break;
-          }
-        }
-      }
+      out.primaryFontFamily =
+          selectPrimaryFontFamily(authoredFamilies, genericFamilies, out.fontFamilyChain.front());
     }
     if (recordFontFallbacks && _fontFallbackThunk) {
       _fontFallbackThunk(_fontFallbackUserData, out.fontFamilyChain);
@@ -310,6 +431,17 @@ HTMLInheritedStyle HTMLStyleCascade::resolveInheritedStyle(const std::shared_ptr
   CopyProperty(props, "font-size", out.fontSize);
   CopyProperty(props, "font-weight", out.fontWeight);
   CopyProperty(props, "font-style", out.fontStyle);
+  CopyProperty(props, "font-stretch", out.fontStretch);
+  // These are inherited properties. Resolve CSS-wide keywords before parsing the numeric
+  // request, including explicit `inherit` on an inline run inside a condensed parent.
+  for (auto field : {&HTMLInheritedStyle::fontWeight, &HTMLInheritedStyle::fontStyle,
+                     &HTMLInheritedStyle::fontStretch}) {
+    auto& value = out.*field;
+    auto keyword = ToLower(Trim(value));
+    if (keyword == "inherit" || keyword == "unset") value = parent.*field;
+    else if (keyword == "initial" || keyword == "revert")
+      value.clear();
+  }
   CopyProperty(props, "letter-spacing", out.letterSpacing);
   CopyProperty(props, "line-height", out.lineHeight);
   CopyProperty(props, "text-align", out.textAlign);
@@ -347,14 +479,33 @@ HTMLInheritedStyle HTMLStyleCascade::resolveInheritedStyle(const std::shared_ptr
   // so an oblique slant survives when the styled italic face is unavailable; text layout drops
   // the flag when the resolved typeface already provides a real italic face.
   FontStyleSynthesis fontSynthesis = ResolveFontStyleSynthesis(out.fontWeight, out.fontStyle);
-  out.fontStyleName = fontSynthesis.fontStyleName;
+  // Relative weights are resolved once, against the parent's computed value.
+  if (out.fontWeight == "bolder" || out.fontWeight == "lighter") {
+    auto weight = parent.fontRequest.weight;
+    double resolved = out.fontWeight == "bolder" ? (weight < 350   ? 400
+                                                    : weight < 550 ? 700
+                                                    : weight < 900 ? 900
+                                                                   : weight)
+                                                 : (weight < 100   ? weight
+                                                    : weight < 550 ? 100
+                                                    : weight < 750 ? 400
+                                                                   : 700);
+    out.fontWeight = std::to_string(resolved);
+  }
+  out.fontRequest = ParseCSSFontStyle(out.fontWeight, out.fontStyle, out.fontStretch);
+  out.fontStyleName = FontStyleRequestName(out.fontRequest);
   out.fauxBold = fontSynthesis.fauxBold;
-  out.fauxItalic = fontSynthesis.fauxItalic;
-  applyFontFaceNames(out, parent);
+  out.fauxItalic = out.fontRequest.slant != CSSFontSlant::Normal;
+  // A caller-supplied replacement is authoritative: its target family/style is what the document
+  // must carry, so the platform face lookup is skipped for the element it matched. An <svg> root
+  // keeps the lookup so its own font stack still resolves against the platform.
+  out.fontReplaced = ToLower(element->name) != "svg" && applyFontReplacement(out);
+  if (!out.fontReplaced) {
+    applyFontFaceNames(out, parent);
+  }
 
-  static const char* TextDisallowed[] = {
-      "text-transform", "text-indent",  "word-spacing", "unicode-bidi",
-      "font-variant",   "font-stretch", "font"};
+  static const char* TextDisallowed[] = {"text-transform", "text-indent",  "word-spacing",
+                                         "unicode-bidi",   "font-variant", "font"};
   for (const auto* prop : TextDisallowed) {
     if (!LookupProperty(props, prop).empty()) {
       _diagnostics.warn(std::string("html: ") + prop + " not supported; ignored");
@@ -452,9 +603,33 @@ HTMLTransformReference HTMLStyleCascade::getTransformReferenceSize(
 
 HTMLBoxAttributes HTMLStyleCascade::computeBoxAttributes(const std::shared_ptr<DOMNode>& element) {
   HTMLBoxAttributes box = {};
+  box.element = element;
   const auto& props = getResolvedStyle(element);
   const std::string elementName = element->name;
   parseBoxSizing(box, props);
+  if (element->name == "svg") {
+    // SVG geometry attributes are presentation attributes. CSS wins, including an explicit
+    // auto/zero value; otherwise the viewport must size the HTML host before layout runs.
+    if (LookupProperty(props, "width").empty()) {
+      auto* width = element->findAttribute("width");
+      if (width != nullptr) ParseSizingDimension(*width, box.widthPx, box.widthPct);
+    }
+    if (LookupProperty(props, "height").empty()) {
+      auto* height = element->findAttribute("height");
+      if (height != nullptr) ParseSizingDimension(*height, box.heightPx, box.heightPct);
+    }
+    auto* viewBoxAttr = element->findAttribute("viewBox");
+    auto viewBox = viewBoxAttr == nullptr ? std::vector<float>{} : ParseFloatList(*viewBoxAttr);
+    if (viewBox.size() == 4 && viewBox[2] > 0 && viewBox[3] > 0) {
+      bool autoWidth = std::isnan(box.widthPx) && std::isnan(box.widthPct);
+      bool autoHeight = std::isnan(box.heightPx) && std::isnan(box.heightPct);
+      if (autoWidth && !std::isnan(box.heightPx)) {
+        box.widthPx = box.heightPx * viewBox[2] / viewBox[3];
+      } else if (autoHeight && !std::isnan(box.widthPx)) {
+        box.heightPx = box.widthPx * viewBox[3] / viewBox[2];
+      }
+    }
+  }
   // Resolve the pivot / camera reference box once, before the intrinsic-width marker clears the
   // measured size, so `transform-origin` and `perspective-origin` share one reference box.
   const auto reference = getTransformReferenceSize(element);
@@ -662,33 +837,16 @@ void HTMLStyleCascade::parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap
   if (!bgImage.empty()) {
     box.backgroundImage = bgImage;
   }
-  // A `url(...)` background round-trips through `ImagePattern`, which needs the CSS fitting
-  // hints the exporter emitted alongside it. Capture them only for url backgrounds; gradients
-  // ignore size/repeat/position entirely.
-  if (!bgImage.empty() && ToLower(bgImage).find("url(") != std::string::npos) {
+  if (!bgImage.empty()) {
     box.backgroundSize = LookupLowerTrimmed(props, "background-size");
     box.backgroundRepeat = LookupLowerTrimmed(props, "background-repeat");
     box.backgroundPosition = LookupLowerTrimmed(props, "background-position");
+    box.backgroundOrigin = LookupLowerTrimmed(props, "background-origin");
   }
   // `background-blend-mode` blends the element's background layers among themselves. Kept
   // lower-cased so the keyword comparison in applyBackgroundFill is case-insensitive; `normal`
   // is treated as "no blending" there.
   box.backgroundBlendMode = LookupLowerTrimmed(props, "background-blend-mode");
-  auto backgroundBlendModes = SplitTopLevelCommas(box.backgroundBlendMode);
-  if (backgroundBlendModes.size() > 1) {
-    std::string firstMode = ToLower(Trim(backgroundBlendModes.front()));
-    bool hasDifferentMode = false;
-    for (size_t i = 1; i < backgroundBlendModes.size(); ++i) {
-      if (ToLower(Trim(backgroundBlendModes[i])) != firstMode) {
-        hasDifferentMode = true;
-        break;
-      }
-    }
-    if (hasDifferentMode) {
-      _diagnostics.warn("html: per-layer background-blend-mode values are not supported; using '" +
-                        firstMode + "' for every background layer");
-    }
-  }
   // `background-clip: text` routes the gradient onto descendant text fills. Any other
   // non-empty list carries per-layer box clips (`padding-box`, comma-separated in CSS layer
   // order) — kept raw so `applyBackgroundFill` can rebuild each layer with its own inset
@@ -704,7 +862,8 @@ void HTMLStyleCascade::parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap
 
   const std::string& br = LookupProperty(props, "border-radius");
   if (!br.empty()) {
-    parseBorderRadius(box, props);
+    box.borderRadiusSet = true;
+    if (std::isfinite(box.widthPx) && std::isfinite(box.heightPx)) parseBorderRadius(box, props);
   }
 
   const std::string& border = LookupProperty(props, "border");
@@ -722,6 +881,7 @@ void HTMLStyleCascade::parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap
   box.maskMode = LookupLowerTrimmed(props, "mask-mode");
   box.maskSize = LookupLowerTrimmed(props, "mask-size");
   box.maskPosition = LookupLowerTrimmed(props, "mask-position");
+  box.maskRepeat = LookupLowerTrimmed(props, "mask-repeat");
   // `clip-path: url(#id)` reference, kept raw so the apply-side can extract the id.
   box.clipPathRef = LookupProperty(props, "clip-path");
 
@@ -735,6 +895,12 @@ void HTMLStyleCascade::parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap
     }
   }
   box.mixBlendMode = LookupLowerTrimmed(props, "mix-blend-mode");
+  const auto isolation = LookupLowerTrimmed(props, "isolation");
+  if (isolation == "isolate") {
+    box.isolate = true;
+  } else if (!isolation.empty() && isolation != "auto") {
+    _diagnostics.warn("html: unsupported isolation '" + isolation + "'");
+  }
 
   // CSS `overflow` takes one or two values (`<x> <y>`) and clips the box whenever either axis is
   // not `visible` (the other axis computes to `auto` and still clips), so every clipping axis
@@ -768,6 +934,16 @@ void HTMLStyleCascade::parseBoxVisuals(HTMLBoxAttributes& box, const PropertyMap
   }
 
   box.objectFit = LookupLowerTrimmed(props, "object-fit");
+  if (!box.objectFit.empty() && box.objectFit != "fill" && box.objectFit != "contain" &&
+      box.objectFit != "cover" && box.objectFit != "none" && box.objectFit != "scale-down") {
+    _diagnostics.warn("html: unsupported object-fit '" + box.objectFit + "'; using fill");
+    box.objectFit.clear();
+  }
+  auto objectPosition = LookupLowerTrimmed(props, "object-position");
+  if (!objectPosition.empty() &&
+      !ParseHTMLCSSPosition(objectPosition, _valueParser, box.objectPosition)) {
+    _diagnostics.warn("html: unsupported object-position '" + objectPosition + "'; using center");
+  }
 
   static const char* VisualsDisallowed[] = {"outline"};
   for (const auto* prop : VisualsDisallowed) {
@@ -891,9 +1067,9 @@ static bool ResolveBorderRadiusAxis(const std::vector<std::string>& tokens, floa
         diagnostics.warn("html: invalid border-radius token '" + t + "'");
         return false;
       }
-      if (std::isnan(axisLengthPx)) {
+      if (!(axisLengthPx > 0)) {
         diagnostics.warn("html: percentage border-radius '" + t +
-                         "' requires fixed px width/height on the same element; ignored");
+                         "' requires a positive used width and height; ignored");
         return false;
       }
       v = fraction * axisLengthPx;
@@ -913,135 +1089,55 @@ static bool ResolveBorderRadiusAxis(const std::vector<std::string>& tokens, floa
   return true;
 }
 
+void HTMLStyleCascade::resolveUsedBoxSize(HTMLBoxAttributes& box, float width, float height) {
+  box.widthPx = width;
+  box.heightPx = height;
+  if (box.borderRadiusSet && box.element) parseBorderRadius(box, getResolvedStyle(box.element));
+}
+
+void HTMLCornerRadii::fit(float width, float height) {
+  float scale = 1;
+  ClampBorderRadiusScale(x[0] + x[1], width, scale);
+  ClampBorderRadiusScale(x[2] + x[3], width, scale);
+  ClampBorderRadiusScale(y[0] + y[3], height, scale);
+  ClampBorderRadiusScale(y[1] + y[2], height, scale);
+  for (size_t i = 0; i < x.size(); ++i) {
+    // A zero radius on either axis makes the whole corner square.
+    if (x[i] <= 0 || y[i] <= 0) x[i] = y[i] = 0;
+    x[i] *= scale;
+    y[i] *= scale;
+  }
+}
+
 void HTMLStyleCascade::parseBorderRadius(HTMLBoxAttributes& box, const PropertyMap& props) {
-  // CSS `border-radius` shorthand accepts up to 4 lengths or percentages (top-left,
-  // top-right, bottom-right, bottom-left), with an optional '/' separating horizontal
-  // and vertical radii for elliptical corners. PAGX has two shapes that can carry the
-  // result — `Ellipse` (a center+size oval) and `Rectangle` (single uniform `roundness`):
-  //   - ellipse case: when every corner's horizontal radius equals half the box width and
-  //     every corner's vertical radius equals half the box height, the rounded rectangle
-  //     degenerates into an inscribed ellipse. This covers the canonical `border-radius: 50%`
-  //     (on both square and non-square boxes) and the explicit `50% / 50%` form, and is the
-  //     only configuration in which PAGX can represent a true two-axis radius. Marked with
-  //     `borderRadiusEllipse` so the layer builder emits an `Ellipse`.
-  //   - elliptical form (containing '/') that is NOT a full ellipse: PAGX has no per-axis
-  //     corner-radius primitive, so warn and drop the value.
-  //   - 1-4 length / percentage tokens: expand to per-corner (TL, TR, BR, BL). When all four
-  //     resolved values are equal the layer builder emits a `Rectangle` with that uniform
-  //     `roundness`; when they differ it synthesises a `Path` tracing the rounded outline so
-  //     the "single rounded corner" patterns used as corner decorations (e.g. Tailwind
-  //     `rounded-bl-full`) round-trip exactly.
-  //   - percentage tokens in the non-ellipse single-axis path resolve per corner against
-  //     `min(widthPx, heightPx)`. Percentages on elements without fixed px sizes are dropped
-  //     with a warning, and the affected corner stays at 0.
-  const std::string& br = LookupProperty(props, "border-radius");
-
-  // Split the optional '/' into horizontal and vertical token groups; without a '/' the vertical
-  // radii mirror the horizontal ones. Detect the inscribed-ellipse case first, before collapsing
-  // to the single-axis representation that loses the per-axis radii.
-  auto slashPos = br.find('/');
-  std::string hPart = slashPos == std::string::npos ? br : br.substr(0, slashPos);
-  std::string vPart = slashPos == std::string::npos ? br : br.substr(slashPos + 1);
-  auto hTokens = SplitTopLevelWhitespace(hPart);
-  auto vTokens = SplitTopLevelWhitespace(vPart);
-  if (!std::isnan(box.widthPx) && !std::isnan(box.heightPx) && box.widthPx > 0 &&
-      box.heightPx > 0) {
-    FourSidedValue h{};
-    FourSidedValue v{};
-    if (ResolveBorderRadiusAxis(hTokens, box.widthPx, _valueParser, _diagnostics, h) &&
-        ResolveBorderRadiusAxis(vTokens, box.heightPx, _valueParser, _diagnostics, v)) {
-      float halfW = box.widthPx * 0.5f;
-      float halfH = box.heightPx * 0.5f;
-      bool hIsHalf = pag::FloatNearlyEqual(h.top, halfW) && pag::FloatNearlyEqual(h.right, halfW) &&
-                     pag::FloatNearlyEqual(h.bottom, halfW) && pag::FloatNearlyEqual(h.left, halfW);
-      bool vIsHalf = pag::FloatNearlyEqual(v.top, halfH) && pag::FloatNearlyEqual(v.right, halfH) &&
-                     pag::FloatNearlyEqual(v.bottom, halfH) && pag::FloatNearlyEqual(v.left, halfH);
-      if (hIsHalf && vIsHalf) {
-        box.borderRadiusTLPx = halfW;
-        box.borderRadiusTRPx = halfW;
-        box.borderRadiusBRPx = halfW;
-        box.borderRadiusBLPx = halfW;
-        box.borderRadiusUniform = true;
-        box.borderRadiusEllipse = true;
-        box.borderRadiusSet = true;
-        return;
-      }
-    }
-  }
-
-  if (slashPos != std::string::npos) {
-    _diagnostics.warn("html: elliptical border-radius '" + br +
-                      "' not supported by PAGX Rectangle; ignored");
+  box.corners = {};
+  box.borderRadiusSet = false;
+  box.borderRadiusEllipse = false;
+  const auto& value = LookupProperty(props, "border-radius");
+  const auto slash = value.find('/');
+  auto horizontal = SplitTopLevelWhitespace(value.substr(0, slash));
+  // Without a slash the tokens repeat, but percentages still use the other axis.
+  auto vertical =
+      slash == std::string::npos ? horizontal : SplitTopLevelWhitespace(value.substr(slash + 1));
+  if (horizontal.empty() || vertical.empty() || horizontal.size() > 4 || vertical.size() > 4) {
+    _diagnostics.warn("html: invalid border-radius '" + value + "'");
     return;
   }
-  auto tokens = hTokens;
-  std::vector<float> nums;
-  nums.reserve(tokens.size());
-  for (auto& t : tokens) {
-    std::string trimmed = Trim(t);
-    float v = NAN;
-    if (!trimmed.empty() && trimmed.back() == '%') {
-      float fraction = NAN;
-      if (!ParseCssPercentage(trimmed, fraction)) {
-        _diagnostics.warn("html: invalid border-radius token '" + t + "'");
-        continue;
-      }
-      if (std::isnan(box.widthPx) || std::isnan(box.heightPx)) {
-        _diagnostics.warn("html: percentage border-radius '" + t +
-                          "' requires fixed px width/height on the same element; ignored");
-        continue;
-      }
-      v = fraction * std::min(box.widthPx, box.heightPx);
-    } else {
-      v = _valueParser.parseAbsoluteLengthPx(trimmed);
-      if (std::isnan(v)) {
-        _diagnostics.warn("html: invalid border-radius token '" + t + "'");
-        continue;
-      }
-    }
-    nums.push_back(v);
-  }
-  if (nums.empty()) {
+  FourSidedValue h{}, v{};
+  if (!ResolveBorderRadiusAxis(horizontal, box.widthPx, _valueParser, _diagnostics, h) ||
+      !ResolveBorderRadiusAxis(vertical, box.heightPx, _valueParser, _diagnostics, v))
     return;
-  }
-
-  // CSS shorthand expansion. We tolerate the irregular 0/empty-token case by padding with 0s
-  // so a malformed input doesn't lose unrelated corner data. Slot mapping for `border-radius`
-  // is top-left / top-right / bottom-right / bottom-left.
-  FourSidedValue rs = ExpandFourSideShorthand(nums);
-  float tl = std::max(rs.top, 0.0f);
-  float tr = std::max(rs.right, 0.0f);
-  float brad = std::max(rs.bottom, 0.0f);
-  float bl = std::max(rs.left, 0.0f);
-
-  // CSS edge-overlap clamp: shrink all radii uniformly so the sum of the two radii on any
-  // edge never exceeds that edge's length. Pre-clamp values like `9999px` collapse to the
-  // box dimension here (so `rounded-bl-full` on a 380x380 box yields BL=380, not 9999).
-  if (!std::isnan(box.widthPx) && !std::isnan(box.heightPx) && box.widthPx > 0 &&
-      box.heightPx > 0) {
-    float scale = 1.0f;
-    ClampBorderRadiusScale(tl + tr, box.widthPx, scale);
-    ClampBorderRadiusScale(bl + brad, box.widthPx, scale);
-    ClampBorderRadiusScale(tl + bl, box.heightPx, scale);
-    ClampBorderRadiusScale(tr + brad, box.heightPx, scale);
-    if (scale < 1.0f) {
-      tl *= scale;
-      tr *= scale;
-      brad *= scale;
-      bl *= scale;
-    }
-  }
-  box.borderRadiusTLPx = tl;
-  box.borderRadiusTRPx = tr;
-  box.borderRadiusBRPx = brad;
-  box.borderRadiusBLPx = bl;
-  box.borderRadiusUniform = (tl == tr) && (tr == brad) && (brad == bl);
-  // Mirror the legacy behaviour: any successfully parsed border-radius (even all zeros)
-  // marks the box as "carrying border-radius styling". Downstream `hasBackgroundVisuals`
-  // uses this to decide whether the layer needs a background geometry; emitting a
-  // `Rectangle roundness=0` for an all-zero shorthand is harmless and keeps the legacy
-  // tests stable.
   box.borderRadiusSet = true;
+  box.corners.x = {h.top, h.right, h.bottom, h.left};
+  box.corners.y = {v.top, v.right, v.bottom, v.left};
+  if (box.widthPx > 0 && box.heightPx > 0) {
+    box.borderRadiusEllipse = true;
+    for (size_t i = 0; i < 4; ++i) {
+      box.borderRadiusEllipse &= pag::FloatNearlyEqual(box.corners.x[i], box.widthPx * .5f) &&
+                                 pag::FloatNearlyEqual(box.corners.y[i], box.heightPx * .5f);
+    }
+  }
+  if (box.widthPx > 0 && box.heightPx > 0) box.corners.fit(box.widthPx, box.heightPx);
 }
 
 void HTMLStyleCascade::parseBorder(HTMLBoxAttributes& box, const std::string& border) {

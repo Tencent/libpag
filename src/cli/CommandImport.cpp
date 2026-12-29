@@ -17,22 +17,19 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "cli/CommandImport.h"
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <sys/wait.h>
-#endif
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <system_error>
 #include "cli/CliUtils.h"
 #include "cli/CommandResolve.h"
 #include "cli/ImageStorage.h"
+#include "cli/ImportOptions.h"
+#include "cli/NodeTool.h"
 #include "pagx/HTMLImporter.h"
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXOptimizer.h"
@@ -59,203 +56,29 @@ void ParseFormatOptions(int argc, char* argv[], ImportFormatOptions* options) {
 }
 
 //--------------------------------------------------------------------------------------------------
-// Format inference
-//--------------------------------------------------------------------------------------------------
-
-//--------------------------------------------------------------------------------------------------
 // html-snapshot bridge
 //--------------------------------------------------------------------------------------------------
-
-// Returns true when `path[0..n)` matches `prefix[0..n)` after ASCII lower-casing. Caller
-// passes the prefix length explicitly so we don't pay for `strlen` on a literal each call.
-static bool StartsWithLower(const std::string& path, const char* prefix, size_t n) {
-  if (path.size() < n) return false;
-  for (size_t i = 0; i < n; ++i) {
-    if (std::tolower(static_cast<unsigned char>(path[i])) != prefix[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// Returns true when `path` begins with `http://` or `https://` (case-insensitive). The
-// html-snapshot script accepts URLs natively, so we bypass the on-disk file checks for
-// these inputs.
-static bool IsHttpUrl(const std::string& path) {
-  if (path.size() < 7) {
-    return false;
-  }
-  return StartsWithLower(path, "http://", 7) || StartsWithLower(path, "https://", 8);
-}
-
-#ifndef _WIN32
-// POSIX shell quoting (single-quote wrap, escape any embedded single quotes). Windows bypasses
-// the shell entirely and launches Node with CreateProcessW below.
-static std::string ShellQuote(const std::string& value) {
-  std::string out = "'";
-  for (char ch : value) {
-    if (ch == '\'') {
-      out += "'\\''";
-    } else {
-      out += ch;
-    }
-  }
-  out += "'";
-  return out;
-}
-#endif
-
-// Resolve the path to the html-snapshot driver script. The path is fixed in code; resolution
-// order (first hit wins):
-//   1. `PAGX_HTML_SNAPSHOT_BIN` environment variable,
-//   2. the relative path `tools/html-snapshot/snapshot.js` when it resolves from cwd,
-//   3. the repository root's `tools/html-snapshot/snapshot.js`, when a `.git` marker can be found
-//      within eight parent levels.
-// Every candidate must be a regular file. Searching only after locating the repository root also
-// avoids executing a same-named script planted in an arbitrary writable ancestor directory.
-// Returns empty when nothing matched; the caller surfaces a clear error in that case.
-static std::string ResolveSnapshotBin() {
-  namespace fs = std::filesystem;
-  auto isRegularFile = [](const fs::path& path) {
-    std::error_code ec;
-    return fs::is_regular_file(path, ec) && !ec;
-  };
-
-  if (const char* env = std::getenv("PAGX_HTML_SNAPSHOT_BIN")) {
-    if (env[0] != '\0') {
-      return isRegularFile(env) ? std::string(env) : std::string();
-    }
-  }
-
-  const std::string relativeDefault = "tools/html-snapshot/snapshot.js";
-  if (isRegularFile(relativeDefault)) {
-    return relativeDefault;
-  }
-
-  std::error_code ec;
-  auto cur = fs::current_path(ec);
-  if (ec) {
-    return {};
-  }
-  for (int depth = 0; depth < 8; ++depth) {
-    std::error_code markerEc;
-    if (fs::exists(cur / ".git", markerEc) && !markerEc) {
-      auto candidate = cur / "tools" / "html-snapshot" / "snapshot.js";
-      return isRegularFile(candidate) ? candidate.string() : std::string();
-    }
-    auto parent = cur.parent_path();
-    if (parent == cur) {
-      break;
-    }
-    cur = parent;
-  }
-  return {};
-}
-
-// Whether the html-snapshot pre-pass runs before the HTML importer. Enabled by default; set
-// the `PAGX_HTML_SNAPSHOT` environment variable to a falsy value (`0`, `false`, `no`, `off`,
-// case-insensitive) to disable it. The html-snapshot tooling (`html2pagx`, the snapshot
-// server) sets this when it has already rendered the page to a flat subset and hands that
-// directly to the importer — a second in-importer snapshot would be redundant (and would
-// require a browser the tool already ran).
-static bool HTMLSnapshotEnabled() {
-  const char* env = std::getenv("PAGX_HTML_SNAPSHOT");
-  if (env == nullptr || env[0] == '\0') {
-    return true;
-  }
-  std::string value = env;
-  for (auto& ch : value) {
-    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  }
-  return !(value == "0" || value == "false" || value == "no" || value == "off");
-}
 
 struct SnapshotResult {
   std::string html = {};
   std::string error = {};
 };
 
-#ifdef _WIN32
-static bool RunHTMLSnapshotProcess(const std::string& bin, const std::string& inputPath,
-                                   bool captureAnimations, std::string& html, int& exitCode,
-                                   std::string& error) {
-  std::wstring node = L"node";
-  std::wstring wideBin = UTF8ToWide(bin);
-  std::wstring wideInput = UTF8ToWide(inputPath);
-  if (wideBin.empty() || wideInput.empty()) {
-    error = "failed to encode html-snapshot arguments as UTF-16";
-    return false;
-  }
-  std::wstring command = QuoteWindowsArg(node) + L" " + QuoteWindowsArg(wideBin) + L" " +
-                         QuoteWindowsArg(wideInput) + L" \"-o\" \"-\"";
-  if (captureAnimations) command += L" \"--capture-animations\"";
-
-  SECURITY_ATTRIBUTES security = {};
-  security.nLength = sizeof(security);
-  security.bInheritHandle = TRUE;
-  HANDLE readPipe = nullptr;
-  HANDLE writePipe = nullptr;
-  if (!CreatePipe(&readPipe, &writePipe, &security, 0)) {
-    error = "failed to create html-snapshot output pipe (Windows error " +
-            std::to_string(GetLastError()) + ")";
-    return false;
-  }
-  if (!SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0)) {
-    error = "failed to configure html-snapshot output pipe (Windows error " +
-            std::to_string(GetLastError()) + ")";
-    CloseHandle(readPipe);
-    CloseHandle(writePipe);
-    return false;
-  }
-
-  STARTUPINFOW startup = {};
-  startup.cb = sizeof(startup);
-  startup.dwFlags = STARTF_USESTDHANDLES;
-  startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-  startup.hStdOutput = writePipe;
-  startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-  PROCESS_INFORMATION process = {};
-  BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, 0, nullptr,
-                                nullptr, &startup, &process);
-  CloseHandle(writePipe);
-  if (!started) {
-    error = "failed to spawn html-snapshot (Windows error " + std::to_string(GetLastError()) + ")";
-    CloseHandle(readPipe);
-    return false;
-  }
-
-  char buffer[4096];
-  DWORD read = 0;
-  while (ReadFile(readPipe, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
-    html.append(buffer, read);
-  }
-  CloseHandle(readPipe);
-  WaitForSingleObject(process.hProcess, INFINITE);
-  DWORD code = 1;
-  GetExitCodeProcess(process.hProcess, &code);
-  exitCode = static_cast<int>(code);
-  CloseHandle(process.hThread);
-  CloseHandle(process.hProcess);
-  return true;
-}
-#endif
-
-// Spawn `node <snapshot.js> <input> -o -` and capture its stdout (the rendered HTML subset).
-// snapshot.js routes progress and browser errors to stderr, which remains connected to the
-// parent's stderr on both the POSIX popen path and the Windows CreateProcessW path.
-static SnapshotResult RunHTMLSnapshot(const std::string& inputPath, bool captureAnimations) {
+// Nested resolve needs one document in memory. It uses the same snapshot.js acquisition as
+// import.js, without starting another batch, publication, rendering or resolution cycle.
+static SnapshotResult RunHTMLSnapshot(const std::string& inputPath) {
   SnapshotResult result;
-  auto bin = ResolveSnapshotBin();
+  auto bin = ResolveHTMLTool("PAGX_HTML_SNAPSHOT_BIN", "launch.js", "snapshot.js");
   if (bin.empty()) {
     result.error =
         "html-snapshot script not found; set PAGX_HTML_SNAPSHOT_BIN or run from a directory "
         "that contains tools/html-snapshot/snapshot.js";
     return result;
   }
-#ifdef _WIN32
-  int exitCode = 1;
-  if (!RunHTMLSnapshotProcess(bin, inputPath, captureAnimations, result.html, exitCode,
-                              result.error)) {
+  auto exitCode = RunNodeTool(bin, {inputPath, "-o", "-"}, &result.html);
+  if (exitCode == 127) {
+    result.error =
+        "html-snapshot failed: `node` not found on PATH. Install Node.js or set PAGX_NODE_BIN.";
     return result;
   }
   if (exitCode != 0) {
@@ -263,53 +86,6 @@ static SnapshotResult RunHTMLSnapshot(const std::string& inputPath, bool capture
                    "); see stderr above for details";
     return result;
   }
-#else
-  std::string command = "node ";
-  command += ShellQuote(bin);
-  command += " ";
-  command += ShellQuote(inputPath);
-  command += " -o -";
-  // Opt into animation capture; snapshot.js is static-by-default, so the flag is
-  // only appended when the caller asked for it.
-  if (captureAnimations) {
-    command += " --capture-animations";
-  }
-
-  FILE* pipe = popen(command.c_str(), "r");
-  if (pipe == nullptr) {
-    result.error = "failed to spawn html-snapshot (popen failed)";
-    return result;
-  }
-  std::string html;
-  char buffer[4096];
-  while (true) {
-    auto n = std::fread(buffer, 1, sizeof(buffer), pipe);
-    if (n == 0) break;
-    html.append(buffer, n);
-  }
-  int status = pclose(pipe);
-  if (status != 0) {
-    // `pclose` returns the wait(2) status on POSIX, so 127 lives in the high byte and means
-    // "shell could not exec the command" (typically `node` not on PATH). Decode it so the
-    // diagnostic distinguishes a missing runtime from a genuine snapshot failure.
-    int exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    if (exitCode == 127) {
-      result.error =
-          "html-snapshot failed: `node` not found on PATH. Install Node.js (>=18) or set "
-          "PATH to a shell where it is reachable, then re-run.";
-    } else if (exitCode >= 0) {
-      result.error = "html-snapshot failed (exit code " + std::to_string(exitCode) +
-                     "); see stderr above for details";
-    } else {
-      result.error = "html-snapshot terminated abnormally (status " + std::to_string(status) +
-                     "); see stderr above for details";
-    }
-    return result;
-  }
-#endif
-#ifndef _WIN32
-  result.html = std::move(html);
-#endif
   if (result.html.empty()) {
     result.error = "html-snapshot produced empty output";
     return result;
@@ -322,11 +98,12 @@ static SnapshotResult RunHTMLSnapshot(const std::string& inputPath, bool capture
 //--------------------------------------------------------------------------------------------------
 
 static SVGImporter::Options ToSVGOptions(const ImportFormatOptions& formatOptions,
-                                         float targetWidth = NAN, float targetHeight = NAN) {
+                                         float targetWidth, float targetHeight, bool useViewport) {
   SVGImporter::Options svgOptions = {};
   svgOptions.expandUseReferences = formatOptions.svgExpandUse;
   svgOptions.flattenTransforms = formatOptions.svgFlattenTransforms;
   svgOptions.preserveUnknownElements = formatOptions.svgPreserveUnknown;
+  svgOptions.useTargetAsViewport = useViewport;
   svgOptions.targetWidth = targetWidth;
   svgOptions.targetHeight = targetHeight;
   return svgOptions;
@@ -335,10 +112,15 @@ static SVGImporter::Options ToSVGOptions(const ImportFormatOptions& formatOption
 // HTML import behaviour is fixed in code (no longer exposed via CLI/ImportFormatOptions): the
 // importer always normalizes the subset, prefers the <body> intrinsic size, recovers flex from
 // absolute layout, and downgrades unsupported constructs to warnings rather than hard errors.
-static HTMLImporter::Options ToHTMLOptions(float targetWidth = NAN, float targetHeight = NAN) {
+// Font replacements are applied before layout.
+static HTMLImporter::Options ToHTMLOptions(const ImportFormatOptions& formatOptions,
+                                           float targetWidth = NAN, float targetHeight = NAN) {
   HTMLImporter::Options options = {};
   options.targetWidth = targetWidth;
   options.targetHeight = targetHeight;
+  options.fontReplacements = formatOptions.fontReplacements;
+  if (formatOptions.inlineResourcesOnly)
+    options.resourcePolicy = HTMLImporter::ResourcePolicy::InlineOnly;
   return options;
 }
 
@@ -352,55 +134,38 @@ static void InlinePathData(PAGXDocument* doc) {
 
 ImportResult ImportFile(const std::string& filePath, const std::string& format,
                         const ImportFormatOptions& formatOptions, float targetWidth,
-                        float targetHeight) {
+                        float targetHeight, HTMLSource htmlSource, bool useViewport) {
   ImportResult result = {};
   // URL inputs (http/https) are routed through html-snapshot (the snapshot renderer fetches
   // the page) — the SVG/HTML importers can't fetch them on their own. Force the effective
   // format to html for URLs (the extension heuristic would otherwise pick up nonsense like
   // "com" from the hostname).
   bool isUrl = IsHttpUrl(filePath);
-  std::string effectiveFormat = ResolveImportFormat(format, isUrl ? std::string() : filePath, {});
-  if (effectiveFormat.empty() && isUrl) {
-    effectiveFormat = "html";
-  } else if (effectiveFormat.empty()) {
-    std::ifstream input(filePath, std::ios::binary);
-    if (!input) {
-      result.error = "Failed to read import source: " + filePath;
-      return result;
-    }
-    std::ostringstream content;
-    content << input.rdbuf();
-    if (input.bad()) {
-      result.error = "Failed to read import source: " + filePath;
-      return result;
-    }
-    effectiveFormat = ResolveImportFormat(format, filePath, content.str());
-  }
-  bool snapshotEnabled = HTMLSnapshotEnabled();
-  if (isUrl && !snapshotEnabled) {
-    result.error =
-        "URL inputs require the html-snapshot pre-pass, but it is disabled via "
-        "PAGX_HTML_SNAPSHOT; the importer cannot fetch http(s) URLs itself";
+  std::string effectiveFormat = ResolveFileImportFormat(filePath, format, &result.error);
+  if (!result.error.empty()) return result;
+  bool snapshotEnabled = htmlSource == HTMLSource::Page;
+  if (isUrl && (!snapshotEnabled || effectiveFormat != "html")) {
+    result.error = "URL inputs require HTML browser snapshotting";
     return result;
   }
   if (effectiveFormat == "svg") {
-    result.document =
-        SVGImporter::Parse(filePath, ToSVGOptions(formatOptions, targetWidth, targetHeight));
+    result.document = SVGImporter::Parse(
+        filePath, ToSVGOptions(formatOptions, targetWidth, targetHeight, useViewport));
   } else if (effectiveFormat == "html") {
-    auto htmlOptions = ToHTMLOptions(targetWidth, targetHeight);
+    auto htmlOptions = ToHTMLOptions(formatOptions, targetWidth, targetHeight);
+    if (isUrl) htmlOptions.resourcePolicy = HTMLImporter::ResourcePolicy::InlineOnly;
     if (snapshotEnabled) {
       // Run snapshot.js as a subprocess and feed its stdout (a flat, absolute-positioned
       // subset HTML) straight to the importer. No temp file touches the disk; the HTML
       // lives in this string for the duration of the call.
-      auto snap = RunHTMLSnapshot(filePath, formatOptions.captureAnimations);
+      auto snap = RunHTMLSnapshot(filePath);
       if (!snap.error.empty()) {
         result.error = snap.error;
         return result;
       }
       result.document = HTMLImporter::ParseString(snap.html, htmlOptions);
     } else {
-      // Snapshot disabled (PAGX_HTML_SNAPSHOT): the caller already handed us a flat subset
-      // (e.g. html2pagx pre-snapshotted), so import the file directly.
+      // The caller explicitly supplied a prepared subset; no browser is needed.
       result.document = HTMLImporter::Parse(filePath, htmlOptions);
     }
   } else {
@@ -418,14 +183,15 @@ ImportResult ImportFile(const std::string& filePath, const std::string& format,
 
 ImportResult ImportString(const std::string& content, const std::string& format,
                           const ImportFormatOptions& formatOptions, float targetWidth,
-                          float targetHeight) {
+                          float targetHeight, bool useViewport) {
   ImportResult result = {};
   std::string effectiveFormat = ResolveImportFormat(format, {}, content);
   if (effectiveFormat == "svg") {
-    result.document =
-        SVGImporter::ParseString(content, ToSVGOptions(formatOptions, targetWidth, targetHeight));
+    result.document = SVGImporter::ParseString(
+        content, ToSVGOptions(formatOptions, targetWidth, targetHeight, useViewport));
   } else if (effectiveFormat == "html") {
-    result.document = HTMLImporter::ParseString(content, ToHTMLOptions(targetWidth, targetHeight));
+    result.document =
+        HTMLImporter::ParseString(content, ToHTMLOptions(formatOptions, targetWidth, targetHeight));
   } else {
     result.error = "unsupported inline import format '" + effectiveFormat + "'";
     return result;
@@ -443,129 +209,30 @@ ImportResult ImportString(const std::string& content, const std::string& format,
 // CLI entry point
 //--------------------------------------------------------------------------------------------------
 
-struct ImportOptions {
-  std::string inputFile = {};
-  std::string outputFile = {};
-  std::string format = {};
-  ImportFormatOptions formatOptions = {};
-  // Conversion warnings (e.g. flex inference fallbacks, unsupported constructs) are noisy and
-  // non-fatal. They are suppressed by default; `--verbose`/`-v` opts back in. Errors are always
-  // printed.
-  bool verbose = false;
-  // Some importers (notably HTML) leave `import` directives behind for external SVG `<img>`
-  // references and inline `<svg>` elements. These are expanded into native PAGX nodes in the
-  // same pass by default so the output is fully flattened; `--no-resolve` keeps the directives.
-  bool resolve = true;
-  // How image resources are stored in the exported PAGX. Defaults to writing image files next to
-  // the output (External); `--images embed` inlines them as base64 data URIs instead.
-  ImageStorageMode imageStorage = ImageStorageMode::External;
-  // Directory used to resolve relative image `source` paths to real files. Defaults to the input
-  // file's directory. Only meaningful for local (non-URL) inputs.
-  std::string imageBaseDir = {};
-};
-
-static void PrintUsage() {
-  std::cout
-      << "Usage: pagx import [options]\n"
-      << "\n"
-      << "Import a file from another format and convert it to PAGX.\n"
-      << "\n"
-      << "Options:\n"
-      << "  --input <file|url>             Input file or URL to import (required)\n"
-      << "  --output <file>                Output PAGX file (default: <input>.pagx)\n"
-      << "  --format <format>              Force input format (svg, html)\n"
-      << "  --no-resolve                   Keep import directives (external <svg> images, inline\n"
-      << "                                 <svg>) instead of expanding them into native nodes\n"
-      << "  --capture-animations           HTML/URL only: capture the page's animations (CSS\n"
-      << "                                 @keyframes, Web Animations, GSAP, anime.js) into the\n"
-      << "                                 output so they replay in PAGX. Default: a static frame\n"
-      << "  --images <mode>                How image resources are stored: 'external' (default;\n"
-      << "                                 write image files next to the output PAGX and keep the\n"
-      << "                                 relative path) or 'embed' (inline as base64 data URIs)\n"
-      << "  --image-base-dir <dir>         Directory to resolve relative image paths against\n"
-      << "                                 (default: the input file's directory)\n"
-      << "  --verbose, -v                  Print conversion warnings (suppressed by default)\n"
-      << "\n"
-      << "SVG options:\n"
-      << "  --svg-no-expand-use            Do not expand <use> references\n"
-      << "  --svg-flatten-transforms       Flatten nested transforms into single matrices\n"
-      << "  --svg-preserve-unknown         Preserve unsupported SVG elements as Unknown nodes\n"
-      << "\n"
-      << "Examples:\n"
-      << "  pagx import --input icon.svg                      # SVG to icon.pagx\n"
-      << "  pagx import --input layout.html                   # HTML to layout.pagx\n"
-      << "  pagx import --input page.html --output card.pagx  # HTML to card.pagx\n"
-      << "  pagx import --input page.html --no-resolve        # keep import directives\n"
-      << "  pagx import --input page.html --capture-animations # replay page animations in PAGX\n"
-      << "  pagx import --input https://example.com/demo --output demo.pagx  # URL input\n";
-}
-
-static int ParseOptions(int argc, char* argv[], ImportOptions* options) {
-  int i = 1;
-  while (i < argc) {
-    std::string arg = argv[i];
-    if (arg == "--input" && i + 1 < argc) {
-      options->inputFile = argv[++i];
-    } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
-      options->outputFile = argv[++i];
-    } else if (arg == "--format" && i + 1 < argc) {
-      options->format = argv[++i];
-    } else if (arg == "--no-resolve") {
-      options->resolve = false;
-    } else if (arg == "--capture-animations") {
-      options->formatOptions.captureAnimations = true;
-    } else if (arg == "--images" && i + 1 < argc) {
-      std::string mode = argv[++i];
-      if (!ParseImageStorageMode(mode, &options->imageStorage)) {
-        std::cerr << "pagx import: error: invalid --images value '" << mode
-                  << "' (expected 'external' or 'embed')\n";
-        return 1;
-      }
-    } else if (arg == "--image-base-dir" && i + 1 < argc) {
-      options->imageBaseDir = argv[++i];
-    } else if (arg == "--verbose" || arg == "-v") {
-      options->verbose = true;
-    } else if (arg == "--svg-no-expand-use" || arg == "--svg-flatten-transforms" ||
-               arg == "--svg-preserve-unknown") {
-      // Handled by ParseFormatOptions below.
-    } else if (arg == "--help" || arg == "-h") {
-      PrintUsage();
-      return -1;
-    } else if (arg[0] == '-') {
-      std::cerr << "pagx import: error: unknown option '" << arg << "'\n";
-      return 1;
-    } else {
-      std::cerr << "pagx import: error: unexpected argument '" << arg << "'\n";
-      return 1;
-    }
-    i++;
-  }
-
-  if (options->inputFile.empty()) {
-    std::cerr << "pagx import: error: missing --input\n";
-    return 1;
-  }
-
-  if (options->outputFile.empty()) {
-    if (IsHttpUrl(options->inputFile)) {
-      std::cerr << "pagx import: error: --output is required when --input is a URL\n";
-      return 1;
-    }
-    options->outputFile = ReplaceExtension(options->inputFile, "pagx");
-  }
-
-  ParseFormatOptions(argc, argv, &options->formatOptions);
-  return 0;
-}
-
 int RunImport(int argc, char* argv[]) {
   ImportOptions options = {};
-  auto parseResult = ParseOptions(argc, argv, &options);
+  auto parseResult = ParseImportOptions(argc, argv, &options);
   if (parseResult != 0) {
     return parseResult == -1 ? 0 : parseResult;
   }
 
-  auto result = ImportFile(options.inputFile, options.format, options.formatOptions);
+  if ((options.format == "html" && !options.html.noSnapshot) || options.render) {
+    auto script = ResolveHTMLTool("PAGX_IMPORT_BIN", "launch-import.js", "import.js");
+    if (script.empty()) {
+      std::cerr << "pagx import: runtime not found; install the complete @libpag/pagx package "
+                   "or set PAGX_IMPORT_BIN\n";
+      return 1;
+    }
+    auto executable = CurrentExecutablePath();
+    if (executable.empty()) {
+      std::cerr << "pagx import: cannot locate the invoking native binary\n";
+      return 1;
+    }
+    return RunNodeTool(script, {"--request", ImportRequest(options, executable)});
+  }
+
+  auto result = ImportFile(options.inputFile, options.format, options.formatOptions, NAN, NAN,
+                           options.html.noSnapshot ? HTMLSource::Subset : HTMLSource::Page);
   if (!result.error.empty()) {
     std::cerr << "pagx import: error: " << result.error << "\n";
     return 1;
@@ -605,6 +272,14 @@ int RunImport(int argc, char* argv[]) {
               << optimizeResult.iterationsUsed << " iteration(s); output may be sub-optimal\n";
   }
 
+  auto outputParent = std::filesystem::u8path(options.outputFile).parent_path();
+  std::error_code ec;
+  if (!outputParent.empty()) std::filesystem::create_directories(outputParent, ec);
+  if (ec) {
+    std::cerr << "pagx import: error: cannot create output directory: " << ec.message() << "\n";
+    return 1;
+  }
+
   // Normalise image resources to the requested storage mode. Relative image paths recorded by the
   // importer are anchored at the input document's directory, so that is the default base; copied
   // files land next to the output PAGX. URL inputs have no local base, so image relocation is
@@ -619,6 +294,7 @@ int RunImport(int argc, char* argv[]) {
     // prefix to strip back off when recovering the authored `source`.
     imageOptions.documentDir = inputDir;
     imageOptions.outputDir = GetDirectory(options.outputFile);
+    imageOptions.deferCopy = options.deferImageStorage;
     ApplyImageStorage(result.document.get(), imageOptions, "pagx import");
   }
 
