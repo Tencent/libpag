@@ -161,6 +161,12 @@ std::optional<Rect> GeometryBounds(const Element* e) {
 Matrix Converter::placement(const Layer* layer) const {
   auto m = BuildLayerMatrix(layer);
   if (design) {
+    // Frozen design children use constraints relative to the actual padding inset. Keep
+    // the resolved translation, including referencePadding and the local subpixel offset.
+    if (!layer->includeInLayout && staticLayout) {
+      const auto& positioning = Metadata(layer, "stack-positioning");
+      if (positioning == "auto" || positioning == "absolute") return m;
+    }
     // Ardot records layout offsets separately from authored transforms. Flow positions
     // are produced again by CSS. Only incorporate placement authored on this axis.
     auto generated = layer->layoutPosition();

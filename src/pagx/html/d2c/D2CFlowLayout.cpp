@@ -618,30 +618,63 @@ void Converter::reconcileLayout(D2CNode& n, const Expanded& ex, size_t first) {
   auto leading = row ? pad.left : pad.top;
   auto trailing = length(n.box) - (row ? pad.right : pad.bottom);
   auto available = trailing - leading;
+  auto near = [](float a, float b) { return std::abs(a - b) <= 0.5f; };
   struct Item {
     D2CNode* node;
     Rect frame;
+    float grow;
+    bool stretch;
   };
   std::vector<Item> items;
+  float totalGrow = 0;
+  float grownLength = 0;
+  bool validSizes = true;
   for (size_t i = 0; i < ex.children.size(); ++i) {
     auto& k = n.children[first + i];
     if (!k.flow) continue;
     auto* l = ex.children[i].layer;
     if (k.kind == Kind::Slot || k.source != l || k.sourceParent != ex.layout ||
         k.instances != n.instances || k.inkBounds || !k.transform.empty() || l->mask ||
-        !Translation(placement(l)) || HasLayer3DTransform(l) || k.grow || k.stretch ||
-        k.widthType == Sizing::Fill || k.heightType == Sizing::Fill || k.box.isEmpty())
+        !Translation(placement(l)) || HasLayer3DTransform(l) || k.box.isEmpty())
       return;
     auto frame = MeasuredFrame(l, k.box);
     if (!frame) return;
-    items.push_back({&k, *frame});
+    bool fill = (row ? k.widthType : k.heightType) == Sizing::Fill;
+    float grow = k.grow > 0 ? k.grow : (fill ? 1.f : 0.f);
+    bool stretch = k.stretch || (row ? k.heightType : k.widthType) == Sizing::Fill;
+    if (stretch) {
+      validSizes &=
+          row ? near(frame->y, pad.top) && near(frame->height, n.box.height - pad.top - pad.bottom)
+              : near(frame->x, pad.left) && near(frame->width, n.box.width - pad.left - pad.right);
+    }
+    items.push_back({&k, *frame, grow, stretch});
+    totalGrow += grow;
+    if (grow > 0) grownLength += length(*frame);
     available -= length(*frame);
   }
-  if (items.size() < 2) return;
+  if (items.empty()) return;
+  if (items.size() == 1) {
+    const auto& only = items.front();
+    if (only.node->source->includeInLayout || (only.grow == 0 && !only.stretch)) return;
+  }
   auto count = static_cast<float>(items.size());
   // The emitter implements a negative declared gap with margins between flow items.
   auto gap = layout.gap;
   auto free = available - gap * (count - 1);
+  if (totalGrow > 0) {
+    auto unit = std::max(0.f, free + grownLength) / std::max(1.f, totalGrow);
+    for (auto& item : items)
+      if (item.grow > 0) validSizes &= near(length(item.frame), item.grow * unit);
+  }
+
+  // A stack may serialize frozen children in paint order. Reverse only the measurement
+  // view of a strictly disjoint run. The DOM retains paint order, including overlays.
+  bool reverse = items.size() > 1 && gap >= 0 && free >= 0;
+  for (size_t i = 1; i < items.size() && reverse; ++i) {
+    const auto& frame = items[i].frame;
+    reverse = start(frame) + length(frame) <= start(items[i - 1].frame) + 0.01f;
+  }
+  if (reverse) std::reverse(items.begin(), items.end());
   auto cursor = leading;
   switch (layout.justify) {
     case Arrangement::Start:
@@ -653,7 +686,7 @@ void Converter::reconcileLayout(D2CNode& n, const Expanded& ex, size_t first) {
       cursor += free / 2;
       break;
     case Arrangement::SpaceBetween:
-      gap += std::max(0.f, free) / (count - 1);
+      if (items.size() > 1) gap += std::max(0.f, free) / (count - 1);
       break;
     case Arrangement::SpaceAround:
       cursor += free / (2 * count);
@@ -665,12 +698,11 @@ void Converter::reconcileLayout(D2CNode& n, const Expanded& ex, size_t first) {
       break;
   }
 
-  auto near = [](float a, float b) { return std::abs(a - b) <= 0.5f; };
-  bool matches = true;
+  bool matches = validSizes;
   auto& head = items.front().frame;
-  auto measured = start(items[1].frame) - start(head) - length(head);
+  auto measured = items.size() > 1 ? start(items[1].frame) - start(head) - length(head) : -1.f;
   auto compact = leading;
-  bool uniform = measured >= 0;
+  bool uniform = validSizes && totalGrow == 0 && measured >= 0;
   for (auto& item : items) {
     auto& frame = item.frame;
     matches &= near(start(frame), cursor);
@@ -679,6 +711,7 @@ void Converter::reconcileLayout(D2CNode& n, const Expanded& ex, size_t first) {
     compact += length(frame) + measured;
   }
   uniform &= compact - measured <= trailing + 0.5f;
+  layout.reverse = reverse && (matches || uniform);
   if (!matches && uniform) {
     layout.justify = Arrangement::Start;
     layout.gap = measured;
@@ -695,6 +728,7 @@ void Converter::reconcileLayout(D2CNode& n, const Expanded& ex, size_t first) {
         continue;
       }
     }
+    if (item.stretch) continue;
     // Cross-axis alignment is independent of main-axis spacing. A right-aligned toolbar
     // can still have a small centered icon, even when its title consumes the full height.
     auto cross = row ? item.frame.y - pad.top : item.frame.x - pad.left;
@@ -711,6 +745,8 @@ void Converter::reconcileLayout(D2CNode& n, const Expanded& ex, size_t first) {
       (row ? child.marginTop : child.marginLeft) = cross;
     }
   }
+  if (layout.reverse)
+    diagnostics->diagnostics.push_back(n.source->id + ": restored reversed stack");
   if (matches && aligned) return;
   auto reason = matches ? ": recovered cross-axis alignment"
                 : uniform ? ": recovered measured layout gap"

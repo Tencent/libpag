@@ -36,6 +36,7 @@ enum class Sizing { Fixed, Hug, Fill };
 
 struct Layout {
   bool row = false;
+  bool reverse = false;
   // A single grid column preserves the original paint order of out-of-order visual rows.
   std::vector<float> gridRows = {};
   float gap = 0;

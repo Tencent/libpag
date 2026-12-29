@@ -2145,6 +2145,126 @@ CLI_TEST(PAGXHTMLD2CTest, ReconcilesOnlyVerifiedLayoutFrames) {
   }
 }
 
+CLI_TEST(PAGXHTMLD2CTest, FrozenLayoutUsesResolvedConstraintOrigins) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="180" height="40">
+    <Layer id="bar" data-node-type="15" width="180" height="40" layout="horizontal"
+           padding="4,12" arrangement="spaceBetween" alignment="center">
+      <Layer width="80" height="20" includeInLayout="false" data-stack-positioning="auto"
+             left="0" top="6"><Text text="Name"/></Layer>
+      <Layer width="30" height="20" includeInLayout="false" data-stack-positioning="auto"
+             left="126" top="6"><Text text="Tag"/></Layer>
+      <Layer width="8" height="8" left="-12" top="-4" includeInLayout="false"
+             matrix="1,0,0,1,0.25,0.5" data-stack-positioning="absolute"><Text text="A"/></Layer>
+      <Layer width="8" height="8" left="1" top="2" referencePadding="0" includeInLayout="false"
+             data-stack-positioning="absolute"><Text text="B"/></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 4u);
+  EXPECT_TRUE(page.children[0].flow);
+  EXPECT_TRUE(page.children[1].flow);
+  EXPECT_EQ(page.children[0].box.x, 12);
+  EXPECT_EQ(page.children[1].box.x, 138);
+  EXPECT_FALSE(page.children[2].flow);
+  EXPECT_EQ(page.children[2].box.x, 0.25f);
+  EXPECT_EQ(page.children[2].box.y, 0.5f);
+  EXPECT_EQ(page.children[3].box.x, 1);
+  EXPECT_EQ(page.children[3].box.y, 2);
+}
+
+CLI_TEST(PAGXHTMLD2CTest, FrozenColumnPreservesPaintOrderAndFlexibleBody) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="300" height="200">
+    <Layer id="shell" data-node-type="15" width="300" height="200" layout="vertical">
+      <Layer id="body" width="300" height="160" data-stack-positioning="auto"
+             includeInLayout="false" left="0" top="40" data-stack-child-primary-grow="1"
+             data-cocraft-height-size-type="fill" data-stack-child-align-self="stretch">
+        <Rectangle size="300,160" position="150,80"/><Fill color="#FFFF00"/>
+      </Layer>
+      <Layer id="rule" width="20" height="2" includeInLayout="false" left="10" top="40"
+             data-stack-positioning="absolute"><Text text="Rule"/></Layer>
+      <Layer id="bar" width="300" height="40" data-stack-positioning="auto"
+             includeInLayout="false" left="0" top="0" data-cocraft-width-size-type="fill">
+        <Rectangle size="300,40" position="150,20"/><Fill color="#FF00FF"/>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  std::string error;
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                            pagx::HTMLOutputMode::Fragment, {}, nullptr, &error);
+  ASSERT_FALSE(html.empty()) << error;
+  auto live = html.substr(0, html.find("<template"));
+  EXPECT_NE(live.find("flex-direction:column-reverse"), std::string::npos);
+  EXPECT_NE(live.find("justify-content:flex-end"), std::string::npos);
+  EXPECT_NE(live.find("flex:1 1 0"), std::string::npos);
+  auto body = live.find("data-node-id=\"body\"");
+  auto rule = live.find("data-node-id=\"rule\"");
+  auto bar = live.find("data-node-id=\"bar\"");
+  EXPECT_LT(body, rule);
+  EXPECT_LT(rule, bar);
+  EXPECT_NE(bar, std::string::npos);
+}
+
+CLI_TEST(PAGXHTMLD2CTest, FrozenFillCanExtendIntoParentPadding) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="40">
+    <Layer data-node-type="15" width="200" height="40" layout="horizontal" padding="4,12"
+           arrangement="spaceBetween">
+      <Layer width="200" height="40" data-stack-positioning="auto" data-stack-child-primary-grow="1"
+             includeInLayout="false" left="-12" top="-4">
+        <Rectangle size="200,40" position="100,20"/><Fill color="#ABCDEF"/>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 1u);
+  EXPECT_FALSE(page.children[0].flow);
+  EXPECT_EQ(page.children[0].box, (pagx::Rect{0, 0, 200, 40}));
+}
+
+CLI_TEST(PAGXHTMLD2CTest, OnlyReversesVerifiedDisjointRows) {
+  struct Sample {
+    int first;
+    int second;
+    int width;
+    bool reverse;
+    bool flow;
+  };
+  for (auto sample : {Sample{60, 0, 40, true, true}, Sample{0, 60, 40, false, true},
+                      Sample{60, 0, 60, false, false}, Sample{30, 0, 40, false, false}}) {
+    auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="20">
+      <Layer data-node-type="15" width="100" height="20" layout="horizontal"
+             arrangement="spaceBetween">
+        <Layer top="0" height="20" data-stack-positioning="auto" includeInLayout="false">
+          <Text text="First"/></Layer>
+        <Layer top="0" height="20" data-stack-positioning="auto" includeInLayout="false">
+          <Text text="Second"/></Layer>
+      </Layer></pagx>)");
+    ASSERT_TRUE(doc);
+    auto& children = doc->layers.front()->children;
+    children[0]->left = sample.first;
+    children[1]->left = sample.second;
+    children[0]->width = children[1]->width = sample.width;
+    doc->applyLayout();
+    pagx::HTMLD2COptions options;
+    Converter converter(*doc, options);
+    pagx::HTMLD2CFrameReport report;
+    auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+    ASSERT_TRUE(page.layout);
+    ASSERT_EQ(page.children.size(), 2u);
+    EXPECT_EQ(page.layout->reverse, sample.reverse);
+    for (auto& child : page.children) EXPECT_EQ(child.flow, sample.flow);
+    EXPECT_EQ(page.children.front().box.x, sample.first);
+    EXPECT_EQ(page.children.back().box.x, sample.second);
+  }
+}
+
 CLI_TEST(PAGXHTMLD2CTest, KeepsIrregularMeasuredItemsLocal) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="160">
     <Layer id="column" data-node-type="15" width="200" height="160" layout="vertical"

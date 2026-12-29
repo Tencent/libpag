@@ -120,7 +120,9 @@ void LayoutCSS(Style& css, const Layout& l) {
     return;
   }
   css["display"] = "flex";
-  if (!l.row) css["flex-direction"] = "column";
+  if (l.reverse) css["flex-direction"] = l.row ? "row-reverse" : "column-reverse";
+  else if (!l.row)
+    css["flex-direction"] = "column";
   if (l.wrap) css["flex-wrap"] = "wrap";
   auto gap = std::max(0.f, l.gap);
   auto rg = std::max(0.f, l.rowGap);
@@ -137,7 +139,13 @@ void LayoutCSS(Style& css, const Layout& l) {
     css["padding"] = pad;
   }
   if (l.align != Alignment::Stretch) css["align-items"] = Align(l.align);
-  if (l.justify != Arrangement::Start) css["justify-content"] = Justify(l.justify);
+  auto justify = l.justify;
+  if (l.reverse) {
+    if (justify == Arrangement::Start) justify = Arrangement::End;
+    else if (justify == Arrangement::End)
+      justify = Arrangement::Start;
+  }
+  if (justify != Arrangement::Start) css["justify-content"] = Justify(justify);
 }
 void MinHeight(Style& css) {
   if (auto it = css.find("height"); it != css.end()) {

@@ -736,6 +736,62 @@ async function paintedLayout(browser, cli, out) {
   }
 }
 
+async function frozenStack(browser, cli, out) {
+  const src = path.join(out, 'frozen.pagx'), dst = path.join(out, 'frozen.html');
+  fs.writeFileSync(src, `<pagx width="360" height="260">
+    <Layer id="shell" width="320" height="220" x="20" y="20" data-node-type="15" layout="vertical">
+      <Layer id="body" width="320" height="180" top="40" left="0" includeInLayout="false"
+             data-stack-positioning="auto" data-stack-child-align-self="stretch"
+             data-cocraft-height-size-type="fill" data-stack-child-primary-grow="1">
+        <Rectangle size="320,180" position="160,90"/><Fill color="#EEEEEE"/>
+      </Layer>
+      <Layer id="bar" width="320" height="40" top="0" left="0" includeInLayout="false"
+             data-stack-positioning="auto" data-cocraft-width-size-type="fill">
+        <Layer name="__layout" left="0" right="0" top="0" bottom="0" layout="horizontal"
+               alignment="center" padding="0,12" arrangement="spaceBetween">
+          <Layer id="logo" width="120" height="32" left="0" top="4" includeInLayout="false"
+                 data-stack-positioning="auto" layout="horizontal" padding="0,8">
+            <Layer id="label" width="50" height="20" left="0" top="6" includeInLayout="false"
+                   data-stack-positioning="auto"><Text text="Title"/></Layer>
+            <Layer id="badge" width="20" height="20" left="54" top="6" includeInLayout="false"
+                   data-stack-positioning="auto"><Rectangle size="20,20" position="10,10"/>
+              <Fill color="#ABCDEF"/></Layer>
+          </Layer>
+          <Layer id="end" width="24" height="24" left="272" top="8" includeInLayout="false"
+                 data-stack-positioning="auto"><Rectangle size="24,24" position="12,12"/>
+            <Fill color="#123456"/></Layer>
+          <Layer id="rule" width="320" height="1" left="-12" top="39" includeInLayout="false"
+                 data-stack-positioning="absolute"><Rectangle size="320,1" position="160,0.5"/>
+            <Fill color="#000000"/></Layer>
+        </Layer>
+      </Layer>
+    </Layer></pagx>`);
+  for (const scope of [[], ['--html-document']]) {
+    execFileSync(cli, ['export', '--html-profile', 'd2c', ...scope, '--html-fit', 'none',
+      '--input', src, '--output', dst]);
+    const page = await openPage(browser, dst, 400);
+    try {
+      const actual = await page.evaluate(() => {
+        const get = id => document.querySelector('[data-node-id="' + id + '"]');
+        const shell = get('body').parentElement;
+        const bounds = el => el.getBoundingClientRect();
+        const measure = () => {
+          const { x, y } = bounds(shell);
+          const bar = bounds(get('bar')), body = bounds(get('body'));
+          const xs = ['logo', 'label', 'badge', 'end', 'rule'].map(id => bounds(get(id)).x - x);
+          const hit = document.elementFromPoint(x + 290, y + 14)?.dataset.nodeId;
+          return [bar.y - y, bar.height, body.y - y, body.height, ...xs, hit];
+        };
+        const before = measure();
+        shell.style.height = '320px';
+        return [before, measure()];
+      });
+      assert.deepEqual(actual, [[0, 40, 40, 180, 12, 20, 74, 284, 0, 'end'],
+        [0, 40, 40, 280, 12, 20, 74, 284, 0, 'end']]);
+    } finally { await page.close(); }
+  }
+}
+
 async function implicitVectorBounds(browser, cli, out) {
   const src = path.join(out, 'implicit.pagx'), dst = path.join(out, 'implicit.html');
   // The icon spans two groups. The mask viewport is larger than the child it clips.
@@ -806,6 +862,7 @@ async function responsive(browser, args) {
   await localFlow(browser, cli, out);
   await boundedColumn(browser, cli, out);
   await paintedLayout(browser, cli, out);
+  await frozenStack(browser, cli, out);
   await implicitVectorBounds(browser, cli, out);
   const near = (v, expected) => assert(Math.abs(v - expected) <= 0.5, v + ' differs from ' + expected);
   const page = await openPage(browser, fragmentPair, 900);
