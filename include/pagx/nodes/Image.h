@@ -20,8 +20,8 @@
 
 #include <memory>
 #include <string>
-#include "pagx/types/Data.h"
 #include "pagx/nodes/Node.h"
+#include "pagx/types/Data.h"
 
 namespace pagx {
 
@@ -51,6 +51,14 @@ class Image : public Node {
 
   NodeType nodeType() const override {
     return NodeType::Image;
+  }
+
+  /**
+   * Returns the host-supplied runtime image, or nullptr when the resource only carries encoded
+   * bytes / a file path. Runtime images are never serialized.
+   */
+  const std::shared_ptr<PAGImage>& getRuntimeImage() const {
+    return runtimeImage;
   }
 
  private:

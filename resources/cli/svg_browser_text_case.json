@@ -1,0 +1,769 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "text-embedded-anim",
+      "pagx": "svg_browser_text_embedded.pagx",
+      "mode": "animated",
+      "times": [
+        0.5
+      ],
+      "rootSelection": "default",
+      "textMode": "fidelity",
+      "category": "text",
+      "expectedEmpty": false,
+      "witnessSource": "source",
+      "canvas": {
+        "background": "#FFFFFF",
+        "scale": 1,
+        "colorSpace": "srgb"
+      },
+      "texts": [
+        {
+          "selector": "svg > g > text",
+          "bounds": {
+            "x": 40,
+            "y": 8,
+            "width": 29.203125,
+            "height": 16
+          },
+          "text": "",
+          "fontSize": 16,
+          "fontFamily": "pagx-font-f0",
+          "positionTolerance": 0.25,
+          "paintRGBA": [
+            17,
+            17,
+            17,
+            255
+          ]
+        }
+      ]
+    },
+    {
+      "id": "constraint-textbox-static",
+      "pagx": "../layout/constraint_textbox.pagx",
+      "mode": "static",
+      "rootSelection": "default",
+      "textMode": "fidelity",
+      "category": "text",
+      "expectedEmpty": false,
+      "witnessSource": "source",
+      "canvas": {
+        "background": "#FFFFFF",
+        "scale": 1,
+        "colorSpace": "srgb"
+      },
+      "sourceEvidence": {
+        "reference": {
+          "sha256": "247d1cc0e02f66074d54b9fa34764ec946c95bd38adbb09dac077940c933fd58",
+          "bytes": 42686
+        },
+        "time": null,
+        "signatures": [
+          {
+            "kind": "contour",
+            "selector": "svg > rect",
+            "pixels": 393600,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(1) > rect:nth-of-type(1)",
+            "pixels": 74000,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(1) > rect:nth-of-type(2)",
+            "pixels": 4000,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(1) > rect:nth-of-type(3)",
+            "pixels": 4000,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(1) > rect:nth-of-type(4)",
+            "pixels": 4000,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(1) > g > rect:nth-of-type(1)",
+            "pixels": 74000,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(1) > g > rect:nth-of-type(2)",
+            "pixels": 18150,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(1) > g > rect:nth-of-type(3)",
+            "pixels": 15950,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(1) > g > rect:nth-of-type(4)",
+            "pixels": 13750,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(2) > rect:nth-of-type(1)",
+            "pixels": 48000,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(2) > rect:nth-of-type(2)",
+            "pixels": 20800,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > rect:nth-of-type(1)",
+            "pixels": 48000,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > rect:nth-of-type(2)",
+            "pixels": 32000,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > rect:nth-of-type(1)",
+            "pixels": 48000,
+            "coverage": 1
+          },
+          {
+            "kind": "contour",
+            "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > rect:nth-of-type(2)",
+            "pixels": 23125,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(1) > text:nth-of-type(1)",
+            "pixels": 880,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(1) > text:nth-of-type(2)",
+            "pixels": 1424,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(1) > text:nth-of-type(3)",
+            "pixels": 1190,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(1) > g > text:nth-of-type(1)",
+            "pixels": 4368,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(1) > g > text:nth-of-type(2)",
+            "pixels": 378,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(1) > g > text:nth-of-type(3)",
+            "pixels": 3990,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(1) > g > text:nth-of-type(4)",
+            "pixels": 742,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(1) > g > text:nth-of-type(5)",
+            "pixels": 3332,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(1) > g > text:nth-of-type(6)",
+            "pixels": 1414,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(2) > text:nth-of-type(1)",
+            "pixels": 1652,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(2) > text:nth-of-type(2)",
+            "pixels": 1778,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(2) > text:nth-of-type(3)",
+            "pixels": 1610,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(2) > text:nth-of-type(4)",
+            "pixels": 490,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > text:nth-of-type(1)",
+            "pixels": 2880,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > text:nth-of-type(2)",
+            "pixels": 3200,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(2) > g:nth-of-type(1) > text:nth-of-type(3)",
+            "pixels": 672,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > text:nth-of-type(1)",
+            "pixels": 1988,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > text:nth-of-type(2)",
+            "pixels": 2492,
+            "coverage": 1
+          },
+          {
+            "kind": "text",
+            "selector": "svg > g:nth-of-type(2) > g:nth-of-type(2) > text:nth-of-type(3)",
+            "pixels": 882,
+            "coverage": 1
+          }
+        ]
+      },
+      "contours": [
+        {
+          "selector": "svg > rect",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 820,
+            "height": 480
+          },
+          "pathData": "M0 0H820V480H0Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            0,
+            0
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": [
+            248,
+            250,
+            252,
+            255
+          ],
+          "strokeRGBA": null,
+          "strokeWidth": null,
+          "dashArray": null,
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 393600,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[0]/layer[0]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 30,
+            "y": 30,
+            "width": 370,
+            "height": 200
+          },
+          "pathData": "M370 4L370 196A4 4 0 0 1 366 200L4 200A4 4 0 0 1 0 196L0 4A4 4 0 0 1 4 0L366 0A4 4 0 0 1 370 4Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            30,
+            30
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            203,
+            213,
+            225,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "4px, 3px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 74000,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[0]/layer[1]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 50,
+            "y": 50,
+            "width": 100,
+            "height": 40
+          },
+          "pathData": "M120 22L120 58A2 2 0 0 1 118 60L22 60A2 2 0 0 1 20 58L20 22A2 2 0 0 1 22 20L118 20A2 2 0 0 1 120 22Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            30,
+            30
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            99,
+            102,
+            241,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "2px, 2px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 4000,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[0]/layer[2]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 280,
+            "y": 170,
+            "width": 100,
+            "height": 40
+          },
+          "pathData": "M350 142L350 178A2 2 0 0 1 348 180L252 180A2 2 0 0 1 250 178L250 142A2 2 0 0 1 252 140L348 140A2 2 0 0 1 350 142Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            30,
+            30
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            99,
+            102,
+            241,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "2px, 2px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 4000,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[0]/layer[3]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 165,
+            "y": 110,
+            "width": 100,
+            "height": 40
+          },
+          "pathData": "M235 82L235 118A2 2 0 0 1 233 120L137 120A2 2 0 0 1 135 118L135 82A2 2 0 0 1 137 80L233 80A2 2 0 0 1 235 82Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            30,
+            30
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            99,
+            102,
+            241,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "2px, 2px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 4000,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[1]/layer[0]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 420,
+            "y": 30,
+            "width": 370,
+            "height": 200
+          },
+          "pathData": "M370 4L370 196A4 4 0 0 1 366 200L4 200A4 4 0 0 1 0 196L0 4A4 4 0 0 1 4 0L366 0A4 4 0 0 1 370 4Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            420,
+            30
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            203,
+            213,
+            225,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "4px, 3px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 74000,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[1]/layer[1]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 440,
+            "y": 40,
+            "width": 330,
+            "height": 55
+          },
+          "pathData": "M350 12L350 63A2 2 0 0 1 348 65L22 65A2 2 0 0 1 20 63L20 12A2 2 0 0 1 22 10L348 10A2 2 0 0 1 350 12Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            420,
+            30
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            99,
+            102,
+            241,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "2px, 2px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 18150,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[1]/layer[2]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 460,
+            "y": 103,
+            "width": 290,
+            "height": 55
+          },
+          "pathData": "M330 75L330 126A2 2 0 0 1 328 128L42 128A2 2 0 0 1 40 126L40 75A2 2 0 0 1 42 73L328 73A2 2 0 0 1 330 75Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            420,
+            30
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            16,
+            185,
+            129,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "2px, 2px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 15950,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[0]/layer[1]/layer[3]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 480,
+            "y": 165,
+            "width": 250,
+            "height": 55
+          },
+          "pathData": "M310 137L310 188A2 2 0 0 1 308 190L62 190A2 2 0 0 1 60 188L60 137A2 2 0 0 1 62 135L308 135A2 2 0 0 1 310 137Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            420,
+            30
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            245,
+            158,
+            11,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "2px, 2px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 13750,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[0]/layer[0]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 30,
+            "y": 250,
+            "width": 240,
+            "height": 200
+          },
+          "pathData": "M240 4L240 196A4 4 0 0 1 236 200L4 200A4 4 0 0 1 0 196L0 4A4 4 0 0 1 4 0L236 0A4 4 0 0 1 240 4Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            30,
+            250
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            203,
+            213,
+            225,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "4px, 3px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 48000,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[0]/layer[1]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 45,
+            "y": 270,
+            "width": 130,
+            "height": 160
+          },
+          "pathData": "M145 22L145 178A2 2 0 0 1 143 180L17 180A2 2 0 0 1 15 178L15 22A2 2 0 0 1 17 20L143 20A2 2 0 0 1 145 22Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            30,
+            250
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            99,
+            102,
+            241,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "2px, 2px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 20800,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[1]/layer[0]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 290,
+            "y": 250,
+            "width": 240,
+            "height": 200
+          },
+          "pathData": "M240 4L240 196A4 4 0 0 1 236 200L4 200A4 4 0 0 1 0 196L0 4A4 4 0 0 1 4 0L236 0A4 4 0 0 1 240 4Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            290,
+            250
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            203,
+            213,
+            225,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "4px, 3px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 48000,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[1]/layer[1]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 310,
+            "y": 270,
+            "width": 200,
+            "height": 160
+          },
+          "pathData": "M220 22L220 178A2 2 0 0 1 218 180L22 180A2 2 0 0 1 20 178L20 22A2 2 0 0 1 22 20L218 20A2 2 0 0 1 220 22Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            290,
+            250
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            99,
+            102,
+            241,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "2px, 2px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 32000,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[2]/layer[0]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 550,
+            "y": 250,
+            "width": 240,
+            "height": 200
+          },
+          "pathData": "M240 4L240 196A4 4 0 0 1 236 200L4 200A4 4 0 0 1 0 196L0 4A4 4 0 0 1 4 0L236 0A4 4 0 0 1 240 4Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            550,
+            250
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            203,
+            213,
+            225,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "4px, 3px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 48000,
+            "coverage": 1
+          }
+        },
+        {
+          "selector": "path[data-pagx-draw-id='root/layer[1]/layer[1]/layer[2]/layer[1]/source/element[0]/painter/element[1]/origin/element[0]/glyph[0]/base']",
+          "bounds": {
+            "x": 565,
+            "y": 275,
+            "width": 185,
+            "height": 125
+          },
+          "pathData": "M200 27L200 148A2 2 0 0 1 198 150L17 150A2 2 0 0 1 15 148L15 27A2 2 0 0 1 17 25L198 25A2 2 0 0 1 200 27Z",
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            550,
+            250
+          ],
+          "positionTolerance": 0.0001,
+          "paintRGBA": null,
+          "strokeRGBA": [
+            99,
+            102,
+            241,
+            255
+          ],
+          "strokeWidth": 1,
+          "dashArray": "2px, 2px",
+          "fillRule": "nonzero",
+          "source": {
+            "pixels": 23125,
+            "coverage": 1
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "pagx/svg/SVGParserContext.h"
 
@@ -67,6 +68,46 @@ class SVGFilterParser {
   size_t parseCurrentResultShadow(const std::vector<std::shared_ptr<DOMNode>>& primitives,
                                   const std::vector<Primitive>& graph, size_t index,
                                   std::vector<LayerFilter*>& filters);
+  size_t parseStandardShadow(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                             const std::vector<Primitive>& graph, size_t index,
+                             const std::string& currentFilterResult,
+                             std::vector<LayerFilter*>& filters, std::vector<LayerStyle*>& styles);
+  struct BlurAxisEvidence {
+    bool valid = false;
+    bool zeroX = false;
+    bool zeroY = false;
+    float blurX = 0.0f;
+    float blurY = 0.0f;
+  };
+  struct SplitBlurProof {
+    bool valid = false;
+    float blurX = 0.0f;
+    float blurY = 0.0f;
+    int firstAxis = 0;
+    int secondAxis = 0;
+  };
+  BlurAxisEvidence readBlurAxisEvidence(const std::shared_ptr<DOMNode>& node) const;
+  bool blurOutputHasOtherUse(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                             const std::vector<Primitive>& graph, size_t firstIndex,
+                             size_t secondIndex) const;
+  SplitBlurProof proveSplitBlurPair(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                                    const std::vector<Primitive>& graph, size_t index) const;
+  bool isShadowSourceInput(const std::string& input, const std::string& currentFilterResult) const;
+  bool filterGraphShowsSource(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                              const std::vector<Primitive>& graph) const;
+  bool primitiveShowsSource(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                            const std::vector<Primitive>& graph,
+                            const std::unordered_map<std::string, size_t>& outputIndex,
+                            std::unordered_map<std::string, bool>* memo, size_t index,
+                            int depth) const;
+  bool inputShowsSource(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                        const std::vector<Primitive>& graph,
+                        const std::unordered_map<std::string, size_t>& outputIndex,
+                        std::unordered_map<std::string, bool>* memo, const std::string& input,
+                        int depth) const;
+  bool shadowKnocksOutSource(const std::vector<std::shared_ptr<DOMNode>>& primitives,
+                             const std::vector<Primitive>& graph, size_t nextIndex,
+                             const std::string& coloredOutput) const;
 
   bool isInnerShadowComposite(const std::shared_ptr<DOMNode>& node) const;
   bool isAlphaExtractMatrix(const std::shared_ptr<DOMNode>& node) const;
@@ -79,6 +120,11 @@ class SVGFilterParser {
 
   InnerShadowFilter* createInnerShadow(float offsetX, float offsetY, float blurX, float blurY,
                                        const Color& color, bool shadowOnly);
+  void registerFilterAnimationTargets(LayerFilter* filter, const std::shared_ptr<DOMNode>& blurNode,
+                                      int blurAxis, const std::shared_ptr<DOMNode>& blurNode2,
+                                      int blurAxis2, const std::shared_ptr<DOMNode>& offsetNode,
+                                      const std::shared_ptr<DOMNode>& floodNode) const;
+  void setFilterBlurAxis(LayerFilter* filter, const std::shared_ptr<DOMNode>& node, int axis) const;
 
   SVGParserContext* context_ = nullptr;
 };

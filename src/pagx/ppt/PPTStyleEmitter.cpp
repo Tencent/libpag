@@ -277,13 +277,20 @@ void PPTWriter::writeImagePatternFill(XMLBuilder& out, const ImagePattern* patte
                    pattern->tileModeY == TileMode::Clamp;
 
   if (needsBake && !shapeBounds.isEmpty()) {
-    int w = static_cast<int>(ceilf(shapeBounds.width));
-    int h = static_cast<int>(ceilf(shapeBounds.height));
-    float offsetX = pattern->matrix.tx - shapeBounds.x;
-    float offsetY = pattern->matrix.ty - shapeBounds.y;
-    auto tiledPng = RenderTiledPattern(&_gpu, pattern, w, h, offsetX, offsetY, _rasterScale);
-    if (tiledPng) {
-      auto relId = _ctx->addRawImage(std::move(tiledPng));
+    auto outputBounds =
+        tgfx::Rect::MakeXYWH(shapeBounds.x, shapeBounds.y, shapeBounds.width, shapeBounds.height);
+    ImageResourceLimits limits = {};
+    ResourceResult tiled = {};
+    auto context = _gpu.lockContext();
+    if (context != nullptr) {
+      auto resource =
+          ResolveImageResource(pattern->image, ImageConsumer::ImagePattern, limits, context);
+      tiled = RenderTiledPattern(context, pattern, resource, outputBounds, outputBounds,
+                                 _rasterScale, limits);
+      _gpu.unlock();
+    }
+    if (tiled.state == ResourceState::Ready && tiled.encodedData != nullptr) {
+      auto relId = _ctx->addRawImage(std::move(tiled.encodedData));
       out.openElement("a:blipFill").closeElementStart();
       WriteBlip(out, relId, alpha);
       WriteDefaultStretch(out);

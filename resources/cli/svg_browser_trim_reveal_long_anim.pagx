@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A square stroke reveals in two seconds: the full rectangle outline stays static while the
+     trim end moves linearly from 0 to 1. The longer clock crosses the early-close tolerance
+     one microsecond before the final frame. -->
+<pagx width="200" height="200">
+  <Layer x="0" y="0" width="200" height="200">
+    <Rectangle id="rect" position="100,100" size="80,80"/>
+    <TrimPath id="trim" start="0" end="0" type="separate"/>
+    <Stroke width="6">
+      <SolidColor color="#CC2200"/>
+    </Stroke>
+  </Layer>
+  <Animations>
+    <Animation id="reveal" duration="120" frameRate="60" loop="once">
+      <Object target="trim">
+        <Channel name="end" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="120" value="1" interpolation="linear"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

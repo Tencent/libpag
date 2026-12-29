@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- An open path stretches its last point vertically while a fixed trim keeps the first half of
+     the current frame geometry. -->
+<pagx width="200" height="200">
+  <Layer x="0" y="0" width="200" height="200">
+    <Path id="morphPath" data="M 0 0 L 100 0 L 100 100"/>
+    <TrimPath id="trim" start="0" end="0.5" type="separate"/>
+    <Stroke width="6">
+      <SolidColor color="#CC2200"/>
+    </Stroke>
+  </Layer>
+  <Animations>
+    <Animation id="morph" duration="60" frameRate="60" loop="once">
+      <Object target="morphPath">
+        <Channel name="point2.y" type="float">
+          <Key time="0" value="100" interpolation="linear"/>
+          <Key time="60" value="200" interpolation="linear"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

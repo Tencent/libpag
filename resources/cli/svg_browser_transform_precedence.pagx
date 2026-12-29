@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Browser gate case: non-uniform scale, a fixed pivot and concurrent y and rotation.z
+     animation force the generic multi-host transform path; translation, rotation, scale and
+     the inverse anchor must compose in source matrix order across separate hosts. -->
+<pagx width="480" height="240">
+  <Layer id="precedenceLayer" x="240" y="30" width="160" height="160" anchor="80,80" scaleX="1.2" scaleY="0.8">
+    <Rectangle position="80,80" size="100,60"/>
+    <Fill>
+      <SolidColor color="#2266CC"/>
+    </Fill>
+  </Layer>
+  <Animations>
+    <Animation id="precedence" duration="60" frameRate="60" loop="once">
+      <Object target="precedenceLayer">
+        <Channel name="y" type="float">
+          <Key time="0" value="30" interpolation="linear"/>
+          <Key time="60" value="70" interpolation="linear"/>
+        </Channel>
+        <Channel name="rotation.z" type="float">
+          <Key time="0" value="0" interpolation="linear"/>
+          <Key time="60" value="30" interpolation="linear"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

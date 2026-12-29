@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+  <defs>
+    <filter id="f">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="0 0" result="blurX">
+        <animate attributeName="stdDeviation" values="0 0;8 0" dur="1s" fill="freeze"/>
+      </feGaussianBlur>
+      <feGaussianBlur in="blurX" stdDeviation="0 0" result="blurY">
+        <set attributeName="stdDeviation" to="0 6" begin="0.5s" dur="0.5s" fill="freeze"/>
+      </feGaussianBlur>
+    </filter>
+  </defs>
+  <rect width="50" height="50" fill="red" filter="url(#f)"/>
+</svg>
