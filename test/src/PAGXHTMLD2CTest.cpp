@@ -811,10 +811,64 @@ CLI_TEST(PAGXHTMLD2CTest, ColorCorrectionReportsOnlyImagesDeliveredAsBytes) {
   auto messages = diagnostics();
   ASSERT_EQ(messages.size(), 1u);
   EXPECT_NE(messages[0].find("data-color-correction on image 'photo'"), std::string::npos);
+  EXPECT_NE(messages[0].find("assets/"), std::string::npos);
+  auto html =
+      pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CCorrection"),
+                                    pagx::HTMLOutputMode::FullDocument, options, &report, &error);
+  ASSERT_NE(html.find("data:image/png;base64,"), std::string::npos) << error;
+  ASSERT_EQ(report.frames.size(), 1u);
+  bool found = false;
+  for (const auto& message : report.frames.front().diagnostics) {
+    if (message.find("data-color-correction") == std::string::npos) continue;
+    found = true;
+    EXPECT_EQ(message.find("data:image"), std::string::npos);
+    EXPECT_NE(message.find("Inline image"), std::string::npos);
+  }
+  EXPECT_TRUE(found);
   auto* image = doc->findNode<pagx::Image>("photo");
   ASSERT_TRUE(image);
   image->customData.erase("color-correction");
   EXPECT_TRUE(diagnostics().empty());
+}
+
+CLI_TEST(PAGXHTMLD2CTest, KeepsBakedVariantsOfTheSameSourceSeparate) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="50"><Resources>
+    <Image id="a" source="hash:abcdef12"/><Image id="b" source="hash:abcdef12"/>
+    </Resources><Layer data-node-type="15" width="100" height="50">
+      <Layer width="40" height="40"><Rectangle size="40,40" position="20,20"/>
+        <Fill><ImagePattern image="@a"/></Fill></Layer>
+      <Layer x="50" width="40" height="40"><Rectangle size="40,40" position="20,20"/>
+        <Fill><ImagePattern image="@b"/></Fill></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  // A host can supply two corrected byte streams while retaining the same original path.
+  auto first = MakeTestPNGImage(doc.get())->data;
+  auto second = pagx::Base64Decode(
+      "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/qH1j"
+      "AAAAE0lEQVR42mP8z8DwnwEJMDGgAQA/JwICXm3wVAAAAABJRU5ErkJggg==");
+  ASSERT_TRUE(second);
+  doc->findNode<pagx::Image>("a")->data = first;
+  doc->findNode<pagx::Image>("b")->data = second;
+  pagx::HTMLD2CReport report;
+  std::string error;
+  auto zip = pagx::HTMLExporter::ToD2CData(*doc, {}, &report, &error);
+  ASSERT_TRUE(zip) << error;
+  std::unordered_map<std::string, std::string> entries;
+  ASSERT_TRUE(ExtractZipEntries(zip.get(), &entries, &error));
+  ASSERT_EQ(entries.size(), 3u);
+  const auto& html = entries.at("index.html");
+  size_t position = 0;
+  for (const auto& bytes : {first, second}) {
+    std::string expected(reinterpret_cast<const char*>(bytes->bytes()), bytes->size());
+    auto entry = std::find_if(entries.begin(), entries.end(),
+                              [&](const auto& item) { return item.second == expected; });
+    ASSERT_NE(entry, entries.end());
+    position = html.find("src=\"" + entry->first + "\"", position);
+    ASSERT_NE(position, std::string::npos);
+  }
+  ASSERT_EQ(report.frames.size(), 1u);
+  for (const auto& message : report.frames.front().diagnostics)
+    EXPECT_EQ(message.find("data-color-correction"), std::string::npos);
 }
 
 CLI_TEST(PAGXHTMLD2CTest, RenderUsesExactHashVariantAndRestoresSource) {

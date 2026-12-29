@@ -16,10 +16,11 @@
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-#include "pagx/html/d2c/D2CEmitter.h"
 #include "pagx/html/HTMLResourceLocator.h"
 #include "pagx/html/HTMLWriter.h"
+#include "pagx/html/d2c/D2CEmitter.h"
 #include "pagx/nodes/Image.h"
+#include "pagx/utils/Base64.h"
 
 namespace pagx::d2c {
 std::string Assets::rasterURL(const Data* png) {
@@ -55,6 +56,8 @@ std::string Assets::resolve(const Image* image) {
   if (!it->second.empty() && image->customData.count("color-correction")) {
     auto message = "D2C copied image bytes without applying data-color-correction on image '" +
                    image->id + "'.";
+    // A source can have multiple adjustments. Identify the delivered asset without logging pixels.
+    message += IsDataUri(it->second) ? " Inline image." : " Output asset '" + it->second + "'.";
     if (context.report) context.report->diagnostics.push_back(message);
     else
       context.addWarning("HTMLExporter: warning: " + message);
