@@ -113,19 +113,16 @@ static float EffectiveLineGap(const Layer& layer) {
   return std::max(0.0f, layer.gap);
 }
 
-static bool HasWrapFlowDescendant(const Layer* layer) {
-  for (const auto* child : layer->children) {
-    if (child == nullptr) {
-      continue;
-    }
-    if (child->wrap && child->layout != LayoutMode::None) {
-      return true;
-    }
-    if (HasWrapFlowDescendant(child)) {
-      return true;
-    }
-  }
-  return false;
+static float PreferredMainSize(LayoutContext* context, bool horizontal, const Layer* layer) {
+  const auto& result = ReadResult(context, *layer);
+  float value = horizontal ? result.preferredWidth : result.preferredHeight;
+  return std::isfinite(value) ? value : 0.0f;
+}
+
+static float PreferredCrossSize(LayoutContext* context, bool horizontal, const Layer* layer) {
+  const auto& result = ReadResult(context, *layer);
+  float value = horizontal ? result.preferredHeight : result.preferredWidth;
+  return std::isfinite(value) ? value : 0.0f;
 }
 
 struct WrapLine {
@@ -135,32 +132,220 @@ struct WrapLine {
   float crossSize = 0;
 };
 
+// Narrow tolerance sized for float32 representation error on fractional item sizes: large enough
+// to absorb ~2e-6 drift on sums like 18.7 * 3 + 31.9 + 4 * 3, and 10x smaller than a 0.001 overflow.
+static constexpr double WRAP_MAIN_EPSILON = 1e-4;
+
 // Greedy single-scan partition over item main sizes. start/count address the item arrays passed to
 // the caller (indices into the participating child list). A non-finite mainLimit means unbounded
-// main axis and keeps everything on a single line.
+// main axis and keeps everything on a single line. Items and gaps are summed in double in one fixed
+// order so measurement and placement never disagree on an exact fit.
 static std::vector<WrapLine> PartitionWrapLines(const std::vector<float>& itemMains, float gap,
                                                 float mainLimit) {
   std::vector<WrapLine> lines;
   bool hasLimit = std::isfinite(mainLimit);
-  float usedMain = 0.0f;
+  double usedItemsMain = 0.0;
+  size_t lineItemCount = 0;
   for (size_t i = 0; i < itemMains.size(); i++) {
-    float itemMain = std::isfinite(itemMains[i]) ? itemMains[i] : 0.0f;
-    bool startNewLine = lines.empty();
-    if (!startNewLine && hasLimit && usedMain + gap + itemMain > mainLimit) {
-      startNewLine = true;
-    }
+    double itemMain = std::isfinite(itemMains[i]) ? static_cast<double>(itemMains[i]) : 0.0;
+    double nextMain =
+        usedItemsMain + static_cast<double>(gap) * static_cast<double>(lineItemCount) + itemMain;
+    bool startNewLine = lines.empty() ||
+                        (hasLimit && nextMain > static_cast<double>(mainLimit) + WRAP_MAIN_EPSILON);
     if (startNewLine) {
       WrapLine line = {};
       line.start = i;
       line.count = 1;
       lines.push_back(line);
-      usedMain = itemMain;
+      usedItemsMain = itemMain;
+      lineItemCount = 1;
     } else {
       lines.back().count += 1;
-      usedMain += gap + itemMain;
+      usedItemsMain += itemMain;
+      lineItemCount += 1;
     }
   }
   return lines;
+}
+
+static void PrepareWrapMainSizes(LayoutContext* context, bool horizontal, const Layer* container,
+                                 const std::vector<size_t>& indices, float innerMain,
+                                 std::vector<float>* explicitMains, std::vector<bool>* isFlexChild,
+                                 std::vector<float>* childMainSizes,
+                                 std::vector<float>* participatingMains) {
+  for (size_t p = 0; p < indices.size(); p++) {
+    size_t idx = indices[p];
+    const auto* child = container->children[idx];
+    bool isFlex = child->flex > 0.0f && !HasExplicitMainSize(context, horizontal, child);
+    float explicitMain = ComputeExplicitMainSize(context, horizontal, child, innerMain);
+    float preferredMain = PreferredMainSize(context, horizontal, child);
+    float nonFlexMain = !std::isnan(explicitMain) ? explicitMain : preferredMain;
+    (*explicitMains)[idx] = explicitMain;
+    (*isFlexChild)[idx] = isFlex;
+    (*childMainSizes)[idx] = isFlex ? 0.0f : nonFlexMain;
+    (*participatingMains)[p] = isFlex ? 0.0f : nonFlexMain;
+  }
+}
+
+// Distributes flex main-axis space per line with the same rounding carry as non-wrap flex layout.
+// Pure arithmetic over authored flex weights; never touches child layout results.
+static void DistributeWrapFlexForLines(const Layer* container, const std::vector<WrapLine>& lines,
+                                       const std::vector<size_t>& indices,
+                                       const std::vector<bool>& isFlexChild, float innerMain,
+                                       bool hasMainConstraint, std::vector<float>* childMainSizes) {
+  for (const auto& line : lines) {
+    size_t lineEnd = line.start + line.count;
+    double lineFlex = 0.0;
+    double nonFlexTotal = 0.0;
+    for (size_t p = line.start; p < lineEnd; p++) {
+      size_t idx = indices[p];
+      if (isFlexChild[idx]) {
+        lineFlex += static_cast<double>(container->children[idx]->flex);
+      } else {
+        nonFlexTotal += static_cast<double>((*childMainSizes)[idx]);
+      }
+    }
+    if (lineFlex <= 0.0) {
+      continue;
+    }
+    double lineGapSum = static_cast<double>(container->gap) *
+                        static_cast<double>(line.count > 1 ? line.count - 1 : 0);
+    double flexSpace =
+        hasMainConstraint ? static_cast<double>(innerMain) - nonFlexTotal - lineGapSum : 0.0;
+    if (flexSpace <= 0.0) {
+      continue;
+    }
+    float roundOff = 0.0f;
+    for (size_t p = line.start; p < lineEnd; p++) {
+      size_t idx = indices[p];
+      if (!isFlexChild[idx]) {
+        continue;
+      }
+      float rawSize = static_cast<float>(
+          flexSpace * static_cast<double>(container->children[idx]->flex) / lineFlex);
+      float roundedSize = std::round(rawSize + roundOff);
+      roundOff += rawSize - roundedSize;
+      (*childMainSizes)[idx] = roundedSize;
+    }
+  }
+}
+
+// Pure read-only estimate of a wrapped container's HUG cross size at a given target main size.
+// Never calls setLayoutSize and never writes LayoutResult entries, and caches results per
+// (layer, targetMain) separately from the final-geometry layoutTargets memo so probing a nested
+// wrap at one main size cannot evict or corrupt the final geometry at another main size.
+static float EstimateWrapNaturalCross(LayoutContext* context, const Layer* layer,
+                                      float targetMain) {
+  if (layer->wrap && layer->layout != LayoutMode::None) {
+    if (context != nullptr) {
+      const auto& entries = context->wrapNaturalCrossCache[layer];
+      for (const auto& entry : entries) {
+        if (SameLayoutInput(entry.first, targetMain)) {
+          return entry.second;
+        }
+      }
+    }
+  }
+
+  bool horizontal = layer->layout == LayoutMode::Horizontal;
+  float paddingMain = horizontal ? layer->padding.left + layer->padding.right
+                                 : layer->padding.top + layer->padding.bottom;
+  float paddingCross = horizontal ? layer->padding.top + layer->padding.bottom
+                                  : layer->padding.left + layer->padding.right;
+  float contentFloorW = 0.0f;
+  float contentFloorH = 0.0f;
+  LayoutNode::MeasureChildNodes(context, layer->contents, NAN, NAN, contentFloorW, contentFloorH);
+  float floorInnerCross = horizontal ? contentFloorH : contentFloorW;
+  float compositionCross = layer->composition != nullptr ? (horizontal ? layer->composition->height
+                                                                       : layer->composition->width)
+                                                         : 0.0f;
+
+  std::vector<size_t> indices;
+  size_t childCount = layer->children.size();
+  for (size_t i = 0; i < childCount; i++) {
+    if (layer->children[i]->includeInLayout) {
+      indices.push_back(i);
+    }
+  }
+
+  float crossResult = 0.0f;
+  if (indices.empty()) {
+    crossResult = floorInnerCross + paddingCross;
+  } else {
+    float layerPreferredMain = PreferredMainSize(context, horizontal, layer);
+    bool hasMainConstraint = std::isfinite(targetMain);
+    float mainBase = hasMainConstraint ? targetMain : layerPreferredMain;
+    float innerMain = std::isfinite(mainBase) ? std::max(0.0f, mainBase - paddingMain) : 0.0f;
+    float mainLimit = hasMainConstraint ? innerMain : NAN;
+
+    std::vector<float> explicitMains(childCount, NAN);
+    std::vector<bool> isFlexChild(childCount, false);
+    std::vector<float> childMainSizes(childCount, 0.0f);
+    std::vector<float> participatingMains(indices.size(), 0.0f);
+    PrepareWrapMainSizes(context, horizontal, layer, indices, innerMain, &explicitMains,
+                         &isFlexChild, &childMainSizes, &participatingMains);
+    auto lines = PartitionWrapLines(participatingMains, layer->gap, mainLimit);
+    DistributeWrapFlexForLines(layer, lines, indices, isFlexChild, innerMain, hasMainConstraint,
+                               &childMainSizes);
+
+    std::vector<float> naturalCross(childCount, 0.0f);
+    for (size_t p = 0; p < indices.size(); p++) {
+      size_t idx = indices[p];
+      const auto* child = layer->children[idx];
+      float absCross =
+          horizontal ? EffectiveHeight(context, child) : EffectiveWidth(context, child);
+      bool hasPercentCross =
+          horizontal ? !std::isnan(child->percentHeight) : !std::isnan(child->percentWidth);
+      if (!std::isnan(absCross)) {
+        naturalCross[idx] = absCross;
+      } else if (hasPercentCross) {
+        naturalCross[idx] = PreferredCrossSize(context, horizontal, child);
+      } else if (child->wrap && child->layout != LayoutMode::None) {
+        float childMainForEstimate = isFlexChild[idx] ? childMainSizes[idx] : explicitMains[idx];
+        naturalCross[idx] = EstimateWrapNaturalCross(context, child, childMainForEstimate);
+      } else {
+        naturalCross[idx] = PreferredCrossSize(context, horizontal, child);
+      }
+    }
+
+    float effectiveLineGapValue = EffectiveLineGap(*layer);
+    double baseCrossSum = 0.0;
+    double totalLineCross = 0.0;
+    for (const auto& line : lines) {
+      float lineNaturalCross = 0.0f;
+      for (size_t p = line.start; p < line.start + line.count; p++) {
+        lineNaturalCross = std::max(lineNaturalCross, naturalCross[indices[p]]);
+      }
+      baseCrossSum += static_cast<double>(lineNaturalCross);
+    }
+    if (lines.size() > 1) {
+      baseCrossSum +=
+          static_cast<double>(lines.size() - 1) * static_cast<double>(effectiveLineGapValue);
+    }
+    float refInnerCross = std::max(static_cast<float>(baseCrossSum), floorInnerCross);
+    for (const auto& line : lines) {
+      float lineCross = 0.0f;
+      for (size_t p = line.start; p < line.start + line.count; p++) {
+        size_t idx = indices[p];
+        float explicitCross =
+            ComputeExplicitCrossSize(context, horizontal, layer->children[idx], refInnerCross);
+        float itemCross = !std::isnan(explicitCross) ? explicitCross : naturalCross[idx];
+        lineCross = std::max(lineCross, itemCross);
+      }
+      totalLineCross += static_cast<double>(lineCross);
+    }
+    if (lines.size() > 1) {
+      totalLineCross +=
+          static_cast<double>(lines.size() - 1) * static_cast<double>(effectiveLineGapValue);
+    }
+    crossResult =
+        std::max(static_cast<float>(totalLineCross) + paddingCross, floorInnerCross + paddingCross);
+  }
+  crossResult = std::max(crossResult, compositionCross);
+  if (context != nullptr && layer->wrap && layer->layout != LayoutMode::None) {
+    context->wrapNaturalCrossCache[layer].emplace_back(targetMain, crossResult);
+  }
+  return crossResult;
 }
 
 void Layer::updateSize(LayoutContext* context) {
@@ -170,8 +355,19 @@ void Layer::updateSize(LayoutContext* context) {
       node->updateSize(context);
     }
   }
+  bool flowWrap = wrap && layout != LayoutMode::None;
   for (auto* child : children) {
     child->updateSize(context);
+    if (context != nullptr && child != nullptr && child->includeInLayout) {
+      auto it = context->subtreeFlowWrap.find(child);
+      bool childFlowWrap = it != context->subtreeFlowWrap.end()
+                               ? it->second
+                               : (child->wrap && child->layout != LayoutMode::None);
+      flowWrap = flowWrap || childFlowWrap;
+    }
+  }
+  if (context != nullptr) {
+    context->subtreeFlowWrap[this] = flowWrap;
   }
   LayoutNode::updateSize(context);
 }
@@ -346,43 +542,41 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
       deferWidth ? NAN : (!std::isnan(targetWidth) ? targetWidth : result.preferredWidth);
   result.layoutHeight =
       deferHeight ? NAN : (!std::isnan(targetHeight) ? targetHeight : result.preferredHeight);
+  bool wrapEnabled = wrap && layout != LayoutMode::None;
+  bool horizontal = layout == LayoutMode::Horizontal;
+  if (context != nullptr && wrapEnabled) {
+    WrapSolveInputs solveInputs = {};
+    solveInputs.crossFromContent = horizontal ? heightFromContent : widthFromContent;
+    solveInputs.hasMainConstraint = horizontal ? !widthFromContent : !heightFromContent;
+    context->wrapSolveInputs[this] = solveInputs;
+  }
   updateScrollRect(context);
   updateLayout(context);
   bool sizeChanged = (!std::isnan(targetWidth) && targetWidth != result.preferredWidth) ||
                      (!std::isnan(targetHeight) && targetHeight != result.preferredHeight);
-  bool wrapEnabled = wrap && layout != LayoutMode::None;
-  bool wrapInSubtree = layout != LayoutMode::None && HasWrapFlowDescendant(this);
-  bool wrapCrossFromContent =
-      wrapEnabled && (layout == LayoutMode::Horizontal ? heightFromContent : widthFromContent);
+  bool wrapInSubtree = false;
+  if (context != nullptr && !wrapEnabled && layout != LayoutMode::None &&
+      (widthFromContent || heightFromContent)) {
+    auto it = context->subtreeFlowWrap.find(this);
+    wrapInSubtree = it != context->subtreeFlowWrap.end() && it->second;
+  }
+  bool wrapCrossFromContent = wrapEnabled && (horizontal ? heightFromContent : widthFromContent);
   bool needRefine = deferWidth || deferHeight || wrapCrossFromContent ||
                     (wrapInSubtree && (widthFromContent || heightFromContent)) ||
                     ((widthFromContent || heightFromContent) && sizeChanged);
   if (!needRefine) {
     return;
   }
-  float maxX = 0;
-  float maxY = 0;
-  if (!wrapEnabled) {
-    for (auto* element : contents) {
-      auto* node = LayoutNode::AsLayoutNode(element);
-      if (node == nullptr) {
-        continue;
+  if (wrapEnabled) {
+    float wrapMain = horizontal ? padding.left + padding.right : padding.top + padding.bottom;
+    float wrapCross = horizontal ? padding.top + padding.bottom : padding.left + padding.right;
+    if (context != nullptr) {
+      auto it = context->wrapContentSizes.find(this);
+      if (it != context->wrapContentSizes.end()) {
+        wrapMain = it->second.first;
+        wrapCross = it->second.second;
       }
-      // Match MeasureChildNodes: unconstrained nodes use their preferredX/Y as extent origin (so
-      // an element with a negative preferredY such as a centered Path is not over-measured).
-      const auto& nodeResult = ReadResult(context, *node);
-      float extX = node->hasConstraints() ? node->constraintExtentX() : nodeResult.preferredX;
-      float extY = node->hasConstraints() ? node->constraintExtentY() : nodeResult.preferredY;
-      extX += nodeResult.bounds().width;
-      extY += nodeResult.bounds().height;
-      maxX = std::max(maxX, extX);
-      maxY = std::max(maxY, extY);
     }
-  }
-  if (layout != LayoutMode::None && wrap) {
-    float wrapMain = 0;
-    float wrapCross = 0;
-    performWrapContainerLayout(context, &wrapMain, &wrapCross);
     float floorW = 0;
     float floorH = 0;
     MeasureChildNodes(context, contents, NAN, NAN, floorW, floorH);
@@ -392,15 +586,137 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
       floorW = std::max(floorW, composition->width);
       floorH = std::max(floorH, composition->height);
     }
-    if (layout == LayoutMode::Horizontal) {
-      maxX = std::max(wrapMain, floorW);
-      maxY = std::max(wrapCross, floorH);
-    } else {
-      maxX = std::max(wrapCross, floorW);
-      maxY = std::max(wrapMain, floorH);
+    float maxX = horizontal ? std::max(wrapMain, floorW) : std::max(wrapCross, floorW);
+    float maxY = horizontal ? std::max(wrapCross, floorH) : std::max(wrapMain, floorH);
+    float prevW = result.layoutWidth;
+    float prevH = result.layoutHeight;
+    if (widthFromContent) {
+      result.layoutWidth = maxX;
     }
-  } else if (layout != LayoutMode::None && !children.empty()) {
-    bool horizontal = (layout == LayoutMode::Horizontal);
+    if (heightFromContent) {
+      result.layoutHeight = maxY;
+    }
+    updateScrollRect(context);
+    bool wrapAxisChanged =
+        (widthFromContent && !std::isnan(result.layoutWidth) && result.layoutWidth != prevW) ||
+        (heightFromContent && !std::isnan(result.layoutHeight) && result.layoutHeight != prevH);
+    bool needSecondPass =
+        (deferWidth && !std::isnan(result.layoutWidth) && result.layoutWidth != prevW) ||
+        (deferHeight && !std::isnan(result.layoutHeight) && result.layoutHeight != prevH) ||
+        wrapAxisChanged;
+    if (needSecondPass) {
+      updateLayout(context);
+    }
+    return;
+  }
+  if (wrapInSubtree) {
+    float maxX = 0;
+    float maxY = 0;
+    for (auto* element : contents) {
+      auto* node = LayoutNode::AsLayoutNode(element);
+      if (node == nullptr) {
+        continue;
+      }
+      const auto& nodeResult = ReadResult(context, *node);
+      float extX = node->hasConstraints() ? node->constraintExtentX() : nodeResult.preferredX;
+      float extY = node->hasConstraints() ? node->constraintExtentY() : nodeResult.preferredY;
+      extX += nodeResult.bounds().width;
+      extY += nodeResult.bounds().height;
+      maxX = std::max(maxX, extX);
+      maxY = std::max(maxY, extY);
+    }
+    if (layout != LayoutMode::None && !children.empty()) {
+      float totalMain = 0;
+      float maxCross = 0;
+      size_t visibleCount = 0;
+      for (auto* child : children) {
+        if (!child->includeInLayout) {
+          continue;
+        }
+        visibleCount++;
+        const auto& childResult = ReadResult(context, *child);
+        float childMain = horizontal ? childResult.layoutWidth : childResult.layoutHeight;
+        float childCross = horizontal ? childResult.layoutHeight : childResult.layoutWidth;
+        totalMain += childMain;
+        maxCross = std::max(maxCross, childCross);
+      }
+      float totalGap = gap * static_cast<float>(visibleCount > 1 ? visibleCount - 1 : 0);
+      float mainSize = totalMain + totalGap +
+                       (horizontal ? padding.left + padding.right : padding.top + padding.bottom);
+      float crossSize =
+          maxCross + (horizontal ? padding.top + padding.bottom : padding.left + padding.right);
+      if (horizontal) {
+        maxX = std::max(maxX, mainSize);
+        maxY = std::max(maxY, crossSize);
+      } else {
+        maxY = std::max(maxY, mainSize);
+        maxX = std::max(maxX, crossSize);
+      }
+    } else {
+      for (auto* child : children) {
+        if (!child->includeInLayout) {
+          continue;
+        }
+        const auto& childResult = ReadResult(context, *child);
+        float extX = child->constraintExtentX() + childResult.layoutWidth;
+        float extY = child->constraintExtentY() + childResult.layoutHeight;
+        maxX = std::max(maxX, extX);
+        maxY = std::max(maxY, extY);
+      }
+      maxX += padding.left + padding.right;
+      maxY += padding.top + padding.bottom;
+    }
+    // Keep the same contents and composition floors as onMeasure with padding added once per axis.
+    float floorW = 0;
+    float floorH = 0;
+    MeasureChildNodes(context, contents, NAN, NAN, floorW, floorH);
+    floorW += padding.left + padding.right;
+    floorH += padding.top + padding.bottom;
+    maxX = std::max(maxX, floorW);
+    maxY = std::max(maxY, floorH);
+    if (composition != nullptr) {
+      maxX = std::max(maxX, composition->width);
+      maxY = std::max(maxY, composition->height);
+    }
+    float prevW = result.layoutWidth;
+    float prevH = result.layoutHeight;
+    if (widthFromContent) {
+      result.layoutWidth = maxX;
+    }
+    if (heightFromContent) {
+      result.layoutHeight = maxY;
+    }
+    updateScrollRect(context);
+    bool wrapAxisChanged =
+        (widthFromContent && !std::isnan(result.layoutWidth) && result.layoutWidth != prevW) ||
+        (heightFromContent && !std::isnan(result.layoutHeight) && result.layoutHeight != prevH);
+    bool needSecondPass =
+        (deferWidth && !std::isnan(result.layoutWidth) && result.layoutWidth != prevW) ||
+        (deferHeight && !std::isnan(result.layoutHeight) && result.layoutHeight != prevH) ||
+        wrapAxisChanged;
+    if (needSecondPass) {
+      updateLayout(context);
+    }
+    return;
+  }
+  float maxX = 0;
+  float maxY = 0;
+  for (auto* element : contents) {
+    auto* node = LayoutNode::AsLayoutNode(element);
+    if (node == nullptr) {
+      continue;
+    }
+    // Match MeasureChildNodes: unconstrained nodes use their preferredX/Y as extent origin (so
+    // an element with a negative preferredY such as a centered Path is not over-measured).
+    const auto& nodeResult = ReadResult(context, *node);
+    float extX = node->hasConstraints() ? node->constraintExtentX() : nodeResult.preferredX;
+    float extY = node->hasConstraints() ? node->constraintExtentY() : nodeResult.preferredY;
+    extX += nodeResult.bounds().width;
+    extY += nodeResult.bounds().height;
+    maxX = std::max(maxX, extX);
+    maxY = std::max(maxY, extY);
+  }
+  if (layout != LayoutMode::None && !children.empty()) {
     float totalMain = 0;
     float maxCross = 0;
     size_t visibleCount = 0;
@@ -427,7 +743,7 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
       maxY = std::max(maxY, mainSize);
       maxX = std::max(maxX, crossSize);
     }
-  } else if (!wrapEnabled) {
+  } else {
     for (auto* child : children) {
       if (!child->includeInLayout) {
         continue;
@@ -457,16 +773,10 @@ void Layer::setLayoutSize(LayoutContext* context, float targetWidth, float targe
   }
   // Pass 2: if an axis was deferred and the refined value differs from the NaN placeholder, run
   // updateLayout again so descendants that depend on the container size (width/height=100%, etc.)
-  // pick up the final value. Wrap containers and containers above a wrapped subtree likewise re-run
-  // when actual laid-out row sizes change a HUG size from its provisional estimate.
-  bool wrapAxisChanged =
-      (wrapEnabled || wrapInSubtree) &&
-      ((widthFromContent && !std::isnan(result.layoutWidth) && result.layoutWidth != prevW) ||
-       (heightFromContent && !std::isnan(result.layoutHeight) && result.layoutHeight != prevH));
+  // pick up the final value.
   bool needSecondPass =
       (deferWidth && !std::isnan(result.layoutWidth) && result.layoutWidth != prevW) ||
-      (deferHeight && !std::isnan(result.layoutHeight) && result.layoutHeight != prevH) ||
-      wrapAxisChanged;
+      (deferHeight && !std::isnan(result.layoutHeight) && result.layoutHeight != prevH);
   if (needSecondPass) {
     updateScrollRect(context);
     updateLayout(context);
@@ -557,7 +867,7 @@ void Layer::updateLayout(LayoutContext* context) {
 
 void Layer::performContainerLayout(LayoutContext* context) {
   if (wrap) {
-    performWrapContainerLayout(context, nullptr, nullptr);
+    performWrapContainerLayout(context);
     return;
   }
   auto& result = ResultOf(context, *this);
@@ -730,21 +1040,38 @@ void Layer::performContainerLayout(LayoutContext* context) {
   }
 }
 
-void Layer::performWrapContainerLayout(LayoutContext* context, float* contentMainSize,
-                                       float* contentCrossSize) {
+void Layer::performWrapContainerLayout(LayoutContext* context) {
   auto& result = ResultOf(context, *this);
   bool horizontal = (layout == LayoutMode::Horizontal);
 
   float containerMainSize = horizontal ? result.layoutWidth : result.layoutHeight;
+  float containerCrossSize = horizontal ? result.layoutHeight : result.layoutWidth;
   float paddingMainStart = horizontal ? padding.left : padding.top;
   float paddingMainEnd = horizontal ? padding.right : padding.bottom;
   float paddingCrossStart = horizontal ? padding.top : padding.left;
   float paddingCrossEnd = horizontal ? padding.bottom : padding.right;
 
-  bool boundedMain = std::isfinite(containerMainSize);
-  float innerMain =
-      boundedMain ? std::max(0.0f, containerMainSize - paddingMainStart - paddingMainEnd) : 0.0f;
-  float mainLimit = boundedMain ? innerMain : NAN;
+  WrapSolveInputs solveInputs = {};
+  bool hasSolveInputs = false;
+  if (context != nullptr) {
+    auto it = context->wrapSolveInputs.find(this);
+    if (it != context->wrapSolveInputs.end()) {
+      solveInputs = it->second;
+      hasSolveInputs = true;
+    }
+  }
+  if (!hasSolveInputs) {
+    solveInputs.crossFromContent = !std::isfinite(containerCrossSize);
+    solveInputs.hasMainConstraint = std::isfinite(containerMainSize);
+  }
+
+  float innerMain = std::isfinite(containerMainSize)
+                        ? std::max(0.0f, containerMainSize - paddingMainStart - paddingMainEnd)
+                        : 0.0f;
+  float mainLimit = solveInputs.hasMainConstraint ? innerMain : NAN;
+  float innerCross = std::isfinite(containerCrossSize)
+                         ? std::max(0.0f, containerCrossSize - paddingCrossStart - paddingCrossEnd)
+                         : 0.0f;
 
   std::vector<size_t> indices;
   size_t childCount = children.size();
@@ -754,155 +1081,132 @@ void Layer::performWrapContainerLayout(LayoutContext* context, float* contentMai
     }
   }
   if (indices.empty()) {
-    if (contentMainSize != nullptr) {
-      *contentMainSize = paddingMainStart + paddingMainEnd;
-    }
-    if (contentCrossSize != nullptr) {
-      *contentCrossSize = paddingCrossStart + paddingCrossEnd;
+    if (context != nullptr) {
+      context->wrapContentSizes[this] = {paddingMainStart + paddingMainEnd,
+                                         paddingCrossStart + paddingCrossEnd};
     }
     return;
   }
 
-  std::vector<float> participatingMains(indices.size(), 0.0f);
-  std::vector<float> childMainSizes(childCount, 0.0f);
-  std::vector<float> childCrossSizes(childCount, 0.0f);
-  std::vector<float> naturalCrossTargets(childCount, NAN);
+  std::vector<float> explicitMains(childCount, NAN);
   std::vector<bool> isFlexChild(childCount, false);
+  std::vector<float> childMainSizes(childCount, 0.0f);
+  std::vector<float> participatingMains(indices.size(), 0.0f);
+  PrepareWrapMainSizes(context, horizontal, this, indices, innerMain, &explicitMains, &isFlexChild,
+                       &childMainSizes, &participatingMains);
+  auto lines = PartitionWrapLines(participatingMains, gap, mainLimit);
+  DistributeWrapFlexForLines(this, lines, indices, isFlexChild, innerMain,
+                             solveInputs.hasMainConstraint, &childMainSizes);
+  float effectiveLineGapValue = EffectiveLineGap(*this);
 
-  // Pass 1: measure natural (unstretched) item sizes and pick line-breaking main sizes. Percentage
-  // main sizes resolve against the known inner main size; without a main limit they fall back to
-  // preferred size and the flow stays on a single line. Flex items without explicit main size
-  // reserve 0 for line breaking and receive their main share per line afterwards.
+  // Natural cross estimates come from authored sizes, preferred measurements and the pure nested
+  // cross cache rather than speculative setLayoutSize calls, so each child is committed once below.
+  std::vector<float> naturalCross(childCount, 0.0f);
   for (size_t p = 0; p < indices.size(); p++) {
     size_t idx = indices[p];
     auto* child = children[idx];
     float absCross = horizontal ? EffectiveHeight(context, child) : EffectiveWidth(context, child);
     bool hasPercentCross =
         horizontal ? !std::isnan(child->percentHeight) : !std::isnan(child->percentWidth);
-    float naturalCrossTarget = hasPercentCross ? NAN : absCross;
-    naturalCrossTargets[idx] = naturalCrossTarget;
-
-    bool isFlex = child->flex > 0.0f && !HasExplicitMainSize(context, horizontal, child);
-    isFlexChild[idx] = isFlex;
-    if (isFlex) {
-      float prefMain = horizontal ? ReadResult(context, *child).preferredWidth
-                                  : ReadResult(context, *child).preferredHeight;
-      if (!std::isfinite(prefMain)) {
-        prefMain = 0.0f;
-      }
-      child->setLayoutSize(context, horizontal ? prefMain : naturalCrossTarget,
-                           horizontal ? naturalCrossTarget : prefMain);
-      participatingMains[p] = 0.0f;
-      childMainSizes[idx] = 0.0f;
+    if (!std::isnan(absCross)) {
+      naturalCross[idx] = absCross;
+    } else if (hasPercentCross) {
+      naturalCross[idx] = PreferredCrossSize(context, horizontal, child);
+    } else if (child->wrap && child->layout != LayoutMode::None) {
+      float childMainForEstimate = isFlexChild[idx] ? childMainSizes[idx] : explicitMains[idx];
+      naturalCross[idx] = EstimateWrapNaturalCross(context, child, childMainForEstimate);
     } else {
-      float explicitMain =
-          boundedMain ? ComputeExplicitMainSize(context, horizontal, child, innerMain) : NAN;
-      float targetW = horizontal ? explicitMain : naturalCrossTarget;
-      float targetH = horizontal ? naturalCrossTarget : explicitMain;
-      child->setLayoutSize(context, targetW, targetH);
-      const auto& childResult = ReadResult(context, *child);
-      float resolvedMain = horizontal ? childResult.layoutWidth : childResult.layoutHeight;
-      if (!std::isfinite(resolvedMain)) {
-        resolvedMain = std::isfinite(explicitMain) ? explicitMain : 0.0f;
-      }
-      childMainSizes[idx] = resolvedMain;
-      participatingMains[p] = resolvedMain;
-    }
-    const auto& childResult = ReadResult(context, *child);
-    childCrossSizes[idx] = horizontal ? childResult.layoutHeight : childResult.layoutWidth;
-    if (!std::isfinite(childCrossSizes[idx])) {
-      childCrossSizes[idx] = 0.0f;
+      naturalCross[idx] = PreferredCrossSize(context, horizontal, child);
     }
   }
 
-  auto lines = PartitionWrapLines(participatingMains, gap, mainLimit);
-  float effectiveLineGapValue = EffectiveLineGap(*this);
+  // Fixed or parent-allocated cross resolves percentages directly against its inner size. A HUG
+  // cross resolves percentages once against the reference inner cross (natural line cross sum plus
+  // lineGap, floored by contents extent) to avoid feedback iteration; line heights and positions are
+  // re-derived from actual child sizes below.
+  float crossReference = innerCross;
+  if (solveInputs.crossFromContent) {
+    double baseCrossSum = 0.0;
+    for (const auto& line : lines) {
+      float lineNaturalCross = 0.0f;
+      for (size_t p = line.start; p < line.start + line.count; p++) {
+        lineNaturalCross = std::max(lineNaturalCross, naturalCross[indices[p]]);
+      }
+      baseCrossSum += static_cast<double>(lineNaturalCross);
+    }
+    if (lines.size() > 1) {
+      baseCrossSum +=
+          static_cast<double>(lines.size() - 1) * static_cast<double>(effectiveLineGapValue);
+    }
+    float contentFloorW = 0.0f;
+    float contentFloorH = 0.0f;
+    MeasureChildNodes(context, contents, NAN, NAN, contentFloorW, contentFloorH);
+    float floorInnerCross = horizontal ? contentFloorH : contentFloorW;
+    crossReference = std::max(static_cast<float>(baseCrossSum), floorInnerCross);
+  }
 
-  // Pass 2: distribute flex space per line, then measure each line's natural cross size at the
-  // allocated main sizes before stretching anything.
+  std::vector<float> resolvedCross(childCount, NAN);
+  std::vector<float> crossTargets(childCount, NAN);
+  for (size_t p = 0; p < indices.size(); p++) {
+    size_t idx = indices[p];
+    resolvedCross[idx] =
+        ComputeExplicitCrossSize(context, horizontal, children[idx], crossReference);
+  }
   for (auto& line : lines) {
-    size_t lineEnd = line.start + line.count;
-    std::vector<size_t> lineFlexIndices;
-    float lineFlex = 0.0f;
-    float nonFlexTotal = 0.0f;
-    for (size_t p = line.start; p < lineEnd; p++) {
+    float preLineCross = 0.0f;
+    for (size_t p = line.start; p < line.start + line.count; p++) {
       size_t idx = indices[p];
-      if (isFlexChild[idx]) {
-        lineFlexIndices.push_back(idx);
-        lineFlex += children[idx]->flex;
-      } else {
-        nonFlexTotal += childMainSizes[idx];
-      }
+      float itemCross = !std::isnan(resolvedCross[idx]) ? resolvedCross[idx] : naturalCross[idx];
+      preLineCross = std::max(preLineCross, itemCross);
     }
-    if (!lineFlexIndices.empty()) {
-      float lineGapSum = gap * static_cast<float>(line.count > 1 ? line.count - 1 : 0);
-      float flexSpace = boundedMain ? (innerMain - nonFlexTotal - lineGapSum) : 0.0f;
-      if (flexSpace > 0.0f && lineFlex > 0.0f) {
-        float roundOff = 0.0f;
-        for (size_t idx : lineFlexIndices) {
-          float rawSize = flexSpace * children[idx]->flex / lineFlex;
-          float roundedSize = std::round(rawSize + roundOff);
-          roundOff += rawSize - roundedSize;
-          childMainSizes[idx] = roundedSize;
-        }
-      }
-      for (size_t idx : lineFlexIndices) {
-        auto* child = children[idx];
-        float mainTarget = childMainSizes[idx];
-        child->setLayoutSize(context, horizontal ? mainTarget : naturalCrossTargets[idx],
-                             horizontal ? naturalCrossTargets[idx] : mainTarget);
-        const auto& childResult = ReadResult(context, *child);
-        float resolvedMain = horizontal ? childResult.layoutWidth : childResult.layoutHeight;
-        float resolvedCross = horizontal ? childResult.layoutHeight : childResult.layoutWidth;
-        childMainSizes[idx] = std::isfinite(resolvedMain) ? resolvedMain : mainTarget;
-        childCrossSizes[idx] = std::isfinite(resolvedCross) ? resolvedCross : 0.0f;
-      }
+    for (size_t p = line.start; p < line.start + line.count; p++) {
+      size_t idx = indices[p];
+      crossTargets[idx] = !std::isnan(resolvedCross[idx])
+                              ? resolvedCross[idx]
+                              : (alignment == Alignment::Stretch ? preLineCross : NAN);
     }
-    float lineCross = 0.0f;
-    for (size_t p = line.start; p < lineEnd; p++) {
-      lineCross = std::max(lineCross, childCrossSizes[indices[p]]);
-    }
-    line.crossSize = lineCross;
   }
 
-  // Resolve percentage cross sizes only after the content inner cross size is known so HUG cross
-  // measurement and percentage resolution never feed back into each other.
-  float totalLinesCross = 0.0f;
-  for (const auto& line : lines) {
-    totalLinesCross += line.crossSize;
-  }
-  if (lines.size() > 1) {
-    totalLinesCross += static_cast<float>(lines.size() - 1) * effectiveLineGapValue;
+  std::vector<float> childCrossSizes(childCount, 0.0f);
+  for (size_t p = 0; p < indices.size(); p++) {
+    size_t idx = indices[p];
+    float mainTarget = isFlexChild[idx] ? childMainSizes[idx] : explicitMains[idx];
+    float crossTarget = crossTargets[idx];
+    children[idx]->setLayoutSize(context, horizontal ? mainTarget : crossTarget,
+                                 horizontal ? crossTarget : mainTarget);
+    const auto& childResult = ReadResult(context, *children[idx]);
+    float actualMain = horizontal ? childResult.layoutWidth : childResult.layoutHeight;
+    float actualCross = horizontal ? childResult.layoutHeight : childResult.layoutWidth;
+    if (std::isfinite(actualMain)) {
+      childMainSizes[idx] = actualMain;
+    }
+    childCrossSizes[idx] = std::isfinite(actualCross)
+                               ? actualCross
+                               : (!std::isnan(crossTarget) ? crossTarget : naturalCross[idx]);
   }
 
   float maxLineMain = 0.0f;
+  double totalLinesCrossD = 0.0;
   for (auto& line : lines) {
-    size_t lineEnd = line.start + line.count;
-    float lineTotalGap = gap * static_cast<float>(line.count > 1 ? line.count - 1 : 0);
-    float lineTotalMain = lineTotalGap;
-    for (size_t p = line.start; p < lineEnd; p++) {
+    float lineCross = 0.0f;
+    double lineMainD = 0.0;
+    for (size_t p = line.start; p < line.start + line.count; p++) {
       size_t idx = indices[p];
-      auto* child = children[idx];
-      float explicitCross = ComputeExplicitCrossSize(context, horizontal, child, totalLinesCross);
-      float crossTarget =
-          !std::isnan(explicitCross)
-              ? explicitCross
-              : ComputeCrossTarget(context, alignment, horizontal, child, line.crossSize);
-      float mainTarget = childMainSizes[idx];
-      child->setLayoutSize(context, horizontal ? mainTarget : crossTarget,
-                           horizontal ? crossTarget : mainTarget);
-      const auto& childResult = ReadResult(context, *child);
-      float actualMain = horizontal ? childResult.layoutWidth : childResult.layoutHeight;
-      float actualCross = horizontal ? childResult.layoutHeight : childResult.layoutWidth;
-      childMainSizes[idx] = std::isfinite(actualMain) ? actualMain : mainTarget;
-      childCrossSizes[idx] = std::isfinite(actualCross) ? actualCross : line.crossSize;
-      lineTotalMain += childMainSizes[idx];
+      lineCross = std::max(lineCross, childCrossSizes[idx]);
+      lineMainD += static_cast<double>(childMainSizes[idx]);
     }
-    line.mainSize = lineTotalMain;
+    line.crossSize = lineCross;
+    lineMainD +=
+        static_cast<double>(gap) * static_cast<double>(line.count > 1 ? line.count - 1 : 0);
+    line.mainSize = static_cast<float>(lineMainD);
     maxLineMain = std::max(maxLineMain, line.mainSize);
+    totalLinesCrossD += static_cast<double>(line.crossSize);
+  }
+  if (lines.size() > 1) {
+    totalLinesCrossD +=
+        static_cast<double>(lines.size() - 1) * static_cast<double>(effectiveLineGapValue);
   }
 
-  // Pass 3: arrange and align each line independently and stack line groups from cross start.
   bool isSpaceArrangement = arrangement == Arrangement::SpaceBetween ||
                             arrangement == Arrangement::SpaceEvenly ||
                             arrangement == Arrangement::SpaceAround;
@@ -911,7 +1215,7 @@ void Layer::performWrapContainerLayout(LayoutContext* context, float* contentMai
     size_t visibleCount = line.count;
     float mainOffset = paddingMainStart;
     float extraGap = 0.0f;
-    if (boundedMain) {
+    if (solveInputs.hasMainConstraint) {
       switch (arrangement) {
         case Arrangement::Start:
           break;
@@ -968,16 +1272,17 @@ void Layer::performWrapContainerLayout(LayoutContext* context, float* contentMai
       children[idx]->setLayoutPosition(context, std::round(posX), std::round(posY));
 
       mainOffset += childMain;
-      mainOffset += isSpaceArrangement ? extraGap : gap;
+      mainOffset += (isSpaceArrangement && solveInputs.hasMainConstraint) ? extraGap : gap;
     }
     crossOffset += line.crossSize + effectiveLineGapValue;
   }
 
-  if (contentMainSize != nullptr) {
-    *contentMainSize = maxLineMain + paddingMainStart + paddingMainEnd;
-  }
-  if (contentCrossSize != nullptr) {
-    *contentCrossSize = totalLinesCross + paddingCrossStart + paddingCrossEnd;
+  if (context != nullptr) {
+    float contentMain = solveInputs.hasMainConstraint
+                            ? maxLineMain + paddingMainStart + paddingMainEnd
+                            : (horizontal ? result.preferredWidth : result.preferredHeight);
+    float contentCross = static_cast<float>(totalLinesCrossD) + paddingCrossStart + paddingCrossEnd;
+    context->wrapContentSizes[this] = {contentMain, contentCross};
   }
 }
 

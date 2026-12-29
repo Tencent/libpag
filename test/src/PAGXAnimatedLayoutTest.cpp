@@ -3151,6 +3151,345 @@ PAGX_TEST(PAGXAnimatedLayoutTest, WrapChannelsRejectedByRuntimeBinding) {
   EXPECT_FLOAT_EQ(h.flow->lineGap, 14.0f);
 }
 
+namespace {
+
+int CountWrapColorChannelPixels(const std::vector<uint8_t>& pixels, int channel) {
+  int count = 0;
+  for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
+    bool match = pixels[i + channel] > 240;
+    for (int c = 0; c < 3; c++) {
+      if (c != channel && pixels[i + c] >= 20) {
+        match = false;
+      }
+    }
+    if (match) {
+      count++;
+    }
+  }
+  return count;
+}
+
+int CountWrapRedPixels(const std::vector<uint8_t>& pixels) {
+  return CountWrapColorChannelPixels(pixels, 0);
+}
+
+struct WrapRefColorRect {
+  int x;
+  int y;
+  int w;
+  int h;
+  const char* color;
+};
+
+std::string BuildWrapColorRectsXml(int canvasSize, const std::vector<WrapRefColorRect>& rects) {
+  std::string xml = "<pagx width=\"" + std::to_string(canvasSize) + "\" height=\"" +
+                    std::to_string(canvasSize) + "\">";
+  for (const auto& r : rects) {
+    xml += "<Layer left=\"" + std::to_string(r.x) + "\" top=\"" + std::to_string(r.y) +
+           "\" width=\"" + std::to_string(r.w) + "\" height=\"" + std::to_string(r.h) +
+           "\"><Rectangle width=\"100%\" height=\"100%\"/><Fill color=\"" + r.color +
+           "\"/></Layer>";
+  }
+  return xml + "</pagx>";
+}
+
+class PlaybackWrapCountingLayer : public pagx::Layer {
+ public:
+  void setLayoutSize(pagx::LayoutContext* context, float targetWidth, float targetHeight) override {
+    if (counter != nullptr) {
+      *counter += 1;
+    }
+    pagx::Layer::setLayoutSize(context, targetWidth, targetHeight);
+  }
+
+  int* counter = nullptr;
+};
+
+}  // namespace
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapPercentCrossHeightMotionMatchesUnwrapped) {
+  const std::string percentXml = R"PAGX(
+  <pagx width="240" height="240">
+    <Layer id="wrap" layout="horizontal" wrap="true" width="200" height="100" alignment="start">
+      <Layer id="A" width="60" height="50%">
+        <Rectangle width="100%" height="100%"/><Fill color="#FF0000"/>
+      </Layer>
+    </Layer>
+    <Animations>
+      <Animation id="resize" duration="60" frameRate="30" loop="once">
+        <Object target="wrap">
+          <Channel name="height" type="float">
+            <Key time="0" value="100" interpolation="linear"/>
+            <Key time="30" value="200" interpolation="linear"/>
+            <Key time="60" value="100"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)PAGX";
+  auto onH = MakeWrapSceneHandles(percentXml);
+  auto offH = MakeWrapSceneHandles(ReplaceWrapOnce(percentXml, "wrap=\"true\"", "wrap=\"false\""));
+  ASSERT_TRUE(onH.scene != nullptr && onH.timeline != nullptr);
+  ASSERT_TRUE(offH.scene != nullptr && offH.timeline != nullptr);
+  onH.flow = static_cast<const pagx::Layer*>(onH.doc->findNode("wrap"));
+  ASSERT_TRUE(onH.a != nullptr && onH.flow != nullptr);
+
+  std::vector<int> frames;
+  for (int f = 0; f <= 60; f++) frames.push_back(f);
+  for (int f = 60; f >= 0; f--) frames.push_back(f);
+  const int jumps[] = {30, 0, 60, 45, 15, 30, 0};
+  for (int f : jumps) frames.push_back(f);
+
+  for (int f : frames) {
+    auto onPixels = DrawSceneAt(onH.scene, onH.timeline, WrapTimeUs(f), onH.surface, 240, 240);
+    auto offPixels = DrawSceneAt(offH.scene, offH.timeline, WrapTimeUs(f), offH.surface, 240, 240);
+    ASSERT_EQ(onPixels.size(), 240u * 240u * 4u) << "f=" << f;
+    ASSERT_EQ(offPixels.size(), onPixels.size()) << "f=" << f;
+    auto diff = MeasureWrapDiff(onPixels, offPixels, 240, 240);
+    EXPECT_TRUE(diff.diffPixels == 0 && diff.maxChannelDiff == 0)
+        << "percent-motion wrap vs nowrap f=" << f << " " << WrapDiffMessage(diff);
+  }
+
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(240, 240);
+  ASSERT_TRUE(refSurface != nullptr);
+  const WrapKeyPoint heightKeys[] = {{0, 100}, {30, 200}, {60, 100}};
+  const std::vector<WrapKeyPoint> keys(heightKeys, heightKeys + 3);
+  const int sampleFrames[] = {0, 15, 30, 45, 60};
+  for (int f : sampleFrames) {
+    double framePos = static_cast<double>(WrapTimeUs(f)) * 30.0 / 1.0e6;
+    double expectedHeight = WrapLinearEval(keys, framePos);
+    auto pixels = DrawSceneAt(onH.scene, onH.timeline, WrapTimeUs(f), onH.surface, 240, 240);
+    ASSERT_EQ(pixels.size(), 240u * 240u * 4u);
+    EXPECT_EQ(CountWrapRedPixels(pixels), static_cast<int>(60.0 * (expectedHeight * 0.5)))
+        << "f=" << f;
+
+    std::string refXml =
+        "<pagx width=\"240\" height=\"240\"><Layer left=\"0\" top=\"0\" width=\"60\" height=\"" +
+        std::to_string(expectedHeight * 0.5) +
+        "\"><Rectangle width=\"100%\" height=\"100%\"/><Fill color=\"#FF0000\"/></Layer></pagx>";
+    auto refDoc = pagx::PAGXImporter::FromXML(refXml);
+    ASSERT_TRUE(refDoc != nullptr && refDoc->errors.empty());
+    refDoc->applyLayout();
+    auto refPixels = RenderDocPixels(refDoc, refSurface, 240, 240);
+    ASSERT_EQ(refPixels.size(), pixels.size());
+    auto refDiff = MeasureWrapDiff(pixels, refPixels, 240, 240);
+    EXPECT_TRUE(refDiff.diffPixels == 0 && refDiff.maxChannelDiff == 0)
+        << "independent ref f=" << f << " " << WrapDiffMessage(refDiff);
+    EXPECT_TRUE(std::isnan(onH.a->height));
+    EXPECT_FLOAT_EQ(onH.flow->height, 100.0f);
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapPercentCrossSceneFixturesMatchReferences) {
+  struct FixtureCase {
+    int kind;
+    const char* xml;
+    std::vector<WrapRefColorRect> refRects;
+    int red;
+    int green;
+    int blue;
+  };
+  const std::string singleXml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" wrap="true" width="200" height="200" alignment="start">
+        <Layer id="A" width="60" height="50%"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  const std::string rowXml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" wrap="true" width="100" height="200" alignment="start">
+        <Layer id="A" width="60" height="50%"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+        <Layer id="B" width="60" height="20"><Rectangle width="100%" height="100%"/><Fill color="#00FF00"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  const std::string colXml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="vertical" wrap="true" width="200" height="100" alignment="start">
+        <Layer id="A" width="50%" height="60"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+        <Layer id="B" width="20" height="60"><Rectangle width="100%" height="100%"/><Fill color="#00FF00"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  const std::string floorXml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" width="200" padding="10" alignment="start" wrap="true">
+        <Rectangle width="20" height="100"/><Fill color="#0000FF"/>
+        <Layer id="A" width="60" height="50%"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  const std::string hugXml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" wrap="true" width="100" alignment="start" padding="10" gap="5">
+        <Layer id="A" width="60" height="30"/>
+        <Layer id="B" width="60" height="50%"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+        <Layer id="C" width="60" height="40"><Rectangle width="100%" height="100%"/><Fill color="#00FF00"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+
+  const FixtureCase cases[] = {
+      {0, singleXml.c_str(), {{0, 0, 60, 100, "#FF0000"}}, 6000, 0, 0},
+      {1, rowXml.c_str(), {{0, 0, 60, 100, "#FF0000"}, {0, 100, 60, 20, "#00FF00"}}, 6000, 1200, 0},
+      {2, colXml.c_str(), {{0, 0, 100, 60, "#FF0000"}, {100, 0, 20, 60, "#00FF00"}}, 6000, 1200, 0},
+      {3,
+       floorXml.c_str(),
+       {{10, 10, 20, 100, "#0000FF"}, {10, 10, 60, 50, "#FF0000"}},
+       3000,
+       0,
+       1000},
+      {4,
+       hugXml.c_str(),
+       {{10, 45, 60, 40, "#FF0000"}, {10, 90, 60, 40, "#00FF00"}},
+       2400,
+       2400,
+       0},
+  };
+
+  auto refSurface = pagx::PAGSurface::MakeOffscreen(320, 320);
+  ASSERT_TRUE(refSurface != nullptr);
+  for (const auto& c : cases) {
+    auto h = MakeWrapSceneHandles(c.xml);
+    ASSERT_TRUE(h.scene != nullptr && h.surface != nullptr);
+    auto* a = static_cast<pagx::Layer*>(h.doc->findNode("A"));
+    auto* b = static_cast<pagx::Layer*>(h.doc->findNode("B"));
+    auto* wrapNode = static_cast<pagx::Layer*>(h.doc->findNode("wrap"));
+    ASSERT_TRUE(a != nullptr && wrapNode != nullptr);
+    h.doc->applyLayout();
+    auto ab = a->layoutBounds();
+
+    if (c.kind == 0) {
+      EXPECT_FLOAT_EQ(ab.x, 0.0f);
+      EXPECT_FLOAT_EQ(ab.y, 0.0f);
+      EXPECT_FLOAT_EQ(ab.width, 60.0f);
+      EXPECT_FLOAT_EQ(ab.height, 100.0f);
+    } else if (c.kind == 1) {
+      ASSERT_TRUE(b != nullptr);
+      auto bb = b->layoutBounds();
+      EXPECT_FLOAT_EQ(ab.height, 100.0f);
+      EXPECT_GE(bb.y, ab.y + ab.height - 0.001f);
+      EXPECT_FLOAT_EQ(bb.x, 0.0f);
+      EXPECT_FLOAT_EQ(bb.y, 100.0f);
+    } else if (c.kind == 2) {
+      ASSERT_TRUE(b != nullptr);
+      auto bb = b->layoutBounds();
+      EXPECT_FLOAT_EQ(ab.width, 100.0f);
+      EXPECT_GE(bb.x, ab.x + ab.width - 0.001f);
+      EXPECT_FLOAT_EQ(bb.x, 100.0f);
+      EXPECT_FLOAT_EQ(bb.y, 0.0f);
+      EXPECT_FLOAT_EQ(bb.height, 60.0f);
+    } else if (c.kind == 3) {
+      EXPECT_FLOAT_EQ(ab.x, 10.0f);
+      EXPECT_FLOAT_EQ(ab.y, 10.0f);
+      EXPECT_FLOAT_EQ(ab.height, 50.0f);
+      EXPECT_FLOAT_EQ(wrapNode->layoutBounds().height, 120.0f);
+    } else {
+      auto* cc = static_cast<pagx::Layer*>(h.doc->findNode("C"));
+      ASSERT_TRUE(cc != nullptr && b != nullptr);
+      auto bb = b->layoutBounds();
+      auto cb = cc->layoutBounds();
+      EXPECT_GE(bb.y, ab.y + ab.height - 0.001f);
+      EXPECT_GE(cb.y, bb.y + bb.height - 0.001f);
+      EXPECT_FLOAT_EQ(ab.height, 30.0f);
+      EXPECT_FLOAT_EQ(bb.y, 45.0f);
+      EXPECT_FLOAT_EQ(bb.height, 40.0f);
+      EXPECT_FLOAT_EQ(cb.y, 90.0f);
+      EXPECT_FLOAT_EQ(wrapNode->layoutBounds().height, 140.0f);
+    }
+
+    auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(0), h.surface, 320, 320);
+    ASSERT_EQ(pixels.size(), 320u * 320u * 4u);
+    EXPECT_EQ(CountWrapColorChannelPixels(pixels, 0), c.red);
+    EXPECT_EQ(CountWrapColorChannelPixels(pixels, 1), c.green);
+    EXPECT_EQ(CountWrapColorChannelPixels(pixels, 2), c.blue);
+
+    auto refDoc = pagx::PAGXImporter::FromXML(BuildWrapColorRectsXml(320, c.refRects));
+    ASSERT_TRUE(refDoc != nullptr && refDoc->errors.empty());
+    refDoc->applyLayout();
+    auto refPixels = RenderDocPixels(refDoc, refSurface, 320, 320);
+    ASSERT_EQ(refPixels.size(), pixels.size());
+    auto diff = MeasureWrapDiff(pixels, refPixels, 320, 320);
+    EXPECT_TRUE(diff.diffPixels == 0 && diff.maxChannelDiff == 0) << WrapDiffMessage(diff);
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapPlaybackDeepNestedFlexLinearWork) {
+  const std::string xml = R"PAGX(
+  <pagx width="240" height="240">
+    <Layer id="driver" width="160" height="120" layout="horizontal" alignment="start"/>
+    <Animations>
+      <Animation id="resize" duration="60" frameRate="30" loop="once">
+        <Object target="driver">
+          <Channel name="width" type="float">
+            <Key time="0" value="160" interpolation="linear"/>
+            <Key time="30" value="80" interpolation="linear"/>
+            <Key time="60" value="160"/>
+          </Channel>
+        </Object>
+      </Animation>
+    </Animations>
+  </pagx>)PAGX";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr && doc->errors.empty());
+  auto* driver = static_cast<pagx::Layer*>(doc->findNode("driver"));
+  ASSERT_TRUE(driver != nullptr);
+
+  const int depth = 12;
+  int totalCalls = 0;
+  std::vector<PlaybackWrapCountingLayer*> chain;
+  for (int i = 0; i < depth; i++) {
+    auto* layer = doc->makeNode<PlaybackWrapCountingLayer>();
+    layer->id = "chain" + std::to_string(i);
+    layer->layout = pagx::LayoutMode::Horizontal;
+    layer->wrap = true;
+    layer->flex = 1.0f;
+    layer->counter = &totalCalls;
+    if (i == 0) {
+      driver->children.push_back(layer);
+    } else {
+      chain.back()->children.push_back(layer);
+    }
+    chain.push_back(layer);
+  }
+  auto* leaf = doc->makeNode<PlaybackWrapCountingLayer>();
+  leaf->id = "leaf";
+  leaf->height = 20.0f;
+  leaf->flex = 1.0f;
+  leaf->counter = &totalCalls;
+  chain.back()->children.push_back(leaf);
+
+  doc->applyLayout();
+  auto scene = pagx::PAGScene::Make(doc);
+  ASSERT_TRUE(scene != nullptr);
+  auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
+  ASSERT_TRUE(timeline != nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(240, 240);
+  ASSERT_TRUE(surface != nullptr);
+  auto* runtime = scene->rootComposition()->layoutRuntime.get();
+  ASSERT_TRUE(runtime != nullptr);
+
+  std::vector<int> frames = {0, 7, 15, 23, 30, 41, 52, 60, 52, 30, 15, 0};
+  std::vector<std::vector<uint8_t>> firstPixels(61);
+  for (int f : frames) {
+    totalCalls = 0;
+    auto pixels = DrawSceneAt(scene, timeline, WrapTimeUs(f), surface, 240, 240);
+    ASSERT_EQ(pixels.size(), 240u * 240u * 4u);
+    EXPECT_LE(totalCalls, depth * 40) << "playback deep flex wrap solve must be linear, f=" << f;
+    if (!firstPixels[f].empty()) {
+      EXPECT_EQ(PixelDiffCount(pixels, firstPixels[f]), 0) << "non-deterministic revisit f=" << f;
+    } else {
+      firstPixels[f] = pixels;
+    }
+    auto it = runtime->inputs.find(driver);
+    ASSERT_TRUE(it != runtime->inputs.end() && !std::isnan(it->second.width));
+    if (it->second.width != driver->width) {
+      EXPECT_GT(totalCalls, 0) << "solve must run when animated width differs f=" << f;
+      auto leafIt = runtime->results.find(leaf);
+      ASSERT_TRUE(leafIt != runtime->results.end()) << "f=" << f;
+      EXPECT_NEAR(leafIt->second.layoutHeight, 20.0f, 0.01f) << "f=" << f;
+      EXPECT_NEAR(leafIt->second.layoutWidth, it->second.width, 1.0f) << "f=" << f;
+    }
+    EXPECT_FLOAT_EQ(driver->width, 160.0f);
+  }
+}
+
 #endif  // PAG_TEST_ACCESS_PRIVATE
 
 }  // namespace pag

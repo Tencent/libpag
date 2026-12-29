@@ -3869,6 +3869,470 @@ PAGX_TEST(PAGXTest, LayoutWrapNestedOuterFollowers) {
   EXPECT_FLOAT_EQ(bottom->layoutY, 106.0f);
   EXPECT_FLOAT_EQ(bg->layoutBounds().height, 84.0f);
 }
+
+static std::string ReplaceWrapAttrOnce(const std::string& xml, const std::string& from,
+                                       const std::string& to) {
+  auto pos = xml.find(from);
+  if (pos == std::string::npos) {
+    return xml;
+  }
+  return xml.substr(0, pos) + to + xml.substr(pos + from.size());
+}
+
+struct WrapColorCounts {
+  int red = 0;
+  int green = 0;
+  int blue = 0;
+};
+
+static WrapColorCounts CountWrapPrimaryColors(const std::vector<uint8_t>& pixels) {
+  WrapColorCounts counts;
+  for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
+    int r = pixels[i];
+    int g = pixels[i + 1];
+    int b = pixels[i + 2];
+    if (r > 240 && g < 20 && b < 20) {
+      counts.red++;
+    }
+    if (g > 240 && r < 20 && b < 20) {
+      counts.green++;
+    }
+    if (b > 240 && r < 20 && g < 20) {
+      counts.blue++;
+    }
+  }
+  return counts;
+}
+
+static WrapColorCounts RenderWrapDocColorCounts(const std::shared_ptr<pagx::PAGXDocument>& doc) {
+  WrapColorCounts counts;
+  if (doc == nullptr) {
+    return counts;
+  }
+  doc->applyLayout();
+  auto scene = pagx::PAGScene::Make(doc);
+  if (scene == nullptr) {
+    return counts;
+  }
+  int w = static_cast<int>(doc->width);
+  int h = static_cast<int>(doc->height);
+  auto surface = pagx::PAGSurface::MakeOffscreen(w, h);
+  if (surface == nullptr || !scene->draw(surface)) {
+    return counts;
+  }
+  std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4, 0);
+  if (!surface->readPixels(pixels.data(), w * 4)) {
+    return counts;
+  }
+  return CountWrapPrimaryColors(pixels);
+}
+
+PAGX_TEST(PAGXTest, LayoutWrapPercentCrossFixedInnerCross) {
+  const std::string singleXml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" wrap="true" width="200" height="200" alignment="start">
+        <Layer id="A" width="60" height="50%"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  for (bool wrapOn : {true, false}) {
+    auto xml =
+        wrapOn ? singleXml : ReplaceWrapAttrOnce(singleXml, "wrap=\"true\"", "wrap=\"false\"");
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr);
+    ASSERT_TRUE(doc->errors.empty());
+    auto colors = RenderWrapDocColorCounts(doc);
+    ExpectLayerBox(static_cast<pagx::Layer*>(doc->findNode("A")), 0, 0, 60, 100);
+    EXPECT_EQ(colors.red, 6000);
+  }
+
+  const std::string rowXml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" wrap="true" width="100" height="200" alignment="start">
+        <Layer id="A" width="60" height="50%"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+        <Layer id="B" width="60" height="20"><Rectangle width="100%" height="100%"/><Fill color="#00FF00"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  auto rowDoc = pagx::PAGXImporter::FromXML(rowXml);
+  ASSERT_TRUE(rowDoc != nullptr && rowDoc->errors.empty());
+  auto rowColors = RenderWrapDocColorCounts(rowDoc);
+  ExpectLayerBox(static_cast<pagx::Layer*>(rowDoc->findNode("A")), 0, 0, 60, 100);
+  ExpectLayerBox(static_cast<pagx::Layer*>(rowDoc->findNode("B")), 0, 100, 60, 20);
+  EXPECT_EQ(rowColors.red, 6000);
+  EXPECT_EQ(rowColors.green, 1200);
+
+  const std::string colXml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="vertical" wrap="true" width="200" height="100" alignment="start">
+        <Layer id="A" width="50%" height="60"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+        <Layer id="B" width="20" height="60"><Rectangle width="100%" height="100%"/><Fill color="#00FF00"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  auto colDoc = pagx::PAGXImporter::FromXML(colXml);
+  ASSERT_TRUE(colDoc != nullptr && colDoc->errors.empty());
+  auto colColors = RenderWrapDocColorCounts(colDoc);
+  ExpectLayerBox(static_cast<pagx::Layer*>(colDoc->findNode("A")), 0, 0, 100, 60);
+  ExpectLayerBox(static_cast<pagx::Layer*>(colDoc->findNode("B")), 100, 0, 20, 60);
+  EXPECT_EQ(colColors.red, 6000);
+  EXPECT_EQ(colColors.green, 1200);
+
+  // percent-motion static step equivalents at container heights 100, 200 and back to 100.
+  const std::string motionXml = R"PAGX(
+    <pagx width="240" height="240">
+      <Layer id="wrap" layout="horizontal" wrap="true" width="200" height="100" alignment="start">
+        <Layer id="A" width="60" height="50%"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  auto motionDoc = pagx::PAGXImporter::FromXML(motionXml);
+  ASSERT_TRUE(motionDoc != nullptr && motionDoc->errors.empty());
+  auto* motionWrap = static_cast<pagx::Layer*>(motionDoc->findNode("wrap"));
+  const float heights[] = {100.0f, 200.0f, 100.0f};
+  const int expectedRed[] = {3000, 6000, 3000};
+  for (size_t i = 0; i < 3; i++) {
+    motionWrap->height = heights[i];
+    auto colors = RenderWrapDocColorCounts(motionDoc);
+    ExpectLayerBox(static_cast<pagx::Layer*>(motionDoc->findNode("A")), 0, 0, 60,
+                   heights[i] * 0.5f);
+    EXPECT_EQ(colors.red, expectedRed[i]) << "step=" << i;
+  }
+}
+
+PAGX_TEST(PAGXTest, LayoutWrapPercentCrossContentFloorAndHugStacking) {
+  const std::string floorXml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" width="200" padding="10" alignment="start" wrap="true">
+        <Rectangle width="20" height="100"/><Fill color="#0000FF"/>
+        <Layer id="A" width="60" height="50%"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  for (bool wrapOn : {true, false}) {
+    auto xml = wrapOn ? floorXml : ReplaceWrapAttrOnce(floorXml, "wrap=\"true\"", "wrap=\"false\"");
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(doc != nullptr && doc->errors.empty());
+    auto colors = RenderWrapDocColorCounts(doc);
+    auto* wrapLayer = static_cast<pagx::Layer*>(doc->findNode("wrap"));
+    EXPECT_FLOAT_EQ(wrapLayer->layoutBounds().height, 120.0f);
+    ExpectLayerBox(static_cast<pagx::Layer*>(doc->findNode("A")), 10, 10, 60, 50);
+    EXPECT_EQ(colors.red, 3000);
+    EXPECT_EQ(colors.blue, 1000);
+  }
+
+  const std::string hugXml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" wrap="true" width="100" alignment="start" padding="10" gap="5">
+        <Layer id="A" width="60" height="30"/>
+        <Layer id="B" width="60" height="50%"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+        <Layer id="C" width="60" height="40"><Rectangle width="100%" height="100%"/><Fill color="#00FF00"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  auto hugDoc = pagx::PAGXImporter::FromXML(hugXml);
+  ASSERT_TRUE(hugDoc != nullptr && hugDoc->errors.empty());
+  auto hugColors = RenderWrapDocColorCounts(hugDoc);
+  auto* hugA = static_cast<pagx::Layer*>(hugDoc->findNode("A"));
+  auto* hugB = static_cast<pagx::Layer*>(hugDoc->findNode("B"));
+  auto* hugC = static_cast<pagx::Layer*>(hugDoc->findNode("C"));
+  auto* hugFlow = static_cast<pagx::Layer*>(hugDoc->findNode("wrap"));
+  EXPECT_LE(hugB->layoutBounds().y, hugC->layoutBounds().y);
+  EXPECT_GE(hugC->layoutBounds().y, hugB->layoutBounds().y + hugB->layoutBounds().height);
+  ExpectLayerBox(hugA, 10, 10, 60, 30);
+  ExpectLayerBox(hugB, 10, 45, 60, 40);
+  ExpectLayerBox(hugC, 10, 90, 60, 40);
+  EXPECT_FLOAT_EQ(hugFlow->layoutHeight, 140.0f);
+  EXPECT_EQ(hugColors.red, 2400);
+  EXPECT_EQ(hugColors.green, 2400);
+}
+
+PAGX_TEST(PAGXTest, LayoutWrapChildWrapKeepsNonWrapParentFloor) {
+  const std::string bodies[] = {
+      "<Layer id=\"wrap\" layout=\"horizontal\" width=\"10\" height=\"10\" wrap=\"true\" "
+      "includeInLayout=\"false\"><Layer width=\"5\" height=\"5\"/></Layer>",
+      "<Layer id=\"wrap\" layout=\"horizontal\" width=\"10\" height=\"10\" wrap=\"true\">"
+      "<Layer width=\"5\" height=\"5\"/></Layer>",
+      "<Layer id=\"wrap\" layout=\"horizontal\" width=\"10\" wrap=\"true\">"
+      "<Layer width=\"6\" height=\"5\"/><Layer width=\"6\" height=\"5\"/></Layer>",
+  };
+  for (const auto& body : bodies) {
+    const std::string xml =
+        "<pagx width=\"320\" height=\"320\"><Layer id=\"parent\" layout=\"horizontal\" "
+        "width=\"200\" "
+        "padding=\"10\" alignment=\"start\" clipToBounds=\"true\"><Rectangle width=\"20\" "
+        "height=\"40\"/><Fill color=\"#FF0000\"/>" +
+        body + "</Layer></pagx>";
+    auto onDoc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(onDoc != nullptr && onDoc->errors.empty());
+    auto onColors = RenderWrapDocColorCounts(onDoc);
+    auto* onParent = static_cast<pagx::Layer*>(onDoc->findNode("parent"));
+    EXPECT_FLOAT_EQ(onParent->layoutHeight, 60.0f);
+    EXPECT_FLOAT_EQ(onParent->layoutBounds().height, 60.0f);
+    EXPECT_EQ(onColors.red, 800);
+    EXPECT_TRUE(onParent->hasScrollRect);
+    EXPECT_FLOAT_EQ(onParent->scrollRect.height, 60.0f);
+    EXPECT_FLOAT_EQ(onParent->scrollRect.width, 200.0f);
+
+    auto offXml = ReplaceWrapAttrOnce(xml, "wrap=\"true\"", "wrap=\"false\"");
+    auto offDoc = pagx::PAGXImporter::FromXML(offXml);
+    ASSERT_TRUE(offDoc != nullptr && offDoc->errors.empty());
+    auto offColors = RenderWrapDocColorCounts(offDoc);
+    auto* offParent = static_cast<pagx::Layer*>(offDoc->findNode("parent"));
+    EXPECT_FLOAT_EQ(offParent->layoutHeight, 60.0f);
+    EXPECT_EQ(offColors.red, 800);
+  }
+}
+
+PAGX_TEST(PAGXTest, LayoutWrapNonWrapParentRealWrapGrowthFollowers) {
+  const std::string xml = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="outer" width="200" layout="vertical" gap="6" alignment="start">
+        <Layer id="parent" layout="horizontal" width="160" padding="10" alignment="start" clipToBounds="true">
+          <Rectangle width="20" height="40"/><Fill color="#0000FF"/>
+          <Layer id="flow" width="60" layout="horizontal" wrap="true" gap="4" lineGap="4" alignment="start">
+            <Layer id="a" width="30" height="20"/>
+            <Layer id="b" width="20" height="20"/>
+          </Layer>
+        </Layer>
+        <Layer id="tail" width="50" height="12">
+          <Rectangle width="100%" height="100%"/><Fill color="#00FF00"/>
+        </Layer>
+      </Layer>
+    </pagx>)PAGX";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(doc != nullptr && doc->errors.empty());
+  auto* parent = static_cast<pagx::Layer*>(doc->findNode("parent"));
+  auto* flow = static_cast<pagx::Layer*>(doc->findNode("flow"));
+  auto* tail = static_cast<pagx::Layer*>(doc->findNode("tail"));
+  auto* outer = static_cast<pagx::Layer*>(doc->findNode("outer"));
+  auto* a = static_cast<pagx::Layer*>(doc->findNode("a"));
+
+  struct Step {
+    float aWidth;
+    float flowH;
+    float parentH;
+    float tailY;
+    float outerH;
+  };
+  const Step steps[] = {{30.0f, 20.0f, 60.0f, 66.0f, 78.0f},
+                        {45.0f, 44.0f, 64.0f, 70.0f, 82.0f},
+                        {30.0f, 20.0f, 60.0f, 66.0f, 78.0f}};
+  for (const auto& s : steps) {
+    a->width = s.aWidth;
+    auto colors = RenderWrapDocColorCounts(doc);
+    EXPECT_FLOAT_EQ(flow->layoutHeight, s.flowH);
+    EXPECT_FLOAT_EQ(parent->layoutHeight, s.parentH);
+    EXPECT_FLOAT_EQ(parent->layoutBounds().height, s.parentH);
+    EXPECT_TRUE(parent->hasScrollRect);
+    EXPECT_FLOAT_EQ(parent->scrollRect.height, s.parentH);
+    EXPECT_FLOAT_EQ(tail->layoutY, s.tailY);
+    EXPECT_FLOAT_EQ(outer->layoutHeight, s.outerH);
+    EXPECT_EQ(colors.blue, 800);
+    EXPECT_EQ(colors.green, 600);
+  }
+}
+
+static std::string WithWrapMainWidth(const std::string& xml, const std::string& widthValue) {
+  return ReplaceWrapAttrOnce(xml, "layout=\"horizontal\"",
+                             "layout=\"horizontal\" width=\"" + widthValue + "\"");
+}
+
+PAGX_TEST(PAGXTest, LayoutWrapExactFitAndUnboundedMainAxis) {
+  const std::string intExact = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" width="100" gap="4" wrap="true" alignment="start">
+        <Layer id="A" width="18.7" height="20"/>
+        <Layer id="B" width="18.7" height="20"/>
+        <Layer id="C" width="18.7" height="20"/>
+        <Layer id="D" width="31.9" height="20"><Rectangle width="100%" height="100%"/><Fill color="#00FF00"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  auto intDoc = pagx::PAGXImporter::FromXML(intExact);
+  ASSERT_TRUE(intDoc != nullptr && intDoc->errors.empty());
+  auto intColors = RenderWrapDocColorCounts(intDoc);
+  auto* intWrap = static_cast<pagx::Layer*>(intDoc->findNode("wrap"));
+  auto* dLayer = static_cast<pagx::Layer*>(intDoc->findNode("D"));
+  EXPECT_FLOAT_EQ(dLayer->layoutBounds().x, 68.0f);
+  EXPECT_FLOAT_EQ(dLayer->layoutBounds().y, 0.0f);
+  EXPECT_NEAR(dLayer->layoutBounds().width, 31.9f, 0.001f);
+  EXPECT_FLOAT_EQ(intWrap->layoutHeight, 20.0f);
+  EXPECT_NEAR(intColors.green, 640, 32);
+
+  const std::string fracBase = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" gap="1.2" wrap="true" alignment="start">
+        <Layer id="A" width="50.2" height="20"><Rectangle width="100%" height="100%"/><Fill color="#FF0000"/></Layer>
+        <Layer id="B" width="50.2" height="20"><Rectangle width="100%" height="100%"/><Fill color="#00FF00"/></Layer>
+      </Layer>
+    </pagx>)PAGX";
+  auto exactDoc = pagx::PAGXImporter::FromXML(WithWrapMainWidth(fracBase, "101.6"));
+  ASSERT_TRUE(exactDoc != nullptr && exactDoc->errors.empty());
+  exactDoc->applyLayout();
+  auto* exactWrap = static_cast<pagx::Layer*>(exactDoc->findNode("wrap"));
+  EXPECT_FLOAT_EQ(static_cast<pagx::Layer*>(exactDoc->findNode("B"))->layoutBounds().y, 0.0f);
+  EXPECT_NEAR(exactWrap->layoutHeight, 20.0f, 0.001f);
+
+  auto overDoc = pagx::PAGXImporter::FromXML(WithWrapMainWidth(fracBase, "101.599"));
+  ASSERT_TRUE(overDoc != nullptr && overDoc->errors.empty());
+  overDoc->applyLayout();
+  auto* overWrap = static_cast<pagx::Layer*>(overDoc->findNode("wrap"));
+  EXPECT_GT(static_cast<pagx::Layer*>(overDoc->findNode("B"))->layoutBounds().y, 0.0f);
+  EXPECT_NEAR(overWrap->layoutHeight, 41.2f, 0.01f);
+
+  auto unboundedDoc = pagx::PAGXImporter::FromXML(fracBase);
+  ASSERT_TRUE(unboundedDoc != nullptr && unboundedDoc->errors.empty());
+  unboundedDoc->applyLayout();
+  auto* unboundedWrap = static_cast<pagx::Layer*>(unboundedDoc->findNode("wrap"));
+  EXPECT_FLOAT_EQ(static_cast<pagx::Layer*>(unboundedDoc->findNode("B"))->layoutBounds().y, 0.0f);
+  EXPECT_NEAR(unboundedWrap->layoutWidth, 101.6f, 0.001f);
+  EXPECT_NEAR(unboundedWrap->layoutHeight, 20.0f, 0.001f);
+
+  auto* dynamicWrap = exactWrap;
+  auto* dynamicB = static_cast<pagx::Layer*>(exactDoc->findNode("B"));
+  dynamicWrap->width = 60.0f;
+  exactDoc->applyLayout();
+  EXPECT_GT(dynamicB->layoutBounds().y, 0.0f);
+  dynamicWrap->width = 101.6f;
+  exactDoc->applyLayout();
+  EXPECT_FLOAT_EQ(dynamicB->layoutBounds().y, 0.0f);
+  dynamicWrap->width = 60.0f;
+  exactDoc->applyLayout();
+  EXPECT_GT(dynamicB->layoutBounds().y, 0.0f);
+  dynamicWrap->width = 101.6f;
+  exactDoc->applyLayout();
+  EXPECT_FLOAT_EQ(dynamicB->layoutBounds().y, 0.0f);
+  dynamicWrap->width = NAN;
+  exactDoc->applyLayout();
+  EXPECT_FLOAT_EQ(dynamicB->layoutBounds().y, 0.0f);
+  EXPECT_NEAR(dynamicWrap->layoutWidth, 101.6f, 0.001f);
+  dynamicWrap->width = 60.0f;
+  exactDoc->applyLayout();
+  EXPECT_GT(dynamicB->layoutBounds().y, 0.0f);
+
+  const std::string unboundedPercent = R"PAGX(
+    <pagx width="320" height="320">
+      <Layer id="wrap" layout="horizontal" wrap="true" alignment="start">
+        <Layer id="A" width="100" height="20"/>
+        <Layer id="B" width="50%" height="20"/>
+      </Layer>
+    </pagx>)PAGX";
+  auto upDoc = pagx::PAGXImporter::FromXML(unboundedPercent);
+  ASSERT_TRUE(upDoc != nullptr && upDoc->errors.empty());
+  upDoc->applyLayout();
+  auto* upB = static_cast<pagx::Layer*>(upDoc->findNode("B"));
+  EXPECT_FLOAT_EQ(upB->layoutBounds().y, 0.0f);
+  EXPECT_FLOAT_EQ(upB->layoutBounds().x, 100.0f);
+  EXPECT_NEAR(upB->layoutBounds().width, 50.0f, 0.001f);
+}
+
+#ifdef PAG_TEST_ACCESS_PRIVATE
+
+class WrapCallCountingLayer : public pagx::Layer {
+ public:
+  void setLayoutSize(pagx::LayoutContext* context, float targetWidth, float targetHeight) override {
+    if (counter != nullptr) {
+      *counter += 1;
+    }
+    pagx::Layer::setLayoutSize(context, targetWidth, targetHeight);
+  }
+
+  int* counter = nullptr;
+};
+
+static std::vector<WrapCallCountingLayer*> BuildWrapCallChain(pagx::PAGXDocument* doc, int depth,
+                                                              bool flexChild, int* counter,
+                                                              int* leafCounter) {
+  std::vector<WrapCallCountingLayer*> layers;
+  int actualDepth = depth > 0 ? depth : 1;
+  for (int i = 0; i < actualDepth; i++) {
+    auto* layer = doc->makeNode<WrapCallCountingLayer>();
+    layer->width = 100.0f;
+    layer->layout = pagx::LayoutMode::Horizontal;
+    layer->wrap = true;
+    layer->counter = counter;
+    if (i == 0) {
+      doc->layers.push_back(layer);
+    } else {
+      layers.back()->children.push_back(layer);
+    }
+    layers.push_back(layer);
+  }
+  auto* leaf = doc->makeNode<WrapCallCountingLayer>();
+  leaf->width = 100.0f;
+  leaf->height = 20.0f;
+  leaf->counter = leafCounter;
+  layers.back()->children.push_back(leaf);
+  if (flexChild) {
+    for (size_t i = 1; i < layers.size(); i++) {
+      layers[i]->flex = 1.0f;
+      layers[i]->width = NAN;
+    }
+  }
+  return layers;
+}
+
+PAGX_TEST(PAGXTest, LayoutWrapDeepSingleChildLinearWork) {
+  const int depths[] = {4, 6, 8, 10, 12};
+  for (int depth : depths) {
+    auto doc = pagx::PAGXDocument::Make(160, 60);
+    int totalCalls = 0;
+    int leafCalls = 0;
+    auto chain = BuildWrapCallChain(doc.get(), depth, false, &totalCalls, &leafCalls);
+    ASSERT_EQ(chain.size(), static_cast<size_t>(depth));
+    leafCalls = 0;
+    totalCalls = 0;
+    doc->applyLayout();
+    EXPECT_LE(leafCalls, 8)
+        << "fixed single-child chain must not amplify leaf setLayoutSize at depth " << depth;
+    EXPECT_LE(totalCalls, depth * 30)
+        << "setLayoutSize total calls must grow linearly at depth " << depth;
+    EXPECT_NEAR(doc->layers[0]->layoutHeight, 20.0f, 0.01f);
+
+    int flexTotalCalls = 0;
+    int flexLeafCalls = 0;
+    auto flexDoc = pagx::PAGXDocument::Make(160, 60);
+    auto flexChain =
+        BuildWrapCallChain(flexDoc.get(), depth, true, &flexTotalCalls, &flexLeafCalls);
+    ASSERT_FALSE(flexChain.empty());
+    flexTotalCalls = 0;
+    flexLeafCalls = 0;
+    flexDoc->applyLayout();
+    EXPECT_LE(flexTotalCalls, depth * 60) << "flex chain must also stay linear at depth " << depth;
+    EXPECT_LE(flexLeafCalls, 8) << "flex chain must not amplify leaf calls at depth " << depth;
+    EXPECT_NEAR(flexDoc->layers[0]->layoutHeight, 20.0f, 0.01f);
+  }
+
+  auto doc = pagx::PAGXDocument::Make(160, 60);
+  int repeatedTotalCalls = 0;
+  int repeatedLeafCalls = 0;
+  BuildWrapCallChain(doc.get(), 10, false, &repeatedTotalCalls, &repeatedLeafCalls);
+  repeatedTotalCalls = 0;
+  const float sizes[] = {100.0f, 80.0f, 120.0f, 100.0f, NAN};
+  for (float w : sizes) {
+    doc->layers[0]->width = w;
+    doc->applyLayout();
+  }
+  EXPECT_LE(repeatedTotalCalls, 10 * 60 * 5)
+      << "repeated layout passes on a fixed-width chain must stay linear per pass";
+
+  const int xmlDepths[] = {6, 8, 10, 12};
+  for (int xmlDepth : xmlDepths) {
+    std::string xml = "<pagx width=\"160\" height=\"60\">";
+    for (int i = 0; i < xmlDepth; i++) {
+      xml += "<Layer width=\"100\" layout=\"horizontal\" wrap=\"true\">";
+    }
+    xml += "<Layer width=\"100\" height=\"20\"/>";
+    for (int i = 0; i < xmlDepth; i++) {
+      xml += "</Layer>";
+    }
+    xml += "</pagx>";
+    auto xmlDoc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_TRUE(xmlDoc != nullptr && xmlDoc->errors.empty());
+    xmlDoc->applyLayout();
+    EXPECT_LT(xmlDoc->lastLayoutMemoHits, xmlDepth * 10)
+        << "XML-parsed single-child wrap chain memo work must stay linear at depth " << xmlDepth;
+    ASSERT_FALSE(xmlDoc->layers.empty());
+    EXPECT_NEAR(xmlDoc->layers[0]->layoutHeight, 20.0f, 0.01f);
+  }
+}
+
+#endif  // PAG_TEST_ACCESS_PRIVATE
+
 // =====================================================================================
 // Auto Layout - Container Layout - Visibility
 

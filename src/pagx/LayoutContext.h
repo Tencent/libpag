@@ -70,6 +70,11 @@ struct TextOutput {
   TextResult* runtimeResult = nullptr;
 };
 
+struct WrapSolveInputs {
+  bool crossFromContent = false;
+  bool hasMainConstraint = false;
+};
+
 LayoutResult& ResultOf(LayoutContext* context, LayoutNode& node);
 const LayoutResult& ReadResult(LayoutContext* context, const LayoutNode& node);
 
@@ -135,6 +140,18 @@ class LayoutContext {
   // callee can skip re-laying the subtree. The context is constructed fresh by every applyLayout
   // pass, so the memo dies with the pass and no cross-pass invalidation convention is needed.
   std::unordered_map<const LayoutNode*, std::pair<float, float>> layoutTargets = {};
+
+  // Per-pass wrap layout bookkeeping, cleared at the start of layoutLayers(). subtreeFlowWrap is
+  // aggregated bottom-up over in-flow children only. wrapSolveInputs carries the caller's axis
+  // constraint state into performWrapContainerLayout, wrapContentSizes returns the measured wrap
+  // content extents (including this layer's padding) without re-laying out children, and
+  // wrapNaturalCrossCache memoizes pure read-only natural cross estimates by (child, targetMain)
+  // separately from the final-geometry layoutTargets memo.
+  std::unordered_map<const LayoutNode*, bool> subtreeFlowWrap = {};
+  std::unordered_map<const LayoutNode*, WrapSolveInputs> wrapSolveInputs = {};
+  std::unordered_map<const LayoutNode*, std::pair<float, float>> wrapContentSizes = {};
+  std::unordered_map<const LayoutNode*, std::vector<std::pair<float, float>>>
+      wrapNaturalCrossCache = {};
 
   // How many setLayoutSize calls the memo above short-circuited in this pass. The engine never
   // reads it: it exists so the layout-memo test can assert the memo is actually hit, instead of

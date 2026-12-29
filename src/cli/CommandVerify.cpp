@@ -2579,7 +2579,6 @@ static void DetectContainerOverflow(const Layer* parentLayer,
 
   if (parentLayer->wrap) {
     std::vector<float> itemMains;
-    bool hasFlex = false;
     for (auto* child : parentLayer->children) {
       if (!child->includeInLayout) {
         continue;
@@ -2591,39 +2590,45 @@ static void DetectContainerOverflow(const Layer* parentLayer,
       } else if (!std::isnan(childPercentMain)) {
         itemMains.push_back(std::max(0.0f, std::ceil(availableMain * childPercentMain / 100.0f)));
       } else if (child->flex > 0) {
-        hasFlex = true;
+        // Flex items without explicit main size occupy zero for line breaking, keeping their gaps.
+        itemMains.push_back(0.0f);
       } else {
         auto childBounds = child->layoutBounds();
-        itemMains.push_back(horizontal ? childBounds.width : childBounds.height);
+        float measured = horizontal ? childBounds.width : childBounds.height;
+        itemMains.push_back(std::isfinite(measured) ? measured : 0.0f);
       }
     }
-    if (hasFlex) {
-      return;
-    }
     std::vector<std::pair<size_t, size_t>> lines;
-    float usedMain = 0.0f;
-    float safeAvailableMain = std::max(0.0f, availableMain);
+    double usedItemsMain = 0.0;
+    size_t lineItemCount = 0;
+    double safeAvailableMain = static_cast<double>(std::max(0.0f, availableMain));
+    static constexpr double WRAP_MAIN_EPSILON = 1e-4;
     for (size_t i = 0; i < itemMains.size(); i++) {
-      float itemMain = itemMains[i];
-      if (lines.empty() || usedMain + parentLayer->gap + itemMain > safeAvailableMain) {
+      double itemMain = std::isfinite(itemMains[i]) ? static_cast<double>(itemMains[i]) : 0.0;
+      double nextMain =
+          usedItemsMain + static_cast<double>(parentLayer->gap) * lineItemCount + itemMain;
+      if (lines.empty() || nextMain > safeAvailableMain + WRAP_MAIN_EPSILON) {
         lines.emplace_back(i, 1);
-        usedMain = itemMain;
+        usedItemsMain = itemMain;
+        lineItemCount = 1;
       } else {
         lines.back().second += 1;
-        usedMain += parentLayer->gap + itemMain;
+        usedItemsMain += itemMain;
+        lineItemCount += 1;
       }
     }
     static constexpr float WRAP_TOLERANCE = 0.5f;
     for (const auto& lineRange : lines) {
       size_t start = lineRange.first;
       size_t count = lineRange.second;
-      float lineSum = 0.0f;
+      double lineSum = 0.0;
       for (size_t k = 0; k < count; k++) {
         lineSum += itemMains[start + k];
       }
-      float lineGapSum = parentLayer->gap * static_cast<float>(count > 1 ? count - 1 : 0);
-      float lineRequired = lineSum + lineGapSum;
-      if (lineRequired > availableMain + WRAP_TOLERANCE) {
+      double lineGapSum =
+          static_cast<double>(parentLayer->gap) * static_cast<double>(count > 1 ? count - 1 : 0);
+      double lineRequired = lineSum + lineGapSum;
+      if (lineRequired > static_cast<double>(availableMain) + WRAP_TOLERANCE) {
         AddDiagnostic(diagnostics, parentLayer->sourceLine,
                       "children overflow parent: wrapped line total " +
                           std::to_string(static_cast<int>(lineRequired)) + "px exceeds available " +

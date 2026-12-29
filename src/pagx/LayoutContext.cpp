@@ -201,6 +201,10 @@ std::vector<TextElement> LayoutContext::makeTextElements(const std::vector<Text*
 
 void LayoutContext::layoutLayers(const std::vector<Layer*>& layers, float containerW,
                                  float containerH) {
+  subtreeFlowWrap.clear();
+  wrapSolveInputs.clear();
+  wrapContentSizes.clear();
+  wrapNaturalCrossCache.clear();
   for (auto* layer : layers) {
     static_cast<LayoutNode*>(layer)->updateSize(this);
   }

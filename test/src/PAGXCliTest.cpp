@@ -2744,6 +2744,57 @@ CLI_TEST(PAGXCliTest, Layout_WrapOverflowAndIneffectiveVerify) {
   EXPECT_EQ(RunWrapVerifyXml(wrapOff, "verify_wrap_off_hint.pagx", &err), 0) << err;
 }
 
+CLI_TEST(PAGXCliTest, Verify_WrapFlexSiblingStillReportsOversizedFixedItem) {
+  std::string err;
+  std::string overflowFlex =
+      "<pagx width=\"320\" height=\"320\"><Layer id=\"wrap\" layout=\"horizontal\" wrap=\"true\" "
+      "width=\"140\" height=\"100\" padding=\"20\" alignment=\"start\"><Layer id=\"A\" "
+      "width=\"110\" height=\"20\"><Rectangle width=\"100%\" height=\"100%\"/><Fill "
+      "color=\"#FF0000\"/></Layer><Layer id=\"B\" flex=\"1\" height=\"20\"><Rectangle "
+      "width=\"100%\" "
+      "height=\"100%\"/><Fill color=\"#00FF00\"/></Layer></Layer></pagx>";
+  err.clear();
+  EXPECT_EQ(RunWrapVerifyXml(overflowFlex, "verify_wrap_overflow_flex.pagx", &err), 1) << err;
+  EXPECT_NE(err.find("children overflow parent"), std::string::npos) << err;
+  EXPECT_NE(err.find("oversized item"), std::string::npos) << err;
+
+  std::string overflowAlone =
+      "<pagx width=\"320\" height=\"320\"><Layer id=\"wrap\" layout=\"horizontal\" wrap=\"true\" "
+      "width=\"140\" height=\"100\" padding=\"20\" alignment=\"start\"><Layer id=\"A\" "
+      "width=\"110\" height=\"20\"><Rectangle width=\"100%\" height=\"100%\"/><Fill "
+      "color=\"#FF0000\"/></Layer></Layer></pagx>";
+  err.clear();
+  EXPECT_EQ(RunWrapVerifyXml(overflowAlone, "verify_wrap_overflow_alone.pagx", &err), 1) << err;
+  EXPECT_NE(err.find("oversized item"), std::string::npos) << err;
+
+  // Fixed items that fit once flex siblings take their shares must not be flagged, nor pure flex.
+  std::string normalFlex =
+      "<pagx width=\"320\" height=\"180\"><Layer id=\"wrap\" layout=\"horizontal\" wrap=\"true\" "
+      "width=\"140\" height=\"100\" padding=\"20\" gap=\"10\"><Layer width=\"60\" height=\"20\"/>"
+      "<Layer flex=\"1\" height=\"20\"/></Layer></pagx>";
+  err.clear();
+  EXPECT_EQ(RunWrapVerifyXml(normalFlex, "verify_wrap_normal_flex.pagx", &err), 0) << err;
+  EXPECT_TRUE(err.empty()) << err;
+
+  std::string pureFlex =
+      "<pagx width=\"320\" height=\"180\"><Layer id=\"wrap\" layout=\"horizontal\" wrap=\"true\" "
+      "width=\"140\" height=\"100\" padding=\"20\" gap=\"10\"><Layer flex=\"1\" height=\"20\"/>"
+      "<Layer flex=\"2\" height=\"20\"/></Layer></pagx>";
+  err.clear();
+  EXPECT_EQ(RunWrapVerifyXml(pureFlex, "verify_wrap_pure_flex.pagx", &err), 0) << err;
+  EXPECT_TRUE(err.empty()) << err;
+
+  // Legal wrap that separates two 80px fixed items around a flex sibling stays clean.
+  std::string legalFlexWrap =
+      "<pagx width=\"320\" height=\"180\"><Layer id=\"wrap\" layout=\"horizontal\" wrap=\"true\" "
+      "width=\"140\" height=\"100\" padding=\"20\" gap=\"10\" lineGap=\"10\"><Layer width=\"80\" "
+      "height=\"20\"/><Layer width=\"80\" height=\"20\"/><Layer flex=\"1\" "
+      "height=\"20\"/></Layer></pagx>";
+  err.clear();
+  EXPECT_EQ(RunWrapVerifyXml(legalFlexWrap, "verify_wrap_legal_flex.pagx", &err), 0) << err;
+  EXPECT_TRUE(err.empty()) << err;
+}
+
 CLI_TEST(PAGXCliTest, Layout_Overlap) {
   auto path = TestResourcePath("layout_overlap.pagx");
   auto ret = CallRun(pagx::cli::RunLayout, {"layout", path});

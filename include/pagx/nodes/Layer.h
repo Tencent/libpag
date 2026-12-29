@@ -443,8 +443,7 @@ class Layer : public Node, public LayoutNode {
   Layer() = default;
 
   void performContainerLayout(LayoutContext* context);
-  void performWrapContainerLayout(LayoutContext* context, float* contentMainSize,
-                                  float* contentCrossSize);
+  void performWrapContainerLayout(LayoutContext* context);
   void updateScrollRect();
   void updateScrollRect(LayoutContext* context);
 
