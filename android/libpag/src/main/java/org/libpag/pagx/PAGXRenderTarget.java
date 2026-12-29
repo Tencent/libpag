@@ -24,6 +24,7 @@ public final class PAGXRenderTarget {
 
     private static final long SNAPSHOT_TIMEOUT_MS = 5000;
     private static final long IDLE_DEVICE_TIMEOUT_MS = 30000;
+    private static volatile long testFirstFrameDelay = 0;
 
     private static final Runnable RELEASE_IDLE_DEVICE = new Runnable() {
         @Override
@@ -96,6 +97,56 @@ public final class PAGXRenderTarget {
      */
     static void setTestForceTargetCreationFailure(boolean force) {
         nativeSetTestForceTargetCreationFailure(force);
+    }
+
+    /**
+     * Makes the first frame of every target created from now on take the given number of
+     * milliseconds to draw, so that a test can check where the clock of the default timeline
+     * starts. Zero draws at the usual speed.
+     */
+    static void setTestFirstFrameDelay(long milliseconds) {
+        testFirstFrameDelay = milliseconds > 0 ? milliseconds : 0;
+        nativeSetTestFirstFrameDelay(testFirstFrameDelay);
+    }
+
+    static long testFirstFrameDelay() {
+        return testFirstFrameDelay;
+    }
+
+    /**
+     * Returns the progress of the default timeline right after the first advance that followed
+     * the first frame, or -1 when that advance has not been made yet.
+     */
+    double firstAdvanceProgress() {
+        final long handle = nativeContext;
+        if (handle == 0) {
+            return -1;
+        }
+        Object result = PAGXRenderThread.postAndWaitQuery(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                return nativeGetFirstAdvanceProgress(handle);
+            }
+        });
+        return result instanceof Double ? (Double) result : -1;
+    }
+
+    /**
+     * Returns the progress of the default timeline of the first frame the target drew, or -1
+     * when the target has not drawn a frame yet.
+     */
+    double firstFrameProgress() {
+        final long handle = nativeContext;
+        if (handle == 0) {
+            return -1;
+        }
+        Object result = PAGXRenderThread.postAndWaitQuery(new PAGXRenderThread.Task() {
+            @Override
+            public Object run() {
+                return nativeGetFirstFrameProgress(handle);
+            }
+        });
+        return result instanceof Double ? (Double) result : -1;
     }
 
     /**
@@ -690,6 +741,12 @@ public final class PAGXRenderTarget {
     private static native void nativeSetTestForceDeviceFailure(boolean force);
 
     private static native void nativeSetTestForceTargetCreationFailure(boolean force);
+
+    private static native void nativeSetTestFirstFrameDelay(long milliseconds);
+
+    private static native double nativeGetFirstFrameProgress(long nativeContext);
+
+    private static native double nativeGetFirstAdvanceProgress(long nativeContext);
 
     private static native void nativeReleaseWindowSurface(long nativeContext);
 

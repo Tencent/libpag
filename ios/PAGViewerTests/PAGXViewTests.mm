@@ -1407,6 +1407,36 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
                    width:MotionWidth];
 }
 
+- (void)testTimelineStartsAtFirstFrame {
+  PAGXView.testFirstFrameDelay = 0.3;
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self onceSpec];
+  __block double progressAtFirstFrame = -1;
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    progressAtFirstFrame = view.testFirstFrameProgress;
+    [firstFrame fulfill];
+  };
+  @try {
+    [self.hostView addSubview:view];
+    [self waitForExpectations:@[ firstFrame ] timeout:10];
+    XCTAssertEqual(progressAtFirstFrame, 0.0, @"The first frame is past the start of the timeline.");
+    // The first advance after the first frame is one frame interval, not the time the slow
+    // first draw took.
+    double first = -1;
+    NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+    while (first < 0 && deadline.timeIntervalSinceNow > 0) {
+      first = view.testFirstAdvanceProgress;
+      [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    XCTAssertGreaterThan(first, 0.0, @"The timeline never advanced after the first frame.");
+    XCTAssertLessThan(first, 0.1, @"The timeline skipped the opening after the first frame.");
+  } @finally {
+    PAGXView.testFirstFrameDelay = 0;
+  }
+}
+
 - (void)testAutoPlayOff {
   PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
   view.contentScaleFactor = 1;

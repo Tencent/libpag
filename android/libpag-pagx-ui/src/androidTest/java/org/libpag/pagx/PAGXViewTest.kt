@@ -138,6 +138,12 @@ class PAGXViewTest {
         private const val BLUE = 0xFF2D6CDF.toInt()
         private const val WHITE = 0xFFFFFFFF.toInt()
         private const val FREEZE_WAIT_MS = 600L
+        // The first frame is slowed down so that a timeline that counted the draw towards its
+        // clock would be far past the start by the time the frame is shown.
+        private const val FIRST_FRAME_DELAY_MS = 300L
+        // The half-second timeline of once.pag advances at most one frame interval of 16.7 ms on
+        // its first step.
+        private const val FIRST_FRAME_PROGRESS_LIMIT = 0.1
 
         // The playback samples move a square between MoverStartX and MoverEndX in half a second.
         // A ping-pong timeline needs twice that for one full period.
@@ -1118,6 +1124,47 @@ class PAGXViewTest {
             awaitPlaybackEnd(ended, 2)
             val again = awaitPixel(view!!, MOTION_WIDTH, MOTION_HEIGHT, MOVER_END_X + 1, MOVER_ROW_Y, RED)
             assertEquals("The square did not stop again.", RED, again.getPixel(MOVER_END_X + 1, MOVER_ROW_Y))
+        }
+    }
+
+    @Test
+    fun timeline_starts_at_first_frame() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val viewContext = instrumentation.context
+        val firstFrame = CountDownLatch(1)
+        var view: PAGXView? = null
+        PAGXView.testFirstFrameDelay = FIRST_FRAME_DELAY_MS
+        try {
+            ActivityScenario.launch(PAGXViewTestActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    val pagxView = PAGXView(viewContext)
+                    pagxView.setSpec(onceSpec())
+                    pagxView.setOnFirstFrameListener { firstFrame.countDown() }
+                    activity.content.addView(
+                        pagxView,
+                        FrameLayout.LayoutParams(MOTION_WIDTH, MOTION_HEIGHT)
+                    )
+                    view = pagxView
+                }
+                assertTrue("The first frame was not drawn.", firstFrame.await(10, TimeUnit.SECONDS))
+                // The first frame shows the start of the timeline and the slow draw before it does
+                // not count towards the clock.
+                assertEquals(
+                    "The first frame is past the start of the timeline.",
+                    0.0,
+                    view!!.testFirstFrameProgress,
+                    0.0
+                )
+                // The first advance after the first frame is one frame interval, not the time the
+                // slow first draw took.
+                val first = awaitFirstAdvanceProgress(view!!)
+                assertTrue(
+                    "The timeline skipped the opening after the first frame: " + first,
+                    first > 0.0 && first < FIRST_FRAME_PROGRESS_LIMIT
+                )
+            }
+        } finally {
+            PAGXView.testFirstFrameDelay = 0
         }
     }
 
@@ -3740,6 +3787,18 @@ class PAGXViewTest {
             Thread.sleep(50)
         }
         return last ?: throw AssertionError("The view never rendered any content.")
+    }
+
+    private fun awaitFirstAdvanceProgress(target: PAGXView): Double {
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            val progress = target.testFirstAdvanceProgress
+            if (progress >= 0.0) {
+                return progress
+            }
+            Thread.sleep(10)
+        }
+        return -1.0
     }
 
     private fun awaitPixel(view: PAGXView, width: Int, height: Int, x: Int, y: Int, expected: Int): Bitmap {

@@ -19,6 +19,8 @@
 #include <android/bitmap.h>
 #include <android/native_window_jni.h>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include "../JNIHelper.h"
 #include "PAGXJNI.h"
 #include "PAGXRuntime.h"
@@ -34,9 +36,29 @@
 
 namespace {
 std::atomic<bool> testForceTargetCreationFailure{false};
-}
+std::atomic<int64_t> testFirstFrameDelayMs{0};
+// The longest step the clock of the default timeline takes on its first advance, so that a slow
+// first draw never skips the opening frames of the timeline.
+constexpr int64_t FIRST_ADVANCE_LIMIT_US = 16667;
+}  // namespace
 
 namespace pagx {
+
+double TimelineProgress(const pagx::PAGXRenderTargetHandle* handle) {
+  if (handle == nullptr || handle->scene == nullptr) {
+    return 0;
+  }
+  auto timeline = handle->scene->getDefaultTimeline();
+  if (timeline == nullptr || timeline->type() != pagx::TimelineType::Animation) {
+    return 0;
+  }
+  auto animation = std::static_pointer_cast<pagx::PAGAnimation>(timeline);
+  auto duration = animation->duration();
+  if (duration <= 0) {
+    return 0;
+  }
+  return static_cast<double>(animation->currentTime()) / static_cast<double>(duration);
+}
 
 namespace {
 
@@ -202,6 +224,9 @@ PAG_API jboolean JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeAttachSurfa
     return JNI_FALSE;
   }
   handle->firstFrameDelivered = false;
+  handle->firstAdvancePending = false;
+  handle->firstFrameProgress = -1;
+  handle->firstAdvanceProgress = -1;
   return JNI_TRUE;
 }
 
@@ -268,6 +293,9 @@ Java_org_libpag_pagx_PAGXRenderTarget_nativeDetachSurface(JNIEnv*, jclass, jlong
   handle->drawable = nullptr;
   handle->needsDraw = true;
   handle->firstFrameDelivered = false;
+  handle->firstAdvancePending = false;
+  handle->firstFrameProgress = -1;
+  handle->firstAdvanceProgress = -1;
   pagx::PAGXRuntime::Get().releaseDevice();
 }
 
@@ -357,19 +385,33 @@ PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetProgress(JNI
 PAG_API jdouble JNICALL
 Java_org_libpag_pagx_PAGXRenderTarget_nativeGetProgress(JNIEnv*, jclass, jlong nativeContext) {
   auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
-  if (handle == nullptr || handle->scene == nullptr) {
+  if (handle == nullptr) {
     return 0;
   }
-  auto timeline = handle->scene->getDefaultTimeline();
-  if (timeline == nullptr || timeline->type() != pagx::TimelineType::Animation) {
-    return 0;
+  return pagx::TimelineProgress(handle);
+}
+
+PAG_API jdouble JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeGetFirstFrameProgress(
+    JNIEnv*, jclass, jlong nativeContext) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr) {
+    return -1;
   }
-  auto animation = std::static_pointer_cast<pagx::PAGAnimation>(timeline);
-  auto duration = animation->duration();
-  if (duration <= 0) {
-    return 0;
+  return handle->firstFrameProgress;
+}
+
+PAG_API jdouble JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeGetFirstAdvanceProgress(
+    JNIEnv*, jclass, jlong nativeContext) {
+  auto handle = reinterpret_cast<pagx::PAGXRenderTargetHandle*>(nativeContext);
+  if (handle == nullptr) {
+    return -1;
   }
-  return static_cast<double>(animation->currentTime()) / static_cast<double>(duration);
+  return handle->firstAdvanceProgress;
+}
+
+PAG_API void JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeSetTestFirstFrameDelay(
+    JNIEnv*, jclass, jlong milliseconds) {
+  testFirstFrameDelayMs.store(milliseconds > 0 ? milliseconds : 0);
 }
 
 PAG_API jboolean JNICALL
@@ -500,7 +542,19 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeBeginFrame(
     return 0;
   }
   int result = 0;
-  if (handle->advances && handle->playing) {
+  // The clock of the default timeline starts at the first frame: nothing advances before that
+  // frame has been drawn, and its first step is capped at one frame interval so that a slow
+  // first draw does not skip the opening of the animation.
+  if (handle->advances && handle->playing && !handle->firstFrameDelivered) {
+    // The first frame shows the start of the timeline; the clock starts once it has been drawn.
+    result |= 2;
+  } else if (handle->advances && handle->playing) {
+    if (handle->firstAdvancePending) {
+      handle->firstAdvancePending = false;
+      if (deltaMicroseconds > FIRST_ADVANCE_LIMIT_US) {
+        deltaMicroseconds = FIRST_ADVANCE_LIMIT_US;
+      }
+    }
     // PAGScene::advanceAndApply() only drives the animations that play automatically inside
     // compositions; the top-level default timeline has to be advanced by its host. It runs first
     // because the scene derives its time-locked mounts from the default timeline's clock.
@@ -508,6 +562,9 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeBeginFrame(
                                        handle->scene->timeStretchRate());
     auto ended = handle->playback.advanceTimeline(handle->scene, scaled);
     handle->scene->advanceAndApply(deltaMicroseconds);
+    if (handle->firstAdvanceProgress < 0) {
+      handle->firstAdvanceProgress = pagx::TimelineProgress(handle);
+    }
     if (ended) {
       // The timeline holds its last frame, so no further frame is needed until the host plays it
       // again.
@@ -534,6 +591,12 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeDrawFrame(JNIEn
   auto needsRedraw = windowDrawable != nullptr && windowDrawable->consumeRedraw();
   if (handle->needsDraw || needsRedraw || handle->frameContentChanged) {
     pagx::ApplyDisplay(handle);
+    if (!handle->firstFrameDelivered) {
+      auto delay = testFirstFrameDelayMs.load();
+      if (delay > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+      }
+    }
     if (handle->scene->draw(handle->surface)) {
       handle->needsDraw = false;
       handle->drawCount++;
@@ -543,6 +606,8 @@ PAG_API jint JNICALL Java_org_libpag_pagx_PAGXRenderTarget_nativeDrawFrame(JNIEn
       }
       if (!handle->firstFrameDelivered) {
         handle->firstFrameDelivered = true;
+        handle->firstAdvancePending = true;
+        handle->firstFrameProgress = pagx::TimelineProgress(handle);
         result |= 1;
       }
       // Only the target that owns the clock samples the slot layers, so that several windows of

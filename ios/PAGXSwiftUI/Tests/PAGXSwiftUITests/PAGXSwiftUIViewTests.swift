@@ -293,6 +293,38 @@ final class PAGXSwiftUIViewTests: XCTestCase {
                        "The square left a trace on its first frame.")
     }
 
+    /// The clock of the default timeline starts at the first frame: a slow first draw does not
+    /// push the timeline past its opening, and the first frame shows progress 0.
+    func testTimelineStartsAtFirstFrame() {
+        var firstFrames = 0
+        var errors: [String] = []
+        let root = PAGXView(Self.onceSpec(),
+                            onFirstFrame: { firstFrames += 1 },
+                            onError: { code, message in
+                                errors.append(String(code) + ":" + message)
+                            })
+            .frame(width: OnceWidth, height: OnceHeight)
+        PAGXUIView.testFirstFrameDelay = 0.3
+        defer { PAGXUIView.testFirstFrameDelay = 0 }
+        let controller = hostInWindow(root, frame: CGRect(x: 0, y: 0, width: OnceWidth, height: OnceHeight))
+        awaitFirstFrame(firstFrames: { firstFrames }, errorText: { errors.joined(separator: ",") })
+        guard let island = Self.findIsland(in: controller.view) else {
+            return XCTFail("The hosted view has no island.")
+        }
+        XCTAssertEqual(island.testFirstFrameProgress, 0.0, accuracy: 0.0,
+                       "The first frame is past the start of the timeline.")
+        // The first advance after the first frame is one frame interval, not the time the slow
+        // first draw took.
+        var first = -1.0
+        let deadline = Date(timeIntervalSinceNow: AwaitTimeout)
+        while first < 0 && Date() < deadline {
+            first = island.testFirstAdvanceProgress
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertGreaterThan(first, 0.0, "The timeline never advanced after the first frame.")
+        XCTAssertLessThan(first, 0.1, "The timeline skipped the opening after the first frame.")
+    }
+
     // MARK: - Samples
 
     /// The repository root, derived from the path of this file.

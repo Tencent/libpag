@@ -79,6 +79,10 @@ class PAGXComposeViewTest {
         private const val AWAIT_TIMEOUT_MS = 10000L
         // The default timeline of once.pag lasts 30 frames at 60 frames per second.
         private const val ONCE_DURATION_MS = 500L
+        // The first frame is slowed down so that a timeline that counted the draw towards its
+        // clock would be far past the start by the time the frame is shown.
+        private const val FIRST_FRAME_DELAY_MS = 300L
+        private const val FIRST_FRAME_PROGRESS_LIMIT = 0.1
 
         private const val ROLES_WIDTH = 375
         private const val ROLES_HEIGHT = 200
@@ -651,6 +655,35 @@ class PAGXComposeViewTest {
         assertEquals("The end was reported more than once.", 1, ended.get())
     }
 
+    /**
+     * The clock of the default timeline starts at the first frame: a slow first draw does not push
+     * the timeline past its opening, and the first frame shows progress 0.
+     */
+    @Test
+    fun compose_timeline_starts_at_first_frame() {
+        val firstFrames = AtomicInteger(0)
+        org.libpag.pagx.PAGXView.testFirstFrameDelay = FIRST_FRAME_DELAY_MS
+        try {
+            rule.setContent {
+                PAGXView(
+                    spec = onceSpec(),
+                    modifier = Modifier.size(ROLES_WIDTH.dp, ROLES_HEIGHT.dp),
+                    onFirstFrame = { firstFrames.incrementAndGet() }
+                )
+            }
+            awaitFirstFrame(firstFrames)
+            // The first advance after the first frame is one frame interval, not the time the
+            // slow first draw took.
+            val first = awaitFirstAdvanceProgress()
+            assertTrue(
+                "The timeline skipped the opening after the first frame: " + first,
+                first > 0.0 && first < FIRST_FRAME_PROGRESS_LIMIT
+            )
+        } finally {
+            org.libpag.pagx.PAGXView.testFirstFrameDelay = 0
+        }
+    }
+
     @Test
     fun compose_release() {
         val shown = mutableStateOf(true)
@@ -772,6 +805,23 @@ class PAGXComposeViewTest {
             "Timed out waiting for the tint color " + Integer.toHexString(expected) +
                 ": the last one was " + Integer.toHexString(last) + "."
         )
+    }
+
+    private fun awaitFirstAdvanceProgress(): Double {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val deadline = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            val holder = arrayOfNulls<Double>(1)
+            instrumentation.runOnMainSync {
+                holder[0] = islands().firstOrNull()?.testFirstAdvanceProgress
+            }
+            val progress = holder[0]
+            if (progress != null && progress >= 0.0) {
+                return progress
+            }
+            Thread.sleep(10)
+        }
+        throw AssertionError("The timeline never advanced after the first frame.")
     }
 
     /**

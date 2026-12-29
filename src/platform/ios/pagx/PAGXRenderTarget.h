@@ -89,6 +89,30 @@ PAG_API @interface PAGXRenderTarget : NSObject
 - (void)setProgress:(double)progress;
 
 /**
+ * Makes the first frame of every target created afterwards take the given number of seconds to
+ * draw. Zero draws at the usual speed. Only for verification.
+ */
++ (void)testSetFirstFrameDelay:(NSTimeInterval)delay;
+
+/**
+ * Makes the first frame of every target created afterwards take the given delay. Only for
+ * verification.
+ */
++ (NSTimeInterval)testFirstFrameDelay;
+
+/**
+ * Returns the default-timeline progress of the first frame the target drew, or -1 when no frame
+ * has been drawn yet. Only for verification.
+ */
+- (double)testFirstFrameProgress;
+
+/**
+ * Returns the default-timeline progress right after the first advance that followed the first
+ * frame, or -1 when that advance has not been made yet. Only for verification.
+ */
+- (double)testFirstAdvanceProgress;
+
+/**
  * Returns the layer's layout rectangle mapped into surface coordinates, or CGRectNull if the
  * query could not be completed.
  */

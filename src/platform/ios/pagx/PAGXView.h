@@ -172,6 +172,24 @@ NS_SWIFT_NAME(PAGXUIView)
  */
 @property(class, nonatomic, strong, nullable) NSNumber* testFreezeProgress;
 
+/**
+ * Makes the first frame of every view drawn afterwards take the given number of seconds to draw.
+ * Zero draws at the usual speed. Only for verification.
+ */
+@property(class, nonatomic) NSTimeInterval testFirstFrameDelay;
+
+/**
+ * Returns the default-timeline progress of the first frame the view drew, or -1 when no frame has
+ * been drawn yet. Only for verification.
+ */
+@property(nonatomic, readonly) double testFirstFrameProgress;
+
+/**
+ * Returns the default-timeline progress right after the first advance that followed the first
+ * frame, or -1 when that advance has not been made yet. Only for verification.
+ */
+@property(nonatomic, readonly) double testFirstAdvanceProgress;
+
 @end
 
 NS_ASSUME_NONNULL_END

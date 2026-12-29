@@ -26,7 +26,9 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <memory>
+#include <thread>
 #include "PAGXInternal.h"
 #include "PAGXRuntime.h"
 #include "pagx/PAGAnimation.h"
@@ -39,6 +41,7 @@
 #include "pagx/runtime/SlotVisibilityTracker.h"
 
 static std::atomic<bool> testForceTargetCreationFailure{false};
+static std::atomic<int64_t> testFirstFrameDelayMs{0};
 
 #ifdef TGFX_USE_METAL
 #include "platform/cocoa/pagx/MetalLayerDrawable.h"
@@ -51,6 +54,23 @@ namespace {
 
 constexpr int64_t QueryTimeoutMilliseconds = 50;
 constexpr int64_t SnapshotTimeoutMilliseconds = 5000;
+
+// The progress of the default timeline when the target last read it. Must run on the render queue.
+double TimelineProgress(const std::shared_ptr<pagx::PAGScene>& scene) {
+  if (scene == nullptr) {
+    return 0;
+  }
+  auto timeline = scene->getDefaultTimeline();
+  if (timeline == nullptr || timeline->type() != pagx::TimelineType::Animation) {
+    return 0;
+  }
+  auto animation = std::static_pointer_cast<pagx::PAGAnimation>(timeline);
+  auto duration = animation->duration();
+  if (duration <= 0) {
+    return 0;
+  }
+  return static_cast<double>(animation->currentTime()) / static_cast<double>(duration);
+}
 
 pagx::PAGRenderMode ToRenderMode(int renderMode) {
   switch (renderMode) {
@@ -163,6 +183,8 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   BOOL _needsDraw;
   BOOL _drawPending;
   BOOL _firstFrameDelivered;
+  double _firstFrameProgress;
+  double _firstAdvanceProgress;
   // Whether the view that owns this target is visible. A target that is not visible neither
   // advances nor draws, and a memory warning releases its window surface and keeps its scene. The
   // flag is written as soon as the view reports it, so frames that are already queued on the render
@@ -194,6 +216,8 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     _siblingTargets = [NSHashTable weakObjectsHashTable];
     _visible.store(true);
     _windowReleased = NO;
+    _firstFrameProgress = -1;
+    _firstAdvanceProgress = -1;
     RegisterTarget(self);
     // An asset that declares a default timeline plays on its own; a static asset never asks for
     // frames. The view overrides this once the host calls play or pause.
@@ -425,6 +449,8 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     self->_needsDraw = YES;
     self->_drawPending = YES;
     self->_firstFrameDelivered = NO;
+    self->_firstFrameProgress = -1;
+    self->_firstAdvanceProgress = -1;
     [self drawIfNeeded];
     if (self->_playing) {
       [self startDisplayLink];
@@ -768,6 +794,31 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   testForceTargetCreationFailure.store(force);
 }
 
++ (void)testSetFirstFrameDelay:(NSTimeInterval)seconds {
+  auto milliseconds = static_cast<int64_t>(seconds * 1000);
+  testFirstFrameDelayMs.store(milliseconds > 0 ? milliseconds : 0);
+}
+
++ (NSTimeInterval)testFirstFrameDelay {
+  return static_cast<NSTimeInterval>(testFirstFrameDelayMs.load()) / 1000.0;
+}
+
+- (double)testFirstFrameProgress {
+  __block double progress = -1;
+  auto scene = _scene;
+  RunOnRenderQueueWithTimeout(^{
+    progress = TimelineProgress(scene);
+  });
+  if (_firstFrameDelivered) {
+    progress = _firstFrameProgress;
+  }
+  return progress;
+}
+
+- (double)testFirstAdvanceProgress {
+  return _firstAdvanceProgress;
+}
+
 - (void)setDrawHandler:(nullable void (^)(void))handler {
   _drawHandler = [handler copy];
 }
@@ -859,6 +910,12 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     return;
   }
   [self applyDisplay];
+  if (!_firstFrameDelivered) {
+    auto delay = testFirstFrameDelayMs.load();
+    if (delay > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    }
+  }
   if (!_scene->draw(_surface)) {
     return;
   }
@@ -873,6 +930,7 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   }
   if (!_firstFrameDelivered) {
     _firstFrameDelivered = YES;
+    _firstFrameProgress = TimelineProgress(_scene);
     auto handler = _firstFrameHandler;
     if (handler != nil) {
       dispatch_async(dispatch_get_main_queue(), handler);
@@ -916,7 +974,10 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     if (pagx::PAGXRuntime::Get().isBackgrounded() || !self->_visible) {
       return;
     }
-    if (self->_advances && self->_scene != nullptr && self->_surface != nullptr) {
+    // The clock of the default timeline starts at the first frame: ticks that arrive before that
+    // frame has been drawn do not advance the timeline.
+    if (self->_advances && self->_scene != nullptr && self->_surface != nullptr &&
+        self->_firstFrameDelivered) {
       // PAGScene::advanceAndApply() only drives the animations that play automatically inside
       // compositions; the top-level default timeline has to be advanced by its host. It runs first
       // because the scene derives its time-locked mounts from the default timeline's clock.
@@ -924,6 +985,9 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
           static_cast<int64_t>(static_cast<double>(delta) * self->_scene->timeStretchRate());
       auto ended = self->_playback.advanceTimeline(self->_scene, scaled);
       self->_scene->advanceAndApply(delta);
+      if (self->_firstAdvanceProgress < 0) {
+        self->_firstAdvanceProgress = TimelineProgress(self->_scene);
+      }
       if (ended) {
         // The timeline holds its last frame, so no further frame is needed until the host plays it
         // again.

@@ -82,6 +82,9 @@ struct PAGXRenderTargetHandle {
   bool drawPending = false;
   bool frameContentChanged = false;
   bool firstFrameDelivered = false;
+  bool firstAdvancePending = false;
+  double firstFrameProgress = -1;
+  double firstAdvanceProgress = -1;
 };
 
 /**

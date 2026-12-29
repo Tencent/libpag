@@ -96,6 +96,17 @@ class PAGXView @JvmOverloads constructor(
             set(value) {
                 PAGXRenderView.testFreezeProgress = value
             }
+
+        /**
+         * Makes the first frame of every view loaded afterwards take the given number of
+         * milliseconds to draw. Zero draws at the usual speed. Only for verification.
+         */
+        @JvmStatic
+        var testFirstFrameDelay: Long
+            get() = PAGXRenderView.testFirstFrameDelay
+            set(value) {
+                PAGXRenderView.testFirstFrameDelay = value
+            }
     }
 
     /**

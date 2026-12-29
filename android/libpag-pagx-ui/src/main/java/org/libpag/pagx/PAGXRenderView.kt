@@ -146,6 +146,17 @@ open class PAGXRenderView : ViewGroup {
         @JvmStatic
         var testFreezeProgress: Double? = null
 
+        /**
+         * Makes the first frame of every view loaded afterwards take the given number of
+         * milliseconds to draw. Zero draws at the usual speed. Only for verification.
+         */
+        @JvmStatic
+        var testFirstFrameDelay: Long
+            get() = PAGXRenderTarget.testFirstFrameDelay()
+            set(value) {
+                PAGXRenderTarget.setTestFirstFrameDelay(value)
+            }
+
         private val loader = Executors.newSingleThreadExecutor()
         private val mainHandler = Handler(Looper.getMainLooper())
         private var maxTextureSize = 0
@@ -340,6 +351,20 @@ open class PAGXRenderView : ViewGroup {
             playbackProgress = value
             driverTarget()?.setProgress(value)
         }
+
+    /**
+     * The progress of the default timeline of the first frame the island drew, or -1 when no frame
+     * has been drawn yet. Only for verification.
+     */
+    val testFirstFrameProgress: Double
+        get() = driverTarget()?.firstFrameProgress() ?: -1.0
+
+    /**
+     * The progress of the default timeline right after the first advance that followed the first
+     * frame, or -1 when that advance has not been made yet. Only for verification.
+     */
+    val testFirstAdvanceProgress: Double
+        get() = driverTarget()?.firstAdvanceProgress() ?: -1.0
 
     /**
      * Zero follows the loop setting of the asset; a positive value overrides it.

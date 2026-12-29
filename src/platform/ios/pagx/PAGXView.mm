@@ -342,6 +342,22 @@ static NSNumber* _testFreezeProgress = nil;
   _testFreezeProgress = testFreezeProgress;
 }
 
++ (NSTimeInterval)testFirstFrameDelay {
+  return [PAGXRenderTarget testFirstFrameDelay];
+}
+
++ (void)setTestFirstFrameDelay:(NSTimeInterval)delay {
+  [PAGXRenderTarget testSetFirstFrameDelay:delay];
+}
+
+- (double)testFirstFrameProgress {
+  return [[self queryTarget] testFirstFrameProgress];
+}
+
+- (double)testFirstAdvanceProgress {
+  return [[self queryTarget] testFirstAdvanceProgress];
+}
+
 - (instancetype)initWithFrame:(CGRect)frame {
   self = [super initWithFrame:frame];
   if (self) {
