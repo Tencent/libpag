@@ -22469,11 +22469,10 @@ PAGX_TEST(PAGXSVGTest, SVGImport_PlainExplicitKeyTimesKeepZeroAndEndKeys) {
   EXPECT_NEAR(alpha->keyframes[2].value, 1.0f, 1e-4f);
 }
 
-// A sized transparent Frame emits a standard nested <svg> viewport carrying its authored dimensions
-// and round-trips them without any data-pagx-* metadata; unsized pass-through groups stay plain
-// containers without a viewport, and a sized single-shape layer keeps its <svg> wrapper instead of
-// folding the id onto the shape.
-PAGX_TEST(PAGXSVGTest, SVGExport_FrameLayerSizeNestedSvgRoundTrip) {
+// Layer width/height is layout metadata and emits no nested <svg> viewport or data-pagx-*
+// metadata: a sized Frame with a single child flattens to its child's shape, unsized pass-through
+// groups stay plain containers, and a sized single-shape layer folds its id onto the shape.
+PAGX_TEST(PAGXSVGTest, SVGExport_FrameLayerSizeFlattensWithoutNestedSvg) {
   auto doc = pagx::PAGXDocument::Make(200, 100);
   auto* frame = doc->makeNode<pagx::Layer>("frame");
   frame->width = 200;
@@ -22489,12 +22488,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FrameLayerSizeNestedSvgRoundTrip) {
   auto svg = pagx::SVGExporter::ToSVG(*doc);
   ASSERT_FALSE(svg.empty());
   EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
-  auto frameOpen = FindSvgOpenTag(svg, "svg", "id=\"frame\"");
-  ASSERT_FALSE(frameOpen.empty()) << svg;
-  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "width"), "200") << svg;
-  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "height"), "100") << svg;
-  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "overflow"), "visible") << svg;
-  EXPECT_TRUE(FindSvgOpenTag(svg, "g", "id=\"frame\"").empty()) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<svg"), 1u) << svg;
+  EXPECT_EQ(svg.find("overflow="), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("<g"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("id=\"frame\""), std::string::npos) << svg;
+  EXPECT_FALSE(FindSvgOpenTag(svg, "rect", "id=\"child\"").empty()) << svg;
 
   auto loaded = pagx::SVGImporter::ParseString(svg);
   ASSERT_NE(loaded, nullptr) << svg;
@@ -22502,12 +22500,13 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FrameLayerSizeNestedSvgRoundTrip) {
   for (auto* root : loaded->layers) {
     CollectAllLayersSVG(root, layers);
   }
-  auto* restoredFrame = FindSvgLayerById(layers, "frame");
-  ASSERT_NE(restoredFrame, nullptr) << svg;
-  EXPECT_NEAR(restoredFrame->width, 200.0f, 1e-3f);
-  EXPECT_NEAR(restoredFrame->height, 100.0f, 1e-3f);
-  EXPECT_EQ(restoredFrame->customData.count("pagx-width"), 0u);
-  EXPECT_EQ(restoredFrame->customData.count("pagx-height"), 0u);
+  auto* restoredChild = FindSvgLayerById(layers, "child");
+  ASSERT_NE(restoredChild, nullptr) << svg;
+  std::vector<pagx::Element*> restoredRects = {};
+  CollectElementsByType(restoredChild, pagx::NodeType::Rectangle, restoredRects);
+  EXPECT_EQ(restoredRects.size(), 1u) << svg;
+  EXPECT_EQ(restoredChild->customData.count("pagx-width"), 0u);
+  EXPECT_EQ(restoredChild->customData.count("pagx-height"), 0u);
 
   auto plainDoc = pagx::PAGXDocument::Make(120, 80);
   auto* plain = plainDoc->makeNode<pagx::Layer>("plain");
@@ -22537,14 +22536,11 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FrameLayerSizeNestedSvgRoundTrip) {
   auto foldedSvg = pagx::SVGExporter::ToSVG(*foldedDoc);
   ASSERT_FALSE(foldedSvg.empty());
   EXPECT_EQ(foldedSvg.find("data-pagx"), std::string::npos) << foldedSvg;
-  EXPECT_EQ(foldedSvg.find("<g id=\"folded\""), std::string::npos) << foldedSvg;
-  auto foldedOpen = FindSvgOpenTag(foldedSvg, "svg", "id=\"folded\"");
-  ASSERT_FALSE(foldedOpen.empty()) << foldedSvg;
-  EXPECT_EQ(SvgOpenTagAttribute(foldedOpen, "width"), "200") << foldedSvg;
-  EXPECT_EQ(SvgOpenTagAttribute(foldedOpen, "height"), "100") << foldedSvg;
-  EXPECT_EQ(SvgOpenTagAttribute(foldedOpen, "overflow"), "visible") << foldedSvg;
-  EXPECT_TRUE(FindSvgOpenTag(foldedSvg, "rect", "id=\"folded\"").empty()) << foldedSvg;
+  EXPECT_EQ(CountOccurrences(foldedSvg, "<svg"), 1u) << foldedSvg;
+  EXPECT_EQ(foldedSvg.find("overflow="), std::string::npos) << foldedSvg;
+  EXPECT_EQ(foldedSvg.find("<g"), std::string::npos) << foldedSvg;
   EXPECT_NE(foldedSvg.find("<rect"), std::string::npos) << foldedSvg;
+  EXPECT_FALSE(FindSvgOpenTag(foldedSvg, "rect", "id=\"folded\"").empty()) << foldedSvg;
 
   auto foldedLoaded = pagx::SVGImporter::ParseString(foldedSvg);
   ASSERT_NE(foldedLoaded, nullptr) << foldedSvg;
@@ -22554,8 +22550,6 @@ PAGX_TEST(PAGXSVGTest, SVGExport_FrameLayerSizeNestedSvgRoundTrip) {
   }
   auto* restoredFolded = FindSvgLayerById(foldedLayers, "folded");
   ASSERT_NE(restoredFolded, nullptr) << foldedSvg;
-  EXPECT_NEAR(restoredFolded->width, 200.0f, 1e-3f);
-  EXPECT_NEAR(restoredFolded->height, 100.0f, 1e-3f);
   EXPECT_EQ(restoredFolded->customData.count("pagx-width"), 0u);
   EXPECT_EQ(restoredFolded->customData.count("pagx-height"), 0u);
 }
@@ -22791,7 +22785,7 @@ PAGX_TEST(PAGXSVGTest, SVGExport_PureContainerLayersOmitEmptyGroups) {
   maskDoc->layers.push_back(masked);
   auto maskSvg = pagx::SVGExporter::ToSVG(*maskDoc);
   ASSERT_FALSE(maskSvg.empty());
-  // A sized mask definition body stays a plain container instead of a nested <svg> viewport.
+  // A sized mask definition body stays a plain container.
   EXPECT_EQ(CountOccurrences(maskSvg, "<svg"), 1u) << maskSvg;
   auto maskedOpen = FindSvgOpenTag(maskSvg, "g", "id=\"masked\"");
   ASSERT_FALSE(maskedOpen.empty()) << maskSvg;
@@ -22818,9 +22812,47 @@ PAGX_TEST(PAGXSVGTest, SVGExport_PureContainerLayersOmitEmptyGroups) {
   EXPECT_NE(animSvg.find("<animate"), std::string::npos) << animSvg;
 }
 
+// An isolated pass-through subtree with explicit layer sizes and non-XML layer ids folds into its
+// single painted path, keeping one root <svg> with no group container, viewport attributes or
+// illegal ids.
+PAGX_TEST(PAGXSVGTest, SVGExport_IsolatedPassThroughSubtreeFoldsIntoPath) {
+  auto doc = pagx::PAGXDocument::Make(16, 16);
+  auto* root = doc->makeNode<pagx::Layer>("166:20");
+  root->width = 16;
+  root->height = 16;
+  root->passThroughBackground = false;
+  auto* frameRect = doc->makeNode<pagx::Rectangle>();
+  frameRect->position = {8, 8};
+  frameRect->size = {16, 16};
+  root->contents = {frameRect};
+  auto* content = doc->makeNode<pagx::Layer>("166:21");
+  content->width = 14;
+  content->height = 14;
+  content->matrix = pagx::Matrix::Translate(1, 1);
+  content->passThroughBackground = false;
+  auto* path = doc->makeNode<pagx::Path>();
+  auto* pathData = doc->makeNode<pagx::PathData>();
+  *pathData = pagx::PathDataFromSVGString("M0 0 L14 0 L14 14 L0 14 Z");
+  path->data = pathData;
+  content->contents = {path, MakeSolidFillSVG(doc.get(), 0.2f, 0.4f, 0.6f)};
+  root->children.push_back(content);
+  doc->layers.push_back(root);
+
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<svg"), 1u) << svg;
+  EXPECT_EQ(svg.find("<g"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("overflow="), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("id=\"166:20\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("id=\"166:21\""), std::string::npos) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 1u) << svg;
+  EXPECT_FALSE(FindSvgOpenTag(svg, "path", "transform=\"matrix(").empty()) << svg;
+  EXPECT_NE(svg.find("fill=\"#336699\""), std::string::npos) << svg;
+}
+
 // A default export combining multi-run text, a sized frame and inset source keyframes carries no
-// data-pagx-* metadata at all; its standard structure still preserves the text, viewport and
-// source-key clock references.
+// data-pagx-* metadata at all; its standard structure still preserves the text, the frame group
+// and source-key clock references.
 PAGX_TEST(PAGXSVGTest, SVGExport_DefaultOutputHasNoPagxMetadata) {
   auto doc = pagx::PAGXDocument::Make(320, 200);
   auto makeGlyphFont = [&](size_t glyphCount, float advance, bool withPath) {
@@ -22884,11 +22916,12 @@ PAGX_TEST(PAGXSVGTest, SVGExport_DefaultOutputHasNoPagxMetadata) {
   auto svg = pagx::SVGExporter::ToSVG(*doc, options);
   ASSERT_FALSE(svg.empty()) << svg;
   EXPECT_EQ(svg.find("data-pagx"), std::string::npos) << svg;
-  auto frameOpen = FindSvgOpenTag(svg, "svg", "id=\"frame\"");
+  auto frameOpen = FindSvgOpenTag(svg, "g", "id=\"frame\"");
   ASSERT_FALSE(frameOpen.empty()) << svg;
-  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "width"), "320") << svg;
-  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "height"), "200") << svg;
-  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "overflow"), "visible") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "width"), "") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "height"), "") << svg;
+  EXPECT_EQ(SvgOpenTagAttribute(frameOpen, "overflow"), "") << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<svg"), 1u) << svg;
   EXPECT_EQ(CountOccurrences(svg, "<tspan"), 3u) << svg;
   auto textContents = CollectSvgTextContents(svg);
   ASSERT_EQ(textContents.size(), 1u) << svg;

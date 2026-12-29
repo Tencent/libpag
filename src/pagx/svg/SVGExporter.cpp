@@ -178,15 +178,6 @@ static std::string ColorToDisplayP3String(const Color& color) {
   return "color(display-p3 " + JoinFloats(channels, 3, ' ') + ")";
 }
 
-static bool HasExplicitLayerDimension(float value) {
-  return std::isfinite(value) && value >= 0.0f;
-}
-
-static bool HasExplicitLayerSize(const Layer* layer) {
-  return layer != nullptr &&
-         (HasExplicitLayerDimension(layer->width) || HasExplicitLayerDimension(layer->height));
-}
-
 // Owns the layout products of one export. Installing the blocks before layout keeps the authored
 // document untouched, and the destructor always detaches them so no later consumer sees a dangling
 // pointer.
@@ -525,43 +516,60 @@ static bool LayerBodyIsAnimated(const SVGAnimationWriter& writer, const Layer* l
   return writer.HasLayerAnimates(layer) || HasNodeAnimation(writer, layer);
 }
 
-// A nested <svg> is its own SMIL time container, so a root pause/seek would not reach animations
-// hosted inside it. Alpha and visibility on the layer itself keep the documented viewport host;
-// transform, filter and descendant animations must stay in the root time container.
-static bool LayerOwnChannelNeedsRootClock(const SVGAnimationWriter& writer, const Layer* layer) {
-  const auto* bindings = writer.BindingsFor(layer);
-  if (bindings == nullptr) {
-    return false;
-  }
-  for (const auto& binding : *bindings) {
-    if (binding.channel == nullptr) {
-      continue;
-    }
-    const auto& name = binding.channel->name;
-    if (name == "alpha" || name == "visibility") {
-      continue;
-    }
+// True when any Fill or Stroke in the element list composites with a non-normal blend mode.
+// Groups and TextBoxes recurse into their child elements; the depth budget keeps malformed
+// self-referencing trees bounded and treats overly deep subtrees conservatively.
+static bool ElementsNeedBlendIsolation(const std::vector<Element*>& elements, size_t depth) {
+  if (depth >= 256) {
     return true;
+  }
+  for (const auto* element : elements) {
+    if (element == nullptr) {
+      continue;
+    }
+    switch (element->nodeType()) {
+      case NodeType::Fill:
+        if (static_cast<const Fill*>(element)->blendMode != BlendMode::Normal) {
+          return true;
+        }
+        break;
+      case NodeType::Stroke:
+        if (static_cast<const Stroke*>(element)->blendMode != BlendMode::Normal) {
+          return true;
+        }
+        break;
+      case NodeType::Group:
+      case NodeType::TextBox:
+        if (ElementsNeedBlendIsolation(static_cast<const Group*>(element)->elements, depth + 1)) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
   }
   return false;
 }
 
-static bool LayerContentHasAnimation(const SVGAnimationWriter& writer, const Layer* layer) {
-  for (const auto* element : layer->contents) {
-    if (HasNodeAnimation(writer, element)) {
-      return true;
-    }
+// A layer with passThroughBackground disabled composites into an isolated backdrop; when any node
+// in its subtree needs its own offscreen composite (non-normal painter blend, layer blend, layer
+// filter or style, composition or external document), that isolation must remain an SVG container.
+// The depth budget treats overly deep or malformed subtrees conservatively.
+static bool LayerSubtreeNeedsIsolation(const Layer* layer, size_t depth) {
+  if (layer == nullptr) {
+    return false;
+  }
+  if (depth >= 256) {
+    return true;
+  }
+  if (layer->composition != nullptr || layer->externalDoc != nullptr ||
+      layer->blendMode != BlendMode::Normal || !layer->filters.empty() || !layer->styles.empty() ||
+      ElementsNeedBlendIsolation(layer->contents, depth)) {
+    return true;
   }
   for (const auto* child : layer->children) {
-    if (HasNodeAnimation(writer, child)) {
+    if (LayerSubtreeNeedsIsolation(child, depth + 1)) {
       return true;
-    }
-  }
-  if (layer->composition != nullptr) {
-    for (const auto* compLayer : layer->composition->layers) {
-      if (HasNodeAnimation(writer, compLayer)) {
-        return true;
-      }
     }
   }
   return false;
@@ -912,8 +920,7 @@ class SVGWriter : private SVGDocumentEmitterHost {
   // clip-rule, not fill-rule, so the even-odd flag has to be written under a different name.
   bool _clipPathContent = false;
 
-  // True while emitting a <mask> or <clipPath> definition body. Layer sizes are not painted
-  // geometry there, so those layers keep plain <g> containers instead of nested <svg> viewports.
+  // True while emitting a <mask> or <clipPath> definition body.
   bool _definitionBody = false;
 
   std::string generateId(const std::string& prefix) override {
@@ -1094,6 +1101,8 @@ class SVGWriter : private SVGDocumentEmitterHost {
   // True when the layer owns no child nodes and its document body is a single element, so the
   // layer itself can be written as that element instead of a wrapper <g>.
   bool layerEmitsSingleElement(const Layer* layer) const;
+  // True when the layer carries a legal authored id that is emitted as a public SVG anchor.
+  bool layerHasOutputId(const Layer* layer) const;
   /** Returns the actual layer slot in the active scope, used for runtime rasterization and masks. */
   const SVGDocumentSceneLayer* scopedLayer(const Layer* layer) const;
 
@@ -1223,20 +1232,14 @@ class SVGWriter : private SVGDocumentEmitterHost {
   bool hasValidMask(const Layer* layer) const;
   // True when the layer's alpha must be applied to the composited result rather than each painter.
   bool needsLayerIsolation(const Layer* layer) const;
-  // True when the layer's authored size is emitted as a nested <svg> viewport instead of a <g>.
-  // Mask and clip definitions keep plain <g> containers because their size is not painted geometry.
-  bool layerUsesViewport(const Layer* layer) const;
   // True when the layer needs its own outer element for a visual, masking, clipping, animation,
-  // viewport-size or composition requirement. A bare pass-through layer needs none.
+  // isolated-blend or composition requirement. A bare pass-through layer needs none.
   bool layerNeedsContainer(const Layer* layer, bool scrollRectClip, bool hasScrollOffset,
                            bool animated) const;
-  // True when a container layer's transform can fold onto the emitted draws instead of keeping
-  // a wrapper; a layer whose id the body cannot carry and a sized layer never fold.
+  // True when a container layer's transform can fold onto the emitted draws instead of keeping a
+  // wrapper; a layer whose output id the body cannot carry never folds.
   bool layerCanFoldTransform(const Layer* layer, bool scrollRectClip, bool hasScrollOffset,
                              bool hasMask) const;
-  // Opens the layer's outer element: a nested <svg> viewport carrying the authored width/height
-  // with overflow="visible" when the layer has a size, otherwise a <g>.
-  void openLayerContainer(SVGBuilder& out, const Layer* layer);
   // Emits a <clipPath> in _defs for layer->scrollRect and returns the generated id.
   // Caller wires the id onto the group as clip-path="url(#...)".
   std::string writeScrollRectClipDef(const Layer* layer);
@@ -3635,6 +3638,10 @@ bool SVGWriter::layerEmitsSingleElement(const Layer* layer) const {
          SVGDocumentEmitter::CanEmitSingleElement(layer->contents);
 }
 
+bool SVGWriter::layerHasOutputId(const Layer* layer) const {
+  return _context != nullptr && layer != nullptr && !layer->id.empty() && IsValidSVGId(layer->id);
+}
+
 const SVGDocumentSceneLayer* SVGWriter::scopedLayer(const Layer* layer) const {
   if (layer == nullptr || _context->sceneFrame == nullptr) {
     return nullptr;
@@ -4597,7 +4604,7 @@ void SVGWriter::writeSoftLightInnerShadowLayer(SVGBuilder& out, const Layer* lay
     _defs->closeElement();
     filterIds.push_back(std::move(filterId));
   }
-  openLayerContainer(out, layer);
+  out.openElement("g");
   writeLayerOutputId(out, layer);
   std::string transform = BuildLayerTransform(layer);
   if (!transform.empty()) {
@@ -4722,29 +4729,6 @@ std::string SVGWriter::prepareEffectContourInput(SVGDocumentEmitter& emitter, co
   return contourId;
 }
 
-bool SVGWriter::layerUsesViewport(const Layer* layer) const {
-  if (_definitionBody || !HasExplicitLayerSize(layer)) {
-    return false;
-  }
-  if (LayerOwnChannelNeedsRootClock(_animWriter, layer) ||
-      LayerContentHasAnimation(_animWriter, layer)) {
-    return false;
-  }
-  if (layer->composition != nullptr && _context != nullptr && _context->sceneRuntime != nullptr) {
-    const auto* plan = _context->sceneRuntime->animationPlan();
-    if (plan != nullptr) {
-      auto scope =
-          _currentLayerPath.empty() ? std::string("root") : _currentLayerPath + "/composition";
-      for (const auto* compLayer : layer->composition->layers) {
-        if (HasNodeAnimationInScope(_animWriter, plan, scope, compLayer)) {
-          return false;
-        }
-      }
-    }
-  }
-  return true;
-}
-
 bool SVGWriter::layerNeedsContainer(const Layer* layer, bool scrollRectClip, bool hasScrollOffset,
                                     bool animated) const {
   if (layer == nullptr) {
@@ -4756,38 +4740,23 @@ bool SVGWriter::layerNeedsContainer(const Layer* layer, bool scrollRectClip, boo
   return !BuildLayerMatrix(layer).isIdentity() || !std::isfinite(layer->alpha) ||
          layer->alpha < 1.0f || !layer->filters.empty() || !layer->styles.empty() ||
          hasValidMask(layer) || layer->blendMode != BlendMode::Normal || scrollRectClip ||
-         hasScrollOffset || animated || !layer->antiAlias || !layer->passThroughBackground ||
-         layer->composition != nullptr || layerUsesViewport(layer) ||
-         (!layer->id.empty() && HasNodeAnimation(_animWriter, layer)) ||
-         (!layer->id.empty() && !layerEmitsSingleElement(layer) && !singleChildWrapper);
+         hasScrollOffset || animated || !layer->antiAlias ||
+         (!layer->passThroughBackground && LayerSubtreeNeedsIsolation(layer, 0)) ||
+         layer->composition != nullptr ||
+         (layerHasOutputId(layer) && HasNodeAnimation(_animWriter, layer)) ||
+         (layerHasOutputId(layer) && !layerEmitsSingleElement(layer) && !singleChildWrapper);
 }
 
 bool SVGWriter::layerCanFoldTransform(const Layer* layer, bool scrollRectClip, bool hasScrollOffset,
                                       bool hasMask) const {
   if (layer == nullptr || hasMask || scrollRectClip || hasScrollOffset ||
-      layerUsesViewport(layer) || !std::isfinite(layer->alpha) || layer->alpha < 1.0f ||
-      !layer->filters.empty() || !layer->styles.empty() || layer->blendMode != BlendMode::Normal ||
-      !layer->antiAlias || !layer->passThroughBackground || !layer->children.empty() ||
-      layer->composition != nullptr) {
+      !std::isfinite(layer->alpha) || layer->alpha < 1.0f || !layer->filters.empty() ||
+      !layer->styles.empty() || layer->blendMode != BlendMode::Normal || !layer->antiAlias ||
+      (!layer->passThroughBackground && LayerSubtreeNeedsIsolation(layer, 0)) ||
+      !layer->children.empty() || layer->composition != nullptr) {
     return false;
   }
   return !LayerBodyIsAnimated(_animWriter, layer);
-}
-
-void SVGWriter::openLayerContainer(SVGBuilder& out, const Layer* layer) {
-  const bool viewport = layerUsesViewport(layer);
-  out.openElement(viewport ? "svg" : "g");
-  if (!viewport) {
-    return;
-  }
-  if (HasExplicitLayerDimension(layer->width)) {
-    out.addRequiredAttribute("width", layer->width);
-  }
-  if (HasExplicitLayerDimension(layer->height)) {
-    out.addRequiredAttribute("height", layer->height);
-  }
-  // PAGX layer dimensions are layout bounds, not a clip, so the viewport must not crop content.
-  out.addAttribute("overflow", "visible");
 }
 
 void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::string& layerPath) {
@@ -5037,12 +5006,12 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
 
   // PAGX geometry carries no matrix, so shapes are commonly wrapped in a transform-only Layer.
   // SVG can put that matrix on the emitted elements, so a static layer that needs a container only
-  // for its own transform folds it into its draws. A layer id moves onto the element the same way
-  // when the body is provably one element; sized layers keep their nested <svg> viewport.
-  const bool singleElementBody = !layer->id.empty() && layerEmitsSingleElement(layer);
+  // for its own transform folds it into its draws. A legal output id moves onto the element the
+  // same way when the body is provably one element.
+  const bool singleElementBody = layerHasOutputId(layer) && layerEmitsSingleElement(layer);
   const bool foldLayerTransform =
       needsContainer && layerCanFoldTransform(layer, scrollRectClip, hasScrollOffset, hasMask) &&
-      (layer->id.empty() || singleElementBody) && (!matrixIdentity || singleElementBody);
+      (!layerHasOutputId(layer) || singleElementBody) && (!matrixIdentity || singleElementBody);
   if (foldLayerTransform) {
     needsContainer = false;
   }
@@ -5174,7 +5143,7 @@ void SVGWriter::writeLayer(SVGBuilder& out, const Layer* layer, const std::strin
     }
   }
 
-  openLayerContainer(out, layer);
+  out.openElement("g");
   if (hasMask) {
     writeLayerOuterAttributes(out, layer);
   } else {
