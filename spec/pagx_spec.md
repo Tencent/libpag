@@ -2068,7 +2068,7 @@ Aligns text lines or columns along the block-flow direction. Uses direction-neut
 | Value | Description |
 |-------|-------------|
 | `visible` | Text exceeding box boundaries is still rendered (default) |
-| `hidden` | Lines that exceed the box height (horizontal mode) or columns that exceed the box width (vertical mode) are discarded entirely. Partial lines/columns are never shown. Has no effect when that dimension is NaN |
+| `hidden` | Lines that exceed the box height (horizontal mode) or columns that exceed the box width (vertical mode) are discarded entirely. Partial lines/columns are never shown. A line exceeds the box when its line box (its `lineHeight`, or its font metrics height rounded to a whole pixel when `lineHeight` is 0) ends below the box; glyphs that reach past their own line box do not count. Has no effect when that dimension is NaN |
 | `ellipsis` | Horizontal mode: (1) when text does not wrap or is a single line and is wider than the box, it is cut and the line ends with an ellipsis "…"; (2) when the box height is definite, lines exceeding the height are discarded (as with `hidden`), and if any line was discarded, the last visible line is cut and ends with an ellipsis, whether the text wraps or not. Has no effect when the box width is NaN. Vertical mode: same as `hidden` |
 
 Truncation rules of `ellipsis`:

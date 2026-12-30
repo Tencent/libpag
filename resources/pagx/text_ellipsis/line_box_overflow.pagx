@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Lines are kept while their line box ends inside the TextBox, wherever the glyphs of the line
+     reach. The 16 pixel font is about 23 pixels from ascent to descent: the 22 pixel line height
+     lets the descent of a kept last line hang below the box, and the 40 pixel one drops a line
+     whose line box ends below the box although its glyphs end inside it. -->
+<pagx width="520" height="270">
+  <Layer id="tightTwoLayer" left="0" top="0" width="260" height="90">
+    <Rectangle left="10" top="6" width="240" height="44"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="tightTwoBox" left="10" top="6" width="240" height="44" lineHeight="22" overflow="ellipsis">
+      <Text id="tightTwo" text="春眠不觉晓处处闻啼鸟夜来风雨声花落知多少床前明月光疑是地上霜举头望明月低头思故乡白日依山尽黄河入海流欲穷千" fontFamily="Noto Sans SC" fontSize="16"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="tightThreeLayer" left="260" top="0" width="260" height="90">
+    <Rectangle left="10" top="6" width="240" height="66"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="tightThreeBox" left="10" top="6" width="240" height="66" lineHeight="22" overflow="ellipsis">
+      <Text id="tightThree" text="春眠不觉晓处处闻啼鸟夜来风雨声花落知多少床前明月光疑是地上霜举头望明月低头思故乡白日依山尽黄河入海流欲穷千" fontFamily="Noto Sans SC" fontSize="16"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="tightHiddenLayer" left="0" top="90" width="260" height="90">
+    <Rectangle left="10" top="6" width="240" height="44"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="tightHiddenBox" left="10" top="6" width="240" height="44" lineHeight="22" overflow="hidden">
+      <Text id="tightHidden" text="春眠不觉晓处处闻啼鸟夜来风雨声花落知多少床前明月光疑是地上霜举头望明月低头思故乡白日依山尽黄河入海流欲穷千" fontFamily="Noto Sans SC" fontSize="16"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="tightNoWrapLayer" left="260" top="90" width="260" height="90">
+    <Rectangle left="10" top="6" width="240" height="44"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="tightNoWrapBox" left="10" top="6" width="240" height="44" lineHeight="22" wordWrap="false" overflow="ellipsis">
+      <Text id="tightNoWrap" text="第一行&#10;第二行&#10;第三行" fontFamily="Noto Sans SC" fontSize="16"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="looseOneLayer" left="0" top="180" width="260" height="90">
+    <Rectangle left="10" top="6" width="240" height="72"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="looseOneBox" left="10" top="6" width="240" height="72" lineHeight="40" overflow="ellipsis">
+      <Text id="looseOne" text="春眠不觉晓处处闻啼鸟夜来风雨声花落知多少床前明月光疑是地上霜举头望明月低头思故乡白日依山尽黄河入海流欲穷千" fontFamily="Noto Sans SC" fontSize="16"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+  <Layer id="looseTwoLayer" left="260" top="180" width="260" height="90">
+    <Rectangle left="10" top="6" width="240" height="80"/>
+    <Fill color="#E5E7EB"/>
+    <TextBox id="looseTwoBox" left="10" top="6" width="240" height="80" lineHeight="40" overflow="ellipsis">
+      <Text id="looseTwo" text="春眠不觉晓处处闻啼鸟夜来风雨声花落知多少床前明月光疑是地上霜举头望明月低头思故乡白日依山尽黄河入海流欲穷千" fontFamily="Noto Sans SC" fontSize="16"/>
+      <Fill color="#1F2937"/>
+    </TextBox>
+  </Layer>
+</pagx>

@@ -1291,11 +1291,12 @@ class TextLayoutContext {
     return baselines;
   }
 
-  // Returns how many lines are shown. Overflow "hidden" drops the first line whose descent ends
-  // below the box and every line after it. "ellipsis" does the same for a multi-line layout, but
-  // keeps its only line whatever the box height: that line is cut on its width only, and dropping
-  // it would hide text that fits the box horizontally. "ellipsis" has no effect at all without a
-  // box width.
+  // Returns how many lines are shown. Overflow "hidden" drops the first line whose line box ends
+  // below the box and every line after it. The line box decides, not the glyphs, which may reach
+  // past it either way, as they do when the line height is smaller than the font. "ellipsis" does
+  // the same for a multi-line layout, but keeps its only line whatever the box height: that line is
+  // cut on its width only, and dropping it would hide text that fits the box horizontally.
+  // "ellipsis" has no effect at all without a box width.
   static size_t VisibleLineCount(const TextLayoutParams& params,
                                  const std::vector<LineInfo>& lines) {
     bool dropsLines = params.overflow == Overflow::Hidden ||
@@ -1306,12 +1307,13 @@ class TextLayoutContext {
     if (params.overflow == Overflow::Ellipsis && lines.size() == 1) {
       return 1;
     }
-    // A line height rounds up to half a pixel, so a line whose descent ends less than that below
-    // the box still fits it: a box of exactly two 20 pixel lines keeps both of 20.27 pixel text.
-    static constexpr float LineHeightRounding = 0.5f;
-    auto baselines = LineBaselines(params, lines, LinesYOffset(params, lines));
+    // Line heights add up in floating point, so a line box that ends within a thousandth of a pixel
+    // below the box ends on its edge.
+    static constexpr float LINE_BOX_TOLERANCE = 0.001f;
+    float lineBottom = LinesYOffset(params, lines);
     for (size_t i = 0; i < lines.size(); i++) {
-      if (baselines[i] + lines[i].maxDescent > params.boxHeight + LineHeightRounding) {
+      lineBottom += lines[i].maxLineHeight;
+      if (lineBottom > params.boxHeight + LINE_BOX_TOLERANCE) {
         return i;
       }
     }

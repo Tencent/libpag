@@ -1035,7 +1035,7 @@ PAGX_TEST(PAGXTextEllipsisTest, multi_line_clamp) {
   EXPECT_LE(cutWithRoom.back().x + 2 * 16.0f, 84.0f);
   EXPECT_TRUE(PlacedGlyphs(document.get(), "cutWithRoomValue").empty());
 
-  // The 26-high box holds the baseline of the first line, at 24, but not its descent.
+  // The 26-high box holds the baseline of the first line, at 24, but not its 30 pixel line box.
   EXPECT_TRUE(PlacedGlyphs(document.get(), "tooShort").empty());
 
   auto noWidth = PlacedGlyphs(document.get(), "noWidth");
@@ -1054,9 +1054,9 @@ PAGX_TEST(PAGXTextEllipsisTest, multi_line_clamp) {
 
 /**
  * Test case: a single line keeps its line whatever the box height, since the ellipsis cuts a line
- * that does not wrap on its width only; the line is placed exactly as in a box one pixel taller.
- * Both overflows keep a line whose descent ends less than the rounding of the line height below
- * the box, so a box exactly two 20 pixel lines high holds both lines of 20.27 pixel text.
+ * that does not wrap on its width only; the line is placed exactly as in a box tall enough for it.
+ * Both overflows keep a line whose line box ends on the box edge: 20.27 pixel text has 20 pixel
+ * line boxes, so a box one of them high holds one line and a box two of them high holds two.
  */
 PAGX_TEST(PAGXTextEllipsisTest, short_box_single_line) {
   auto document = LoadSample("short_box.pagx");
@@ -1065,8 +1065,8 @@ PAGX_TEST(PAGXTextEllipsisTest, short_box_single_line) {
   auto ellipsisID = EllipsisGlyphID();
   ASSERT_NE(ellipsisID, 0);
 
-  // Fourteen pixel text has a line height of about 20.27, so the 20 high box is lower than one
-  // line while the 21 high one is not.
+  // Fourteen pixel text spans about 20.27 pixels and gets 20 pixel line boxes, so the 19 high box
+  // is lower than one line while the 21 high one is not.
   auto tall = PlacedGlyphs(document.get(), "tall");
   ASSERT_EQ(tall.size(), 5u);
   EXPECT_TRUE(SameGlyphs(PlacedGlyphs(document.get(), "ellipsis"), tall));
@@ -1083,15 +1083,63 @@ PAGX_TEST(PAGXTextEllipsisTest, short_box_single_line) {
   ASSERT_TRUE(cutText != nullptr);
   EXPECT_LE(RightEdge(cutText), 40.0f);
 
-  // The 0.135 pixel overhang is rounding, so overflow="hidden" keeps the line as well.
+  // The 20 pixel line box fits the 20 high box, so overflow="hidden" keeps the line as well.
   EXPECT_TRUE(SameGlyphs(PlacedGlyphs(document.get(), "hidden"), tall));
 
   // Twenty eight ideographs wrap into two lines of a 20 pixel line height; the box is exactly
-  // two lines high and keeps both, the second one's 0.135 pixel overhang included.
+  // two line boxes high and keeps both.
   auto wrapLines = GlyphLines(PlacedGlyphs(document.get(), "wrap"));
   ASSERT_EQ(wrapLines.size(), 2u);
   EXPECT_EQ(wrapLines[1].size(), 14u);
   EXPECT_EQ(CountGlyph(wrapLines[1], ellipsisID), 0u);
+}
+
+/**
+ * Test case: a line is kept while its line box ends inside the box, wherever its glyphs reach. The
+ * 16 pixel font spans about 23 pixels from ascent to descent, so with a 22 pixel line height the
+ * descent of the last kept line hangs below the box, and with a 40 pixel line height a line whose
+ * glyphs end inside the box is dropped because its line box does not.
+ */
+PAGX_TEST(PAGXTextEllipsisTest, line_box_overflow) {
+  auto document = LoadSample("line_box_overflow.pagx");
+  ASSERT_TRUE(document != nullptr);
+  ASSERT_TRUE(document->errors.empty()) << document->errors.front();
+  auto ellipsisID = EllipsisGlyphID();
+  ASSERT_NE(ellipsisID, 0);
+
+  // Fifty ideographs wrap into fifteen a line in the 240-wide box. Two 22 pixel line boxes fill
+  // the 44 high box exactly, so both lines stay and the second ends with the ellipsis.
+  auto tightTwo = GlyphLines(PlacedGlyphs(document.get(), "tightTwo"));
+  ASSERT_EQ(tightTwo.size(), 2u);
+  EXPECT_EQ(tightTwo[1].front().y, tightTwo[0].front().y + 22.0f);
+  EXPECT_EQ(CountGlyph(tightTwo[0], ellipsisID), 0u);
+  EXPECT_EQ(tightTwo[1].back().glyphID, ellipsisID);
+
+  auto tightThree = GlyphLines(PlacedGlyphs(document.get(), "tightThree"));
+  ASSERT_EQ(tightThree.size(), 3u);
+  EXPECT_EQ(tightThree[2].front().y, tightThree[0].front().y + 44.0f);
+  EXPECT_EQ(tightThree[2].back().glyphID, ellipsisID);
+
+  auto tightHidden = GlyphLines(PlacedGlyphs(document.get(), "tightHidden"));
+  ASSERT_EQ(tightHidden.size(), 2u);
+  EXPECT_EQ(tightHidden[0].size(), 15u);
+  EXPECT_EQ(tightHidden[1].size(), 15u);
+  EXPECT_EQ(CountGlyph(tightHidden[1], ellipsisID), 0u);
+
+  // Lines that do not wrap follow the same rule.
+  auto tightNoWrap = GlyphLines(PlacedGlyphs(document.get(), "tightNoWrap"));
+  ASSERT_EQ(tightNoWrap.size(), 2u);
+  EXPECT_EQ(tightNoWrap[1].back().glyphID, ellipsisID);
+
+  // The second 40 pixel line box ends at 80, below the 72 high box, so only the first line stays.
+  auto looseOne = GlyphLines(PlacedGlyphs(document.get(), "looseOne"));
+  ASSERT_EQ(looseOne.size(), 1u);
+  EXPECT_EQ(looseOne[0].back().glyphID, ellipsisID);
+
+  auto looseTwo = GlyphLines(PlacedGlyphs(document.get(), "looseTwo"));
+  ASSERT_EQ(looseTwo.size(), 2u);
+  EXPECT_EQ(looseTwo[1].front().y, looseTwo[0].front().y + 40.0f);
+  EXPECT_EQ(looseTwo[1].back().glyphID, ellipsisID);
 }
 
 // Compares glyphs placed by two layouts of the same right-aligned text, whose pen positions add

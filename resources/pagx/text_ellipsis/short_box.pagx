@@ -1,6 +1,6 @@
 <pagx width="260" height="220">
   <Layer id="ellipsisLayer" width="260" height="40">
-    <TextBox id="ellipsisBox" left="10" top="6" width="200" height="20" wordWrap="false" overflow="ellipsis">
+    <TextBox id="ellipsisBox" left="10" top="6" width="200" height="19" wordWrap="false" overflow="ellipsis">
       <Text id="ellipsis" text="Hello" fontFamily="Noto Sans SC" fontSize="14"/>
       <Fill color="#1F2937"/>
     </TextBox>
@@ -12,7 +12,7 @@
     </TextBox>
   </Layer>
   <Layer id="cutLayer" top="80" width="260" height="40">
-    <TextBox id="cutBox" left="10" top="6" width="40" height="20" wordWrap="false" overflow="ellipsis">
+    <TextBox id="cutBox" left="10" top="6" width="40" height="19" wordWrap="false" overflow="ellipsis">
       <Text id="cut" text="Hello ellipsis" fontFamily="Noto Sans SC" fontSize="14"/>
       <Fill color="#1F2937"/>
     </TextBox>
