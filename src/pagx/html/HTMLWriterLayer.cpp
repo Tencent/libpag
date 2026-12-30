@@ -1631,16 +1631,10 @@ static std::string ClipPathFromContents(const Layer* layer) {
       if (left < 0) left = 0;
       if (bottom < 0) bottom = 0;
       if (right < 0) right = 0;
-      auto radii = r->resolvedRoundness();
-      if (r->resolvedSmoothness() > 0.0f &&
-          HasVisibleRoundness(ScaledRectangleRadii(r, bounds.width, bounds.height))) {
-        PathData pathData = PathDataFromSVGString("");
-        GeoToPathData(r, NodeType::Rectangle, pathData);
-        return ";clip-path:path('" + PathDataToSVGString(pathData) + "')";
-      }
       std::string clip = ";clip-path:inset(" + CssFloatToString(top) + "px " +
                          CssFloatToString(right) + "px " + CssFloatToString(bottom) + "px " +
                          CssFloatToString(left) + "px";
+      auto radii = r->resolvedRoundness();
       if (HasVisibleRoundness(radii)) {
         clip += " round " + RectangleRadiiToCss(radii);
       }
@@ -1695,11 +1689,6 @@ static std::string LayerBoxShadowBorderRadius(const Layer* layer) {
         return {};
       }
       auto radii = r->resolvedRoundness();
-      if (r->resolvedSmoothness() > 0.0f &&
-          HasVisibleRoundness(ScaledRectangleRadii(r, bounds.width, bounds.height))) {
-        // CSS border-radius cannot trace a smooth corner; let the caller fall back to filter.
-        return {};
-      }
       if (HasVisibleRoundness(radii)) {
         return RectangleRadiiToCss(radii);
       }
@@ -1811,10 +1800,6 @@ static ContourMaskBox ContourMaskBorderRadius(const Layer* layer) {
     }
     box.radius = "0";
     auto radii = r->resolvedRoundness();
-    if (r->resolvedSmoothness() > 0.0f &&
-        HasVisibleRoundness(ScaledRectangleRadii(r, bounds.width, bounds.height))) {
-      return {};
-    }
     if (HasVisibleRoundness(radii)) {
       box.radius = RectangleRadiiToCss(radii);
     }
@@ -1913,11 +1898,6 @@ static ShadowShape FindLayerShadowShape(const Layer* layer) {
       s.height = bounds.height;
       auto radii = r->resolvedRoundness();
       s.radii = radii;
-      if (r->resolvedSmoothness() > 0.0f &&
-          HasVisibleRoundness(ScaledRectangleRadii(r, bounds.width, bounds.height))) {
-        // A CSS box cannot reproduce smooth corners; fall back to the SVG filter path.
-        return s;
-      }
       if (HasVisibleRoundness(radii)) {
         s.radius = RectangleRadiiToCss(radii);
       }

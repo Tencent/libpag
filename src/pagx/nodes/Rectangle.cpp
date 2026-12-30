@@ -17,7 +17,6 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include "pagx/nodes/Rectangle.h"
-#include <algorithm>
 #include <cmath>
 
 namespace pagx {
@@ -61,13 +60,6 @@ std::array<float, 4> Rectangle::resolvedRoundness() const {
     radii[static_cast<size_t>(index)] = value;
   }
   return radii;
-}
-
-float Rectangle::resolvedSmoothness() const {
-  if (!std::isfinite(smoothness)) {
-    return 0.0f;
-  }
-  return std::clamp(smoothness, 0.0f, 1.0f);
 }
 
 }  // namespace pagx

@@ -280,31 +280,19 @@ void PPTWriter::writeRectangle(XMLBuilder& out, const Rectangle* rect, const Fil
 
   Rect shapeBounds = Rect::MakeXYWH(x, y, w, h);
 
-  const bool uniformRoundness = IsUniformRoundness(radii);
-  const bool smoothPath =
-      rect->resolvedSmoothness() > 0.0f && HasVisibleRoundness(ScaledRectangleRadii(radii, w, h));
-  // A standalone picture is rectangular and would paint outside a smooth-corner outline; keep
-  // such shapes on the custom-geometry path so their image fill is clipped to the contour.
-  bool imageWritten = false;
-  if (!smoothPath) {
-    imageWritten = writeImagePatternAsPicture(out, fs.fill, shapeBounds, m, alpha);
-    if (CanSkipShapeAfterPicture(imageWritten, fs)) {
-      return;
-    }
+  bool imageWritten = writeImagePatternAsPicture(out, fs.fill, shapeBounds, m, alpha);
+  if (CanSkipShapeAfterPicture(imageWritten, fs)) {
+    return;
   }
 
   auto xf = DecomposeXform(x, y, w, h, m);
   beginShape(out, "Rectangle", xf.offX, xf.offY, xf.extCX, xf.extCY, xf.rotation);
 
+  const bool uniformRoundness = IsUniformRoundness(radii);
   float roundness = uniformRoundness ? radii[0] : 0.0f;
-  if (!uniformRoundness || smoothPath) {
+  if (!uniformRoundness) {
     PathData pathData = PathDataFromSVGString("");
-    RoundedRectPath outline = {};
-    outline.bounds = shapeBounds;
-    outline.radii = radii;
-    outline.smoothness = rect->resolvedSmoothness();
-    outline.reversed = rect->reversed;
-    AppendRoundedRectPath(&pathData, outline);
+    AppendRoundedRectPath(&pathData, shapeBounds, radii, rect->reversed);
     auto contours = ParsePathContours(&pathData);
     int64_t pw = std::max<int64_t>(1, PxToEMU(w));
     int64_t ph = std::max<int64_t>(1, PxToEMU(h));

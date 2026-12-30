@@ -1047,13 +1047,7 @@ void GeoToPathData(const Element* element, NodeType type, PathData& pathData,
       }
       float x = pos.x - w / 2;
       float y = pos.y - h / 2;
-      RoundedRectPath outline = {};
-      outline.bounds = Rect::MakeXYWH(x, y, w, h);
-      outline.radii = radii;
-      outline.smoothness = r->resolvedSmoothness();
-      outline.reversed = r->reversed;
-      outline.forceCurves = forceCurves;
-      AppendRoundedRectPath(&pathData, outline);
+      AppendRoundedRectPath(&pathData, Rect::MakeXYWH(x, y, w, h), radii, r->reversed, forceCurves);
       break;
     }
     case NodeType::Ellipse: {
@@ -1114,20 +1108,6 @@ void GeoToPathData(const Element* element, NodeType type, PathData& pathData,
   }
 }
 
-// The clip uses box-local coordinates so it follows the CSS box during position animation.
-std::string RectangleClipPath(const Rectangle* rect, float width, float height,
-                              const std::array<float, 4>& radii) {
-  RoundedRectPath outline = {};
-  outline.bounds = Rect::MakeXYWH(0, 0, width, height);
-  outline.radii = radii;
-  outline.smoothness = rect->resolvedSmoothness();
-  outline.reversed = rect->reversed;
-  outline.forceCurves = true;
-  PathData path = PathDataFromSVGString("");
-  AppendRoundedRectPath(&path, outline);
-  return "path('" + PathDataToSVGString(path) + "')";
-}
-
 static std::string RoundedRectanglePathData(const Rectangle* rect, bool forceCurves = false) {
   PathData pathData = PathDataFromSVGString("");
   GeoToPathData(rect, NodeType::Rectangle, pathData, nullptr, forceCurves);
@@ -1150,11 +1130,6 @@ std::string RectToPathData(const Rectangle* r) {
   // the starting point, so we must match tgfx's start corner *and* traversal direction verbatim
   // or dashes land at different phases on each edge (breaks stroke_dash_offset_cycle).
   auto radii = ScaledRectangleRadii(r, w, h);
-  if (r->resolvedSmoothness() > 0.0f && HasVisibleRoundness(radii)) {
-    // CSS border-radius and SVG arcs cannot express a smooth corner, even when all four radii are
-    // equal, so route smooth corners through the shared tgfx contour instead.
-    return RoundedRectanglePathData(r);
-  }
   if (!HasVisibleRoundness(radii)) {
     if (r->reversed) {
       // Counter-clockwise in screen space from top-right:
@@ -1510,23 +1485,6 @@ bool HTMLWriter::canCSS(const std::vector<GeoInfo>& geos, const Fill* fill, cons
   if (t != NodeType::Rectangle && t != NodeType::Ellipse) {
     return false;
   }
-  if (t == NodeType::Rectangle) {
-    auto* r = static_cast<const Rectangle*>(geos[0].element);
-    if (r->resolvedSmoothness() > 0.0f) {
-      auto size = r->renderSize();
-      if (HasVisibleRoundness(ScaledRectangleRadii(r, size.width, size.height)) ||
-          _ctx->animation.radiusAnimatedShapes.count(r) > 0) {
-        // Keep animated image fitting on the CSS box and animate its clip separately.
-        // A collapsed initial box also needs this route since it has no SVG viewport.
-        const bool imageFill =
-            fill && fill->color && fill->color->nodeType() == NodeType::ImagePattern;
-        if (!_ctx->animation.elementIds.count(r) ||
-            (!imageFill && size.width > 0 && size.height > 0)) {
-          return false;
-        }
-      }
-    }
-  }
   if (fill) {
     if (fill->fillRule == FillRule::EvenOdd) {
       return false;
@@ -1661,12 +1619,7 @@ void HTMLWriter::renderCSSDiv(HTMLBuilder& out, const GeoInfo& geo, const Fill* 
   if (isEllipse) {
     style += ";border-radius:50%";
   } else if (HasVisibleRoundness(radii)) {
-    auto* rect = static_cast<const Rectangle*>(geo.element);
-    if (rect->resolvedSmoothness() > 0.0f) {
-      style += ";clip-path:" + RectangleClipPath(rect, w, h, radii);
-    } else {
-      style += ";border-radius:" + RectangleRadiiToCss(radii);
-    }
+    style += ";border-radius:" + RectangleRadiiToCss(radii);
   }
 
   if (fill) {
@@ -1900,8 +1853,7 @@ void HTMLWriter::renderSVGConicStroke(HTMLBuilder& out, const std::vector<GeoInf
         float rx = pos.x - size.width / 2;
         float ry = pos.y - size.height / 2;
         auto radii = ScaledRectangleRadii(r, size.width, size.height);
-        if (!IsUniformRoundness(radii) ||
-            (r->resolvedSmoothness() > 0.0f && HasVisibleRoundness(radii))) {
+        if (!IsUniformRoundness(radii)) {
           out.openTag("path");
           out.addAttr("d", RoundedRectanglePathData(r));
           out.addAttr("fill", "none");
@@ -2026,8 +1978,7 @@ void HTMLWriter::emitStrokeClipDefs(HTMLBuilder& out, const std::vector<GeoInfo>
           float cx = pos.x - size.width / 2;
           float cy = pos.y - size.height / 2;
           auto radii = ScaledRectangleRadii(r, size.width, size.height);
-          if (!IsUniformRoundness(radii) ||
-              (r->resolvedSmoothness() > 0.0f && HasVisibleRoundness(radii))) {
+          if (!IsUniformRoundness(radii)) {
             out.openTag("path");
             out.addAttr("d", RoundedRectanglePathData(r));
             out.closeTagSelfClosing();
@@ -2319,24 +2270,14 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
         auto radii = r->resolvedRoundness();
         bool nonUniformRoundness = !IsUniformRoundness(radii);
         bool cornerAnimated = _ctx->animation.perCornerAnimatedShapes.count(r) > 0;
-        bool smoothnessAnimated = _ctx->animation.radiusAnimatedShapes.count(r) > 0;
-        auto staticSize = r->renderSize();
-        bool smoothnessNeedsPath =
-            r->resolvedSmoothness() > 0.0f &&
-            (HasVisibleRoundness(ScaledRectangleRadii(r, staticSize.width, staticSize.height)) ||
-             smoothnessAnimated);
-        // A RoundCorner animation, per-corner animation, smooth corner or non-uniform radii rewrites
-        // the outline, so they need the same path outlet as a trim or dash.
-        if (trim || animatedCorner || cornerAnimated || nonUniformRoundness || needsPathForDash ||
-            smoothnessNeedsPath) {
+        // A RoundCorner animation, per-corner animation or non-uniform radii rewrites the outline,
+        // so they need the same path outlet as a trim or dash.
+        if (trim || animatedCorner || cornerAnimated || nonUniformRoundness || needsPathForDash) {
           std::string d;
-          if (needsPathForDash && !trim && !animatedCorner && !cornerAnimated &&
-              !smoothnessNeedsPath) {
+          if (needsPathForDash && !trim && !animatedCorner && !cornerAnimated) {
             d = RectToPathData(r);
           } else {
-            bool forceCurves =
-                cornerAnimated || (r->resolvedSmoothness() > 0.0f && smoothnessAnimated);
-            d = RoundedRectanglePathData(r, forceCurves);
+            d = RoundedRectanglePathData(r, cornerAnimated);
           }
           out.openTag("path");
           if (!geoAnimId.empty()) {
@@ -2345,7 +2286,7 @@ void HTMLWriter::emitSVGContent(HTMLBuilder& out, const std::vector<GeoInfo>& ge
           out.addAttr("d", d);
         } else {
           auto pos = r->renderPosition();
-          auto size = staticSize;
+          auto size = r->renderSize();
           float x = pos.x - size.width / 2;
           float y = pos.y - size.height / 2;
           out.openTag("rect");
@@ -2671,21 +2612,11 @@ void HTMLWriter::renderGeo(HTMLBuilder& out, const std::vector<GeoInfo>& geos, c
   if (fill && fill->color && fill->color->nodeType() == NodeType::ImagePattern &&
       geos.size() == 1 && !stroke) {
     auto p = static_cast<const ImagePattern*>(fill->color);
-    bool smoothnessNeedsCanvas = false;
-    if (geos[0].type == NodeType::Rectangle) {
-      auto* r = static_cast<const Rectangle*>(geos[0].element);
-      auto size = r->renderSize();
-      smoothnessNeedsCanvas =
-          r->resolvedSmoothness() > 0.0f &&
-          HasVisibleRoundness(ScaledRectangleRadii(r, size.width, size.height)) &&
-          _ctx->animation.elementIds.count(r) == 0;
-    }
     // Only patterns whose tile semantics have no CSS equivalent (Mirror, Clamp) or whose matrix
     // carries rotation/skew need the PNG rasterization path. Pure-scale repeat and all decal
     // variants fall through to the CSS branch below, which keeps the HTML DOM-inspectable and
-    // avoids writing PNGs for simple tiled fills. Static smooth rectangles also take the PNG path
-    // so the rasterized tile keeps the smooth outline instead of falling back to CSS border-radius.
-    if (p->image && (!ImagePatternCSSable(p) || smoothnessNeedsCanvas)) {
+    // avoids writing PNGs for simple tiled fills.
+    if (p->image && !ImagePatternCSSable(p)) {
       flushPendingSVGDraws(out);
       renderImagePatternCanvas(out, geos[0], fill, alpha, painterBlend);
       return;
@@ -2749,9 +2680,8 @@ void HTMLWriter::renderDiamondCanvas(HTMLBuilder& out, const GeoInfo& geo, const
     png =
         HTMLStaticImageRenderer::RenderDiamondEllipseToPng(left, top, w, h, dg, _ctx->rasterScale);
   } else {
-    auto* rect = static_cast<const Rectangle*>(geo.element);
-    png = HTMLStaticImageRenderer::RenderDiamondToPng(
-        left, top, w, h, radii, rect->resolvedSmoothness(), dg, _ctx->rasterScale);
+    png =
+        HTMLStaticImageRenderer::RenderDiamondToPng(left, top, w, h, radii, dg, _ctx->rasterScale);
   }
   if (!png || png->size() == 0) {
     return;
@@ -2869,11 +2799,6 @@ void HTMLWriter::renderImagePatternCanvas(HTMLBuilder& out, const GeoInfo& geo, 
     return;
   }
   auto p = static_cast<const ImagePattern*>(fill->color);
-  float smoothness = 0.0f;
-  if (geo.type == NodeType::Rectangle) {
-    auto* rect = static_cast<const Rectangle*>(geo.element);
-    smoothness = rect->resolvedSmoothness();
-  }
   if (!p->image) {
     return;
   }
@@ -2909,7 +2834,7 @@ void HTMLWriter::renderImagePatternCanvas(HTMLBuilder& out, const GeoInfo& geo, 
     png = HTMLStaticImageRenderer::RenderImagePatternEllipseToPng(left, top, w, h, p,
                                                                   _ctx->rasterScale);
   } else {
-    png = HTMLStaticImageRenderer::RenderImagePatternToPng(left, top, w, h, radii, smoothness, p,
+    png = HTMLStaticImageRenderer::RenderImagePatternToPng(left, top, w, h, radii, p,
                                                            _ctx->rasterScale);
   }
   if (!png || png->size() == 0) {

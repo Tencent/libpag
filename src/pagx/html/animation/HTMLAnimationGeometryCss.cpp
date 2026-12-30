@@ -171,10 +171,7 @@ void EmitRoundCornerPathCss(const BundleChannelSet& chSet, Frame t, std::string&
     overrides.roundness = ResolveRectangleRadii(rect, chSet, t);
   }
   PathData raw = PathDataFromSVGString("");
-  bool forceSmoothCurves =
-      shapeType == NodeType::Rectangle &&
-      static_cast<const Rectangle*>(chSet.roundCornerShape)->resolvedSmoothness() > 0.0f;
-  GeoToPathData(chSet.roundCornerShape, shapeType, raw, &overrides, forceSmoothCurves);
+  GeoToPathData(chSet.roundCornerShape, shapeType, raw, &overrides);
   float radius = EvalFloatChannel(chSet, chSet.roundCornerCh, t, chSet.roundCornerTarget->radius);
   // A zero radius keeps the sharp outline - all line segments - while a rounded one emits cubics,
   // and CSS only interpolates `d` between paths of the same segment structure. A radius animation
@@ -381,11 +378,7 @@ void EmitRectangleBoxCss(const Rectangle* rect, const std::string& tagName,
   }
   float width = EvalFloatChannel(chSet, chSet.geometryWidthCh, t, box.staticWidth);
   float height = EvalFloatChannel(chSet, chSet.geometryHeightCh, t, box.staticHeight);
-  if (tagName == "div" && rect->resolvedSmoothness() > 0.0f &&
-      (hasRoundnessChannel || chSet.geometryWidthCh || chSet.geometryHeightCh)) {
-    AppendCssDecl(decls, "clip-path",
-                  RectangleClipPath(rect, width, height, ResolveRectangleRadii(rect, chSet, t)));
-  } else if (hasRoundnessChannel) {
+  if (hasRoundnessChannel) {
     auto radii = ResolveRectangleRadii(rect, chSet, t);
     if (tagName == "rect") {
       if (chSet.roundnessCh != nullptr) {
@@ -453,56 +446,6 @@ void EmitBoxCss(const Node* host, NodeType type, const BundleChannelSet& chSet,
 
 }  // namespace
 
-static std::array<float, 4> EvaluateRectangleStopRadii(const Rectangle* rect,
-                                                       const BundleChannelSet& channels, Frame t,
-                                                       const Size& size, float smoothness,
-                                                       bool* constrained) {
-  auto radii = ResolveRectangleRadii(rect, channels, t);
-  float width = EvalFloatChannel(channels, channels.geometryWidthCh, t, size.width);
-  float height = EvalFloatChannel(channels, channels.geometryHeightCh, t, size.height);
-  auto metrics = ResolveRectangleCorners(radii, smoothness, width, height);
-  if (metrics.radii != radii) {
-    *constrained = true;
-  }
-  if (smoothness > 0.0f && metrics.smoothness < smoothness) {
-    *constrained = true;
-  }
-  return metrics.radii;
-}
-
-static void EvaluateRectangleStopOutline(const Rectangle* rect, const BundleChannelSet& channels,
-                                         Frame t, const Size& size, PathData* path) {
-  GeometryOverrides overrides = {};
-  overrides.hasPosition = true;
-  overrides.position = rect->renderPosition();
-  overrides.hasSize = true;
-  overrides.width = EvalFloatChannel(channels, channels.geometryWidthCh, t, size.width);
-  overrides.height = EvalFloatChannel(channels, channels.geometryHeightCh, t, size.height);
-  overrides.hasRoundness = true;
-  overrides.roundness = ResolveRectangleRadii(rect, channels, t);
-  GeoToPathData(rect, NodeType::Rectangle, *path, &overrides, true);
-}
-
-static bool RectangleOutlineDepartsFromChord(const PathData& first, const PathData& middle,
-                                             const PathData& last, double fraction) {
-  const auto& a = first.points();
-  const auto& b = middle.points();
-  const auto& c = last.points();
-  if (a.size() != b.size() || a.size() != c.size()) {
-    return true;
-  }
-  constexpr float OUTLINE_TOLERANCE = 0.01f;
-  for (size_t i = 0; i < b.size(); i++) {
-    float expectedX = static_cast<float>(a[i].x + (c[i].x - a[i].x) * fraction);
-    float expectedY = static_cast<float>(a[i].y + (c[i].y - a[i].y) * fraction);
-    if (std::abs(expectedX - b[i].x) > OUTLINE_TOLERANCE ||
-        std::abs(expectedY - b[i].y) > OUTLINE_TOLERANCE) {
-      return true;
-    }
-  }
-  return false;
-}
-
 void PlanRectanglePathStops(const DomTargetBundle& bundle, const BundleTimingInfo& timing,
                             BundleChannelSet& channels) {
   if (bundle.primaryHost == nullptr || bundle.primaryHost->nodeType() != NodeType::Rectangle ||
@@ -513,7 +456,14 @@ void PlanRectanglePathStops(const DomTargetBundle& bundle, const BundleTimingInf
   }
   auto* rect = static_cast<const Rectangle*>(bundle.primaryHost);
   auto size = rect->renderSize();
-  const float smoothness = rect->resolvedSmoothness();
+  auto evaluate = [&](Frame t, bool& constrained) {
+    auto radii = ResolveRectangleRadii(rect, channels, t);
+    float width = EvalFloatChannel(channels, channels.geometryWidthCh, t, size.width);
+    float height = EvalFloatChannel(channels, channels.geometryHeightCh, t, size.height);
+    auto scaled = ScaledRectangleRadii(radii, width, height);
+    constrained |= scaled != radii;
+    return scaled;
+  };
   const Frame start = timing.bundleShiftFrames;
   const Frame end = start + timing.effectiveDuration;
   auto& stops = channels.keyTimes;
@@ -534,24 +484,12 @@ void PlanRectanglePathStops(const DomTargetBundle& bundle, const BundleTimingInf
       continue;
     }
     bool constrained = false;
-    auto first = EvaluateRectangleStopRadii(rect, channels, left, size, smoothness, &constrained);
-    auto last = EvaluateRectangleStopRadii(rect, channels, right, size, smoothness, &constrained);
+    auto first = evaluate(left, constrained);
+    auto last = evaluate(right, constrained);
     Frame mid = left + (right - left) / 2;
-    auto middle = EvaluateRectangleStopRadii(rect, channels, mid, size, smoothness, &constrained);
-    const double fraction = static_cast<double>(mid - left) / (right - left);
-    bool outlineNonlinear = false;
-    if (smoothness > 0.0f) {
-      PathData firstOutline = PathDataFromSVGString("");
-      PathData middleOutline = PathDataFromSVGString("");
-      PathData lastOutline = PathDataFromSVGString("");
-      EvaluateRectangleStopOutline(rect, channels, left, size, &firstOutline);
-      EvaluateRectangleStopOutline(rect, channels, mid, size, &middleOutline);
-      EvaluateRectangleStopOutline(rect, channels, right, size, &lastOutline);
-      outlineNonlinear =
-          RectangleOutlineDepartsFromChord(firstOutline, middleOutline, lastOutline, fraction);
-    }
+    auto middle = evaluate(mid, constrained);
     if (type == KeyframeInterpolationType::Bezier) {
-      if (!constrained && !outlineNonlinear) {
+      if (!constrained) {
         ++it;
         continue;
       }
@@ -573,15 +511,12 @@ void PlanRectanglePathStops(const DomTargetBundle& bundle, const BundleTimingInf
     // A linear radius can hit an edge partway through the interval. Split only where the
     // constrained outline departs from the chord, then check both halves against the same bound.
     constexpr double RADIUS_TOLERANCE = 0.01;
-    bool radiusDeparts = false;
+    const double fraction = static_cast<double>(mid - left) / (right - left);
     for (size_t i = 0; i < middle.size(); ++i) {
       if (std::abs(first[i] + (last[i] - first[i]) * fraction - middle[i]) > RADIUS_TOLERANCE) {
-        radiusDeparts = true;
+        AddBoundedSample(stops, mid, end);
         break;
       }
-    }
-    if (radiusDeparts || outlineNonlinear) {
-      AddBoundedSample(stops, mid, end);
     }
     if (*std::next(it) != mid) {
       ++it;

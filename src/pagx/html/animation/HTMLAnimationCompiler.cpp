@@ -51,7 +51,6 @@
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/LayerFilter.h"
 #include "pagx/nodes/Path.h"
-#include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/utils/FrameRate.h"
@@ -470,11 +469,7 @@ bool EmitStopsAndRule(CompileContext& c, const MountGroup& group, const DomTarge
                       const MixedLayoutCache* mixedLayout, MountGroupOutput& out,
                       bool& needsZeroOrigin, bool& movesExtent) {
   const auto* anim = group.animation;
-  const bool smoothClip =
-      element.tagName == "div" && bundle.primaryHost != nullptr &&
-      bundle.primaryHost->nodeType() == NodeType::Rectangle &&
-      static_cast<const Rectangle*>(bundle.primaryHost)->resolvedSmoothness() > 0;
-  if (element.tagName == "path" || smoothClip) {
+  if (element.tagName == "path") {
     PlanRectanglePathStops(bundle, ruleTiming, stopSet);
   }
   const bool gridSampled = stopSet.sampledStops;

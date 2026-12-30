@@ -970,17 +970,10 @@ static void OpenMaskRectangle(HTMLBuilder& out, HTMLWriterContext& ctx, const Re
   float x = pos.x - sz.width / 2;
   float y = pos.y - sz.height / 2;
   auto radii = rect->resolvedRoundness();
-  auto scaledRadii = ScaledRectangleRadii(radii, sz.width, sz.height);
-  if (!id.empty() || !IsUniformRoundness(radii) ||
-      (rect->resolvedSmoothness() > 0.0f && HasVisibleRoundness(scaledRadii))) {
+  if (!id.empty() || !IsUniformRoundness(radii)) {
     PathData pathData = PathDataFromSVGString("");
-    RoundedRectPath outline = {};
-    outline.bounds = Rect::MakeXYWH(x, y, sz.width, sz.height);
-    outline.radii = radii;
-    outline.smoothness = rect->resolvedSmoothness();
-    outline.reversed = rect->reversed;
-    outline.forceCurves = !id.empty();
-    AppendRoundedRectPath(&pathData, outline);
+    AppendRoundedRectPath(&pathData, Rect::MakeXYWH(x, y, sz.width, sz.height), radii,
+                          rect->reversed, !id.empty());
     out.openTag("path");
     if (!id.empty()) {
       out.addAttr("id", id);
@@ -996,6 +989,7 @@ static void OpenMaskRectangle(HTMLBuilder& out, HTMLWriterContext& ctx, const Re
     }
     out.addAttr("width", CssFloatToString(sz.width));
     out.addAttr("height", CssFloatToString(sz.height));
+    auto scaledRadii = ScaledRectangleRadii(radii, sz.width, sz.height);
     if (scaledRadii[0] > 0) {
       out.addAttr("rx", CssFloatToString(scaledRadii[0]));
     }
