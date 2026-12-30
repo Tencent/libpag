@@ -84,6 +84,7 @@
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImageMime.h"
+#include "pagx/utils/WrapLayout.h"
 #include "pagx_xsd.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Pixmap.h"
@@ -1430,6 +1431,22 @@ static void DetectIneffectiveLayoutAttrs(const Layer* layer, bool parentHasLayou
                     "gap has no effect without layout. "
                     "Fix: add layout=\"horizontal\" or layout=\"vertical\", or remove gap");
     }
+    if (layer->wrap) {
+      AddDiagnostic(diagnostics, layer->sourceLine,
+                    "wrap has no effect without layout. "
+                    "Fix: add layout=\"horizontal\" or layout=\"vertical\", or remove wrap");
+    }
+    if (layer->lineArrangement != LineArrangement::Start) {
+      AddDiagnostic(
+          diagnostics, layer->sourceLine,
+          "lineArrangement has no effect without layout. "
+          "Fix: add layout=\"horizontal\" or layout=\"vertical\", or remove lineArrangement");
+    }
+    if (!std::isnan(layer->lineGap)) {
+      AddDiagnostic(diagnostics, layer->sourceLine,
+                    "lineGap has no effect without layout. "
+                    "Fix: add layout=\"horizontal\" or layout=\"vertical\", or remove lineGap");
+    }
     if (layer->alignment != Alignment::Stretch) {
       AddDiagnostic(diagnostics, layer->sourceLine,
                     "alignment has no effect without layout. "
@@ -2566,6 +2583,51 @@ static void DetectContainerOverflow(const Layer* parentLayer,
   float paddingStart = horizontal ? parentLayer->padding.left : parentLayer->padding.top;
   float paddingEnd = horizontal ? parentLayer->padding.right : parentLayer->padding.bottom;
   float availableMain = parentMainSize - paddingStart - paddingEnd;
+
+  if (parentLayer->wrap) {
+    std::vector<float> itemMains;
+    for (auto* child : parentLayer->children) {
+      if (!child->includeInLayout) {
+        continue;
+      }
+      float childExplicitMain = horizontal ? child->width : child->height;
+      float childPercentMain = horizontal ? child->percentWidth : child->percentHeight;
+      if (!std::isnan(childExplicitMain)) {
+        itemMains.push_back(childExplicitMain);
+      } else if (!std::isnan(childPercentMain)) {
+        itemMains.push_back(std::max(0.0f, std::ceil(availableMain * childPercentMain / 100.0f)));
+      } else if (child->flex > 0) {
+        // Flex items without explicit main size occupy zero for line breaking, keeping their gaps.
+        itemMains.push_back(0.0f);
+      } else {
+        auto childBounds = child->layoutBounds();
+        float measured = horizontal ? childBounds.width : childBounds.height;
+        itemMains.push_back(std::isfinite(measured) ? measured : 0.0f);
+      }
+    }
+    auto lines = PartitionWrapLines(itemMains, parentLayer->gap, std::max(0.0f, availableMain));
+    static constexpr float WRAP_TOLERANCE = 0.5f;
+    for (const auto& line : lines) {
+      size_t start = line.start;
+      size_t count = line.count;
+      double lineSum = 0.0;
+      for (size_t k = 0; k < count; k++) {
+        lineSum += itemMains[start + k];
+      }
+      double lineGapSum =
+          static_cast<double>(parentLayer->gap) * static_cast<double>(count > 1 ? count - 1 : 0);
+      double lineRequired = lineSum + lineGapSum;
+      if (lineRequired > static_cast<double>(availableMain) + WRAP_TOLERANCE) {
+        AddDiagnostic(diagnostics, parentLayer->sourceLine,
+                      "children overflow parent: wrapped line total " +
+                          std::to_string(static_cast<int>(lineRequired)) + "px exceeds available " +
+                          std::to_string(static_cast<int>(availableMain)) + "px" +
+                          (count == 1 ? " (oversized item)" : "") +
+                          ". Fix: reduce child size, gap, or widen parent");
+      }
+    }
+    return;
+  }
 
   float totalFixed = 0;
   size_t visibleCount = 0;

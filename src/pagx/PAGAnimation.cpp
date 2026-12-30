@@ -47,8 +47,8 @@ static int64_t DurationMicros(const Animation* animation) {
 // behavior passed to each channel. Stateless: depends only on its arguments.
 static void ApplyResolved(
     const std::vector<std::pair<Node*, std::vector<Channel*>>>& resolvedTargets,
-    Animation* animation, RuntimeBinding* binding, int64_t microseconds, float mix,
-    bool includeTrailingSpringTail) {
+    const void* source, Animation* animation, RuntimeBinding* binding, int64_t microseconds,
+    float mix, bool includeTrailingSpringTail) {
   if (animation == nullptr || binding == nullptr) {
     return;
   }
@@ -58,7 +58,7 @@ static void ApplyResolved(
     for (auto* channel : entry.second) {
       auto value = detail::EvaluateChannelAtTime(channel, microseconds, effectiveFrameRate,
                                                  includeTrailingSpringTail);
-      binding->apply(targetNode, channel->name, value, mix);
+      binding->apply(targetNode, channel->name, value, mix, source);
     }
   }
 }
@@ -96,9 +96,45 @@ PAGAnimation::PAGAnimation(Animation* anim, RuntimeBinding* binding, PAGXDocumen
     : PAGTimeline(binding, contextDoc, std::move(owner)), animation(anim) {
 }
 
-void PAGAnimation::resolveTargets(const RuntimeBinding* effectiveBinding) {
+PAGAnimation::~PAGAnimation() {
+  if (owner.expired()) {
+    return;
+  }
+  auto* effective = effectiveBinding();
+  if (effective == nullptr) {
+    return;
+  }
+  static const std::vector<std::pair<Node*, std::string>> kNoKeys = {};
+  releaseSourceKeys(effective, sourceKeys, kNoKeys);
+  sourceKeys.clear();
+}
+
+void PAGAnimation::releaseSourceKeys(RuntimeBinding* binding,
+                                     const std::vector<std::pair<Node*, std::string>>& previous,
+                                     const std::vector<std::pair<Node*, std::string>>& current) {
+  if (binding == nullptr) {
+    return;
+  }
+  for (const auto& entry : previous) {
+    bool kept = false;
+    for (const auto& retained : current) {
+      if (retained.first == entry.first && retained.second == entry.second) {
+        kept = true;
+        break;
+      }
+    }
+    if (!kept) {
+      binding->releaseSource(this, entry.first, entry.second);
+    }
+  }
+}
+
+void PAGAnimation::resolveTargets(RuntimeBinding* effectiveBinding) {
+  auto previous = std::move(sourceKeys);
+  sourceKeys.clear();
   resolvedTargets.clear();
   if (animation == nullptr || contextDoc == nullptr || effectiveBinding == nullptr) {
+    releaseSourceKeys(effectiveBinding, previous, sourceKeys);
     return;
   }
   for (auto* object : animation->objects) {
@@ -149,6 +185,25 @@ void PAGAnimation::resolveTargets(const RuntimeBinding* effectiveBinding) {
     ++count;
   }
   resolvedTargets.resize(count);
+  for (const auto& entry : resolvedTargets) {
+    for (auto* channel : entry.second) {
+      if (channel == nullptr) {
+        continue;
+      }
+      std::string name = channel->name;
+      bool exists = false;
+      for (const auto& key : sourceKeys) {
+        if (key.first == entry.first && key.second == name) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        sourceKeys.emplace_back(entry.first, std::move(name));
+      }
+    }
+  }
+  releaseSourceKeys(effectiveBinding, previous, sourceKeys);
 }
 
 const std::string& PAGAnimation::getId() const {
@@ -308,7 +363,7 @@ void PAGAnimation::apply(float mix) {
     evaluationTimeUs =
         WrapTime((elapsedUs % period) - evaluationOffsetUs, duration, animation->loop);
   }
-  ApplyResolved(resolvedTargets, animation, effectiveBinding, evaluationTimeUs, clamped,
+  ApplyResolved(resolvedTargets, this, animation, effectiveBinding, evaluationTimeUs, clamped,
                 includeTrailingSpringTail);
 }
 

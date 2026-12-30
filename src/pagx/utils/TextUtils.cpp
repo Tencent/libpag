@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <limits>
 #include "base/utils/MathUtil.h"
+#include "pagx/LayoutContext.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/nodes/GlyphRun.h"
 #include "pagx/nodes/Image.h"
@@ -489,39 +490,40 @@ std::string UTF8ToUTF16BEHex(const std::string& utf8) {
   return hex;
 }
 
-float EffectiveTextBoxWidth(const TextBox* box) {
+float EffectiveTextBoxWidth(const TextBox* box, const LayoutContext* context) {
   if (!std::isnan(box->width)) {
     return box->width;
   }
   // Use the layout-resolved width (set by the constraint layout pass) so TextBoxes
   // sized via left/right/centerX still wrap and lay out as the author intended.
-  float resolved = box->layoutBounds().width;
+  float resolved =
+      context != nullptr ? context->read(*box).bounds().width : box->layoutBounds().width;
   return resolved > 0 ? resolved : NAN;
 }
 
-float EffectiveTextBoxHeight(const TextBox* box) {
+float EffectiveTextBoxHeight(const TextBox* box, const LayoutContext* context) {
   if (!std::isnan(box->height)) {
     return box->height;
   }
-  float resolved = box->layoutBounds().height;
+  float resolved =
+      context != nullptr ? context->read(*box).bounds().height : box->layoutBounds().height;
   return resolved > 0 ? resolved : NAN;
 }
 
-TextLayoutParams MakeTextBoxParams(const TextBox* box) {
+TextLayoutParams MakeTextBoxParams(const TextBox* box, float boxWidth, float boxHeight,
+                                   const LayoutContext*) {
   bool hasPadding = !box->padding.isZero();
-  float boxW = EffectiveTextBoxWidth(box);
-  float boxH = EffectiveTextBoxHeight(box);
   if (hasPadding) {
-    if (!std::isnan(boxW)) {
-      boxW = std::max(0.0f, boxW - box->padding.left - box->padding.right);
+    if (!std::isnan(boxWidth)) {
+      boxWidth = std::max(0.0f, boxWidth - box->padding.left - box->padding.right);
     }
-    if (!std::isnan(boxH)) {
-      boxH = std::max(0.0f, boxH - box->padding.top - box->padding.bottom);
+    if (!std::isnan(boxHeight)) {
+      boxHeight = std::max(0.0f, boxHeight - box->padding.top - box->padding.bottom);
     }
   }
   TextLayoutParams params = {};
-  params.boxWidth = boxW;
-  params.boxHeight = boxH;
+  params.boxWidth = boxWidth;
+  params.boxHeight = boxHeight;
   params.textAlign = box->textAlign;
   params.paragraphAlign = box->paragraphAlign;
   params.writingMode = box->writingMode;
@@ -531,7 +533,12 @@ TextLayoutParams MakeTextBoxParams(const TextBox* box) {
   return params;
 }
 
-TextLayoutParams MakeStandaloneParams(const Text* text) {
+TextLayoutParams MakeTextBoxParams(const TextBox* box, const LayoutContext* context) {
+  return MakeTextBoxParams(box, EffectiveTextBoxWidth(box, context),
+                           EffectiveTextBoxHeight(box, context), context);
+}
+
+TextLayoutParams MakeStandaloneParams(const Text* text, const LayoutContext* context) {
   TextLayoutParams params = {};
   params.baseline = text->baseline;
   switch (text->textAnchor) {
@@ -545,14 +552,11 @@ TextLayoutParams MakeStandaloneParams(const Text* text) {
       params.textAlign = TextAlign::End;
       break;
   }
-  // Forward the textScale applied by LayoutNode::setLayoutSize when fitting the Text into a
-  // dual-axis constraint (e.g. left+right, width="100%"). Without this, re-running TextLayout
-  // here uses the authored fontSize while WriteSharedTextAttrs emits the scaled renderFontSize(),
-  // so baselineY/lineWidth are computed at the wrong scale and the exported text overflows its
-  // container. renderFontSize() is the public mirror of fontSize*textScale; derive the scale from
-  // it so we don't need to expose Text::textScale.
+  // Forward the textScale applied when fitting the Text into a dual-axis constraint so that
+  // re-running TextLayout uses the same scale as the rendered font size.
   if (text->fontSize > 0.0f) {
-    params.textScale = text->renderFontSize() / text->fontSize;
+    params.textScale = context != nullptr ? context->readTextScale(*text)
+                                          : text->renderFontSize() / text->fontSize;
   }
   return params;
 }

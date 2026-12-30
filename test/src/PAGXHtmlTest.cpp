@@ -2760,6 +2760,41 @@ CLI_TEST(PAGXHtmlTest, MaskExportRoundTripsTranslatedBounds) {
   EXPECT_NEAR(center.y, 100.0f, 0.01f);
 }
 
+CLI_TEST(PAGXHtmlTest, WrapFlowDirectionAndLineSpacing) {
+  pagx::HTMLExportOptions options;
+  options.extractStyleSheet = false;
+  auto html = LoadXMLAndConvert(R"(
+    <pagx width="320" height="320">
+      <Layer id="rows" layout="horizontal" wrap="true" width="140" gap="12" lineGap="14">
+        <Layer width="80" height="20"/><Layer width="80" height="20"/>
+      </Layer>
+      <Layer id="columns" layout="vertical" wrap="true" height="140" gap="12" lineGap="14">
+        <Layer width="20" height="80"/><Layer width="20" height="80"/>
+      </Layer>
+      <Layer id="between" layout="horizontal" wrap="true" width="140" height="120"
+             lineArrangement="spaceBetween" gap="12" lineGap="14">
+        <Layer width="80" height="20"/><Layer width="80" height="20"/>
+      </Layer>
+      <Layer id="plain" layout="horizontal" width="180" gap="12" lineGap="14">
+        <Layer width="80" height="20"/><Layer width="80" height="20"/>
+      </Layer>
+    </pagx>)",
+                                options);
+  auto rows = FindTagContaining(html, "id=\"rows\"");
+  auto columns = FindTagContaining(html, "id=\"columns\"");
+  auto between = FindTagContaining(html, "id=\"between\"");
+  auto plain = FindTagContaining(html, "id=\"plain\"");
+  EXPECT_NE(rows.find("flex-wrap:wrap"), std::string::npos) << html;
+  EXPECT_NE(rows.find("align-content:flex-start"), std::string::npos);
+  EXPECT_NE(rows.find("gap:14px 12px"), std::string::npos);
+  EXPECT_NE(columns.find("flex-wrap:wrap"), std::string::npos);
+  EXPECT_NE(columns.find("gap:12px 14px"), std::string::npos);
+  EXPECT_NE(between.find("align-content:space-between"), std::string::npos);
+  EXPECT_NE(between.find("gap:0 12px"), std::string::npos);
+  EXPECT_NE(plain.find("gap:12px"), std::string::npos);
+  EXPECT_EQ(plain.find("flex-wrap:"), std::string::npos);
+}
+
 CLI_TEST(PAGXHtmlTest, ScrollRectLayoutKeepsChildrenInFlexFlow) {
   pagx::HTMLExportOptions options;
   options.extractStyleSheet = false;

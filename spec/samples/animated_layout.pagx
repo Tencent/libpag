@@ -1,0 +1,31 @@
+<pagx width="320" height="120">
+  <Layer id="card">
+    <Rectangle id="bg" width="100%" height="100%"/>
+    <Fill color="#E2E8F0"/>
+    <Layer id="row" left="0" right="0" top="0" bottom="0"
+           layout="horizontal" gap="20" alignment="center">
+      <Layer id="a" width="100" height="40">
+        <Rectangle width="100%" height="100%"/>
+        <Fill color="#2563EB"/>
+      </Layer>
+      <Layer id="b" width="60" height="40">
+        <Rectangle width="100%" height="100%"/>
+        <Fill color="#0F766E"/>
+      </Layer>
+    </Layer>
+  </Layer>
+  <Animations>
+    <Animation id="resize" duration="60" frameRate="60" loop="once">
+      <Object target="a">
+        <Channel name="width" type="float">
+          <Key time="0" value="100" interpolation="linear"/>
+          <Key time="60" value="200"/>
+        </Channel>
+        <Channel name="height" type="float">
+          <Key time="0" value="40" interpolation="linear"/>
+          <Key time="60" value="80"/>
+        </Channel>
+      </Object>
+    </Animation>
+  </Animations>
+</pagx>

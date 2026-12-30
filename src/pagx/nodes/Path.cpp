@@ -18,24 +18,28 @@
 
 #include "pagx/nodes/Path.h"
 #include <cmath>
+#include "pagx/LayoutContext.h"
 #include "pagx/nodes/LayoutNode.h"
+#include "pagx/nodes/LayoutResult.h"
 
 namespace pagx {
 
-void Path::onMeasure(LayoutContext*) {
+void Path::onMeasure(LayoutContext* context) {
+  auto& result = ResultOf(context, *this);
   if (data) {
     auto bounds = data->getBounds();
     // position is the offset of the path coordinate system origin relative to the node origin.
-    preferredX = position.x + bounds.x;
-    preferredY = position.y + bounds.y;
+    result.preferredX = position.x + bounds.x;
+    result.preferredY = position.y + bounds.y;
     // Preferred size: authored width/height overrides the intrinsic path bounds when present.
     // percentWidth/Height are not consulted here.
-    preferredWidth = std::isnan(width) ? bounds.width : width;
-    preferredHeight = std::isnan(height) ? bounds.height : height;
+    result.preferredWidth = std::isnan(width) ? bounds.width : width;
+    result.preferredHeight = std::isnan(height) ? bounds.height : height;
   }
 }
 
-void Path::setLayoutSize(LayoutContext*, float targetWidth, float targetHeight) {
+void Path::setLayoutSize(LayoutContext* context, float targetWidth, float targetHeight) {
+  auto& result = ResultOf(context, *this);
   if (!data) {
     return;
   }
@@ -47,28 +51,36 @@ void Path::setLayoutSize(LayoutContext*, float targetWidth, float targetHeight) 
   float tW = targetWidth;
   float tH = targetHeight;
   if (std::isnan(tW) && std::isnan(tH)) {
-    tW = preferredWidth;
-    tH = preferredHeight;
+    tW = result.preferredWidth;
+    tH = result.preferredHeight;
   }
   float scale = LayoutNode::ComputeUniformScale(bounds.width, bounds.height, tW, tH);
-  layoutWidth = bounds.width * scale;
-  layoutHeight = bounds.height * scale;
+  result.layoutWidth = bounds.width * scale;
+  result.layoutHeight = bounds.height * scale;
 }
 
 Point Path::renderPosition() const {
+  return renderPosition(static_cast<const LayoutResult&>(*this));
+}
+
+Point Path::renderPosition(const LayoutResult& result) const {
   if (!data) {
-    return computeRenderPosition({}, 0, 0);
+    return computeRenderPosition(result, {}, 0, 0);
   }
   auto bounds = data->getBounds();
-  return computeRenderPosition(bounds, bounds.width, bounds.height);
+  return computeRenderPosition(result, bounds, bounds.width, bounds.height);
 }
 
 float Path::renderScale() const {
+  return renderScale(static_cast<const LayoutResult&>(*this));
+}
+
+float Path::renderScale(const LayoutResult& result) const {
   if (!data) {
     return 1.0f;
   }
   auto bounds = data->getBounds();
-  return computeRenderScale(bounds.width, bounds.height);
+  return computeRenderScale(result, bounds.width, bounds.height);
 }
 
 }  // namespace pagx

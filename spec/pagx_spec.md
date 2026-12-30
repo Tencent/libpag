@@ -641,7 +641,10 @@ All three child Layers have no `width` set and `flex="1"`, equally sharing avail
 | Attribute | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `layout` | LayoutMode | none | Container layout mode for child layer arrangement |
-| `gap` | float | 0 | Spacing between adjacent child Layers |
+| `gap` | float | 0 | Spacing between adjacent child Layers along the main axis |
+| `wrap` | bool | false | Whether child Layers wrap onto additional lines when they do not fit on the current line. Only takes effect with `layout="horizontal"` (wraps downward) or `layout="vertical"` (wraps into columns to the right). Static layout input: not animatable and not data-bindable |
+| `lineArrangement` | `start` / `spaceBetween` | `start` | Cross-axis distribution of wrapped lines or columns. `start` uses the effective line gap. `spaceBetween` distributes remaining space between adjacent lines. Only applies to wrapping layouts. Static, neither animatable nor data-bindable |
+| `lineGap` | float (non-negative) | - (follows `max(0, gap)`) | Cross-axis spacing between adjacent lines or columns when `lineArrangement="start"`. Omitting it follows `max(0, gap)` dynamically; an explicit finite non-negative value (including `0` and a value equal to `gap`) is fixed and is preserved even when `wrap` is false. Counted once between adjacent lines only (never for an empty flow or after the last line). Static layout input: not animatable and not data-bindable |
 | `flex` | float | 0 | Flex weight for main-axis sizing. When a child has no explicit main-axis size: `flex=0` (default) uses content-measured size; `flex>0` takes a proportional share of remaining space by weight. Ignored when explicit `width`/`height` is set on the main axis |
 | `padding` | float or "t,r,b,l" | 0 | Insets the layout content area and the constraint reference frame for all contents (VectorElements and child Layers). Supports single value (uniform), two values (vertical,horizontal), four values (top,right,bottom,left), consistent with CSS shorthand |
 | `alignment` | Alignment | stretch | Cross-axis alignment |
@@ -708,7 +711,13 @@ Choose the inner container type based on need: use `Layer` when container layout
 
 For content-measured containers (no explicit `width`/`height`), padding is added to the measured size, so a Group wrapping a 100×50 Rectangle with `padding="20"` measures as 140×90.
 
-`gap`, `alignment`, and `arrangement` still require `layout` to take effect.
+`gap`, `alignment`, `arrangement`, `wrap`, `lineGap`, and `lineArrangement` still require `layout` to take effect.
+
+When `wrap` is `true` on a `horizontal` or `vertical` container, participating child Layers (`includeInLayout="true"`; `visible="false"` children still occupy space) are partitioned into lines by a single linear scan over the available main-axis length inside `padding` (clamped to non-negative). When the main axis has a real constraint (authored fixed size or a target size allocated by the parent), that inner main length is the line-breaking limit; when the main axis is content-sized (HUG) without an external main constraint, its provisional preferred size is not used as a limit and items stay on a single line until the parent allocates a main size. A non-empty line wraps before an item only when `sum of item main sizes + sum of existing gaps + itemMainSize > line limit`: an exact fit stays on the line, the first item of a new line has no preceding `gap`, and an oversized item starts its own line (never creating an empty line). Line-breaking sums are accumulated in `double` in one fixed order and compared with a narrow tolerance sized to float representation error (never rounded to whole pixels and never a pixel-scale tolerance). Child `x`/`y` offsets, rotation, scale, and shadows do not affect line breaking. Fractional item sizes are preserved during line breaking; explicit percentage main sizes use `ceil` against the current inner main size, and positions are rounded with `round` at placement time.
+
+Each line runs its own `arrangement` along the main axis and `alignment` along the cross axis, and by default the line group stacks from the cross-axis start (`padding` inset). `alignment="stretch"` stretches children without an explicit cross size to their own line's cross size. Cross-axis percentages resolve against a basis chosen by whether the container cross axis is definite: a fixed or parent-allocated cross size resolves percentages against the final inner cross size before line cross sizes and starts are computed; a HUG cross size resolves percentages once against a reference inner cross size (the larger of natural line cross sizes plus `lineGap` and the `contents` inner cross floor) without back-iteration, then re-derives line cross sizes and line starts from actual child cross sizes. Explicit and resolved percentage cross sizes contribute to line cross sizes, and the next line starts from the preceding line's updated cross size. A content-measured cross axis on a horizontal container is `padding` top+bottom plus the sum of line cross sizes plus `(lineCount - 1) × effectiveLineGap` (with zero `lineGap` term when there are no lines), preserving `contents` and `composition` measurement floors; vertical containers swap the axes. A fixed cross-axis size keeps its size, lines still stack by their actual cross sizes, and overflow follows the usual clipping rules. `wrap="false"` (default) leaves all single-line behavior unchanged, and an explicit `lineGap` without wrapping only preserves edit intent.
+
+With `lineArrangement="spaceBetween"`, the authored `lineGap` is preserved but ignored in both measurement and placement. A content-sized cross axis uses the sum of the line heights plus padding, subject to the content floors. For N ≥ 2 lines the gap is `max(0, (inner cross size − sum of line heights) / (N − 1))`. The first line starts at the cross-axis inset. Empty and single-line flows receive no extra spacing. Vertical layouts use column widths and the inner width. Recompute the distribution when sizes or line membership change. Per-line `arrangement` and `alignment` remain independent.
 
 Child Layers with `visible="false"` are not rendered but still participate in layout if `includeInLayout` is `true` (the default). To exclude an invisible child from the layout flow, set `includeInLayout="false"` explicitly.
 
@@ -899,9 +908,11 @@ Child Layer constraint attributes determine the child Layer's layout position. T
 
 ### 4.4 Animation Compatibility
 
-All layout-related attributes (`width`, `height`, `layout`, `gap`, `padding`, `alignment`, `arrangement`, and constraint attributes `left`, `right`, `top`, `bottom`, `centerX`, `centerY`) do not exist at runtime. The layout engine computes once before the first render, writing results into each element's absolute coordinates (`position`, `size`), after which layout attributes are discarded.
+Static layout settings (`layout`, `wrap`, `lineGap`, `lineArrangement`, `gap`, `padding`, `alignment`, `arrangement`, `flex`, `includeInLayout`, and constraint attributes `left`, `right`, `top`, `bottom`, `centerX`, `centerY`) are authoring inputs rather than per-frame visual channels. Layout is solved before the first render into layout positions and sizes, and the same shared solver is re-run per playback instance whenever `Layer.width` or `Layer.height` animation inputs change, without modifying the document's author fields or its static layout results.
 
-Consequently, animations cannot modify layout attributes. Instead, animations apply visual changes on top of the pre-computed layout results. For example, `transform` and `alpha` can be keyframed and are applied on top of layout results without triggering relayout.
+Consequently, animations on static layout settings are not supported. Instead, animations apply visual changes on top of layout results. For example, `transform` and `alpha` can be keyframed and are applied on top of layout results without triggering relayout. `wrap`, `lineGap`, and `lineArrangement` cannot be driven by `<Channel>` keyframes or `<DataBind>`, and wrapping never introduces row nodes, layout keyframes, or baked sibling position tracks.
+
+`Layer.width` and `Layer.height` are the two animation-driven layout inputs. An animation write changes only the playback instance's effective size for the authored axis; it never writes the document's author fields or static layout results. The effective size is mixed with the current effective value, non-finite samples are ignored, and the result is clamped to a non-negative number before the shared layout solver runs for that instance. All layout consumers (constraints, percentages, Flex, HUG, alignment, padding, wrap line breaking, `lineGap` and `lineArrangement`, text wrapping, derived clipping, hit testing, and bounds queries) resolve from the same solver pass. Only finite non-negative absolute authored dimensions are valid targets; percentage, HUG, and opposite-edge constrained axes are not directly driveable, though they may respond passively (including passive re-wrapping of a `wrap` container when a child's main-axis size changes its available space, and HUG cross-size updates of ancestor containers and their backgrounds). A document carrying animations cannot declare `targetLayer` / `outputBounds` (see §3).
 
 After layout computation completes, the engine rounds all Layer positions (`x`, `y`) to the nearest integer pixel and ceils content-measured sizes to the next integer pixel, preventing blur from sub-pixel rendering and content clipping at constraint boundaries.
 
@@ -1025,7 +1036,7 @@ Layer child elements are automatically categorized into five collections by type
 | `import` | string | - | External file path to import (see §7) |
 | `importFormat` | string | - | Force import format (see §7) |
 
-**Layout and constraint attributes**: `width`, `height`, `layout`, `gap`, `padding`, `alignment`, `arrangement`, `flex`, `includeInLayout`, `left`, `right`, `top`, `bottom`, `centerX`, `centerY` — see §4 for definitions, defaults, and usage.
+**Layout and constraint attributes**: `width`, `height`, `layout`, `wrap`, `lineGap`, `lineArrangement`, `gap`, `padding`, `alignment`, `arrangement`, `flex`, `includeInLayout`, `left`, `right`, `top`, `bottom`, `centerX`, `centerY` — see §4 for definitions, defaults, and usage. Among these, `wrap`, `lineGap`, and `lineArrangement` are static container settings: they are neither animatable via `<Channel>` nor bindable via `<DataBind>`.
 
 **groupOpacity**: When `true` (default), all layer content is first composited into an offscreen buffer, then `alpha` is applied to the buffer as a whole, producing uniform transparency across the entire layer. When `false`, the layer's `alpha` is applied independently to each child element, which may cause overlapping semi-transparent children to appear darker at intersections.
 
@@ -2810,7 +2821,7 @@ The referenced `<StateMachine>` is defined in the `<Animations>` container; see 
 
 If a property is both data-bound (via `DataBind`) and animated, the bound value takes precedence over the animation. You can use this intentionally for state-driven overrides, such as disabling an animated badge through a boolean ViewModel property.
 
-Animations apply on top of layout results. Layout attributes (`width`, `height`, `layout`, `gap`, `padding`, `arrangement`, `alignment`, etc.) are resolved before rendering and cannot be animated. To change a visible size dynamically, animate a specific node's channel such as `Rectangle.size.width` rather than a layout attribute on `Layer`.
+Animations apply on top of layout results, except for `Layer.width` and `Layer.height`, which drive effective size inputs for the playback instance before the shared layout solver runs. Other layout attributes (`layout`, `wrap`, `lineGap`, `lineArrangement`, `gap`, `padding`, `arrangement`, `alignment`, etc.) are resolved before rendering and cannot be animated (and `wrap` / `lineGap` / `lineArrangement` cannot be data-bound either). `Layer.width` / `Layer.height` are not data-bindable: a `DataBind` on either channel is skipped. To change a visible shape size dynamically through data binding, bind a geometry channel such as `Rectangle.size.width`.
 
 ### 8.5 Example
 
@@ -3007,7 +3018,7 @@ Built-in converters:
 
 ### 9.7 Relationship with Animation
 
-When a channel is driven by both a DataBind and an animation, if they fall on the same frame, the animation value is overridden; simultaneous modification should be avoided. Animations apply on top of layout results and cannot modify layout attributes (`width`, `height`, `layout`, `gap`, `padding`, etc.), as those are discarded once layout is complete.
+When a channel is driven by both a DataBind and an animation, if they fall on the same frame, the animation value is overridden; simultaneous modification should be avoided. Animations apply on top of layout results, except `Layer.width` / `Layer.height`, which are animation-only effective size inputs (not data-bindable). Other layout attributes (`layout`, `wrap`, `lineGap`, `lineArrangement`, `gap`, `padding`, etc.) cannot be animated.
 
 ### 9.8 Example
 
@@ -3246,6 +3257,8 @@ The following lists all node channels that can be driven via `<Channel>` (animat
 | `blendMode` | enum | Blend mode |
 | `x` ^Layout^ | float | Local X translation |
 | `y` ^Layout^ | float | Local Y translation |
+| `width` ^Layout^ | float | Animation-only effective width input. Valid only for an absolute finite non-negative authored `width`; mixed into the instance's effective size and clamped to non-negative before relayout. Not data-bindable; does not modify the document |
+| `height` ^Layout^ | float | Animation-only effective height input. Same constraints as `width` |
 | `z` | float | Local Z translation |
 | `matrix` | matrix | 2D local transform; animation-only |
 | `matrix3D` | matrix3D | 4×4 local transform; animation-only. Keyframes must be invertible; interpolates by decomposition with quaternion slerp, falling back to element-wise interpolation. Finite singular poses are still published; content with a degenerate planar projection has no drawable area |

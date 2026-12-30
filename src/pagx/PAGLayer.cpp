@@ -50,6 +50,7 @@ Matrix PAGLayer::getGlobalMatrix() const {
   if (runtimeLayer == nullptr || scene == nullptr) {
     return Matrix::Identity();
   }
+  scene->flushPendingLayout();
   Matrix rootToSurface = {};
   if (!scene->rootToSurfaceMatrix(&rootToSurface)) {
     return Matrix::Identity();
@@ -77,6 +78,10 @@ bool PAGLayer::hitTestPoint(float surfaceX, float surfaceY, bool pixelHitTest) {
 Rect PAGLayer::getBounds() const {
   if (runtimeLayer == nullptr) {
     return {};
+  }
+  auto scene = rootScene.lock();
+  if (scene != nullptr) {
+    scene->flushPendingLayout();
   }
   // Bounds relative to the layer's own coordinate space, i.e. before its own transform is applied.
   auto bounds = runtimeLayer->getBounds(runtimeLayer.get());

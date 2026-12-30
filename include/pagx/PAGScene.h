@@ -307,7 +307,11 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
       ViewModel* schema, const std::shared_ptr<PAGScene>& scene,
       std::unordered_set<const ViewModel*>& visited);
   void flushDataBinds();
-  void flushTextHolders();
+  void flushTextHolders() const;
+  // Commits any pending animated layout sizes and text reshapes to this scene's runtime objects.
+  // Used by draw, Record and geometry / hit-test queries without advancing time or DataBind.
+  void flushPendingLayout() const;
+  void prepareRender();
   // Rebuilds the flat `textHolders` list from the current runtime tree. Called at the end of
   // buildRuntimeTree and after refreshNodes so the list stays in sync with the binding state.
   void collectTextHolders();
@@ -322,8 +326,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
 
   // Renders the scene into the surface without locking or managing the GPU context. The caller
   // must hold a valid context lock. Internal method used by draw() and pagx::Record().
-  bool renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Context* context,
-                bool autoClear);
+  bool renderTo(const std::shared_ptr<PAGSurface>& surface, tgfx::Context* context, bool autoClear);
 
   // Converts a surface-space point to the layer tree's root coordinate space using the display
   // list's zoomScale and contentOffset. Returns false if the surface point cannot be mapped (zoom
@@ -408,7 +411,7 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   // end of buildRuntimeTree and after refreshNodes (which can replace a binding's holders via
   // RefreshLayerInPlace). flushTextHolders and hasContentChanged iterate this list directly so the
   // common case (no text reshape in the document) avoids walking the composition tree every frame.
-  std::vector<std::shared_ptr<TextHolder>> textHolders = {};
+  mutable std::vector<std::shared_ptr<TextHolder>> textHolders = {};
 
   friend class PAGXDocument;
   friend class PAGTimeline;
@@ -418,9 +421,9 @@ class PAGScene : public std::enable_shared_from_this<PAGScene> {
   friend class PAGViewModelValue;
   friend class SuppressDelegation;
   friend std::unique_ptr<tgfx::Recording> Record(tgfx::Context* context,
-                                                  const std::shared_ptr<PAGScene>& scene,
-                                                  const std::shared_ptr<PAGSurface>& surface,
-                                                  bool autoClear);
+                                                 const std::shared_ptr<PAGScene>& scene,
+                                                 const std::shared_ptr<PAGSurface>& surface,
+                                                 bool autoClear);
 };
 
 }  // namespace pagx

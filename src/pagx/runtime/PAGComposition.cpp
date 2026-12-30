@@ -34,6 +34,7 @@
 #include "pagx/nodes/Node.h"
 #include "pagx/nodes/StateMachine.h"
 #include "pagx/nodes/StateMachineTimeline.h"
+#include "pagx/runtime/LayoutRuntime.h"
 #include "pagx/utils/FrameRate.h"
 #include "renderer/LayerBuilder.h"
 #include "tgfx/layers/Layer.h"
@@ -65,6 +66,86 @@ void PAGComposition::pauseTimeline(const std::string& id) {
 
 bool PAGComposition::isTimelinePlaying(const std::string& id) const {
   return pausedTimelineIds.find(id) == pausedTimelineIds.end();
+}
+
+void PAGComposition::attachLayoutRuntime(const Composition* sourceComposition) {
+  if (binding == nullptr) {
+    return;
+  }
+  layoutRuntime = std::make_unique<LayoutRuntime>(binding.get(), document, sourceComposition);
+  binding->setLayoutRuntime(layoutRuntime.get());
+}
+
+void PAGComposition::flushPendingLayout() const {
+  std::vector<PAGComposition*> childComps = {};
+  CollectChildCompositions(this, childComps);
+  for (auto* childComp : childComps) {
+    childComp->flushPendingLayout();
+  }
+  if (layoutRuntime != nullptr) {
+    layoutRuntime->flush();
+  }
+}
+
+bool PAGComposition::hasPendingLayout() const {
+  if (layoutRuntime != nullptr && layoutRuntime->hasPendingLayout()) {
+    return true;
+  }
+  std::vector<PAGComposition*> childComps = {};
+  CollectChildCompositions(this, childComps);
+  for (auto* childComp : childComps) {
+    if (childComp->hasPendingLayout()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PAGComposition::hasPublishedLayout() const {
+  if (layoutRuntime != nullptr && layoutRuntime->hasPublishedLayout()) {
+    return true;
+  }
+  std::vector<PAGComposition*> childComps = {};
+  CollectChildCompositions(this, childComps);
+  for (auto* childComp : childComps) {
+    if (childComp->hasPublishedLayout()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void PAGComposition::clearPublishedLayout() {
+  if (layoutRuntime != nullptr) {
+    layoutRuntime->clearPublishedLayout();
+  }
+  std::vector<PAGComposition*> childComps = {};
+  CollectChildCompositions(this, childComps);
+  for (auto* childComp : childComps) {
+    childComp->clearPublishedLayout();
+  }
+}
+
+void PAGComposition::invalidateLayoutRuntime() {
+  if (layoutRuntime != nullptr) {
+    layoutRuntime->invalidate();
+  }
+  std::vector<PAGComposition*> childComps = {};
+  CollectChildCompositions(this, childComps);
+  for (auto* childComp : childComps) {
+    childComp->invalidateLayoutRuntime();
+  }
+}
+
+void PAGComposition::onLayoutTargetsRebuilt() {
+  if (layoutRuntime != nullptr) {
+    layoutRuntime->onTargetsRebuilt();
+  }
+  std::vector<PAGComposition*> childComps = {};
+  CollectChildCompositions(this, childComps);
+  for (auto* childComp : childComps) {
+    childComp->onLayoutTargetsRebuilt();
+  }
 }
 
 void PAGComposition::advance(int64_t deltaMicroseconds) {
@@ -112,6 +193,7 @@ std::shared_ptr<PAGComposition> PAGComposition::MakeChild(
   // runtimeLayer for syncChildren to attach children into later.
   auto* externalDoc = ownerLayer->externalDoc.get();
   composition->document = externalDoc != nullptr ? externalDoc : parentScene->document.get();
+  composition->attachLayoutRuntime(sourceComposition);
   if (composition->runtimeLayer == nullptr) {
     composition->runtimeLayer =
         LayerBuilder::BuildLayerInto(ownerLayer, composition->binding.get(), composition->document);
@@ -289,6 +371,9 @@ void PAGComposition::refreshNodes(const std::vector<Node*>& dirtyNodes,
   bool containerDirty = node == nullptr || dirtySet.find(node) != dirtySet.end();
   if (sourceLayers != nullptr && containerDirty) {
     syncChildren(*sourceLayers, visited);
+    if (layoutRuntime != nullptr) {
+      layoutRuntime->onTargetsRebuilt();
+    }
   }
 
   if (binding != nullptr) {
@@ -302,6 +387,9 @@ void PAGComposition::refreshNodes(const std::vector<Node*>& dirtyNodes,
         LayerBuilder::RefreshLayerInPlace(dirtyLayer, binding.get(), document);
         refreshedLayer = true;
       }
+    }
+    if (refreshedLayer && layoutRuntime != nullptr) {
+      layoutRuntime->onTargetsRebuilt();
     }
     // A refreshed layer rebuilds its runtime targets, resetting their channels to the node
     // defaults. Re-mark this composition's bindings dirty so the next updateDataBinds re-applies
@@ -502,6 +590,9 @@ void PAGComposition::refreshPlainContainerChildren(
             container->runtimeLayer->addChild(slot);
           }
         }
+      }
+      if (layoutRuntime != nullptr) {
+        layoutRuntime->onTargetsRebuilt();
       }
     }
   }

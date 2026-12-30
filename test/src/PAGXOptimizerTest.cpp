@@ -2496,4 +2496,197 @@ CLI_TEST(PAGXOptimizerTest, DowngradeFoldsShellChildrenWithoutGlass) {
   EXPECT_EQ(parent->contents[0]->nodeType(), NodeType::Group);
 }
 
+static void ExpectWrapFieldsUnchanged(const Layer* layer, bool wrap, float lineGap) {
+  ASSERT_TRUE(layer != nullptr);
+  EXPECT_EQ(layer->wrap, wrap);
+  if (std::isnan(lineGap)) {
+    EXPECT_TRUE(std::isnan(layer->lineGap));
+  } else {
+    ASSERT_FALSE(std::isnan(layer->lineGap));
+    EXPECT_FLOAT_EQ(layer->lineGap, lineGap);
+  }
+}
+
+CLI_TEST(PAGXOptimizerTest, WrapContainerSurvivesDefaultOptimization) {
+  auto doc = PAGXDocument::Make(320, 180);
+  auto* host = AddTopLayer(doc.get());
+  host->width = 284;
+  auto* flow = doc->makeNode<Layer>();
+  flow->layout = LayoutMode::Horizontal;
+  flow->wrap = true;
+  flow->lineGap = 0.0f;
+  flow->gap = 12.0f;
+  flow->width = 284;
+  for (int i = 0; i < 3; i++) {
+    auto* item = doc->makeNode<Layer>();
+    item->width = 100;
+    item->height = 40;
+    AddRectFill(doc.get(), item, 100, 40);
+    flow->children.push_back(item);
+  }
+  host->children.push_back(flow);
+
+  PAGXOptimizer::Optimize(doc.get());
+
+  ASSERT_EQ(host->children.size(), 1u);
+  ASSERT_EQ(host->children[0], flow);
+  EXPECT_EQ(flow->layout, LayoutMode::Horizontal);
+  ExpectWrapFieldsUnchanged(flow, true, 0.0f);
+  EXPECT_FLOAT_EQ(flow->gap, 12.0f);
+  EXPECT_EQ(flow->children.size(), 3u);
+}
+
+CLI_TEST(PAGXOptimizerTest, WrapAbsorbAnonymousFillingChildBlocked) {
+  PAGXOptimizerOptions options = OnlyRuleOptions();
+  options.collapseSingleChildLayers = true;
+
+  // Control without wrap intent: anonymous filling child with layout on parent is absorbed.
+  auto controlDoc = PAGXDocument::Make(200, 200);
+  auto* controlParent = AddTopLayer(controlDoc.get());
+  controlParent->width = 100;
+  controlParent->height = 100;
+  controlParent->layout = LayoutMode::Horizontal;
+  controlParent->gap = 12;
+  auto* controlChild = controlDoc->makeNode<Layer>();
+  controlChild->width = 100;
+  controlChild->height = 100;
+  AddRectFill(controlDoc.get(), controlChild, 100, 100);
+  controlParent->children.push_back(controlChild);
+  ASSERT_FALSE(IsLayerShell(controlParent));
+  OptimizeWithOptions(controlDoc.get(), options);
+  EXPECT_TRUE(controlParent->children.empty());
+  EXPECT_EQ(controlParent->layout, LayoutMode::None);
+
+  auto doc = PAGXDocument::Make(200, 200);
+  auto* parent = AddTopLayer(doc.get());
+  parent->width = 100;
+  parent->height = 100;
+  parent->layout = LayoutMode::Horizontal;
+  parent->wrap = true;
+  parent->gap = 12;
+  auto* child = doc->makeNode<Layer>();
+  child->width = 100;
+  child->height = 100;
+  AddRectFill(doc.get(), child, 100, 100);
+  parent->children.push_back(child);
+
+  OptimizeWithOptions(doc.get(), options);
+
+  ASSERT_EQ(parent->children.size(), 1u);
+  EXPECT_EQ(parent->children[0], child);
+  EXPECT_EQ(parent->layout, LayoutMode::Horizontal);
+  ExpectWrapFieldsUnchanged(parent, true, NAN);
+
+  auto childIntentDoc = PAGXDocument::Make(200, 200);
+  auto* host = AddTopLayer(childIntentDoc.get());
+  host->width = 100;
+  host->height = 100;
+  auto* intentChild = childIntentDoc->makeNode<Layer>();
+  intentChild->width = 100;
+  intentChild->height = 100;
+  intentChild->lineGap = 0.0f;
+  AddRectFill(childIntentDoc.get(), intentChild, 100, 100);
+  host->children.push_back(intentChild);
+
+  OptimizeWithOptions(childIntentDoc.get(), options);
+  ASSERT_EQ(host->children.size(), 1u);
+  EXPECT_EQ(host->children[0], intentChild);
+  ExpectWrapFieldsUnchanged(intentChild, false, 0.0f);
+}
+
+CLI_TEST(PAGXOptimizerTest, WrapLineArrangementPreservedWhenInactive) {
+  auto doc = PAGXDocument::Make(200, 200);
+  auto* parent = AddTopLayer(doc.get());
+  parent->width = 100;
+  parent->height = 100;
+  auto* child = doc->makeNode<Layer>();
+  child->width = 100;
+  child->height = 100;
+  child->lineArrangement = pagx::LineArrangement::SpaceBetween;
+  AddRectFill(doc.get(), child, 100, 100);
+  parent->children.push_back(child);
+  auto options = OnlyRuleOptions();
+  options.collapseSingleChildLayers = true;
+  OptimizeWithOptions(doc.get(), options);
+  ASSERT_EQ(parent->children.size(), 1u);
+  EXPECT_EQ(parent->children.front()->lineArrangement, pagx::LineArrangement::SpaceBetween);
+}
+
+CLI_TEST(PAGXOptimizerTest, WrapShellDropAndShellCheckProtected) {
+  auto controlDoc = PAGXDocument::Make(200, 200);
+  auto* controlShell = AddTopLayer(controlDoc.get());
+  auto* controlChild = controlDoc->makeNode<Layer>();
+  controlChild->width = 40;
+  controlChild->height = 20;
+  AddRectFill(controlDoc.get(), controlChild, 40, 20);
+  controlShell->children.push_back(controlChild);
+  ASSERT_TRUE(IsLayerShell(controlShell));
+  auto collapseOptions = OnlyRuleOptions();
+  collapseOptions.collapseSingleChildLayers = true;
+  OptimizeWithOptions(controlDoc.get(), collapseOptions);
+  ASSERT_EQ(controlDoc->layers.size(), 1u);
+  EXPECT_EQ(controlDoc->layers[0], controlChild);
+
+  auto wrapDoc = PAGXDocument::Make(200, 200);
+  auto* wrapShell = AddTopLayer(wrapDoc.get());
+  wrapShell->wrap = true;
+  auto* wrapChild = wrapDoc->makeNode<Layer>();
+  wrapChild->width = 40;
+  wrapChild->height = 20;
+  AddRectFill(wrapDoc.get(), wrapChild, 40, 20);
+  wrapShell->children.push_back(wrapChild);
+  EXPECT_FALSE(IsLayerShell(wrapShell));
+  OptimizeWithOptions(wrapDoc.get(), collapseOptions);
+  ASSERT_EQ(wrapDoc->layers.size(), 1u);
+  EXPECT_EQ(wrapDoc->layers[0], wrapShell);
+  ExpectWrapFieldsUnchanged(wrapShell, true, NAN);
+
+  auto gapDoc = PAGXDocument::Make(200, 200);
+  auto* gapShell = AddTopLayer(gapDoc.get());
+  gapShell->lineGap = 0.0f;
+  auto* gapChild = gapDoc->makeNode<Layer>();
+  gapChild->width = 40;
+  gapChild->height = 20;
+  AddRectFill(gapDoc.get(), gapChild, 40, 20);
+  gapShell->children.push_back(gapChild);
+  EXPECT_FALSE(IsLayerShell(gapShell));
+  OptimizeWithOptions(gapDoc.get(), collapseOptions);
+  ASSERT_EQ(gapDoc->layers.size(), 1u);
+  EXPECT_EQ(gapDoc->layers[0], gapShell);
+  ExpectWrapFieldsUnchanged(gapShell, false, 0.0f);
+}
+
+CLI_TEST(PAGXOptimizerTest, WrapDowngradeAndAdjacentMergeProtected) {
+  auto downgradeDoc = PAGXDocument::Make(200, 200);
+  auto* host = AddTopLayer(downgradeDoc.get());
+  host->width = 100;
+  host->height = 100;
+  auto* wrapChild = downgradeDoc->makeNode<Layer>();
+  wrapChild->wrap = true;
+  wrapChild->contents.push_back(MakeBareRect(downgradeDoc.get(), 4, 4, 4, 4));
+  host->children.push_back(wrapChild);
+  auto downgradeOptions = OnlyRuleOptions();
+  downgradeOptions.downgradeShellChildren = true;
+  OptimizeWithOptions(downgradeDoc.get(), downgradeOptions);
+  ASSERT_EQ(host->children.size(), 1u);
+  EXPECT_EQ(host->children[0], wrapChild);
+  ExpectWrapFieldsUnchanged(wrapChild, true, NAN);
+
+  auto mergeDoc = PAGXDocument::Make(200, 200);
+  auto* a = AddTopLayer(mergeDoc.get());
+  a->lineGap = 0.0f;
+  a->contents.push_back(MakeBareRect(mergeDoc.get(), 0, 0, 20, 20));
+  auto* b = AddTopLayer(mergeDoc.get());
+  b->lineGap = 14.0f;
+  b->contents.push_back(MakeBareRect(mergeDoc.get(), 20, 0, 20, 20));
+  auto mergeOptions = OnlyRuleOptions();
+  mergeOptions.mergeAdjacentShellLayers = true;
+  OptimizeWithOptions(mergeDoc.get(), mergeOptions);
+  ASSERT_EQ(mergeDoc->layers.size(), 2u);
+  EXPECT_EQ(mergeDoc->layers[0], a);
+  EXPECT_EQ(mergeDoc->layers[1], b);
+  ExpectWrapFieldsUnchanged(a, false, 0.0f);
+  ExpectWrapFieldsUnchanged(b, false, 14.0f);
+}
+
 }  // namespace pag

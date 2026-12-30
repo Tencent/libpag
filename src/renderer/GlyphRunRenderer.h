@@ -87,6 +87,12 @@ struct GlyphRunMappingTable {
  * - TextLayoutGlyphRun: runtime layout output with source fonts (tgfx::Font).
  * - pagx::GlyphRun: embedded/precomposed format with embedded fonts (pagx::Font).
  */
+struct TextBlobBuildResult {
+  std::shared_ptr<tgfx::TextBlob> blob = nullptr;
+  std::vector<tgfx::Point> anchors = {};
+  bool hasSource = false;
+};
+
 class GlyphRunRenderer {
  public:
   /**
@@ -106,6 +112,12 @@ class GlyphRunRenderer {
   static void BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatrix,
                             GlyphRunMappingTable* mappingTable = nullptr);
 
+  // Runtime builds keep blobs and anchors local to each scene.
+  static void BuildTextBlob(const Text* text, const tgfx::Matrix& inverseMatrix,
+                            std::shared_ptr<tgfx::TextBlob>& outBlob,
+                            std::vector<tgfx::Point>& outAnchors,
+                            GlyphRunMappingTable* mappingTable = nullptr);
+
   /**
    * Collects explicit glyphUnicodeSequences mappings across the document's Text nodes so consistent
    * Fonts can share one mapped typeface during a layer build. Records each scanned Text's verified
@@ -121,6 +133,18 @@ class GlyphRunRenderer {
    */
   static std::shared_ptr<tgfx::TextBlob> BuildTextBlobFromLayoutRuns(
       const std::vector<TextLayoutGlyphRun>& runs, const tgfx::Matrix& inverseMatrix);
+
+  /**
+   * Builds a TextBlob for a Text node, preferring runtime layout runs over embedded GlyphRuns.
+   * Embedded glyphs are only used when `requireMatchingText` is false or when `effectiveText`
+   * matches the node's source text and is non-empty, so an actively cleared text never revives
+   * stale embedded glyphs. hasSource is false when neither source produced a blob.
+   */
+  static TextBlobBuildResult BuildTextBlobForText(const Text* text,
+                                                  const std::vector<TextLayoutGlyphRun>& layoutRuns,
+                                                  const std::string& effectiveText,
+                                                  const tgfx::Matrix& inverseMatrix,
+                                                  bool requireMatchingText);
 
  private:
   static std::shared_ptr<tgfx::Typeface> BuildTypefaceFromFont(Font* fontNode);

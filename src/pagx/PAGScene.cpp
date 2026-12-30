@@ -318,6 +318,7 @@ void PAGScene::buildRuntimeTree(bool preResolvedOutputView) {
       new PAGComposition(nullptr, std::move(buildResult.root), shared_from_this()));
   *rootComp->binding = std::move(buildResult.binding);
   rootComp->document = document.get();
+  rootComp->attachLayoutRuntime(nullptr);
   _rootComposition = rootComp;
   std::unordered_set<const Composition*> visited = {};
   _rootComposition->buildChildren(document->layers, visited);
@@ -804,8 +805,7 @@ bool PAGScene::draw(const std::shared_ptr<PAGSurface>& surface, bool autoClear) 
   if (_rootComposition == nullptr || _rootComposition->runtimeLayer == nullptr) {
     return false;
   }
-  flushDataBinds();
-  flushTextHolders();
+  prepareRender();
   auto& drawable = surface->drawable;
   auto device = drawable->getDevice();
   if (device == nullptr) {
@@ -933,7 +933,7 @@ void PAGScene::flushDataBinds() {
   if (_rootComposition != nullptr) _rootComposition->updateDataBinds();
 }
 
-void PAGScene::flushTextHolders() {
+void PAGScene::flushTextHolders() const {
   if (document == nullptr) {
     return;
   }
@@ -943,6 +943,18 @@ void PAGScene::flushTextHolders() {
       holder->flush(fontConfig);
     }
   }
+}
+
+void PAGScene::flushPendingLayout() const {
+  if (_rootComposition != nullptr) {
+    _rootComposition->flushPendingLayout();
+  }
+  flushTextHolders();
+}
+
+void PAGScene::prepareRender() {
+  flushDataBinds();
+  flushPendingLayout();
 }
 
 void PAGScene::collectTextHolders() {
@@ -1063,6 +1075,7 @@ bool PAGScene::prepareHitTest(float surfaceX, float surfaceY, Point* rootPoint,
       outputViewStatus == OutputViewStatus::Invalid) {
     return false;
   }
+  flushPendingLayout();
   std::optional<Rect> bounds = std::nullopt;
   if (outputViewStatus == OutputViewStatus::Valid) {
     bounds = getOutputBounds();
@@ -1244,6 +1257,9 @@ void PAGScene::onNodesChanged(const std::vector<Node*>& dirtyNodes,
   if (!timelineDataOnly) {
     refreshRuntimeTree(dirtyNodes);
   }
+  if (layoutChanged && !timelineDataOnly && _rootComposition != nullptr) {
+    _rootComposition->invalidateLayoutRuntime();
+  }
   // Declaration validation applies to every semantic notification, even when the collapsed Layer
   // set is empty (for example an Image used only by a ViewModel default has no owning Layer). A
   // render-only leaf batch reuses the last Valid result instead of scanning the document and the
@@ -1353,6 +1369,9 @@ bool PAGScene::hasContentChanged() const {
   if (displayList == nullptr) {
     return false;
   }
+  if (_rootComposition != nullptr && _rootComposition->hasPendingLayout()) {
+    return true;
+  }
   // A pending TextHolder reshape (ViewModel/Animation drove a text-shaping channel) has not yet
   // touched the tgfx objects — flush runs inside Record(). Without this check the dirty gate would
   // skip the frame and the reshape would never reach the screen. The flat `textHolders` list is
@@ -1376,8 +1395,7 @@ std::unique_ptr<tgfx::Recording> Record(tgfx::Context* context,
   if (scene == nullptr || context == nullptr || surface == nullptr) {
     return nullptr;
   }
-  scene->flushDataBinds();
-  scene->flushTextHolders();
+  scene->prepareRender();
   if (!scene->renderTo(surface, context, autoClear)) {
     return nullptr;
   }
@@ -1398,6 +1416,7 @@ Rect PAGScene::boundsInSurface(const std::shared_ptr<PAGLayer>& pagLayer, bool t
   if (scene.get() != this) {
     return {};
   }
+  flushPendingLayout();
   auto* rootLayer = _rootComposition != nullptr ? _rootComposition->runtimeLayer.get() : nullptr;
   tgfx::Rect rootBounds = {};
   if (tight) {

@@ -38,6 +38,7 @@
 #include "pagx/types/FilterMode.h"
 #include "pagx/types/LayerPlacement.h"
 #include "pagx/types/LayoutMode.h"
+#include "pagx/types/LineArrangement.h"
 #include "pagx/types/Matrix.h"
 #include "pagx/types/MipmapMode.h"
 #include "pagx/types/NoiseMode.h"
@@ -196,6 +197,10 @@ bool IsValidAlignmentString(const std::string& str);
 std::string ArrangementToString(Arrangement arr);
 Arrangement ArrangementFromString(const std::string& str);
 bool IsValidArrangementString(const std::string& str);
+
+std::string LineArrangementToString(LineArrangement arrangement);
+LineArrangement LineArrangementFromString(const std::string& str);
+bool IsValidLineArrangementString(const std::string& str);
 
 //==============================================================================
 // NoiseMode

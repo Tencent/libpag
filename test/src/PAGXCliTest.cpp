@@ -2601,6 +2601,203 @@ CLI_TEST(PAGXCliTest, Layout_CleanProblemsOnly) {
   EXPECT_EQ(ret, 0);
 }
 
+static int RunWrapVerifyXml(const std::string& xml, const std::string& fileName,
+                            std::string* errOut) {
+  std::string path = WriteTempRenderFile(fileName, xml);
+  std::string captured;
+  int ret = 0;
+  {
+    StreamCapture cap(std::cerr);
+    ret = CallRun(pagx::cli::RunVerify, {"verify", "--skip-render", "--skip-layout", path});
+    captured = cap.str();
+  }
+  if (errOut != nullptr) {
+    *errOut = captured;
+  }
+  return ret;
+}
+
+static std::string WrapXmlWithAttrs(const std::string& extraAttrs) {
+  return "<pagx width=\"320\" height=\"180\"><Layer id=\"flow\" width=\"284\" "
+         "layout=\"horizontal\" " +
+         extraAttrs +
+         "><Layer width=\"81\" height=\"52\"/><Layer width=\"96\" height=\"52\"/><Layer "
+         "width=\"52\" height=\"52\"/></Layer></pagx>";
+}
+
+CLI_TEST(PAGXCliTest, Verify_WrapXsdValidation) {
+  std::string err;
+  EXPECT_EQ(RunWrapVerifyXml(
+                WrapXmlWithAttrs(
+                    "wrap=\"true\" gap=\"12\" lineGap=\"14\" padding=\"16\" alignment=\"center\""),
+                "verify_wrap_k06_min.pagx", &err),
+            0)
+      << err;
+  EXPECT_EQ(RunWrapVerifyXml(WrapXmlWithAttrs("wrap=\"true\" lineGap=\"0\""),
+                             "verify_wrap_zero.pagx", &err),
+            0)
+      << err;
+  EXPECT_EQ(RunWrapVerifyXml(WrapXmlWithAttrs("wrap=\"true\" lineGap=\"14.5\""),
+                             "verify_wrap_dec.pagx", &err),
+            0)
+      << err;
+  EXPECT_EQ(RunWrapVerifyXml(WrapXmlWithAttrs("gap=\"12\""), "verify_wrap_legacy.pagx", &err), 0)
+      << err;
+
+  struct BadCase {
+    const char* attrs;
+    const char* needle;
+  };
+  const BadCase badCases[] = {
+      {"wrap=\"maybe\"", "wrap"},      {"lineGap=\"-1\"", "lineGap"},
+      {"lineGap=\"NaN\"", "lineGap"},  {"lineGap=\"Infinity\"", "lineGap"},
+      {"lineGap=\"12px\"", "lineGap"}, {"lineGap=\"14.5%\"", "lineGap"},
+  };
+  for (const auto& bad : badCases) {
+    err.clear();
+    EXPECT_NE(RunWrapVerifyXml(WrapXmlWithAttrs(bad.attrs), "verify_wrap_bad.pagx", &err), 0)
+        << "attrs=" << bad.attrs;
+    EXPECT_FALSE(err.empty()) << "attrs=" << bad.attrs;
+    EXPECT_NE(err.find(bad.needle), std::string::npos) << "attrs=" << bad.attrs << " err=" << err;
+  }
+}
+
+CLI_TEST(PAGXCliTest, Layout_WrapAttrsPreserveZeroAndDecimal) {
+  std::string xml =
+      "<pagx width=\"600\" height=\"200\">"
+      "<Layer id=\"w0\" width=\"284\" layout=\"horizontal\" wrap=\"true\" gap=\"12.5\" "
+      "lineGap=\"0\" lineArrangement=\"spaceBetween\">"
+      "<Layer width=\"40\" height=\"20\"/></Layer>"
+      "<Layer id=\"w1\" x=\"300\" width=\"284\" layout=\"vertical\" wrap=\"true\" lineGap=\"14.5\">"
+      "<Layer width=\"40\" height=\"20\"/></Layer>"
+      "<Layer id=\"plain\" x=\"450\" width=\"100\" layout=\"horizontal\" gap=\"12\">"
+      "<Layer width=\"40\" height=\"20\"/></Layer></pagx>";
+  std::string path = WriteTempRenderFile("layout_wrap_attrs.pagx", xml);
+  std::string out;
+  int ret = 0;
+  {
+    StreamCapture cap(std::cout);
+    ret = CallRun(pagx::cli::RunLayout, {"layout", path});
+    out = cap.str();
+  }
+  ASSERT_EQ(ret, 0);
+  EXPECT_NE(out.find("wrap=\"true\""), std::string::npos) << out;
+  EXPECT_NE(out.find("lineGap=\"0\""), std::string::npos) << out;
+  EXPECT_NE(out.find("lineGap=\"14.5\""), std::string::npos) << out;
+  EXPECT_NE(out.find("lineArrangement=\"spaceBetween\""), std::string::npos);
+  EXPECT_NE(out.find("gap=\"12.5\""), std::string::npos) << out;
+
+  std::istringstream stream(out);
+  std::string line;
+  bool sawPlain = false;
+  while (std::getline(stream, line)) {
+    if (line.find("id=\"plain\"") != std::string::npos) {
+      sawPlain = true;
+      EXPECT_EQ(line.find("wrap="), std::string::npos) << line;
+      EXPECT_EQ(line.find("lineGap="), std::string::npos) << line;
+    }
+  }
+  EXPECT_TRUE(sawPlain);
+
+  std::string formatOut = TempDir() + "/format_wrap_attrs.pagx";
+  ASSERT_EQ(CallRun(pagx::cli::RunFormat, {"format", "-o", formatOut, path}), 0);
+  std::string formatted = ReadTextFile(formatOut);
+  EXPECT_NE(formatted.find("wrap=\"true\""), std::string::npos);
+  EXPECT_NE(formatted.find("lineGap=\"0\""), std::string::npos);
+  EXPECT_NE(formatted.find("lineGap=\"14.5\""), std::string::npos);
+  EXPECT_NE(formatted.find("lineArrangement=\"spaceBetween\""), std::string::npos);
+}
+
+CLI_TEST(PAGXCliTest, Layout_WrapOverflowAndIneffectiveVerify) {
+  // A=81 inside inner main 252 wraps C legally: no container overflow diagnostic.
+  std::string legalWrap = WrapXmlWithAttrs(
+      "wrap=\"true\" gap=\"12\" lineGap=\"14\" padding=\"16\" alignment=\"center\"");
+  std::string err;
+  EXPECT_EQ(RunWrapVerifyXml(legalWrap, "verify_wrap_legal.pagx", &err), 0) << err;
+  EXPECT_EQ(err.find("children overflow"), std::string::npos) << err;
+
+  // Same widths without wrap overflow a single line (old behavior preserved).
+  EXPECT_NE(RunWrapVerifyXml(
+                WrapXmlWithAttrs("wrap=\"false\" gap=\"12\" padding=\"16\" alignment=\"center\""),
+                "verify_wrap_nowrap_overflow.pagx", &err),
+            0);
+  EXPECT_NE(err.find("children overflow parent"), std::string::npos) << err;
+
+  // Oversized single item still reports overflow even in a wrap container.
+  std::string oversized =
+      "<pagx width=\"320\" height=\"180\"><Layer id=\"flow\" width=\"284\" layout=\"horizontal\" "
+      "wrap=\"true\" padding=\"16\"><Layer width=\"300\" height=\"52\"/></Layer></pagx>";
+  EXPECT_NE(RunWrapVerifyXml(oversized, "verify_wrap_oversized.pagx", &err), 0);
+  EXPECT_NE(err.find("children overflow parent"), std::string::npos) << err;
+  EXPECT_NE(err.find("oversized item"), std::string::npos) << err;
+
+  // wrap=true and explicit lineGap=0 without layout get ineffective-attribute hints.
+  std::string noLayout =
+      "<pagx width=\"320\" height=\"180\"><Layer id=\"flow\" width=\"284\" height=\"100\" "
+      "wrap=\"true\" lineGap=\"0\" lineArrangement=\"spaceBetween\"/></pagx>";
+  EXPECT_EQ(RunWrapVerifyXml(noLayout, "verify_wrap_nolayout.pagx", &err), 1);
+  EXPECT_NE(err.find("wrap has no effect without layout"), std::string::npos) << err;
+  EXPECT_NE(err.find("lineGap has no effect without layout"), std::string::npos) << err;
+  EXPECT_NE(err.find("lineArrangement has no effect without layout"), std::string::npos) << err;
+
+  // Explicit lineGap with wrap=false on a layout container is intentional and produces no hint.
+  std::string wrapOff =
+      "<pagx width=\"320\" height=\"180\"><Layer id=\"flow\" width=\"284\" layout=\"horizontal\" "
+      "wrap=\"false\" lineGap=\"14\"/></pagx>";
+  EXPECT_EQ(RunWrapVerifyXml(wrapOff, "verify_wrap_off_hint.pagx", &err), 0) << err;
+}
+
+CLI_TEST(PAGXCliTest, Verify_WrapFlexSiblingStillReportsOversizedFixedItem) {
+  std::string err;
+  std::string overflowFlex =
+      "<pagx width=\"320\" height=\"320\"><Layer id=\"wrap\" layout=\"horizontal\" wrap=\"true\" "
+      "width=\"140\" height=\"100\" padding=\"20\" alignment=\"start\"><Layer id=\"A\" "
+      "width=\"110\" height=\"20\"><Rectangle width=\"100%\" height=\"100%\"/><Fill "
+      "color=\"#FF0000\"/></Layer><Layer id=\"B\" flex=\"1\" height=\"20\"><Rectangle "
+      "width=\"100%\" "
+      "height=\"100%\"/><Fill color=\"#00FF00\"/></Layer></Layer></pagx>";
+  err.clear();
+  EXPECT_EQ(RunWrapVerifyXml(overflowFlex, "verify_wrap_overflow_flex.pagx", &err), 1) << err;
+  EXPECT_NE(err.find("children overflow parent"), std::string::npos) << err;
+  EXPECT_NE(err.find("oversized item"), std::string::npos) << err;
+
+  std::string overflowAlone =
+      "<pagx width=\"320\" height=\"320\"><Layer id=\"wrap\" layout=\"horizontal\" wrap=\"true\" "
+      "width=\"140\" height=\"100\" padding=\"20\" alignment=\"start\"><Layer id=\"A\" "
+      "width=\"110\" height=\"20\"><Rectangle width=\"100%\" height=\"100%\"/><Fill "
+      "color=\"#FF0000\"/></Layer></Layer></pagx>";
+  err.clear();
+  EXPECT_EQ(RunWrapVerifyXml(overflowAlone, "verify_wrap_overflow_alone.pagx", &err), 1) << err;
+  EXPECT_NE(err.find("oversized item"), std::string::npos) << err;
+
+  // Fixed items that fit once flex siblings take their shares must not be flagged, nor pure flex.
+  std::string normalFlex =
+      "<pagx width=\"320\" height=\"180\"><Layer id=\"wrap\" layout=\"horizontal\" wrap=\"true\" "
+      "width=\"140\" height=\"100\" padding=\"20\" gap=\"10\"><Layer width=\"60\" height=\"20\"/>"
+      "<Layer flex=\"1\" height=\"20\"/></Layer></pagx>";
+  err.clear();
+  EXPECT_EQ(RunWrapVerifyXml(normalFlex, "verify_wrap_normal_flex.pagx", &err), 0) << err;
+  EXPECT_TRUE(err.empty()) << err;
+
+  std::string pureFlex =
+      "<pagx width=\"320\" height=\"180\"><Layer id=\"wrap\" layout=\"horizontal\" wrap=\"true\" "
+      "width=\"140\" height=\"100\" padding=\"20\" gap=\"10\"><Layer flex=\"1\" height=\"20\"/>"
+      "<Layer flex=\"2\" height=\"20\"/></Layer></pagx>";
+  err.clear();
+  EXPECT_EQ(RunWrapVerifyXml(pureFlex, "verify_wrap_pure_flex.pagx", &err), 0) << err;
+  EXPECT_TRUE(err.empty()) << err;
+
+  // Legal wrap that separates two 80px fixed items around a flex sibling stays clean.
+  std::string legalFlexWrap =
+      "<pagx width=\"320\" height=\"180\"><Layer id=\"wrap\" layout=\"horizontal\" wrap=\"true\" "
+      "width=\"140\" height=\"100\" padding=\"20\" gap=\"10\" lineGap=\"10\"><Layer width=\"80\" "
+      "height=\"20\"/><Layer width=\"80\" height=\"20\"/><Layer flex=\"1\" "
+      "height=\"20\"/></Layer></pagx>";
+  err.clear();
+  EXPECT_EQ(RunWrapVerifyXml(legalFlexWrap, "verify_wrap_legal_flex.pagx", &err), 0) << err;
+  EXPECT_TRUE(err.empty()) << err;
+}
+
 CLI_TEST(PAGXCliTest, Layout_Overlap) {
   auto path = TestResourcePath("layout_overlap.pagx");
   auto ret = CallRun(pagx::cli::RunLayout, {"layout", path});

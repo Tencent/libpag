@@ -577,6 +577,14 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
     return;
   }
 
+  BuildTextBlob(text, inverseMatrix, text->glyphData->textBlob, text->glyphData->anchors,
+                mappingTable);
+}
+
+void GlyphRunRenderer::BuildTextBlob(const Text* text, const tgfx::Matrix& inverseMatrix,
+                                     std::shared_ptr<tgfx::TextBlob>& outBlob,
+                                     std::vector<tgfx::Point>& outAnchors,
+                                     GlyphRunMappingTable* mappingTable) {
   const GlyphRunMappingTable::TextPlan* textPlan = nullptr;
   if (mappingTable != nullptr) {
     auto planIt = mappingTable->texts.find(text);
@@ -733,8 +741,8 @@ void GlyphRunRenderer::BuildTextBlob(Text* text, const tgfx::Matrix& inverseMatr
                         run->clusterText, run->clusterOffsets);
   }
 
-  text->glyphData->textBlob = builder.build();
-  text->glyphData->anchors = std::move(anchors);
+  outBlob = builder.build();
+  outAnchors = std::move(anchors);
 }
 
 std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
@@ -781,6 +789,27 @@ std::shared_ptr<tgfx::TextBlob> GlyphRunRenderer::BuildTextBlobFromLayoutRuns(
   }
 
   return builder.build();
+}
+
+TextBlobBuildResult GlyphRunRenderer::BuildTextBlobForText(
+    const Text* text, const std::vector<TextLayoutGlyphRun>& layoutRuns,
+    const std::string& effectiveText, const tgfx::Matrix& inverseMatrix,
+    bool requireMatchingText) {
+  TextBlobBuildResult result = {};
+  if (!layoutRuns.empty()) {
+    result.blob = BuildTextBlobFromLayoutRuns(layoutRuns, inverseMatrix);
+    result.hasSource = result.blob != nullptr;
+    return result;
+  }
+  if (text == nullptr || text->glyphRuns.empty()) {
+    return result;
+  }
+  if (requireMatchingText && (effectiveText.empty() || effectiveText != text->text)) {
+    return result;
+  }
+  BuildTextBlob(text, inverseMatrix, result.blob, result.anchors);
+  result.hasSource = result.blob != nullptr;
+  return result;
 }
 
 }  // namespace pagx

@@ -21,6 +21,7 @@
 #include <cmath>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include "base/utils/Log.h"
 #include "pagx/PAGXChannelTable.h"
@@ -162,6 +163,26 @@ static bool AccessPerspectiveDistance(Node* node, KeyValue* getOut, const KeyVal
   }
   const auto* value = std::get_if<float>(setIn);
   // A negative distance is not a projection.
+  if (value == nullptr || !std::isfinite(*value) || *value < 0.0f) {
+    return false;
+  }
+  self->*Field = *value;
+  return true;
+}
+
+template <typename T, auto Field>
+static bool AccessLineGap(Node* node, KeyValue* getOut, const KeyValue* setIn) {
+  auto* self = static_cast<T*>(node);
+  if (getOut == nullptr && setIn == nullptr) {
+    self->*Field = Default<T>().*Field;
+    return true;
+  }
+  if (getOut != nullptr) {
+    *getOut = self->*Field;
+    return true;
+  }
+  const auto* value = std::get_if<float>(setIn);
+  // NaN is the unset follow-gap state; explicit writes must be finite and non-negative.
   if (value == nullptr || !std::isfinite(*value) || *value < 0.0f) {
     return false;
   }
@@ -499,6 +520,8 @@ static bool AccessEnum(Node* node, KeyValue* getOut, const KeyValue* setIn) {
   { name, cls, &AccessSkewAngle<T, &T::member>, ChannelValueType::Float, nullptr }
 #define FIELD_PERSPECTIVE(T, name, member, cls) \
   { name, cls, &AccessPerspectiveDistance<T, &T::member>, ChannelValueType::Float, nullptr }
+#define FIELD_LINE_GAP(T, name, member, cls) \
+  { name, cls, &AccessLineGap<T, &T::member>, ChannelValueType::Float, nullptr }
 #define FIELD_BOOL(T, name, member, cls) \
   { name, cls, &AccessBool<T, &T::member>, ChannelValueType::Bool, nullptr }
 #define FIELD_INT(T, name, member, cls) \
@@ -554,13 +577,20 @@ static bool AccessEnum(Node* node, KeyValue* getOut, const KeyValue* setIn) {
         ChannelValueType::String, nullptr                                                     \
   }
 
+// Layer's absolute width / height are runtime layout inputs; every other LayoutNode-derived type
+// keeps its dimensions as static layout inputs.
+template <typename T>
+constexpr ChannelFlags DimensionFlags = Layout;
+template <>
+constexpr ChannelFlags DimensionFlags<Layer> = AnimLayout;
+
 // The shared LayoutNode constraint fields (layout inputs) appended to every LayoutNode-derived type.
 // T must derive from LayoutNode so the member pointers resolve through the base subobject.
 template <typename T>
 static void AppendLayoutNodeFields(std::vector<ChannelDef>& table) {
   std::vector<ChannelDef> shared = {
-      FIELD_DIMENSION(T, "width", Layout, true),
-      FIELD_DIMENSION(T, "height", Layout, false),
+      FIELD_DIMENSION(T, "width", DimensionFlags<T>, true),
+      FIELD_DIMENSION(T, "height", DimensionFlags<T>, false),
       FIELD_PERCENT(T, "percentWidth", Layout, true),
       FIELD_PERCENT(T, "percentHeight", Layout, false),
       FIELD_FLOAT(T, "left", left, Layout),
@@ -604,6 +634,9 @@ static std::vector<ChannelDef> BuildLayerFields() {
       FIELD_ENUM(Layer, "maskType", maskType, NoFlags, MaskType),
       FIELD_ENUM(Layer, "layout", layout, Layout, LayoutMode),
       FIELD_FLOAT(Layer, "gap", gap, Layout),
+      FIELD_BOOL(Layer, "wrap", wrap, Layout),
+      FIELD_ENUM(Layer, "lineArrangement", lineArrangement, Layout, LineArrangement),
+      FIELD_LINE_GAP(Layer, "lineGap", lineGap, Layout),
       FIELD_FLOAT(Layer, "flex", flex, Layout),
       FIELD_ENUM(Layer, "alignment", alignment, Layout, Alignment),
       FIELD_ENUM(Layer, "arrangement", arrangement, Layout, Arrangement),

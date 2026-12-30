@@ -264,6 +264,9 @@ DEFINE_ENUM_CONVERSION(Arrangement, Arrangement::Start, {Arrangement::Start, "st
                        {Arrangement::SpaceEvenly, "spaceEvenly"},
                        {Arrangement::SpaceAround, "spaceAround"})
 
+DEFINE_ENUM_CONVERSION(LineArrangement, LineArrangement::Start, {LineArrangement::Start, "start"},
+                       {LineArrangement::SpaceBetween, "spaceBetween"})
+
 DEFINE_ENUM_CONVERSION(NoiseMode, NoiseMode::Mono, {NoiseMode::Mono, "mono"},
                        {NoiseMode::Duo, "duo"}, {NoiseMode::Multi, "multi"})
 

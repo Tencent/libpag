@@ -77,6 +77,10 @@ bool HasLayerOnlyFeatures(const Layer* layer) {
   if (layer->gap != 0.0f) {
     return true;
   }
+  if (layer->wrap || !std::isnan(layer->lineGap) ||
+      layer->lineArrangement != LineArrangement::Start) {
+    return true;
+  }
   if (layer->flex != 0.0f) {
     return true;
   }
