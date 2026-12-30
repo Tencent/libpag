@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include "pagx/FontConfig.h"
@@ -36,6 +37,14 @@
 namespace pagx {
 
 /**
+ * Byte range [start, end) in a layout's shape source text identifying one HarfBuzz cluster.
+ */
+struct TextLayoutSourceSpan {
+  uint32_t start = 0;
+  uint32_t end = 0;
+};
+
+/**
  * A run of positioned glyphs with the same font, produced by the text layout engine.
  * Coordinates are in the layout coordinate system: TextBox coordinates for TextBox children,
  * Text local coordinates for standalone Text. GlyphIDs reference the original (source) font.
@@ -45,7 +54,83 @@ struct TextLayoutGlyphRun {
   std::vector<tgfx::GlyphID> glyphs = {};
   std::vector<tgfx::Point> positions = {};
   std::vector<tgfx::RSXform> xforms = {};
+  // Per-glyph HarfBuzz cluster byte range [start, end) in the shape source text, parallel to
+  // glyphs; zero when unknown.
+  std::vector<uint32_t> clusterStarts = {};
+  std::vector<uint32_t> clusterEnds = {};
+  // Explicit missing-glyph source spans [start, end), sorted and disjoint. Middle gaps belong to
+  // the following visible cluster and leading/trailing gaps, only when visible layout confirms
+  // them, to the first/last visible cluster. Stored on the owning run; glyph spans stay unchanged.
+  std::vector<TextLayoutSourceSpan> gapSpans = {};
+  // Compact run-local UTF-8 source built from clusterStarts/clusterEnds, explicit gapSpans, and
+  // legal gap whitespace owned by the following cluster; empty when cluster metadata is
+  // unavailable.
+  std::string clusterText = {};
+  // Per-glyph UTF-8 byte offsets into clusterText, parallel to glyphs; monotonic in glyph order
+  // and repeating for glyphs that share one cluster.
+  std::vector<uint32_t> clusterOffsets = {};
 };
+
+/**
+ * Immutable index of the visible glyph source spans of one layout source text. The index borrows
+ * `sourceText`, so the caller must keep it alive while the index is in use. Prepare once per Text
+ * layout and share it across horizontal/vertical runs and embedded font splits.
+ */
+class LayoutGlyphSourceIndex {
+ public:
+  /**
+   * Validates `sourceText` and `allGlyphSpans` and stores their normalized, sorted, disjoint
+   * global spans. An empty `allGlyphSpans` is valid and lets BuildLayoutGlyphRunClusterText derive
+   * the global spans from the selected run glyphs. Returns false with an invalid index when
+   * `sourceText` is empty or too large for byte offsets, any span is not a valid UTF-8 source
+   * range, or normalized global spans overlap.
+   */
+  bool prepare(const std::string& sourceText,
+               const std::vector<TextLayoutSourceSpan>& allGlyphSpans);
+
+  bool isValid() const {
+    return valid;
+  }
+
+  std::string_view getSourceText() const {
+    return sourceText;
+  }
+
+  const std::vector<TextLayoutSourceSpan>& getGlobalSpans() const {
+    return globalSpans;
+  }
+
+ private:
+  std::string_view sourceText = {};
+  std::vector<TextLayoutSourceSpan> globalSpans = {};
+  bool valid = false;
+};
+
+/**
+ * Builds compact run-local UTF-8 source text and per-glyph UTF-8 byte offsets from a prepared
+ * `sourceIndex` and HarfBuzz cluster spans. `run.gapSpans` supplies confirmed missing-glyph ranges
+ * for this run's owned clusters; each range is emitted only by the selected fragment that owns
+ * its cluster. `glyphIndices` selects glyphs from `run`; null encodes all glyphs. Returns false
+ * with cleared outputs on an invalid index, invalid, overlapping, unmatched, or
+ * shared-cluster-split spans, non-monotonic offsets, or invalid UTF-8. Embedded font sequences
+ * must slice the raw source span of one unique single-glyph cluster, not clusterText.
+ */
+bool BuildLayoutGlyphRunClusterText(const LayoutGlyphSourceIndex& sourceIndex,
+                                    const TextLayoutGlyphRun& run,
+                                    const std::vector<size_t>* glyphIndices,
+                                    std::string* clusterText,
+                                    std::vector<uint32_t>* clusterOffsets);
+
+/**
+ * Convenience overload that prepares a temporary LayoutGlyphSourceIndex from `sourceText` and
+ * `allGlyphSpans` and delegates to the index overload.
+ */
+bool BuildLayoutGlyphRunClusterText(const std::string& sourceText,
+                                    const std::vector<TextLayoutSourceSpan>& allGlyphSpans,
+                                    const TextLayoutGlyphRun& run,
+                                    const std::vector<size_t>* glyphIndices,
+                                    std::string* clusterText,
+                                    std::vector<uint32_t>* clusterOffsets);
 
 struct Text::GlyphData {
   std::shared_ptr<tgfx::TextBlob> textBlob = nullptr;
@@ -80,6 +165,9 @@ struct PositionedGlyph {
   tgfx::Font font = {};
   float x = 0;
   float y = 0;
+  uint32_t clusterStart = 0;
+  uint32_t clusterEnd = 0;
+  uint8_t bidiLevel = 0;
 };
 
 struct VerticalPositionedGlyph {
@@ -88,6 +176,8 @@ struct VerticalPositionedGlyph {
   bool useRSXform = false;
   tgfx::Point position = {};
   tgfx::RSXform xform = {};
+  uint32_t clusterStart = 0;
+  uint32_t clusterEnd = 0;
 };
 
 /**

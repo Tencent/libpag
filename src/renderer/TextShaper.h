@@ -32,6 +32,8 @@ class LayoutContext;
 struct ShapedGlyph {
   tgfx::GlyphID glyphID = 0;
   uint32_t cluster = 0;
+  // Exclusive UTF-8 end of [cluster, clusterEnd) relative to the shaped text; 0 if unknown.
+  uint32_t clusterEnd = 0;
   float xAdvance = 0;
   float yAdvance = 0;
   float xOffset = 0;

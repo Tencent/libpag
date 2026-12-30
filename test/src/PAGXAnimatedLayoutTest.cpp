@@ -54,6 +54,7 @@
 #include "tgfx/layers/vectors/Ellipse.h"
 #include "tgfx/layers/vectors/Polystar.h"
 #include "tgfx/layers/vectors/Rectangle.h"
+#include "tgfx/layers/vectors/ShapePath.h"
 #include "tgfx/layers/vectors/Text.h"
 #include "tgfx/layers/vectors/VectorGroup.h"
 #include "utils/ProjectPath.h"
@@ -2104,6 +2105,58 @@ PAGX_TEST(PAGXLayoutReview, EmbeddedGlyphReflowClearAndRestore) {
   EXPECT_EQ(animated.text->text, "A");
   EXPECT_EQ(glyphData->layoutRuns.size(), sourceRuns);
   EXPECT_EQ(glyphData->textBlob, sourceBlob);
+}
+
+PAGX_TEST(PAGXLayoutReview, DecorativeTextReflowsAndRestoresAsShapePath) {
+  auto animated = MakeTextLayoutDocument(100, true);
+  animated.text->emitPdfText = false;
+  auto* anim = static_cast<pagx::Animation*>(animated.doc->animations.front());
+  auto* object = animated.doc->makeNode<pagx::AnimationObject>();
+  object->target = "copy";
+  auto* channel = animated.doc->makeNode<pagx::TypedChannel<std::string>>();
+  channel->name = "text";
+  channel->keyframes = {
+      {0, animated.text->text, pagx::KeyframeInterpolationType::Hold, {}, {}},
+      {15, std::string(""), pagx::KeyframeInterpolationType::Hold, {}, {}},
+      {30, animated.text->text, pagx::KeyframeInterpolationType::Hold, {}, {}},
+      {45, std::string("\n"), pagx::KeyframeInterpolationType::Hold, {}, {}},
+      {60, animated.text->text, pagx::KeyframeInterpolationType::Hold, {}, {}},
+  };
+  object->channels.push_back(channel);
+  anim->objects.push_back(object);
+
+  auto sourceBlob = animated.text->glyphData->textBlob;
+  auto scene = pagx::PAGScene::Make(animated.doc);
+  ASSERT_NE(scene, nullptr);
+  auto timeline = std::static_pointer_cast<pagx::PAGAnimation>(scene->getDefaultTimeline());
+  ASSERT_NE(timeline, nullptr);
+  auto surface = pagx::PAGSurface::MakeOffscreen(300, 120);
+  ASSERT_NE(surface, nullptr);
+  auto narrow = RenderFrame(scene, timeline, 0, surface, 300, 120);
+  ASSERT_GT(CountNonZero(narrow), 0u);
+  auto path = scene->mutableBinding()->get<tgfx::ShapePath>(animated.text);
+  ASSERT_NE(path, nullptr);
+  ASSERT_FALSE(path->path().isEmpty());
+
+  auto cleared = RenderFrame(scene, timeline, 250000, surface, 300, 120);
+  ASSERT_EQ(cleared.size(), narrow.size());
+  EXPECT_EQ(CountNonZero(cleared), 0u);
+  EXPECT_TRUE(path->path().isEmpty());
+
+  auto restored = RenderFrame(scene, timeline, 500000, surface, 300, 120);
+  EXPECT_GT(CountNonZero(restored), 0u);
+  EXPECT_FALSE(path->path().isEmpty());
+  EXPECT_EQ(RenderFrame(scene, timeline, 750000, surface, 300, 120), cleared);
+  EXPECT_TRUE(path->path().isEmpty());
+  auto wide = RenderFrame(scene, timeline, 1000000, surface, 300, 120);
+  ASSERT_GT(CountNonZero(wide), 0u);
+  auto reference = MakeTextLayoutDocument(200, false);
+  reference.text->emitPdfText = false;
+  EXPECT_EQ(wide, RenderTextFixture(reference.doc));
+  EXPECT_NE(wide, narrow);
+  EXPECT_EQ(RenderFrame(scene, timeline, 0, surface, 300, 120), narrow);
+  EXPECT_EQ(scene->mutableBinding()->get<tgfx::ShapePath>(animated.text), path);
+  EXPECT_EQ(animated.text->glyphData->textBlob, sourceBlob);
 }
 
 namespace {

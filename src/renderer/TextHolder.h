@@ -29,6 +29,10 @@
 #include "tgfx/layers/vectors/Text.h"
 #include "tgfx/layers/vectors/VectorGroup.h"
 
+namespace tgfx {
+class ShapePath;
+}  // namespace tgfx
+
 namespace pagx {
 
 class FontConfig;
@@ -40,12 +44,13 @@ class TextBox;
 
 enum class TextBlobState { None, Empty, LayoutRuns, Embedded };
 
-// One Text node driven by a TextHolder: its runtime target (whose bound tgfx::Text blob is replaced
-// on reshape) and the current glyph attributes (document values with ViewModel overrides applied).
+// One Text node driven by a TextHolder: its runtime target (tgfx::Text or a decorative ShapePath)
+// and the current glyph attributes (document values with ViewModel overrides applied).
 struct TextHolderEntry {
   Text* node = nullptr;
   RuntimeTarget* target = nullptr;
   TextGlyphParams glyph = {};
+  std::shared_ptr<tgfx::ShapePath> shapePath = nullptr;
   // Set when the Text had no glyphs at build time: the tgfx::Text is created on the first
   // non-empty reshape and replaces the placeholder in its parent container, preserving source
   // order for both VectorGroup and VectorLayer parents.
@@ -78,7 +83,8 @@ class TextHolder {
   void addEntry(Text* node, RuntimeTarget* target, const TextGlyphParams& glyph,
                 std::shared_ptr<tgfx::VectorGroup> parentGroup,
                 std::shared_ptr<tgfx::VectorLayer> parentLayer,
-                std::shared_ptr<tgfx::VectorElement> placeholder);
+                std::shared_ptr<tgfx::VectorElement> placeholder,
+                std::shared_ptr<tgfx::ShapePath> shapePath);
 
   // Returns the active runtime glyph override for a node.
   bool getGlyph(const Text* node, TextGlyphParams* out) const;

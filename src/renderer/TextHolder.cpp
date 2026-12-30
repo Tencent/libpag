@@ -27,6 +27,9 @@
 #include "pagx/utils/TextUtils.h"
 #include "renderer/GlyphRunRenderer.h"
 #include "renderer/LayerBuilder.h"
+#include "tgfx/core/Path.h"
+#include "tgfx/core/Shape.h"
+#include "tgfx/layers/vectors/ShapePath.h"
 
 namespace pagx {
 
@@ -92,6 +95,12 @@ uint64_t LayoutRunsSignature(const TextGlyphParams& glyph, const tgfx::Matrix& i
     if (glyphCount > 0) {
       MixBytes(&hash, run.glyphs.data(), glyphCount * sizeof(run.glyphs[0]));
     }
+    MixString(&hash, run.clusterText);
+    size_t offsetCount = run.clusterOffsets.size();
+    MixValue(&hash, offsetCount);
+    if (offsetCount > 0) {
+      MixBytes(&hash, run.clusterOffsets.data(), offsetCount * sizeof(run.clusterOffsets[0]));
+    }
     size_t positionCount = run.positions.size();
     MixValue(&hash, positionCount);
     if (positionCount > 0) {
@@ -153,7 +162,8 @@ void AttachCreatedText(const TextHolderEntry& entry, const std::shared_ptr<tgfx:
 void TextHolder::addEntry(Text* node, RuntimeTarget* target, const TextGlyphParams& glyph,
                           std::shared_ptr<tgfx::VectorGroup> parentGroup,
                           std::shared_ptr<tgfx::VectorLayer> parentLayer,
-                          std::shared_ptr<tgfx::VectorElement> placeholder) {
+                          std::shared_ptr<tgfx::VectorElement> placeholder,
+                          std::shared_ptr<tgfx::ShapePath> shapePath) {
   if (node == nullptr || target == nullptr) {
     return;
   }
@@ -164,8 +174,8 @@ void TextHolder::addEntry(Text* node, RuntimeTarget* target, const TextGlyphPara
   entry.parentGroup = std::move(parentGroup);
   entry.parentLayer = std::move(parentLayer);
   entry.placeholder = std::move(placeholder);
-  auto text = target->getObject<tgfx::Text>();
-  if (text == nullptr) {
+  entry.shapePath = std::move(shapePath);
+  if (target->rawObject() == nullptr) {
     if (glyph.text.empty()) {
       entry.blobState = TextBlobState::Empty;
       entry.blobSignature = 0;
@@ -394,9 +404,40 @@ void TextHolder::flush(FontConfig* fontConfig, const LayoutContext* context) {
   }
   for (size_t i = 0; i < entries.size(); ++i) {
     auto& entry = entries[i];
-    auto textObject = entry.target != nullptr ? entry.target->getObject<tgfx::Text>() : nullptr;
-    if (entry.glyph.text.empty()) {
-      if (textObject != nullptr && textObject->textBlob() != nullptr) {
+    const auto& shapePath = entry.shapePath;
+    auto textObject = shapePath == nullptr ? entry.target->getObject<tgfx::Text>() : nullptr;
+    const auto& runs = entryRuns[i];
+    const auto& inverse = entryInverses[i];
+    const bool useEmbedded =
+        runs.empty() && !entry.node->glyphRuns.empty() && entry.glyph.text == entry.node->text;
+    if (runs.empty() && !useEmbedded && context != nullptr &&
+        context->readTextResult(entry.node) == nullptr && !entry.glyph.text.empty()) {
+      // A partial solve may omit this node. Only a completed, empty layout clears its content.
+      continue;
+    }
+    TextBlobState nextState = TextBlobState::Empty;
+    uint64_t signature = 0;
+    if (!entry.glyph.text.empty()) {
+      if (!runs.empty()) {
+        nextState = TextBlobState::LayoutRuns;
+        signature = LayoutRunsSignature(entry.glyph, inverse, runs);
+      } else if (useEmbedded) {
+        nextState = TextBlobState::Embedded;
+        signature = EmbeddedSignature(entry.glyph.text, inverse);
+      }
+    }
+    if (entry.hasBlobState && entry.blobState == nextState && entry.blobSignature == signature) {
+      continue;
+    }
+    TextBlobBuildResult built = {};
+    if (nextState != TextBlobState::Empty) {
+      built = GlyphRunRenderer::BuildTextBlobForText(entry.node, runs, entry.glyph.text, inverse,
+                                                     useEmbedded);
+    }
+    if (!built.hasSource) {
+      if (shapePath != nullptr) {
+        shapePath->setPath(tgfx::Path{});
+      } else if (textObject != nullptr) {
         textObject->setTextBlob(nullptr);
       }
       entry.blobState = TextBlobState::Empty;
@@ -404,42 +445,10 @@ void TextHolder::flush(FontConfig* fontConfig, const LayoutContext* context) {
       entry.hasBlobState = true;
       continue;
     }
-    const auto& runs = entryRuns[i];
-    const auto& inverse = entryInverses[i];
-    TextBlobState nextState = TextBlobState::None;
-    uint64_t signature = 0;
-    TextBlobBuildResult built = {};
-    if (!runs.empty()) {
-      nextState = TextBlobState::LayoutRuns;
-      signature = LayoutRunsSignature(entry.glyph, inverse, runs);
-      if (entry.hasBlobState && entry.blobState == nextState &&
-          entry.blobSignature == signature && textObject != nullptr &&
-          textObject->textBlob() != nullptr) {
-        continue;
-      }
-      built =
-          GlyphRunRenderer::BuildTextBlobForText(entry.node, runs, entry.glyph.text, inverse, false);
-    } else if (entry.node != nullptr && !entry.node->glyphRuns.empty()) {
-      if (entry.glyph.text != entry.node->text) {
-        continue;
-      }
-      nextState = TextBlobState::Embedded;
-      signature = EmbeddedSignature(entry.glyph.text, inverse);
-      if (entry.hasBlobState && entry.blobState == nextState &&
-          entry.blobSignature == signature && textObject != nullptr &&
-          textObject->textBlob() != nullptr) {
-        continue;
-      }
-      built =
-          GlyphRunRenderer::BuildTextBlobForText(entry.node, runs, entry.glyph.text, inverse, true);
-    } else {
-      // No layout runs and no matching embedded glyphs: leave the current blob untouched.
-      continue;
-    }
-    if (!built.hasSource || built.blob == nullptr) {
-      continue;
-    }
-    if (textObject == nullptr) {
+    if (shapePath != nullptr) {
+      auto shape = tgfx::Shape::MakeFrom(built.blob);
+      shapePath->setPath(shape != nullptr ? shape->getPath() : tgfx::Path{});
+    } else if (textObject == nullptr) {
       auto created = tgfx::Text::Make(built.blob, built.anchors);
       if (created == nullptr) {
         continue;
