@@ -148,6 +148,18 @@ bool HasCornerRadiusChannels(const BundleChannelSet& chSet) {
          chSet.bottomRightRadiusCh != nullptr || chSet.bottomLeftRadiusCh != nullptr;
 }
 
+// The outer contour of an outside-stroke clip: the shape's current bounds grown by the stroke
+// padding, so the evenodd contour keeps covering the stroke as the shape moves or resizes.
+std::string StrokeClipOuterPath(const Point& center, float width, float height, float pad) {
+  float left = center.x - width * 0.5f - pad;
+  float top = center.y - height * 0.5f - pad;
+  float right = center.x + width * 0.5f + pad;
+  float bottom = center.y + height * 0.5f + pad;
+  return "M" + CssFloatToString(left) + "," + CssFloatToString(top) + "H" +
+         CssFloatToString(right) + "V" + CssFloatToString(bottom) + "H" + CssFloatToString(left) +
+         "Z";
+}
+
 // The `d` route of a RoundCorner: the radius reshapes the outline, so every stop rewrites the path
 // with that frame's radius. Geometry channels on the same shape feed the same rewrite.
 void EmitRoundCornerPathCss(const BundleChannelSet& chSet, Frame t, std::string& decls,
@@ -186,6 +198,11 @@ void EmitRoundCornerPathCss(const BundleChannelSet& chSet, Frame t, std::string&
   // A flattened Group leaves its matrix in the static path data instead of on the tag.
   std::string d = chSet.hasShapeMatrix ? TransformPathDataToSVG(rounded, chSet.shapeMatrix)
                                        : PathDataToSVGString(rounded);
+  if (chSet.strokeClipOutside) {
+    d = StrokeClipOuterPath(overrides.position, overrides.width, overrides.height,
+                            chSet.strokeClipPad) +
+        d;
+  }
   AppendCssDecl(decls, "d", "path(\"" + d + "\")");
   movesExtent = true;
 }
@@ -375,6 +392,10 @@ void EmitRectangleBoxCss(const Rectangle* rect, const std::string& tagName,
     GeoToPathData(rect, NodeType::Rectangle, pathData, &overrides, true);
     std::string d = chSet.hasShapeMatrix ? TransformPathDataToSVG(pathData, chSet.shapeMatrix)
                                          : PathDataToSVGString(pathData);
+    if (chSet.strokeClipOutside) {
+      d = StrokeClipOuterPath(box.center, overrides.width, overrides.height, chSet.strokeClipPad) +
+          d;
+    }
     AppendCssDecl(decls, "d", "path(\"" + d + "\")");
     movesExtent = true;
     return;

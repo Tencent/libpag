@@ -519,16 +519,6 @@ void AppendCanonicalSmoothRectPath(PathData* path, const tgfx::RRect& rRect, boo
 
 }  // namespace
 
-void AppendRoundedRectPath(PathData* path, const Rect& rect, const std::array<float, 4>& radii,
-                           bool reversed, bool forceCurves) {
-  RoundedRectPath outline = {};
-  outline.bounds = rect;
-  outline.radii = radii;
-  outline.reversed = reversed;
-  outline.forceCurves = forceCurves;
-  AppendRoundedRectPath(path, outline);
-}
-
 void AppendRoundedRectPath(PathData* path, const RoundedRectPath& outline) {
   if (path == nullptr) {
     return;

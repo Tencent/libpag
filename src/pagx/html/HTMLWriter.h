@@ -559,6 +559,11 @@ class HTMLWriterContext {
       bool isLayoutContainer = false;
       bool hasDashes = false;
       bool hasTrimWindow = false;
+      // The tag is the outline inside an outside-stroke <clipPath>. Its `d` is rebuilt per frame
+      // from the shape's geometry channels, surrounded by the animated padded bounds, so
+      // `strokeClipPad` is the fixed stroke padding that grows those bounds.
+      bool strokeClipOutside = false;
+      float strokeClipPad = 0.0f;
     };
     std::unordered_map<std::string, TagInfo> tagFacts = {};
 

@@ -12851,4 +12851,135 @@ CLI_TEST(PAGXHtmlTest, RectangleSmoothnessGeometryBrowserSeek) {
   }
 }
 
+CLI_TEST(PAGXHtmlTest, RectangleSmoothnessImagePatternFillAlphaBrowserSeek) {
+  if (!NodeAvailable()) {
+    GTEST_SKIP() << "Node.js not available";
+  }
+  const auto dir = ProjectPath::Absolute("test/out/PAGXHtmlTest/smoothness_image_alpha");
+  std::filesystem::create_directories(dir);
+  const std::string image =
+      "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAWElEQVR4nO3PsQkAMAwEMY/"
+      "m0bK5kxkCDy4E1x+"
+      "qOR2terIBAAAAAAAAAAAAAHxX7xENAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAL4AJiIfcAfufPvQA"
+      "AAABJRU5ErkJggg==";
+  const std::string xml =
+      R"(<pagx width="200" height="100"><Layer width="200" height="100">
+      <Rectangle id="R" position="100,50" size="120,80" roundness="16" smoothness="1"/>
+      <Fill alpha="0.5"><ImagePattern image="@img" scaleMode="stretch"/></Fill>
+    </Layer><Resources><Image id="img" source="data:image/png;base64,)" +
+      image + R"("/></Resources></pagx>)";
+  auto doc = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_TRUE(doc->errors.empty());
+  std::string error;
+  const auto htmlPath = dir + "/static.html";
+  ASSERT_TRUE(WriteSmoothnessHtmlFile(*doc, htmlPath, dir + "/static", &error)) << error;
+  {
+    std::ifstream input(htmlPath);
+    std::string html((std::istreambuf_iterator<char>(input)), {});
+    auto imgTag = FindTagContaining(html, "<img");
+    ASSERT_FALSE(imgTag.empty()) << html;
+    EXPECT_NE(imgTag.find("opacity:0.5"), std::string::npos) << imgTag;
+  }
+  const auto pngPath = dir + "/static.png";
+  ASSERT_TRUE(BatchCaptureHtmlScreenshots({{htmlPath, pngPath, 200, 100}}));
+  auto browser = DecodeSmoothnessPng(pngPath, 200, 100);
+  ASSERT_FALSE(browser.empty());
+  // The lower-left of the stretched image is an opaque green (0, 128, 64); a 0.5 Fill alpha has to
+  // leave the output at half alpha instead of drawing the rasterized pattern at full opacity.
+  const size_t offset = (70 * 200 + 60) * 4;
+  EXPECT_NEAR(static_cast<int>(browser[offset + 3]), 128, 4);
+  EXPECT_NEAR(static_cast<int>(browser[offset]), 0, 4);
+  EXPECT_NEAR(static_cast<int>(browser[offset + 1]), 64, 4);
+  EXPECT_NEAR(static_cast<int>(browser[offset + 2]), 32, 4);
+
+  auto scene = pagx::PAGScene::Make(pagx::PAGXImporter::FromXML(xml));
+  auto surface = pagx::PAGSurface::MakeOffscreen(200, 100);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_NE(surface, nullptr);
+  auto expected = RenderSmoothnessNativeFrame(scene, surface, "", 0);
+  ASSERT_FALSE(expected.empty());
+  EXPECT_LT(SmoothnessPixelError(browser, expected), 1.0);
+  EXPECT_LT(SmoothnessLargePixelDiffs(browser, expected, 48), 120);
+}
+
+CLI_TEST(PAGXHtmlTest, RectangleSmoothnessStrokeClipBrowserSeek) {
+  if (!NodeAvailable()) {
+    GTEST_SKIP() << "Node.js not available";
+  }
+  const auto dir = ProjectPath::Absolute("test/out/PAGXHtmlTest/smoothness_stroke_clip");
+  std::filesystem::create_directories(dir);
+  struct Case {
+    std::string name;
+    std::string align;
+    std::string channel;
+    int from;
+    int to;
+  };
+  const std::vector<Case> cases = {
+      {"inside_width", "inside", "size.width", 120, 200},
+      {"outside_width", "outside", "size.width", 120, 200},
+      {"inside_height", "inside", "size.height", 80, 40},
+      {"outside_height", "outside", "size.height", 80, 40},
+      {"inside_roundness", "inside", "roundness", 16, 32},
+      {"outside_roundness", "outside", "roundness", 16, 32},
+      {"inside_position", "inside", "position.x", 120, 160},
+      {"outside_position", "outside", "position.x", 120, 160},
+  };
+  constexpr int SeekMs = 500;
+  std::vector<std::tuple<std::string, std::string, int, int>> tasks;
+  std::vector<std::vector<uint8_t>> expected;
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto path = dir + "/" + c.name;
+    const std::string xml =
+        R"(<pagx width="240" height="120"><Layer width="240" height="120">
+      <Rectangle id="R" position="120,60" size="120,80" roundness="16" smoothness="1"/>
+      <Stroke color="#111827" width="8" align=")" +
+        c.align +
+        R"("/></Layer><Animations><Animation id="anim" duration="60" frameRate="60" loop="once">
+      <Object target="R"><Channel name=")" +
+        c.channel + R"(" type="float"><Key time="0" value=")" + std::to_string(c.from) +
+        R"("/><Key time="60" value=")" + std::to_string(c.to) +
+        R"("/></Channel></Object></Animation></Animations></pagx>)";
+    auto doc = pagx::PAGXImporter::FromXML(xml);
+    ASSERT_NE(doc, nullptr);
+    ASSERT_TRUE(doc->errors.empty());
+    std::string error;
+    ASSERT_TRUE(WriteSmoothnessHtmlFile(*doc, path + ".html", path, &error)) << error;
+    {
+      std::ifstream input(path + ".html");
+      std::string html((std::istreambuf_iterator<char>(input)), {});
+      auto clipPos = html.find("<clipPath");
+      ASSERT_NE(clipPos, std::string::npos) << html;
+      auto clipEnd = html.find("</clipPath>", clipPos);
+      ASSERT_NE(clipEnd, std::string::npos) << html;
+      auto clipBody = html.substr(clipPos, clipEnd - clipPos);
+      auto clipShapeTag = FindTagContaining(clipBody, "<path");
+      ASSERT_FALSE(clipShapeTag.empty()) << clipBody;
+      EXPECT_NE(clipShapeTag.find("id=\""), std::string::npos) << clipShapeTag;
+      // The clip outline is animated either by an inline shorthand or by a shared stylesheet class.
+      const bool hasInlineAnimation = clipShapeTag.find("animation:") != std::string::npos;
+      const bool hasClassAnimation = clipShapeTag.find("class=\"div") != std::string::npos &&
+                                     html.find("animation:") != std::string::npos;
+      EXPECT_TRUE(hasInlineAnimation || hasClassAnimation) << clipShapeTag << "\n" << html;
+    }
+    tasks.emplace_back(path + ".html", path + ".png", 240, 120);
+    auto scene = pagx::PAGScene::Make(pagx::PAGXImporter::FromXML(xml));
+    auto surface = pagx::PAGSurface::MakeOffscreen(240, 120);
+    ASSERT_NE(scene, nullptr);
+    ASSERT_NE(scene->getAnimation("anim"), nullptr);
+    expected.push_back(RenderSmoothnessNativeFrame(scene, surface, "anim", SeekMs * 1000));
+    ASSERT_FALSE(expected.back().empty());
+  }
+  ASSERT_TRUE(BatchCaptureHtmlScreenshots(tasks, SeekMs));
+  for (size_t i = 0; i < cases.size(); i++) {
+    SCOPED_TRACE(cases[i].name);
+    auto browser = DecodeSmoothnessPng(dir + "/" + cases[i].name + ".png", 240, 120);
+    ASSERT_FALSE(browser.empty());
+    EXPECT_LT(SmoothnessPixelError(browser, expected[i]), 1.0);
+    EXPECT_LT(SmoothnessLargePixelDiffs(browser, expected[i], 48), 120);
+  }
+}
+
 }  // namespace pag

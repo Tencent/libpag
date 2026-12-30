@@ -1987,6 +1987,20 @@ void HTMLWriter::renderSVGConicStroke(HTMLBuilder& out, const std::vector<GeoInf
   out.closeTag();  // </svg>
 }
 
+// The ids that must claim a stroke clip outline: the shape itself and the RoundCorners that round
+// it. A RoundCorner renders no tag of its own, so its animation is resolved through the shape's
+// tags; the clip outline has to carry the modifier too or the rule never reaches it.
+static std::vector<const Node*> StrokeClipIdCandidates(const HTMLWriterContext& ctx,
+                                                       const Element* shape) {
+  std::vector<const Node*> candidates = {shape};
+  for (const auto& entry : ctx.animation.roundCornerShapes) {
+    if (entry.second == shape) {
+      candidates.push_back(entry.first);
+    }
+  }
+  return candidates;
+}
+
 void HTMLWriter::emitStrokeClipDefs(HTMLBuilder& out, const std::vector<GeoInfo>& geos,
                                     const Stroke* stroke, const std::string& clipId, float x0,
                                     float y0, float sw, float sh) {
@@ -1999,6 +2013,26 @@ void HTMLWriter::emitStrokeClipDefs(HTMLBuilder& out, const std::vector<GeoInfo>
     // For outside stroke, build a single <path> with the outer rect and inner shape combined,
     // using fill-rule="evenodd" to clip to only the exterior region. Using separate <rect>
     // elements with clip-rule does not work because clip-rule only applies to <path> elements.
+    // When the single rectangle is animated, its clip outline is rewritten per frame from the same
+    // geometry channels as the painted path, so the inner contour and the padded outer bounds both
+    // follow the animation.
+    const Rectangle* animatedRect = nullptr;
+    std::vector<const Node*> clipCandidates = {};
+    bool forceCurves = false;
+    if (geos.size() == 1 && geos[0].type == NodeType::Rectangle &&
+        geos[0].modifiedPathData.empty()) {
+      auto* r = static_cast<const Rectangle*>(geos[0].element);
+      clipCandidates = StrokeClipIdCandidates(*_ctx, r);
+      bool animatedCorner = clipCandidates.size() > 1;
+      bool cornerAnimated = _ctx->animation.perCornerAnimatedShapes.count(r) > 0;
+      bool smoothnessAnimated =
+          r->resolvedSmoothness() > 0.0f && _ctx->animation.radiusAnimatedShapes.count(r) > 0;
+      if ((_ctx->animation.elementIds.count(r) > 0 || animatedCorner) &&
+          _ctx->animation.bakedShapeMatrices.count(r) == 0) {
+        animatedRect = r;
+        forceCurves = cornerAnimated || (r->resolvedSmoothness() > 0.0f && smoothnessAnimated);
+      }
+    }
     std::string combinedD;
     // Outer rectangle path
     combinedD += "M" + CssFloatToString(x0) + "," + CssFloatToString(y0);
@@ -2008,9 +2042,23 @@ void HTMLWriter::emitStrokeClipDefs(HTMLBuilder& out, const std::vector<GeoInfo>
     combinedD += "Z";
     // Inner shape path(s)
     for (auto& g : geos) {
-      combinedD += GeoToSVGPathData(g);
+      if (animatedRect != nullptr) {
+        combinedD += RoundedRectanglePathData(animatedRect, forceCurves);
+      } else {
+        combinedD += GeoToSVGPathData(g);
+      }
     }
     out.openTag("path");
+    std::string clipAnimId = {};
+    if (animatedRect != nullptr) {
+      clipAnimId = _ctx->claimAnimatedDomId(clipCandidates);
+    }
+    if (!clipAnimId.empty()) {
+      out.addAttr("id", clipAnimId);
+      auto& facts = _ctx->animation.tagFacts[clipAnimId];
+      facts.strokeClipOutside = true;
+      facts.strokeClipPad = StrokeExtentPad(stroke);
+    }
     out.addAttr("d", combinedD);
     out.addAttr("fill-rule", "evenodd");
     out.addAttr("clip-rule", "evenodd");
@@ -2026,14 +2074,33 @@ void HTMLWriter::emitStrokeClipDefs(HTMLBuilder& out, const std::vector<GeoInfo>
           float cx = pos.x - size.width / 2;
           float cy = pos.y - size.height / 2;
           auto radii = ScaledRectangleRadii(r, size.width, size.height);
-          if (!IsUniformRoundness(radii) ||
-              (r->resolvedSmoothness() > 0.0f && HasVisibleRoundness(radii))) {
+          auto clipCandidates = StrokeClipIdCandidates(*_ctx, r);
+          bool animatedCorner = clipCandidates.size() > 1;
+          bool cornerAnimated = _ctx->animation.perCornerAnimatedShapes.count(r) > 0;
+          bool smoothnessAnimated =
+              r->resolvedSmoothness() > 0.0f && _ctx->animation.radiusAnimatedShapes.count(r) > 0;
+          bool smoothnessNeedsPath =
+              r->resolvedSmoothness() > 0.0f && (HasVisibleRoundness(radii) || smoothnessAnimated);
+          bool forceCurves =
+              cornerAnimated || (r->resolvedSmoothness() > 0.0f && smoothnessAnimated);
+          std::string clipAnimId = {};
+          if (g.modifiedPathData.empty() && _ctx->animation.bakedShapeMatrices.count(r) == 0) {
+            clipAnimId = _ctx->claimAnimatedDomId(clipCandidates);
+          }
+          if (!IsUniformRoundness(radii) || cornerAnimated || animatedCorner ||
+              smoothnessNeedsPath) {
             out.openTag("path");
-            out.addAttr("d", RoundedRectanglePathData(r));
+            if (!clipAnimId.empty()) {
+              out.addAttr("id", clipAnimId);
+            }
+            out.addAttr("d", RoundedRectanglePathData(r, forceCurves));
             out.closeTagSelfClosing();
             break;
           }
           out.openTag("rect");
+          if (!clipAnimId.empty()) {
+            out.addAttr("id", clipAnimId);
+          }
           if (!FloatNearlyZero(cx)) {
             out.addAttr("x", CssFloatToString(cx));
           }
@@ -2761,6 +2828,9 @@ void HTMLWriter::renderDiamondCanvas(HTMLBuilder& out, const GeoInfo& geo, const
     return;
   }
 
+  // The rasterized PNG carries only the gradient; the Fill's alpha is a paint property and has to
+  // stay on the <img> so it composites the same way the CSS background path does.
+  alpha *= fill->alpha;
   std::string style = "position:absolute;left:" + CssFloatToString(left) +
                       "px;top:" + CssFloatToString(top) + "px;width:" + CssFloatToString(w) +
                       "px;height:" + CssFloatToString(h) + "px";
@@ -2832,6 +2902,8 @@ void HTMLWriter::renderConicCanvas(HTMLBuilder& out, const std::vector<GeoInfo>&
 
   // Emit the SVG wrapping the rasterized PNG: an <svg> at (x0,y0) containing an <image>
   // with the clip-path applied.
+  // The rasterized PNG carries only the gradient; the Fill's alpha stays on the wrapping <svg>.
+  alpha *= fill->alpha;
   std::string svgStyle =
       "position:absolute;left:" + CssFloatToString(x0 + _ctx->savedChildLayerOffsetX) +
       "px;top:" + CssFloatToString(y0 + _ctx->savedChildLayerOffsetY) + "px";
@@ -2920,6 +2992,9 @@ void HTMLWriter::renderImagePatternCanvas(HTMLBuilder& out, const GeoInfo& geo, 
     return;
   }
 
+  // The rasterized PNG carries only the pattern; the Fill's alpha is a paint property and has to
+  // stay on the <img> so it composites the same way the CSS background path does.
+  alpha *= fill->alpha;
   std::string style = "position:absolute;left:" + CssFloatToString(left) +
                       "px;top:" + CssFloatToString(top) + "px;width:" + CssFloatToString(w) +
                       "px;height:" + CssFloatToString(h) + "px";

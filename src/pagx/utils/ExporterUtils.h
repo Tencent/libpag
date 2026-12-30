@@ -200,18 +200,6 @@ std::array<float, 4> ScaledRectangleRadii(const Rectangle* rect, float width, fl
 bool IsUniformRoundness(const std::array<float, 4>& radii);
 
 /**
- * Appends a rounded rectangle contour to `path` in target coordinates. `rect` is the rectangle
- * box and `radii` are the unscaled effective radii in [top-left, top-right, bottom-right,
- * bottom-left] order. Radii are clamped and proportionally scaled like
- * tgfx::RRect::MakeRectRadii. The contour starts at the right edge's upper tangent and walks
- * clockwise (or counter-clockwise when `reversed` is true), matching the native startIndex=2
- * rectangle. When `forceCurves` is true each corner is emitted as a cubic even when its radius is
- * zero so the command structure stays stable for CSS path interpolation.
- */
-void AppendRoundedRectPath(PathData* path, const Rect& rect, const std::array<float, 4>& radii,
-                           bool reversed, bool forceCurves = false);
-
-/**
  * Parameters of a rounded rectangle contour appended by AppendRoundedRectPath(). The struct keeps
  * the smoothness and animation flags explicit so a caller cannot accidentally pass a smoothness
  * value into a boolean parameter.

@@ -566,6 +566,13 @@ bool CompileRuleForElement(CompileContext& c, const MountGroup& group,
   if (!PrepareRuleChannels(c, bundle, element, ruleSet, alphaHost, stopSet)) {
     return false;
   }
+  // An outside-stroke clip outline mirrors the painted shape's geometry, preceded by its padded
+  // bounds. The writer recorded which tags are those clip outlines when it emitted the <clipPath>.
+  auto tagFactsIt = c.ctx.animation.tagFacts.find(element.id);
+  if (tagFactsIt != c.ctx.animation.tagFacts.end() && tagFactsIt->second.strokeClipOutside) {
+    stopSet.strokeClipOutside = true;
+    stopSet.strokeClipPad = tagFactsIt->second.strokeClipPad;
+  }
   if (TryPoseTrackRoute(c, group, bundle, element, stopSet, ruleTiming, singleRule)) {
     return true;
   }
