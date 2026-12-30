@@ -2842,4 +2842,41 @@ TEST(PAGXSVGAnimationTest, RepeaterCopyAlphaKeepsTrueCeilJumpGates) {
   EXPECT_GT(before - after, 0.1) << copies[1];
 }
 
+TEST(PAGXSVGAnimationTest, AnimatedBindingKeepsLegacyTracksInSharedEligibleScope) {
+  auto document = pagx::PAGXDocument::Make(160, 100);
+  auto* layer = document->makeNode<pagx::Layer>("layer");
+  auto* rect = document->makeNode<pagx::Rectangle>("rect");
+  rect->position = {50, 50};
+  rect->size = {20, 20};
+  rect->updateSize(nullptr);
+  auto* fill = document->makeNode<pagx::Fill>("fill");
+  auto* solid = document->makeNode<pagx::SolidColor>("color");
+  solid->color = {1.0f, 0.0f, 0.0f, 1.0f};
+  fill->color = solid;
+  layer->contents = {rect, fill};
+  document->layers = {layer};
+  auto* x = MakeTestChannel<float>(document.get());
+  x->name = "position.x";
+  x->keyframes = {{0, 50, pagx::KeyframeInterpolationType::Linear, {}, {}},
+                  {10, 90, pagx::KeyframeInterpolationType::Linear, {}, {}}};
+  document->animations = {MakeSceneAnimation(document.get(), "anim", "rect", {x})};
+  document->applyLayout();
+  pagx::SVGExportOptions options = {};
+  options.animation.selection = pagx::SVGAnimationSelection::All;
+  auto svg = pagx::SVGExporter::ToSVG(*document, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos) << svg;
+  const auto elements = SMILElements(svg);
+  const SMILTestElement* xTrack = nullptr;
+  for (const auto& element : elements) {
+    if (element.tag == "animate" && SMILAttribute(element, "attributeName") == "x") {
+      xTrack = &element;
+      break;
+    }
+  }
+  ASSERT_NE(xTrack, nullptr) << svg;
+  EXPECT_EQ(SMILAttribute(*xTrack, "values"), "40;80");
+}
+
 }  // namespace pag

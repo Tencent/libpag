@@ -174,8 +174,10 @@ class SVGDocumentEmitter {
     const Element* source = nullptr;
     std::vector<const Element*> sources = {};
     Matrix transform = {};
+    Matrix bindingTransform = {};
     float alpha = 1.0f;
     float outerAlpha = 1.0f;
+    float paintLengthScale = 1.0f;
     const TextBox* textBox = nullptr;
     std::vector<GlyphPaintStyle> glyphStyles = {};
     std::vector<GlyphTransformOverride> glyphTransforms = {};
@@ -213,6 +215,12 @@ class SVGDocumentEmitter {
     std::vector<size_t> indices = {};
     bool visit(size_t index, const AccumulatedGeometry& entry);
   };
+
+  struct SharedVectorScopeBuilder;
+  struct SharedVectorModifierHost;
+  struct SharedVectorMergeHost;
+  struct SharedVectorCopyCountHost;
+  struct SharedVectorCopyEmitHost;
 
   void report(const std::string& message, const char* reasonCode, SVGDiagnosticAction action,
               const Node* source = nullptr);
@@ -410,6 +418,7 @@ class SVGDocumentEmitter {
   std::string _instancePath = "root";
   Rect _gradientUserSpaceBounds = {};
   Matrix _currentPaintMatrix = {};
+  Matrix _currentPaintSpace = {};
   std::string _currentClipPathId = {};
   std::string _currentMaskId = {};
   bool _rejected = false;
@@ -431,6 +440,7 @@ class SVGDocumentEmitter {
   bool _currentShapeGeometryAnimated = false;
   bool _animatedAlignedStrokeHost = false;
   float _strokeWidthScale = 1.0f;
+  float _paintLengthScale = 1.0f;
   SVGTransformTrackPlan _currentGroupPlan = {};
   std::vector<std::string> _currentGroupHostIds = {};
   bool _currentGroupHosted = false;

@@ -27912,9 +27912,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorNestedGroupScope) {
   EXPECT_EQ(shiftedCount, 2) << svg;
 }
 
-// Pure Rectangle / Ellipse scopes take the shared branch and keep native rect / ellipse output;
-// a TrimPath in the scope switches the shared output to Path elements, and a zero-radius
-// RoundCorner rejects the scope and falls back to the fallback rect emitter.
+// Pure Rectangle / Ellipse scopes keep native rect / ellipse output; a TrimPath in the scope
+// switches the shared output to Path elements, and a zero-radius RoundCorner is a no-op in the
+// shared branch that keeps the native rect.
 PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorPureShapePathsAndFallbackControl) {
   {
     auto doc = pagx::PAGXDocument::Make(200, 200);
@@ -28030,9 +28030,9 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorPureShapePathsAndFallbackControl) {
   }
 }
 
-// RoundCorner, MergePath and Text scopes stay on the legacy emitter path without shared budget
-// diagnostics.
-PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorUnsupportedNodesFallback) {
+// Zero-radius RoundCorner, MergePath union and Text scopes take the shared vector branch without
+// shared budget diagnostics.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorRoundCornerMergePathTextScopes) {
   {
     auto doc = pagx::PAGXDocument::Make(200, 200);
     auto* layer = doc->makeNode<pagx::Layer>();
@@ -28146,6 +28146,34 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorAnimatedScopeFallback) {
     EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
     EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
   }
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>("layer");
+    auto* group = doc->makeNode<pagx::Group>("group");
+    auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+    rect->position = {100, 100};
+    rect->size = {80, 80};
+    group->elements = {rect, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f)};
+    layer->contents = {group};
+    doc->layers.push_back(layer);
+    auto* animation = MakeAnimation(doc.get(), 60, pagx::LoopMode::Once);
+    auto* object = MakeAnimationObject(doc.get(), animation, "group");
+    auto* channel = MakeChannel<float>(doc.get(), object, "rotation");
+    channel->keyframes.push_back({0, 0.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    channel->keyframes.push_back({60, 90.0f, pagx::KeyframeInterpolationType::Linear, {}, {}});
+    AttachTimeline(layer, "anim");
+
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("<animateTransform"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("type=\"rotate\""), std::string::npos) << svg;
+    EXPECT_NE(svg.find("values=\"0;90\""), std::string::npos) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  }
 }
 
 // A static Rectangle / Fill / Repeater scope reuses the authored Rectangle and keeps native rect
@@ -28216,6 +28244,708 @@ PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorMixedScopeRejectsBudget) {
   ASSERT_FALSE(diagnostics.empty());
   EXPECT_EQ(diagnostics.front().reasonCode, "budget-exceeded");
   EXPECT_NE(diagnostics.front().message.find("maxGeneratedElements"), std::string::npos);
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeSharedVectorRootFinishDocument(
+    bool withResolverProbe) {
+  auto doc = pagx::PAGXDocument::Make(200, 160);
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  layer->matrix = pagx::Matrix::Translate(15, 25);
+  layer->alpha = 0.5f;
+  layer->groupOpacity = false;
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {50, 60};
+  rect->size = {40, 20};
+  rect->updateSize(nullptr);
+  auto* repeater = doc->makeNode<pagx::Repeater>("rep");
+  repeater->copies = 2;
+  repeater->position = {60, 0};
+  repeater->scale = {1, 1};
+  layer->contents = {rect, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f), repeater};
+  if (withResolverProbe) {
+    // An empty TextBox leaves the shared branch without emitting content.
+    layer->contents.push_back(doc->makeNode<pagx::TextBox>("probe"));
+  }
+  doc->layers.push_back(layer);
+  return doc;
+}
+
+// The root finish transform, layer alpha and trailing repeater produce the same attributes as
+// the resolver branch, including per-copy translations and the layer transform host.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorRootFinishMatchesResolverTrailingRepeater) {
+  auto sharedDoc = MakeSharedVectorRootFinishDocument(false);
+  auto resolverDoc = MakeSharedVectorRootFinishDocument(true);
+  auto sharedSvg = pagx::SVGExporter::ToSVG(*sharedDoc);
+  auto resolverSvg = pagx::SVGExporter::ToSVG(*resolverDoc);
+  ASSERT_FALSE(sharedSvg.empty());
+  ASSERT_FALSE(resolverSvg.empty());
+  EXPECT_EQ(sharedSvg, resolverSvg);
+
+  auto parsed = ParseSvgDom(sharedSvg);
+  ASSERT_NE(parsed.dom, nullptr) << sharedSvg;
+  auto rects = FindSvgDomElements(parsed.elements, "rect", "fill", "#FF0000");
+  ASSERT_EQ(rects.size(), 2u) << sharedSvg;
+  EXPECT_EQ(CountOccurrences(sharedSvg, "<rect"), 2u) << sharedSvg;
+  EXPECT_NE(sharedSvg.find("transform=\"matrix(1 0 0 1 15 25)\""), std::string::npos) << sharedSvg;
+  std::vector<float> translations = {};
+  for (const auto* rect : rects) {
+    ExpectDomAttributeValue(*rect, "x", "30", sharedSvg);
+    ExpectDomAttributeValue(*rect, "y", "50", sharedSvg);
+    ExpectDomAttributeValue(*rect, "width", "40", sharedSvg);
+    ExpectDomAttributeValue(*rect, "height", "20", sharedSvg);
+    ExpectDomAttributeValue(*rect, "fill-opacity", "0.5", sharedSvg);
+    translations.push_back(pagx::MatrixFromSVGTransform(SvgDomAttribute(*rect, "transform")).tx);
+  }
+  ASSERT_EQ(translations.size(), 2u) << sharedSvg;
+  std::sort(translations.begin(), translations.end());
+  EXPECT_NEAR(translations[0], 0.0f, 1e-3f) << sharedSvg;
+  EXPECT_NEAR(translations[1], 60.0f, 1e-3f) << sharedSvg;
+}
+
+// A trailing repeater within the slot and style budget still rejects the whole export when its
+// generated geometry and style entries exceed maxGeneratedElements.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorTrailingRepeaterBudgetRejectsWithoutOutput) {
+  auto doc = pagx::PAGXDocument::Make(200, 120);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {30, 60};
+  rect->size = {20, 20};
+  auto* repeater = doc->makeNode<pagx::Repeater>();
+  repeater->copies = 4;
+  repeater->position = {20, 0};
+  repeater->scale = {1, 1};
+  layer->contents = {rect, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f), repeater};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions allowed = {};
+  allowed.budget.maxGeneratedElements = 20;
+  auto allowedSvg = pagx::SVGExporter::ToSVG(*doc, allowed);
+  ASSERT_FALSE(allowedSvg.empty());
+  EXPECT_EQ(CountOccurrences(allowedSvg, "<rect"), 4u) << allowedSvg;
+
+  pagx::SVGExportOptions capped = {};
+  capped.budget.maxGeneratedElements = 5;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  capped.diagnostics = &diagnostics;
+  auto rejectedSvg = pagx::SVGExporter::ToSVG(*doc, capped);
+  EXPECT_TRUE(rejectedSvg.empty());
+  ASSERT_FALSE(diagnostics.empty());
+  EXPECT_TRUE(HasBudgetExceededDiagnostic(diagnostics));
+  EXPECT_NE(diagnostics.front().message.find("maxGeneratedElements"), std::string::npos);
+}
+
+// Non-finite repeater copy counts reject the export with the budget diagnostic code.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorNonFiniteRepeaterRejectsWholeOutput) {
+  const float invalidCopies[] = {std::numeric_limits<float>::quiet_NaN(),
+                                 std::numeric_limits<float>::infinity()};
+  for (const float copies : invalidCopies) {
+    auto doc = pagx::PAGXDocument::Make(120, 100);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {40, 50};
+    rect->size = {30, 30};
+    auto* repeater = doc->makeNode<pagx::Repeater>();
+    repeater->copies = copies;
+    repeater->position = {20, 0};
+    layer->contents = {rect, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f), repeater};
+    doc->layers.push_back(layer);
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty());
+    EXPECT_TRUE(HasBudgetExceededDiagnostic(diagnostics));
+  }
+}
+
+// A Stroke captured inside a scaled Group keeps its authored width while a Stroke outside the
+// Group scales both width and dash lengths by the binding matrix instead of the final matrix.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorBindingMatrixStroke) {
+  auto doc = pagx::PAGXDocument::Make(400, 220);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* group = doc->makeNode<pagx::Group>();
+  group->position = {10, 20};
+  group->scale = {2, 2};
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {20, 20};
+  rect->size = {20, 10};
+  auto* fill = MakeSolidFillSVG(doc.get(), 0.0f, 1.0f, 0.0f);
+  auto* innerStroke = MakeSolidStrokeSVG(doc.get(), 0.0f, 0.0f, 1.0f, 4.0f);
+  innerStroke->dashes = {4.0f, 2.0f};
+  innerStroke->dashOffset = 1.0f;
+  group->elements = {rect, fill, innerStroke};
+  auto* outerStroke = MakeSolidStrokeSVG(doc.get(), 1.0f, 0.0f, 0.0f, 4.0f);
+  outerStroke->dashes = {4.0f, 2.0f};
+  outerStroke->dashOffset = 1.0f;
+  layer->contents = {group, outerStroke};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto fills = FindSvgDomElements(parsed.elements, "rect", "fill", "#00FF00");
+  auto innerStrokes = FindSvgDomElements(parsed.elements, "rect", "stroke", "#0000FF");
+  auto outerStrokes = FindSvgDomElements(parsed.elements, "rect", "stroke", "#FF0000");
+  ASSERT_EQ(fills.size(), 1u) << svg;
+  ASSERT_EQ(innerStrokes.size(), 1u) << svg;
+  ASSERT_EQ(outerStrokes.size(), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<rect"), 3u) << svg;
+  const pagx::DOMNode* rectNodes[] = {fills[0], innerStrokes[0], outerStrokes[0]};
+  for (const auto* element : rectNodes) {
+    ExpectDomAttributeValue(*element, "x", "10", svg);
+    ExpectDomAttributeValue(*element, "y", "15", svg);
+    ExpectDomAttributeValue(*element, "width", "20", svg);
+    ExpectDomAttributeValue(*element, "height", "10", svg);
+    ExpectDomAttributeValue(*element, "transform", "matrix(2 0 0 2 10 20)", svg);
+  }
+  ExpectDomAttributeValue(*innerStrokes[0], "stroke-width", "4", svg);
+  ExpectDomAttributeValue(*innerStrokes[0], "stroke-dasharray", "4,2", svg);
+  ExpectDomAttributeValue(*innerStrokes[0], "stroke-dashoffset", "1", svg);
+  ExpectDomAttributeValue(*outerStrokes[0], "stroke-width", "2", svg);
+  ExpectDomAttributeValue(*outerStrokes[0], "stroke-dasharray", "2,1", svg);
+  ExpectDomAttributeValue(*outerStrokes[0], "stroke-dashoffset", "0.5", svg);
+}
+
+static pagx::LinearGradient* MakeFitLinearGradientSVG(pagx::PAGXDocument* doc) {
+  auto* gradient = doc->makeNode<pagx::LinearGradient>();
+  gradient->startPoint = {0, 0};
+  gradient->endPoint = {1, 1};
+  gradient->fitsToGeometry = true;
+  auto* first = doc->makeNode<pagx::ColorStop>();
+  first->offset = 0.0f;
+  first->color = {1, 0, 0, 1};
+  auto* second = doc->makeNode<pagx::ColorStop>();
+  second->offset = 1.0f;
+  second->color = {0, 0, 1, 1};
+  gradient->colorStops = {first, second};
+  return gradient;
+}
+
+// A fitted gradient resolves its user-space box in binding space, both inside a scaled Group and
+// for every streamed trailing-repeater copy.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorGradientFitUsesBindingSpace) {
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* group = doc->makeNode<pagx::Group>();
+    group->position = {10, 20};
+    group->scale = {2, 2};
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {25, 30};
+    rect->size = {20, 10};
+    auto* fill = doc->makeNode<pagx::Fill>();
+    fill->color = MakeFitLinearGradientSVG(doc.get());
+    group->elements = {rect, fill};
+    layer->contents = {group};
+    doc->layers.push_back(layer);
+
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    auto fits = CollectGradientFitBoxes(svg);
+    ASSERT_EQ(fits.size(), 1u) << svg;
+    EXPECT_NEAR(fits[0].width, 20.0f, 1e-3f) << svg;
+    EXPECT_NEAR(fits[0].height, 10.0f, 1e-3f) << svg;
+    EXPECT_NEAR(fits[0].x, 15.0f, 1e-3f) << svg;
+    EXPECT_NEAR(fits[0].y, 25.0f, 1e-3f) << svg;
+    EXPECT_NE(svg.find("transform=\"matrix(2 0 0 2 10 20)\""), std::string::npos) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 120);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {50, 50};
+    rect->size = {20, 10};
+    auto* fill = doc->makeNode<pagx::Fill>();
+    fill->color = MakeFitLinearGradientSVG(doc.get());
+    auto* repeater = doc->makeNode<pagx::Repeater>();
+    repeater->copies = 2;
+    repeater->position = {60, 0};
+    repeater->scale = {1, 1};
+    layer->contents = {rect, fill, repeater};
+    doc->layers.push_back(layer);
+
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    auto fits = CollectGradientFitBoxes(svg);
+    ASSERT_EQ(fits.size(), 2u) << svg;
+    for (const auto& fit : fits) {
+      EXPECT_NEAR(fit.width, 20.0f, 1e-3f) << svg;
+      EXPECT_NEAR(fit.height, 10.0f, 1e-3f) << svg;
+      EXPECT_NEAR(fit.x, 40.0f, 1e-3f) << svg;
+      EXPECT_NEAR(fit.y, 45.0f, 1e-3f) << svg;
+    }
+  }
+}
+
+// Non-similar and singular binding matrices keep a scaled Stroke on the resolver branch without
+// fabricating a paint length scale.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorNonSimilarAndSingularStrokeFallback) {
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* group = doc->makeNode<pagx::Group>();
+    group->position = {10, 0};
+    group->scale = {2, 1};
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {20, 20};
+    rect->size = {20, 10};
+    auto* fill = doc->makeNode<pagx::Fill>();
+    fill->color = MakeFitLinearGradientSVG(doc.get());
+    group->elements = {rect, fill};
+    auto* stroke = MakeSolidStrokeSVG(doc.get(), 0.0f, 0.0f, 1.0f, 4.0f);
+    layer->contents = {group, stroke};
+    doc->layers.push_back(layer);
+
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+    auto fits = CollectGradientFitBoxes(svg);
+    ASSERT_EQ(fits.size(), 1u) << svg;
+    EXPECT_NEAR(fits[0].width, 40.0f, 1e-3f) << svg;
+    EXPECT_NEAR(fits[0].height, 10.0f, 1e-3f) << svg;
+    EXPECT_NEAR(fits[0].x, 30.0f, 1e-3f) << svg;
+    EXPECT_NEAR(fits[0].y, 15.0f, 1e-3f) << svg;
+    auto parsed = ParseSvgDom(svg);
+    ASSERT_NE(parsed.dom, nullptr) << svg;
+    auto strokes = FindSvgDomElements(parsed.elements, "rect", "stroke", "#0000FF");
+    ASSERT_EQ(strokes.size(), 1u) << svg;
+    ExpectDomAttributeValue(*strokes[0], "stroke-width", "4", svg);
+    ExpectDomAttributeValue(*strokes[0], "transform", "matrix(2 0 0 1 10 0)", svg);
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(100, 100);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* group = doc->makeNode<pagx::Group>();
+    group->scale = {0, 0};
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {50, 50};
+    rect->size = {40, 40};
+    auto* fill = doc->makeNode<pagx::Fill>();
+    fill->color = MakeFitLinearGradientSVG(doc.get());
+    group->elements = {rect, fill};
+    auto* stroke = MakeSolidStrokeSVG(doc.get(), 0.0f, 0.0f, 1.0f, 4.0f);
+    layer->contents = {group, stroke};
+    doc->layers.push_back(layer);
+
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+    EXPECT_TRUE(CollectGradientFitBoxes(svg).empty()) << svg;
+    EXPECT_NE(svg.find("gradientUnits=\"objectBoundingBox\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("gradientTransform="), std::string::npos) << svg;
+    auto parsed = ParseSvgDom(svg);
+    ASSERT_NE(parsed.dom, nullptr) << svg;
+    auto strokes = FindSvgDomElements(parsed.elements, "rect", "stroke", "#0000FF");
+    ASSERT_EQ(strokes.size(), 1u) << svg;
+    ExpectDomAttributeValue(*strokes[0], "stroke-width", "4", svg);
+    EXPECT_EQ(SvgDomAttribute(*strokes[0], "transform").find("matrix(0 0 0 0"), 0u) << svg;
+  }
+}
+
+// A Text node in a flat scope emits the same glyph output through the shared branch.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorTextDirectDraw) {
+  auto doc = pagx::PAGXDocument::Make(120, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  text->text = "A";
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->contents = {text, MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f)};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = false;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("fill=\"#FF0000\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data:image/png"), std::string::npos) << svg;
+}
+
+// A geometry TextModifier bakes into its Text slot while a sibling Rectangle keeps native output.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorMixedShapeTextModifier) {
+  auto doc = pagx::PAGXDocument::Make(400, 200);
+  auto* font = doc->makeNode<pagx::Font>("modifierFont");
+  font->unitsPerEm = 1000;
+  for (float advance : {700.0f, 700.0f}) {
+    auto* glyph = doc->makeNode<pagx::Glyph>();
+    glyph->path = doc->makeNode<pagx::PathData>();
+    *glyph->path = pagx::PathDataFromSVGString("M 0,0 L 700,0 L 700,-800 L 0,-800 Z");
+    glyph->advance = advance;
+    font->glyphs.push_back(glyph);
+  }
+  auto* layer = doc->makeNode<pagx::Layer>("layer");
+  auto* rect = doc->makeNode<pagx::Rectangle>("rect");
+  rect->position = {320, 100};
+  rect->size = {40, 40};
+  auto* text = doc->makeNode<pagx::Text>("run");
+  text->fontSize = 1000;
+  text->text = "AB";
+  auto* run = doc->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->fontSize = 1000;
+  run->glyphs = {1, 2};
+  run->positions = {{0.0f, 0.0f}, {700.0f, 0.0f}};
+  text->glyphRuns.push_back(run);
+  auto* selector = doc->makeNode<pagx::RangeSelector>();
+  selector->unit = pagx::SelectorUnit::Index;
+  selector->start = 0.0f;
+  selector->end = 1.0f;
+  auto* modifier = doc->makeNode<pagx::TextModifier>("modifier");
+  modifier->position = {0.0f, -100.0f};
+  modifier->selectors = {selector};
+  layer->contents = {rect, text, modifier, MakeSolidFillSVG(doc.get(), 0, 0, 0)};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  EXPECT_NE(svg.find("<rect"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_NE(svg.find(">AB</text>"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("y=\"-100 0\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data:image/png"), std::string::npos) << svg;
+}
+
+// TextPath places only Text slots while a sibling Rectangle keeps its native rect output.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorTextPathMixedShape) {
+  auto doc = pagx::PAGXDocument::Make(200, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = doc->makeNode<pagx::Text>();
+  text->position = {0, 40};
+  text->fontSize = 100;
+  text->text = "AAA";
+  auto* run = doc->makeNode<pagx::GlyphRun>();
+  run->font = font;
+  run->fontSize = 100;
+  run->glyphs = {1, 1, 1};
+  run->positions = {{0, 0}, {20, 0}, {40, 0}};
+  text->glyphRuns.push_back(run);
+  auto* textPath = doc->makeNode<pagx::TextPath>();
+  textPath->path = doc->makeNode<pagx::PathData>();
+  *textPath->path = pagx::PathDataFromSVGString("M0 0 L100 0");
+  textPath->firstMargin = 10;
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {170, 50};
+  rect->size = {30, 30};
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->contents = {rect, text, textPath, MakeSolidFillSVG(doc.get(), 0, 0, 1)};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto rects = FindSvgDomElements(parsed.elements, "rect", "fill", "#0000FF");
+  ASSERT_EQ(rects.size(), 1u) << svg;
+  EXPECT_NE(svg.find("<text"), std::string::npos) << svg;
+  EXPECT_NE(svg.find(">AAA</text>"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("x=\"10 30 50"), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("data:image/png"), std::string::npos) << svg;
+}
+
+// RoundCorner and MergePath compose in one shared scope and feed both Fill and Stroke.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorRoundCornerMergedPathScope) {
+  auto doc = pagx::PAGXDocument::Make(300, 150);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* first = doc->makeNode<pagx::Rectangle>();
+  first->position = {80, 75};
+  first->size = {60, 60};
+  auto* second = doc->makeNode<pagx::Rectangle>();
+  second->position = {130, 75};
+  second->size = {60, 60};
+  auto* corner = doc->makeNode<pagx::RoundCorner>();
+  corner->radius = 8.0f;
+  auto* merge = doc->makeNode<pagx::MergePath>();
+  merge->mode = pagx::MergePathMode::Union;
+  auto* fill = MakeSolidFillSVG(doc.get(), 1.0f, 0.0f, 0.0f);
+  auto* stroke = MakeSolidStrokeSVG(doc.get(), 0.0f, 0.0f, 1.0f, 2.0f);
+  layer->contents = {first, second, corner, merge, fill, stroke};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto fills = FindSvgDomElements(parsed.elements, "path", "fill", "#FF0000");
+  auto strokes = FindSvgDomElements(parsed.elements, "path", "stroke", "#0000FF");
+  ASSERT_EQ(fills.size(), 1u) << svg;
+  ASSERT_EQ(strokes.size(), 1u) << svg;
+  EXPECT_EQ(CountOccurrences(svg, "<path"), 2u) << svg;
+  EXPECT_EQ(svg.find("<rect"), std::string::npos) << svg;
+  const auto fillData = SvgDomAttribute(*fills[0], "d");
+  ASSERT_FALSE(fillData.empty()) << svg;
+  EXPECT_EQ(fillData, SvgDomAttribute(*strokes[0], "d")) << svg;
+  const auto bounds = FirstEmittedPathBounds(svg);
+  EXPECT_NEAR(bounds.x, 50.0f, 0.05f) << svg;
+  EXPECT_NEAR(bounds.y, 45.0f, 0.05f) << svg;
+  EXPECT_NEAR(bounds.width, 110.0f, 0.05f) << svg;
+  EXPECT_NEAR(bounds.height, 60.0f, 0.05f) << svg;
+}
+
+// Text with TrimPath, RoundCorner, MergePath or TextPath with a geometry TextModifier stays on the
+// resolver branch and still produces complete vector output.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorTextGeometryModifierFallback) {
+  pagx::SVGExportOptions options = {};
+  options.textMode = pagx::SVGTextExportMode::Fidelity;
+  options.embedFontsAsWoff2 = false;
+  {
+    auto doc = pagx::PAGXDocument::Make(120, 100);
+    auto* font = MakeSquareGlyphFont(doc.get());
+    auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+    text->text = "A";
+    auto* trim = doc->makeNode<pagx::TrimPath>();
+    trim->type = pagx::TrimType::Separate;
+    trim->start = 0.0f;
+    trim->end = 0.5f;
+    auto* layer = doc->makeNode<pagx::Layer>();
+    layer->contents = {text, trim, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f)};
+    doc->layers.push_back(layer);
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+    EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(120, 100);
+    auto* font = MakeSquareGlyphFont(doc.get());
+    auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+    text->text = "A";
+    auto* corner = doc->makeNode<pagx::RoundCorner>();
+    corner->radius = 4.0f;
+    auto* layer = doc->makeNode<pagx::Layer>();
+    layer->contents = {text, corner, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f)};
+    doc->layers.push_back(layer);
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+    EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(120, 100);
+    auto* font = MakeSquareGlyphFont(doc.get());
+    auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+    text->text = "A";
+    auto* merge = doc->makeNode<pagx::MergePath>();
+    merge->mode = pagx::MergePathMode::Union;
+    auto* layer = doc->makeNode<pagx::Layer>();
+    layer->contents = {text, merge, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f)};
+    doc->layers.push_back(layer);
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+    EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("<text"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 100);
+    auto* font = MakeSquareGlyphFont(doc.get());
+    auto* text = MakeSquareGlyphStrip(doc.get(), font, {0, 40}, 3);
+    text->text = "AAA";
+    auto* modifier = doc->makeNode<pagx::TextModifier>();
+    modifier->position = {10, 0};
+    auto* textPath = doc->makeNode<pagx::TextPath>();
+    textPath->path = doc->makeNode<pagx::PathData>();
+    *textPath->path = pagx::PathDataFromSVGString("M0 0 L100 0");
+    textPath->firstMargin = 10;
+    auto* layer = doc->makeNode<pagx::Layer>();
+    layer->contents = {text, modifier, textPath, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f)};
+    doc->layers.push_back(layer);
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+    EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("fill=\"#0000FF\""), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("data:image/png"), std::string::npos) << svg;
+  }
+}
+
+static std::shared_ptr<pagx::PAGXDocument> MakeSingularTextPathDocument() {
+  auto doc = pagx::PAGXDocument::Make(120, 100);
+  auto* font = MakeSquareGlyphFont(doc.get());
+  auto* text = MakeSquareGlyphText(doc.get(), font, {20, 40});
+  text->text = "A";
+  auto* textPath = doc->makeNode<pagx::TextPath>();
+  textPath->path = doc->makeNode<pagx::PathData>();
+  *textPath->path = pagx::PathDataFromSVGString("M0 0 L100 0");
+  auto* group = doc->makeNode<pagx::Group>();
+  group->scale = {0, 0};
+  group->elements = {text, textPath, MakeSolidFillSVG(doc.get(), 0.0f, 0.0f, 1.0f)};
+  auto* layer = doc->makeNode<pagx::Layer>();
+  layer->contents = {group};
+  doc->layers.push_back(layer);
+  return doc;
+}
+
+// A singular Text transform falls back from the shared TextPath path and keeps the resolver's
+// text-path-singular diagnostic under both static policies.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorTextPathSingularKeepsDiagnostic) {
+  {
+    auto doc = MakeSingularTextPathDocument();
+    pagx::SVGExportOptions options = {};
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    EXPECT_TRUE(svg.empty());
+    EXPECT_TRUE(
+        HasSvgDiagnostic(diagnostics, "text-path-singular", pagx::SVGDiagnosticAction::Rejected));
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics));
+  }
+  {
+    auto doc = MakeSingularTextPathDocument();
+    pagx::SVGExportOptions options = {};
+    options.staticPolicy = pagx::SVGStaticExportPolicy::BestEffort;
+    options.textMode = pagx::SVGTextExportMode::Fidelity;
+    options.embedFontsAsWoff2 = false;
+    std::vector<pagx::SVGDiagnostic> diagnostics;
+    options.diagnostics = &diagnostics;
+    auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_TRUE(
+        HasSvgDiagnostic(diagnostics, "text-path-singular", pagx::SVGDiagnosticAction::Dropped));
+    EXPECT_FALSE(HasBudgetExceededDiagnostic(diagnostics)) << svg;
+  }
+}
+
+// Inside and outside aligned strokes under a scaled binding matrix keep the doubled width in
+// binding space and scale the outside mask reach by the same paint length scale.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorBindingScaleAlignedStroke) {
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* group = doc->makeNode<pagx::Group>();
+    group->position = {10, 20};
+    group->scale = {2, 2};
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {30, 30};
+    rect->size = {20, 20};
+    group->elements = {rect};
+    auto* stroke = MakeSolidStrokeSVG(doc.get(), 1.0f, 0.0f, 0.0f, 4.0f);
+    stroke->align = pagx::StrokeAlign::Inside;
+    layer->contents = {group, stroke};
+    doc->layers.push_back(layer);
+
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_NE(svg.find("<clipPath"), std::string::npos) << svg;
+    EXPECT_NE(svg.find("clip-path=\"url(#clip"), std::string::npos) << svg;
+    EXPECT_EQ(svg.find("<mask"), std::string::npos) << svg;
+    auto parsed = ParseSvgDom(svg);
+    ASSERT_NE(parsed.dom, nullptr) << svg;
+    auto strokes = FindSvgDomElements(parsed.elements, "rect", "stroke", "#FF0000");
+    ASSERT_EQ(strokes.size(), 1u) << svg;
+    ExpectDomAttributeValue(*strokes[0], "stroke-width", "4", svg);
+    ExpectDomAttributeValue(*strokes[0], "transform", "matrix(2 0 0 2 10 20)", svg);
+  }
+  {
+    auto doc = pagx::PAGXDocument::Make(200, 200);
+    auto* layer = doc->makeNode<pagx::Layer>();
+    auto* group = doc->makeNode<pagx::Group>();
+    group->position = {10, 20};
+    group->scale = {2, 2};
+    auto* rect = doc->makeNode<pagx::Rectangle>();
+    rect->position = {30, 30};
+    rect->size = {20, 20};
+    group->elements = {rect};
+    auto* stroke = MakeSolidStrokeSVG(doc.get(), 0.0f, 0.0f, 1.0f, 4.0f);
+    stroke->align = pagx::StrokeAlign::Outside;
+    stroke->cap = pagx::LineCap::Butt;
+    stroke->join = pagx::LineJoin::Round;
+    layer->contents = {group, stroke};
+    doc->layers.push_back(layer);
+
+    auto svg = pagx::SVGExporter::ToSVG(*doc);
+    ASSERT_FALSE(svg.empty()) << svg;
+    EXPECT_EQ(svg.find("clip-path="), std::string::npos) << svg;
+    EXPECT_NE(svg.find("<mask"), std::string::npos) << svg;
+    auto parsed = ParseSvgDom(svg);
+    ASSERT_NE(parsed.dom, nullptr) << svg;
+    auto strokes = FindSvgDomElements(parsed.elements, "rect", "stroke", "#0000FF");
+    ASSERT_EQ(strokes.size(), 1u) << svg;
+    ExpectDomAttributeValue(*strokes[0], "stroke-width", "4", svg);
+    ExpectDomAttributeValue(*strokes[0], "transform", "matrix(2 0 0 2 10 20)", svg);
+    auto whiteTag = FindSvgOpenTag(svg, "rect", "fill=\"#FFFFFF\"");
+    ASSERT_FALSE(whiteTag.empty()) << svg;
+    EXPECT_NEAR(std::stof(SvgOpenTagAttribute(whiteTag, "width")), 24.002f, 0.01f) << svg;
+    EXPECT_NEAR(std::stof(SvgOpenTagAttribute(whiteTag, "height")), 24.002f, 0.01f) << svg;
+  }
+}
+
+// An adaptive dashed stroke with a non-unit binding scale stays on the resolver branch, where the
+// dash is materialized into path geometry without an approximation.
+PAGX_TEST(PAGXSVGTest, SVGExport_SharedVectorBindingScaleAdaptiveDashFallsBack) {
+  auto doc = pagx::PAGXDocument::Make(200, 200);
+  auto* layer = doc->makeNode<pagx::Layer>();
+  auto* group = doc->makeNode<pagx::Group>();
+  group->position = {10, 20};
+  group->scale = {2, 2};
+  auto* rect = doc->makeNode<pagx::Rectangle>();
+  rect->position = {30, 30};
+  rect->size = {20, 20};
+  group->elements = {rect};
+  auto* stroke = MakeSolidStrokeSVG(doc.get(), 1.0f, 0.0f, 0.0f, 2.0f);
+  stroke->dashes = {4.0f, 4.0f};
+  stroke->dashAdaptive = true;
+  stroke->cap = pagx::LineCap::Butt;
+  layer->contents = {group, stroke};
+  doc->layers.push_back(layer);
+
+  pagx::SVGExportOptions options = {};
+  std::vector<pagx::SVGDiagnostic> diagnostics;
+  options.diagnostics = &diagnostics;
+  auto svg = pagx::SVGExporter::ToSVG(*doc, options);
+  ASSERT_FALSE(svg.empty()) << svg;
+  EXPECT_TRUE(diagnostics.empty()) << svg;
+  EXPECT_EQ(svg.find("stroke-dasharray"), std::string::npos) << svg;
+  EXPECT_NE(svg.find("<path"), std::string::npos) << svg;
+  EXPECT_GT(CountPathMoves(svg), 1u) << svg;
+  auto parsed = ParseSvgDom(svg);
+  ASSERT_NE(parsed.dom, nullptr) << svg;
+  auto paths = FindSvgDomElements(parsed.elements, "path", "stroke", "#FF0000");
+  ASSERT_EQ(paths.size(), 1u) << svg;
+  ExpectDomAttributeValue(*paths[0], "stroke-width", "2", svg);
+  ExpectDomAttributeValue(*paths[0], "transform", "matrix(2 0 0 2 10 20)", svg);
 }
 
 }  // namespace pag
