@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <array>
 #include <string>
 #include "pagx/nodes/ConicGradient.h"
 #include "pagx/nodes/DiamondGradient.h"
@@ -34,12 +35,14 @@ class HTMLStaticImageRenderer {
  public:
   // Rasterizes a rounded rectangle (or 0-corner rectangle) filled with the given DiamondGradient.
   // `left/top/width/height` describe the rectangle in its enclosing layer's coordinate space;
-  // the gradient's center/matrix are assumed to be in that same space. `rasterScale` controls
-  // the output PNG's pixel density relative to CSS pixels (usually 2.0 for @2x output).
+  // the gradient's center/matrix are assumed to be in that same space. `radii` holds the
+  // per-corner radii in [top-left, top-right, bottom-right, bottom-left] order. `rasterScale`
+  // controls the output PNG's pixel density relative to CSS pixels (usually 2.0 for @2x output).
   // Returns the encoded PNG bytes on success; nullptr on any failure (no GL, surface creation,
   // encode).
   static std::shared_ptr<tgfx::Data> RenderDiamondToPng(float left, float top, float width,
-                                                        float height, float roundness,
+                                                        float height,
+                                                        const std::array<float, 4>& radii,
                                                         const DiamondGradient* gradient,
                                                         float rasterScale);
 
@@ -54,7 +57,8 @@ class HTMLStaticImageRenderer {
   // Useful when tileMode is Repeat/Mirror (CSS background-image handles Decal adequately but
   // cannot reproduce Mirror, and its Repeat semantics differ from tgfx's matrix-based tiling).
   static std::shared_ptr<tgfx::Data> RenderImagePatternToPng(float left, float top, float width,
-                                                             float height, float roundness,
+                                                             float height,
+                                                             const std::array<float, 4>& radii,
                                                              const ImagePattern* pattern,
                                                              float rasterScale);
 

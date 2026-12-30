@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include "pagx/types/Matrix.h"
 
@@ -48,6 +49,7 @@ struct DocumentIndex {
   std::unordered_map<const SolidColor*, const Node*> solidToPainter = {};
   std::unordered_map<const LayerFilter*, const Layer*> filterToLayer = {};
   std::unordered_map<const Path*, Layer*> maskPathToLayer = {};
+  std::vector<std::pair<const Node*, const Layer*>> maskRectangles = {};
   std::unordered_map<std::string, int64_t> timelineOffsets = {};
 };
 

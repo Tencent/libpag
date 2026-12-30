@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -32,9 +33,13 @@
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/TextBox.h"
 #include "pagx/types/Matrix.h"
+#include "pagx/types/Rect.h"
 #include "pagx/utils/LayerTransformUtils.h"
 
 namespace pagx {
+
+// Kappa value for 90-degree bezier arc approximation: 4 * (sqrt(2) - 1) / 3
+inline constexpr float BEZIER_KAPPA = 0.5522847498307936f;
 
 /**
  * Reads one field from an extensible export-options struct. `structSize` describes the readable
@@ -61,6 +66,8 @@ T ReadExportOption(const Options& options, std::size_t offset, T fallback) {
 }
 
 class PAGXDocument;
+class PathData;
+class Rectangle;
 class TextureFilter;
 
 struct FillStrokeInfo {
@@ -134,5 +141,46 @@ void CollectMaskReferenceLayers(const PAGXDocument& document,
  * even when the matrix is mirrored).  Returns sx = sy = 0 for degenerate matrices.
  */
 void DecomposeScale(const Matrix& m, float* sx, float* sy);
+
+/**
+ * Returns the four rectangle corner radii in [top-left, top-right, bottom-right, bottom-left]
+ * order after negative clamping and the proportional adjacent-edge constraint applied by
+ * tgfx::RRect::MakeRectRadii. `width` and `height` are the rendered rectangle dimensions.
+ */
+std::array<float, 4> ScaledRectangleRadii(const std::array<float, 4>& radii, float width,
+                                          float height);
+
+/**
+ * Returns the four rectangle corner radii with non-finite and negative values replaced by zero.
+ */
+std::array<float, 4> NormalizedRectangleRadii(const std::array<float, 4>& radii);
+
+/**
+ * Returns true when at least one corner radius is positive.
+ */
+bool HasVisibleRoundness(const std::array<float, 4>& radii);
+
+/**
+ * Returns the scaled corner radii of a Rectangle from its resolved roundness for the given
+ * rendered size.
+ */
+std::array<float, 4> ScaledRectangleRadii(const Rectangle* rect, float width, float height);
+
+/**
+ * Returns true when all four radii are equal (including all zero).
+ */
+bool IsUniformRoundness(const std::array<float, 4>& radii);
+
+/**
+ * Appends a rounded rectangle contour to `path` in target coordinates. `rect` is the rectangle
+ * box and `radii` are the unscaled effective radii in [top-left, top-right, bottom-right,
+ * bottom-left] order. Radii are clamped and proportionally scaled like
+ * tgfx::RRect::MakeRectRadii. The contour starts at the right edge's upper tangent and walks
+ * clockwise (or counter-clockwise when `reversed` is true), matching the native startIndex=2
+ * rectangle. When `forceCurves` is true each corner is emitted as a cubic even when its radius is
+ * zero so the command structure stays stable for CSS path interpolation.
+ */
+void AppendRoundedRectPath(PathData* path, const Rect& rect, const std::array<float, 4>& radii,
+                           bool reversed, bool forceCurves = false);
 
 }  // namespace pagx

@@ -105,6 +105,10 @@ struct BundleChannelSet {
   const Channel* visibleCh = nullptr;
   const Channel* geometryWidthCh = nullptr;
   const Channel* roundnessCh = nullptr;
+  const Channel* topLeftRadiusCh = nullptr;
+  const Channel* topRightRadiusCh = nullptr;
+  const Channel* bottomRightRadiusCh = nullptr;
+  const Channel* bottomLeftRadiusCh = nullptr;
   const Channel* trimEndCh = nullptr;
   const Channel* trimStartCh = nullptr;
   const Channel* repeaterRotationCh = nullptr;

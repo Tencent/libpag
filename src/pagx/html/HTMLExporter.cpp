@@ -34,6 +34,7 @@
 #if defined(PAG_BUILD_HTML) || defined(PAG_BUILD_PPT)
 #include "pagx/utils/MemZipWriter.h"
 #endif
+#include "pagx/PAGXChannelValidation.h"
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Font.h"
 #include "pagx/utils/ExporterUtils.h"
@@ -334,6 +335,13 @@ void CollectSharedMaskBakeScopes(const PAGXDocument& document, HTMLWriterContext
 std::string BuildHTML(PAGXDocument& doc, HTMLOutputMode mode, const HTMLExporter::Options& options,
                       bool bakeUnsupported, HTMLWriterContext& ctx, bool exportAnimations,
                       std::string* errorMsg = nullptr) {
+  std::vector<std::string> channelErrors = {};
+  if (!ValidateNodeChannels(doc, &channelErrors, nullptr)) {
+    if (errorMsg != nullptr && !channelErrors.empty()) {
+      *errorMsg = channelErrors.front();
+    }
+    return {};
+  }
   if (!doc.isLayoutApplied()) {
     doc.applyLayout();
   }

@@ -34,6 +34,10 @@ enum class TargetChannelRole {
   LayerVisibility,
   GeometryWidth,
   RectangleRoundness,
+  RectangleTopLeftRadius,
+  RectangleTopRightRadius,
+  RectangleBottomRightRadius,
+  RectangleBottomLeftRadius,
   TrimEnd,
   TrimStart,
   // A Repeater channel fans out to its copies: each copy recomposes the per-copy matrix per frame.

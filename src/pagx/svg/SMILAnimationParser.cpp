@@ -1629,11 +1629,16 @@ static KeyValue ReadBaseValue(const ChannelTarget& target) {
       if (target.channelName == "size.height") return ellipse->size.height;
     } else if (nodeType == NodeType::Rectangle) {
       auto* rect = static_cast<Rectangle*>(target.node);
+      auto radii = rect->resolvedRoundness();
       if (target.channelName == "position.x") return rect->position.x;
       if (target.channelName == "position.y") return rect->position.y;
       if (target.channelName == "size.width") return rect->size.width;
       if (target.channelName == "size.height") return rect->size.height;
       if (target.channelName == "roundness") return rect->roundness;
+      if (target.channelName == "topLeftRadius") return radii[0];
+      if (target.channelName == "topRightRadius") return radii[1];
+      if (target.channelName == "bottomRightRadius") return radii[2];
+      if (target.channelName == "bottomLeftRadius") return radii[3];
     } else if (nodeType == NodeType::Group) {
       auto* group = static_cast<Group*>(target.node);
       if (target.channelName == "position.x") return group->position.x;

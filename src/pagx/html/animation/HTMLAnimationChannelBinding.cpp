@@ -164,6 +164,18 @@ bool BindGeometryChannel(TargetChannelRole role, const Node* objTarget, const Ch
     case TargetChannelRole::RectangleRoundness:
       out.roundnessCh = ch;
       return true;
+    case TargetChannelRole::RectangleTopLeftRadius:
+      out.topLeftRadiusCh = ch;
+      return true;
+    case TargetChannelRole::RectangleTopRightRadius:
+      out.topRightRadiusCh = ch;
+      return true;
+    case TargetChannelRole::RectangleBottomRightRadius:
+      out.bottomRightRadiusCh = ch;
+      return true;
+    case TargetChannelRole::RectangleBottomLeftRadius:
+      out.bottomLeftRadiusCh = ch;
+      return true;
     case TargetChannelRole::RoundCornerRadius:
       out.roundCornerCh = ch;
       out.roundCornerTarget = static_cast<const RoundCorner*>(objTarget);

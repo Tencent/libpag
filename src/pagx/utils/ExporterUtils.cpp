@@ -22,9 +22,12 @@
 #include "base/utils/MathUtil.h"
 #include "pagx/PAGXDefaults.h"
 #include "pagx/PAGXDocument.h"
+#include "pagx/nodes/PathData.h"
+#include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/TextureFilter.h"
 #include "pagx/runtime/Matrix3DDecompose.h"
 #include "pagx/utils/TextureFilterUtils.h"
+#include "tgfx/core/RRect.h"
 #include "tgfx/layers/filters/TextureFilter.h"
 
 namespace pagx {
@@ -253,6 +256,107 @@ void CollectMaskReferenceLayers(const PAGXDocument& document,
     }
     CollectMaskReferences(static_cast<const Layer*>(node.get()), layers, &visited);
   }
+}
+
+std::array<float, 4> ScaledRectangleRadii(const std::array<float, 4>& radii, float width,
+                                          float height) {
+  if (width <= 0.0f || height <= 0.0f) {
+    return {0.0f, 0.0f, 0.0f, 0.0f};
+  }
+  auto clamped = NormalizedRectangleRadii(radii);
+  const std::array<tgfx::Point, 4> points = {{
+      {clamped[0], clamped[0]},
+      {clamped[1], clamped[1]},
+      {clamped[2], clamped[2]},
+      {clamped[3], clamped[3]},
+  }};
+  const auto rRect =
+      tgfx::RRect::MakeRectRadii(tgfx::Rect::MakeXYWH(0.0f, 0.0f, width, height), points);
+  const auto& scaled = rRect.radii();
+  return {scaled[0].x, scaled[1].x, scaled[2].x, scaled[3].x};
+}
+
+std::array<float, 4> NormalizedRectangleRadii(const std::array<float, 4>& radii) {
+  std::array<float, 4> normalized = {};
+  for (size_t index = 0; index < normalized.size(); index++) {
+    normalized[index] = (std::isfinite(radii[index]) && radii[index] > 0.0f) ? radii[index] : 0.0f;
+  }
+  return normalized;
+}
+
+std::array<float, 4> ScaledRectangleRadii(const Rectangle* rect, float width, float height) {
+  if (rect == nullptr) {
+    return {0.0f, 0.0f, 0.0f, 0.0f};
+  }
+  return ScaledRectangleRadii(rect->resolvedRoundness(), width, height);
+}
+
+bool HasVisibleRoundness(const std::array<float, 4>& radii) {
+  return radii[0] > 0.0f || radii[1] > 0.0f || radii[2] > 0.0f || radii[3] > 0.0f;
+}
+
+bool IsUniformRoundness(const std::array<float, 4>& radii) {
+  return radii[0] == radii[1] && radii[1] == radii[2] && radii[2] == radii[3];
+}
+
+void AppendRoundedRectPath(PathData* path, const Rect& rect, const std::array<float, 4>& radii,
+                           bool reversed, bool forceCurves) {
+  if (path == nullptr) {
+    return;
+  }
+  const float left = rect.x;
+  const float top = rect.y;
+  const float right = left + rect.width;
+  const float bottom = top + rect.height;
+  const auto scaled = ScaledRectangleRadii(radii, rect.width, rect.height);
+  const float tl = scaled[0];
+  const float tr = scaled[1];
+  const float br = scaled[2];
+  const float bl = scaled[3];
+  if (tl == 0.0f && tr == 0.0f && br == 0.0f && bl == 0.0f && !forceCurves) {
+    path->moveTo(right, top);
+    if (reversed) {
+      path->lineTo(left, top);
+      path->lineTo(left, bottom);
+      path->lineTo(right, bottom);
+    } else {
+      path->lineTo(right, bottom);
+      path->lineTo(left, bottom);
+      path->lineTo(left, top);
+    }
+    path->close();
+    return;
+  }
+  struct RoundedCorner {
+    Point start;
+    Point end;
+    Point corner;
+    float radius;
+  };
+  const std::array<RoundedCorner, 4> clockwiseCorners = {{
+      {{right, bottom - br}, {right - br, bottom}, {right, bottom}, br},
+      {{left + bl, bottom}, {left, bottom - bl}, {left, bottom}, bl},
+      {{left, top + tl}, {left + tl, top}, {left, top}, tl},
+      {{right - tr, top}, {right, top + tr}, {right, top}, tr},
+  }};
+  path->moveTo(right, top + tr);
+  for (size_t index = 0; index < clockwiseCorners.size(); index++) {
+    const auto& source =
+        reversed ? clockwiseCorners[clockwiseCorners.size() - 1 - index] : clockwiseCorners[index];
+    const Point start = reversed ? source.end : source.start;
+    const Point end = reversed ? source.start : source.end;
+    if (!reversed || index > 0) {
+      path->lineTo(start.x, start.y);
+    }
+    if (source.radius > 0.0f || forceCurves) {
+      const Point control1 = {start.x + (source.corner.x - start.x) * BEZIER_KAPPA,
+                              start.y + (source.corner.y - start.y) * BEZIER_KAPPA};
+      const Point control2 = {end.x + (source.corner.x - end.x) * BEZIER_KAPPA,
+                              end.y + (source.corner.y - end.y) * BEZIER_KAPPA};
+      path->cubicTo(control1.x, control1.y, control2.x, control2.y, end.x, end.y);
+    }
+  }
+  path->close();
 }
 
 }  // namespace pagx

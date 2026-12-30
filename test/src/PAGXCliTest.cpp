@@ -1243,6 +1243,34 @@ CLI_TEST(PAGXCliTest, Verify_RectMaskMatchingFrameSuggestsClipToBounds) {
   EXPECT_TRUE(output.find("rectangular alpha mask can use clipToBounds") != std::string::npos);
 }
 
+CLI_TEST(PAGXCliTest, Verify_AnimatedRectangleCornerMaskKeepsClip) {
+  auto inputPath = TempDir() + "/animated_corner_mask.pagx";
+  {
+    std::ofstream file(inputPath);
+    file << R"(<pagx width="200" height="100">
+      <Layer id="m" visible="false">
+        <Rectangle id="box" position="100,50" size="200,100"/><Fill color="#FFFFFF"/>
+      </Layer>
+      <Layer width="200" height="100" mask="@m" maskType="alpha">
+        <Rectangle position="100,50" size="200,100"/><Fill color="#FF0000"/>
+        <Timelines><Animation ref="@a"/></Timelines>
+      </Layer>
+      <Animations><Animation id="a" duration="60"><Object target="box">
+        <Channel name="topLeftRadius" type="float">
+          <Key time="0" value="0"/><Key time="60" value="30"/>
+        </Channel>
+      </Object></Animation></Animations>
+    </pagx>)";
+  }
+  std::ostringstream output;
+  auto* old = std::cerr.rdbuf(output.rdbuf());
+  auto ret = CallRun(pagx::cli::RunVerify, {"verify", "--skip-render", "--skip-layout", inputPath});
+  std::cerr.rdbuf(old);
+  EXPECT_EQ(ret, 0) << output.str();
+  EXPECT_EQ(output.str().find("mask covers entire canvas"), std::string::npos);
+  EXPECT_EQ(output.str().find("rectangular alpha mask can use clipToBounds"), std::string::npos);
+}
+
 CLI_TEST(PAGXCliTest, Verify_MaskWithAuthoredOffsetDoesNotSuggestBoundsClip) {
   auto inputPath = TempDir() + "/mask_authored_offset.pagx";
   {
@@ -1670,6 +1698,32 @@ CLI_TEST(PAGXCliTest, Verify_FlexNoParentLayout) {
   auto output = oss.str();
   EXPECT_NE(ret, 0);
   EXPECT_TRUE(output.find("flex has no effect") != std::string::npos);
+}
+
+CLI_TEST(PAGXCliTest, Verify_BoundMask) {
+  for (const std::string binding :
+       {R"(<DataBind source="$vm.r" target="@R" channel="topLeftRadius"/>)",
+        R"(<DataBind source="$vm.tint" target="@C" channel="color"/>)"}) {
+    SCOPED_TRACE(binding);
+    auto path = WriteTempRenderFile("verify_bound_mask.pagx",
+                                    R"(<pagx width="400" height="300" viewModel="@VM">
+      <Resources><ViewModel id="VM">
+        <Property name="r" type="Number" default="12"/>
+        <Property name="tint" type="Color" default="#FFFFFF"/>
+      </ViewModel></Resources>
+      <Layer id="maskLayer" visible="false">
+        <Rectangle id="R" width="400" height="300" position="200,150"/>
+        <Fill><SolidColor id="C" color="#FFFFFF"/></Fill>
+      </Layer>
+      <Layer id="masked" mask="@maskLayer"><Rectangle width="200" height="100"/><Fill color="#FF0000"/></Layer>)" +
+                                        binding + "</pagx>");
+    std::ostringstream output;
+    auto* old = std::cerr.rdbuf(output.rdbuf());
+    auto ret = CallRun(pagx::cli::RunVerify, {"verify", "--skip-render", "--skip-layout", path});
+    std::cerr.rdbuf(old);
+    EXPECT_EQ(ret, 0) << output.str();
+    EXPECT_EQ(output.str().find("mask covers entire canvas"), std::string::npos);
+  }
 }
 
 CLI_TEST(PAGXCliTest, Verify_FullCanvasClipMask) {

@@ -352,6 +352,11 @@ std::string FloatToString(float value);
 bool ParseFiniteFloat(const std::string& text, float* value);
 
 /**
+ * Returns `text` with leading and trailing ASCII whitespace removed.
+ */
+std::string TrimAsciiWhitespace(const std::string& text);
+
+/**
  * Parses a CSS `hsl()` / `hsla()` color string per CSS Color Module Level 4. Supports both
  * the legacy comma syntax (`hsl(120, 100%, 50%)`, `hsla(120, 100%, 50%, 0.5)`) and the modern
  * space-separated form (`hsl(120 100% 50%)`, `hsl(120 100% 50% / 50%)`). Hue accepts `deg`,

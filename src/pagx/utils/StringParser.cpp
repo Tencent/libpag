@@ -1084,6 +1084,10 @@ bool ParseFiniteFloat(const std::string& text, float* value) {
   return ParseFloatWithPolicy(text, value, FloatEndPolicy::AllowTrailingWhitespace);
 }
 
+std::string TrimAsciiWhitespace(const std::string& text) {
+  return TrimAsciiWS(text);
+}
+
 std::string CoordToString(float value) {
   if (std::isnan(value) || std::isinf(value)) {
     return "0";

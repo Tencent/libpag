@@ -469,6 +469,9 @@ bool EmitStopsAndRule(CompileContext& c, const MountGroup& group, const DomTarge
                       const MixedLayoutCache* mixedLayout, MountGroupOutput& out,
                       bool& needsZeroOrigin, bool& movesExtent) {
   const auto* anim = group.animation;
+  if (element.tagName == "path") {
+    PlanRectanglePathStops(bundle, ruleTiming, stopSet);
+  }
   const bool gridSampled = stopSet.sampledStops;
   bool glyphSampled = false;
   bool springSampled = false;
@@ -594,9 +597,15 @@ BundlePlan PrepareBundleChannels(CompileContext& c, const MountGroup& group,
   // Every route that rebuilds `d` needs the matrix a flattened Group baked into the static path: the
   // modifier's shape, a Polystar outline, or a Path whose own points move.
   const Element* rebuiltShape = chSet.roundCornerShape;
-  if (rebuiltShape == nullptr && bundle.primaryHost != nullptr &&
-      bundle.primaryHost->nodeType() == NodeType::Polystar) {
-    rebuiltShape = static_cast<const Element*>(bundle.primaryHost);
+  if (rebuiltShape == nullptr && bundle.primaryHost != nullptr) {
+    // A flattened Group bakes its matrix into every shape it contains, and Rectangle geometry or
+    // corner channels rebuild that outline through `d` as well, so every flattened shape host needs
+    // the same matrix rather than only Polystar.
+    const auto type = bundle.primaryHost->nodeType();
+    if (type == NodeType::Rectangle || type == NodeType::Ellipse || type == NodeType::Path ||
+        type == NodeType::Polystar) {
+      rebuiltShape = static_cast<const Element*>(bundle.primaryHost);
+    }
   }
   if (rebuiltShape == nullptr && chSet.pointPath != nullptr) {
     rebuiltShape = chSet.pointPath;

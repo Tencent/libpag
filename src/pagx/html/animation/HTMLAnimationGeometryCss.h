@@ -33,6 +33,7 @@ namespace html_animation {
 
 struct BundleChannelSet;
 struct DomTargetBundle;
+struct BundleTimingInfo;
 
 /**
  * Rebuilds a Path's SVG `d` with its animated point channels applied at `frame`, then baked through
@@ -51,6 +52,10 @@ std::string RebuildAnimatedPathSVGString(const Path* pathNode,
  * clip-path has no matrix of its own, so both have to be baked into the generated coordinates.
  */
 Matrix PathRebuildMatrix(const BundleChannelSet& chSet);
+
+// Adds intermediate path stops where interpolating the endpoint outlines loses radius constraints.
+void PlanRectanglePathStops(const DomTargetBundle& bundle, const BundleTimingInfo& timing,
+                            BundleChannelSet& channels);
 
 /**
  * Emits the outline / box declarations of one frame. `movesExtent` reports whether a declaration can

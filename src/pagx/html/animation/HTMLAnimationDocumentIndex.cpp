@@ -85,27 +85,27 @@ void IndexElements(const std::vector<Element*>& elements,
 // form, so a Group's own elements have to be visited too — otherwise a point animation on a path
 // inside a mask Group finds no DOM target and the whole mask stays static.
 void CollectMaskElements(const std::vector<Element*>& elements, Layer* hostLayer,
-                         std::unordered_map<const Path*, Layer*>& maskPathToLayer, int depth);
+                         DocumentIndex& index, int depth);
 
-void CollectMaskPaths(const Layer* maskLayer, Layer* hostLayer,
-                      std::unordered_map<const Path*, Layer*>& maskPathToLayer, int depth = 0) {
+void CollectMaskPaths(const Layer* maskLayer, Layer* hostLayer, DocumentIndex& index,
+                      int depth = 0) {
   if (maskLayer == nullptr || hostLayer == nullptr ||
       depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
     return;
   }
-  CollectMaskElements(maskLayer->contents, hostLayer, maskPathToLayer, depth);
+  CollectMaskElements(maskLayer->contents, hostLayer, index, depth);
   for (auto* child : maskLayer->children) {
-    CollectMaskPaths(child, hostLayer, maskPathToLayer, depth + 1);
+    CollectMaskPaths(child, hostLayer, index, depth + 1);
   }
   if (maskLayer->composition != nullptr) {
     for (auto* layer : maskLayer->composition->layers) {
-      CollectMaskPaths(layer, hostLayer, maskPathToLayer, depth + 1);
+      CollectMaskPaths(layer, hostLayer, index, depth + 1);
     }
   }
 }
 
 void CollectMaskElements(const std::vector<Element*>& elements, Layer* hostLayer,
-                         std::unordered_map<const Path*, Layer*>& maskPathToLayer, int depth) {
+                         DocumentIndex& index, int depth) {
   if (depth >= HTMLWriterContext::MAX_RECURSION_DEPTH) {
     return;
   }
@@ -114,10 +114,11 @@ void CollectMaskElements(const std::vector<Element*>& elements, Layer* hostLayer
       continue;
     }
     if (el->nodeType() == NodeType::Path) {
-      maskPathToLayer[static_cast<const Path*>(el)] = hostLayer;
+      index.maskPathToLayer[static_cast<const Path*>(el)] = hostLayer;
+    } else if (el->nodeType() == NodeType::Rectangle) {
+      index.maskRectangles.emplace_back(el, hostLayer);
     } else if (el->nodeType() == NodeType::Group) {
-      CollectMaskElements(static_cast<const Group*>(el)->elements, hostLayer, maskPathToLayer,
-                          depth + 1);
+      CollectMaskElements(static_cast<const Group*>(el)->elements, hostLayer, index, depth + 1);
     }
   }
 }
@@ -132,7 +133,7 @@ void IndexLayerContents(Layer* layer, DocumentIndex& index, bool insideCompositi
     }
   }
   if (layer->mask != nullptr) {
-    CollectMaskPaths(layer->mask, layer, index.maskPathToLayer);
+    CollectMaskPaths(layer->mask, layer, index);
   }
   for (const auto& tl : layer->timelines) {
     if (tl != nullptr && tl->timelineType() == TimelineType::Animation) {

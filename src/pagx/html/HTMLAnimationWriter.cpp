@@ -133,6 +133,11 @@ HTMLAnimationSession::HTMLAnimationSession(PAGXDocument& doc, HTMLWriterContext&
 
   MarkTextureBakeAnimationTargets(doc, index.animations, ctx);
   resolveAnimationTargets(index.animations);
+  for (const auto& [rect, host] : index.maskRectangles) {
+    if (ctx.animation.elementIds.count(rect) != 0) {
+      ctx.animation.animatedMaskHosts.insert(host);
+    }
+  }
 }
 
 void HTMLAnimationSession::resolveAnimationTargets(

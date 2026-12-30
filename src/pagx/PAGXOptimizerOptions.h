@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include <string>
+#include <unordered_set>
 #include "pagx/PAGXOptimizer.h"
 
 namespace pagx {
@@ -56,6 +58,8 @@ struct PAGXOptimizerOptions {
    */
   int maxIterations = 8;
 };
+
+void CollectAnimatedTargets(const PAGXDocument* doc, std::unordered_set<std::string>& targets);
 
 // Runs the optimizer with explicit options. Intended for unit tests and CLI debug commands.
 PAGXOptimizer::Result OptimizeWithOptions(PAGXDocument* doc, const PAGXOptimizerOptions& options);

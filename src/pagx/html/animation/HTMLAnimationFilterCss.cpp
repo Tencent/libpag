@@ -49,7 +49,11 @@ void EmitShadowStyleCssAtFrame(const DomTargetBundle& bundle, const BundleChanne
   AppendCssDecl(decls, "height", CssFloatToString(box.height + 2.0f * spread) + "px");
   if (box.hasRadius && !box.radiusPercent) {
     // The shadow div's radius follows the shape's own rounding plus the spread.
-    AppendCssDecl(decls, "border-radius", CssFloatToString(box.radius + spread) + "px");
+    std::array<float, 4> radii = {};
+    for (size_t index = 0; index < radii.size(); index++) {
+      radii[index] = box.radii[index] + spread;
+    }
+    AppendCssDecl(decls, "border-radius", RectangleRadiiToCss(radii));
   }
   if (chSet.shadowColorCh != nullptr) {
     AppendCssDecl(decls, "background-color",

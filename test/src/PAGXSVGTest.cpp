@@ -8427,6 +8427,37 @@ PAGX_TEST(PAGXSVGTest, SVGImport_MaskReferenceLayerVisibleRestored) {
   EXPECT_TRUE(foundMasked);
 }
 
+PAGX_TEST(PAGXSVGTest, SVGImport_MergesIdenticalRoundedRectLayers) {
+  const std::string svg = R"SVG(
+    <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <rect x="10" y="10" width="50" height="30" rx="5" fill="#FF0000"/>
+      <rect x="10" y="10" width="50" height="30" rx="5" fill="none" stroke="#000000"/>
+    </svg>)SVG";
+  auto doc = pagx::SVGImporter::ParseString(svg);
+  ASSERT_NE(doc, nullptr);
+  ASSERT_EQ(doc->layers.size(), 1u);
+  ASSERT_EQ(doc->layers.front()->contents.size(), 3u);
+  EXPECT_EQ(doc->layers.front()->contents[0]->nodeType(), pagx::NodeType::Rectangle);
+  EXPECT_EQ(doc->layers.front()->contents[1]->nodeType(), pagx::NodeType::Fill);
+  EXPECT_EQ(doc->layers.front()->contents[2]->nodeType(), pagx::NodeType::Stroke);
+}
+
+PAGX_TEST(PAGXSVGTest, SVGExport_UniformRoundnessUsesNativeCornerScale) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="160" height="80">
+    <Layer id="L" width="160" height="80">
+      <Rectangle id="R" position="80,40" size="160,80" roundness="100"/>
+      <Fill color="#2758EB"/>
+    </Layer>
+  </pagx>)");
+  ASSERT_NE(doc, nullptr);
+  ASSERT_TRUE(doc->errors.empty());
+  auto svg = pagx::SVGExporter::ToSVG(*doc);
+  ASSERT_FALSE(svg.empty());
+  EXPECT_NE(svg.find("rx=\"40\""), std::string::npos) << svg;
+  EXPECT_NE(svg.find("ry=\"40\""), std::string::npos) << svg;
+  EXPECT_EQ(svg.find("rx=\"100\""), std::string::npos) << svg;
+}
+
 /**
  * Test SVG import: clipPath reference layers follow the same restore rule as mask layers, and
  * mask references nested inside child layers are restored too (the restore pass recurses).

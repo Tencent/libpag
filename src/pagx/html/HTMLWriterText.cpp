@@ -2380,7 +2380,8 @@ float HTMLWriter::computeGeoPathLength(const GeoInfo& geo) {
   switch (geo.type) {
     case NodeType::Rectangle: {
       auto r = static_cast<const Rectangle*>(geo.element);
-      if (r->roundness <= 0) {
+      auto radii = r->resolvedRoundness();
+      if (radii[0] <= 0.0f && radii[1] <= 0.0f && radii[2] <= 0.0f && radii[3] <= 0.0f) {
         return 2 * (r->size.width + r->size.height);
       }
       PathData pathData = PathDataFromSVGString("");
