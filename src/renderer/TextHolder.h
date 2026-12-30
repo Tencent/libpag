@@ -27,6 +27,10 @@
 #include "tgfx/core/Matrix.h"
 #include "tgfx/layers/vectors/Text.h"
 
+namespace tgfx {
+class ShapePath;
+}  // namespace tgfx
+
 namespace pagx {
 
 class FontConfig;
@@ -35,9 +39,11 @@ class Node;
 struct RuntimeTarget;
 class Text;
 
-// One Text node driven by a TextHolder: its runtime target (whose bound tgfx::Text is replaced on
-// reshape), the current glyph attributes (document values with ViewModel overrides applied in
-// place), and the coordinate data needed to rebuild its TextBlob from the shared layout result.
+// One Text node driven by a TextHolder: its runtime target (whose bound tgfx::Text or
+// tgfx::ShapePath content is refreshed on reshape), the current glyph attributes (document values
+// with ViewModel overrides applied in place), and the coordinate data needed to rebuild its
+// TextBlob from the shared layout result. shapePath is non-null when the node renders as a
+// decorative tgfx::ShapePath instead of a tgfx::Text.
 struct TextHolderEntry {
   Text* node = nullptr;
   RuntimeTarget* target = nullptr;
@@ -45,6 +51,7 @@ struct TextHolderEntry {
   tgfx::Matrix inverseMatrix = {};
   float paddingLeft = 0.0f;
   float paddingTop = 0.0f;
+  std::shared_ptr<tgfx::ShapePath> shapePath = nullptr;
 };
 
 // Owns the runtime text objects for one text layout source (a standalone Text, or a TextBox with
@@ -61,9 +68,11 @@ class TextHolder {
 
   // Registers a Text node participating in this layout. glyph is the initial current state derived
   // from the node's document fields; inverseMatrix / padding position its rebuilt TextBlob in the
-  // node's local coordinate system (identity / zero for a standalone Text).
+  // node's local coordinate system (identity / zero for a standalone Text). shapePath is set for
+  // decorative Text nodes whose runtime object is a tgfx::ShapePath rather than a tgfx::Text.
   void addEntry(Text* node, RuntimeTarget* target, const TextGlyphParams& glyph,
-                const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop);
+                const tgfx::Matrix& inverseMatrix, float paddingLeft, float paddingTop,
+                std::shared_ptr<tgfx::ShapePath> shapePath = nullptr);
 
   // ViewModel/Animation -> target. Updates the entry's glyph attribute for the channel (continuous
   // fontSize/letterSpacing mix from the current value; discrete text/font/faux overwrite) and marks
@@ -73,8 +82,9 @@ class TextHolder {
   // target -> ViewModel. Reads the entry's current effective attribute for the channel.
   bool read(Text* node, const std::string& channel, KeyValue* out) const;
 
-  // Reshapes the whole source and rebuilds every entry's tgfx::Text if dirty. fontConfig is
-  // borrowed for the duration of the call to build a LayoutContext; the holder does not retain it.
+  // Reshapes the whole source and refreshes every entry's tgfx::Text or tgfx::ShapePath if dirty.
+  // fontConfig is borrowed for the duration of the call to build a LayoutContext; the holder does
+  // not retain it.
   void flush(FontConfig* fontConfig);
 
   // Returns true if apply() has recorded a change since the last flush(). Callers (PAGScene's

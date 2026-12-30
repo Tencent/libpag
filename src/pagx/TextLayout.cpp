@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include "LayoutContext.h"
 #include "TextLayoutParams.h"
 #include "base/utils/MathUtil.h"
@@ -94,6 +95,556 @@ static size_t DecodeUTF8Char(const char* data, size_t remaining, int32_t* unicha
   return static_cast<size_t>(ptr - data);
 }
 
+static uint32_t ClampByteOffset(size_t offset, size_t contentSize) {
+  if (offset > contentSize) {
+    offset = contentSize;
+  }
+  const auto maxOffset = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+  if (offset > maxOffset) {
+    return std::numeric_limits<uint32_t>::max();
+  }
+  return static_cast<uint32_t>(offset);
+}
+
+static bool CompareSourceSpans(const TextLayoutSourceSpan& a, const TextLayoutSourceSpan& b) {
+  if (a.start != b.start) {
+    return a.start < b.start;
+  }
+  return a.end < b.end;
+}
+
+static std::vector<TextLayoutSourceSpan> NormalizeSourceSpans(
+    const std::vector<TextLayoutSourceSpan>& spans, uint32_t sourceSize) {
+  std::vector<TextLayoutSourceSpan> validSpans = {};
+  validSpans.reserve(spans.size());
+  for (const auto& span : spans) {
+    if (span.end <= span.start) {
+      continue;
+    }
+    uint32_t start = std::min(span.start, sourceSize);
+    uint32_t end = std::min(span.end, sourceSize);
+    if (end <= start) {
+      continue;
+    }
+    validSpans.push_back({start, end});
+  }
+  std::sort(validSpans.begin(), validSpans.end(), CompareSourceSpans);
+  std::vector<TextLayoutSourceSpan> uniqueSpans = {};
+  uniqueSpans.reserve(validSpans.size());
+  for (const auto& span : validSpans) {
+    if (!uniqueSpans.empty() && uniqueSpans.back().start == span.start) {
+      uniqueSpans.back().end = std::max(uniqueSpans.back().end, span.end);
+      continue;
+    }
+    uniqueSpans.push_back(span);
+  }
+  return uniqueSpans;
+}
+
+static bool IsLayoutGapWhitespace(int32_t unichar) {
+  return unichar == '\n' || unichar == '\r' || LineBreaker::IsWhitespace(unichar);
+}
+
+static void AppendGapWhitespace(std::string_view sourceText, uint32_t start, uint32_t end,
+                                std::string* output) {
+  if (output == nullptr || start >= end) {
+    return;
+  }
+  const char* ptr = sourceText.data() + start;
+  const char* limit = sourceText.data() + end;
+  while (ptr < limit) {
+    const char* charStart = ptr;
+    int32_t unichar = tgfx::UTF::NextUTF8(&ptr, limit);
+    if (unichar < 0) {
+      break;
+    }
+    if (IsLayoutGapWhitespace(unichar)) {
+      output->append(charStart, static_cast<size_t>(ptr - charStart));
+    }
+  }
+}
+
+static bool IsUTF8ContinuationByte(std::string_view text, uint32_t offset) {
+  return offset < text.size() && (static_cast<uint8_t>(text[offset]) & 0xC0) == 0x80;
+}
+
+static bool IsValidLayoutSourceSpan(std::string_view sourceText, const TextLayoutSourceSpan& span) {
+  if (span.start >= span.end || span.end > sourceText.size()) {
+    return false;
+  }
+  return !IsUTF8ContinuationByte(sourceText, span.start) &&
+         !IsUTF8ContinuationByte(sourceText, span.end);
+}
+
+template <typename GlyphType>
+static void AppendGlyphSourceSpans(const std::vector<GlyphType>& glyphs,
+                                   std::vector<TextLayoutSourceSpan>* spans) {
+  spans->reserve(spans->size() + glyphs.size());
+  for (const auto& glyph : glyphs) {
+    if (glyph.clusterEnd <= glyph.clusterStart) {
+      continue;
+    }
+    spans->push_back({glyph.clusterStart, glyph.clusterEnd});
+  }
+}
+
+static bool ResolveShapedGlyphClusterSpan(const std::string& sourceText, size_t segStart,
+                                          size_t segLength, const ShapedGlyph& glyph,
+                                          TextLayoutSourceSpan* span) {
+  if (glyph.clusterEnd == 0 || glyph.clusterEnd <= glyph.cluster || glyph.clusterEnd > segLength) {
+    return false;
+  }
+  if (segStart > sourceText.size() || glyph.cluster >= sourceText.size() - segStart ||
+      glyph.clusterEnd > sourceText.size() - segStart) {
+    return false;
+  }
+  TextLayoutSourceSpan candidate = {
+      ClampByteOffset(segStart + glyph.cluster, sourceText.size()),
+      ClampByteOffset(segStart + glyph.clusterEnd, sourceText.size())};
+  if (!IsValidLayoutSourceSpan(sourceText, candidate)) {
+    return false;
+  }
+  *span = candidate;
+  return true;
+}
+
+static bool IsValidUTF8Text(const std::string& text) {
+  size_t offset = 0;
+  while (offset < text.size()) {
+    int32_t unichar = 0;
+    size_t consumed = DecodeUTF8Char(text.data() + offset, text.size() - offset, &unichar);
+    if (consumed == 0) {
+      return false;
+    }
+    offset += consumed;
+  }
+  return true;
+}
+
+static bool FindSourceSpanIndex(const std::vector<TextLayoutSourceSpan>& spans, uint32_t start,
+                                size_t* index) {
+  size_t low = 0;
+  size_t high = spans.size();
+  while (low < high) {
+    size_t mid = low + (high - low) / 2;
+    if (spans[mid].start < start) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  if (low >= spans.size() || spans[low].start != start) {
+    return false;
+  }
+  *index = low;
+  return true;
+}
+
+static size_t FindFirstSpanEndingAfter(const std::vector<TextLayoutSourceSpan>& spans,
+                                       uint32_t offset) {
+  size_t low = 0;
+  size_t high = spans.size();
+  while (low < high) {
+    const size_t mid = low + (high - low) / 2;
+    if (spans[mid].end <= offset) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+static std::vector<TextLayoutSourceSpan> NormalizeGapSpans(
+    std::string_view sourceText, const std::vector<TextLayoutSourceSpan>& gapSpans);
+
+bool LayoutGlyphSourceIndex::prepare(const std::string& sourceText,
+                                     const std::vector<TextLayoutSourceSpan>& allGlyphSpans) {
+  valid = false;
+  this->sourceText = {};
+  globalSpans.clear();
+  const size_t sourceSize = sourceText.size();
+  if (sourceSize == 0 || sourceSize > std::numeric_limits<uint32_t>::max()) {
+    return false;
+  }
+  for (const auto& span : allGlyphSpans) {
+    if (!IsValidLayoutSourceSpan(sourceText, span)) {
+      return false;
+    }
+  }
+  const auto clampedSize = ClampByteOffset(sourceSize, sourceSize);
+  auto normalized = NormalizeSourceSpans(allGlyphSpans, clampedSize);
+  if (!allGlyphSpans.empty() && normalized.empty()) {
+    return false;
+  }
+  for (size_t i = 1; i < normalized.size(); i++) {
+    if (normalized[i].start < normalized[i - 1].end) {
+      return false;
+    }
+  }
+  this->sourceText = sourceText;
+  globalSpans = std::move(normalized);
+  valid = true;
+  return true;
+}
+
+bool BuildLayoutGlyphRunClusterText(const LayoutGlyphSourceIndex& sourceIndex,
+                                    const TextLayoutGlyphRun& run,
+                                    const std::vector<size_t>* glyphIndices,
+                                    std::string* clusterText,
+                                    std::vector<uint32_t>* clusterOffsets) {
+  if (clusterText != nullptr) {
+    clusterText->clear();
+  }
+  if (clusterOffsets != nullptr) {
+    clusterOffsets->clear();
+  }
+  if (!sourceIndex.isValid()) {
+    return false;
+  }
+  const std::string_view sourceText = sourceIndex.getSourceText();
+  const size_t sourceSize = sourceText.size();
+  const size_t glyphCount = run.glyphs.size();
+  if (glyphCount == 0 || run.clusterStarts.size() != glyphCount ||
+      run.clusterEnds.size() != glyphCount) {
+    return false;
+  }
+  const size_t subsetCount = glyphIndices != nullptr ? glyphIndices->size() : glyphCount;
+  if (subsetCount == 0) {
+    return false;
+  }
+  std::vector<uint8_t> selectedGlyphs = {};
+  if (glyphIndices != nullptr) {
+    selectedGlyphs.assign(glyphCount, 0);
+  }
+  std::vector<TextLayoutSourceSpan> spans = {};
+  spans.reserve(subsetCount);
+  for (size_t i = 0; i < subsetCount; i++) {
+    const size_t glyphIndex = glyphIndices != nullptr ? (*glyphIndices)[i] : i;
+    if (glyphIndex >= glyphCount || (glyphIndices != nullptr && selectedGlyphs[glyphIndex] != 0)) {
+      return false;
+    }
+    if (glyphIndices != nullptr) {
+      selectedGlyphs[glyphIndex] = 1;
+    }
+    TextLayoutSourceSpan span = {run.clusterStarts[glyphIndex], run.clusterEnds[glyphIndex]};
+    if (!IsValidLayoutSourceSpan(sourceText, span)) {
+      return false;
+    }
+    spans.push_back(span);
+  }
+  const auto clampedSize = ClampByteOffset(sourceSize, sourceSize);
+  auto uniqueSpans = NormalizeSourceSpans(spans, clampedSize);
+  if (uniqueSpans.empty()) {
+    return false;
+  }
+  for (size_t i = 1; i < uniqueSpans.size(); i++) {
+    if (uniqueSpans[i].start < uniqueSpans[i - 1].end) {
+      return false;
+    }
+  }
+  if (glyphIndices != nullptr) {
+    for (size_t i = 0; i < glyphCount; i++) {
+      if (selectedGlyphs[i] != 0) {
+        continue;
+      }
+      size_t uniqueIndex = 0;
+      if (FindSourceSpanIndex(uniqueSpans, run.clusterStarts[i], &uniqueIndex) &&
+          uniqueSpans[uniqueIndex].end == run.clusterEnds[i]) {
+        return false;
+      }
+    }
+  }
+  const auto& indexedGlobalSpans = sourceIndex.getGlobalSpans();
+  const std::vector<TextLayoutSourceSpan>* globalSpansPtr = &indexedGlobalSpans;
+  if (globalSpansPtr->empty()) {
+    globalSpansPtr = &uniqueSpans;
+  }
+  const auto& globalSpans = *globalSpansPtr;
+  std::vector<size_t> globalIndices(uniqueSpans.size(), 0);
+  for (size_t i = 0; i < uniqueSpans.size(); i++) {
+    const auto& span = uniqueSpans[i];
+    size_t globalIndex = 0;
+    if (!FindSourceSpanIndex(globalSpans, span.start, &globalIndex) ||
+        globalSpans[globalIndex].end != span.end) {
+      return false;
+    }
+    globalIndices[i] = globalIndex;
+  }
+  auto gapSpans = NormalizeGapSpans(sourceText, run.gapSpans);
+  std::vector<std::vector<TextLayoutSourceSpan>> ownedGapSpans(uniqueSpans.size());
+  for (const auto& gap : gapSpans) {
+    const size_t searchIndex = FindFirstSpanEndingAfter(globalSpans, gap.start);
+    if (searchIndex < globalSpans.size() && globalSpans[searchIndex].start < gap.end) {
+      continue;
+    }
+    const size_t ownerGlobal =
+        searchIndex < globalSpans.size() ? searchIndex : globalSpans.size() - 1;
+    auto ownerIt = std::lower_bound(globalIndices.begin(), globalIndices.end(), ownerGlobal);
+    if (ownerIt == globalIndices.end() || *ownerIt != ownerGlobal) {
+      continue;
+    }
+    const size_t ownerSelected = static_cast<size_t>(ownerIt - globalIndices.begin());
+    ownedGapSpans[ownerSelected].push_back(gap);
+  }
+  std::string text = {};
+  std::vector<uint32_t> spanOffsets(uniqueSpans.size(), 0);
+  for (size_t i = 0; i < uniqueSpans.size(); i++) {
+    const auto& span = uniqueSpans[i];
+    const size_t globalIndex = globalIndices[i];
+    if (text.size() > std::numeric_limits<uint32_t>::max()) {
+      return false;
+    }
+    if (i > 0) {
+      spanOffsets[i] = static_cast<uint32_t>(text.size());
+    }
+    const auto& ownedGaps = ownedGapSpans[i];
+    size_t gapIndex = 0;
+    const bool hasBaseGap = globalIndex > 0 && globalSpans[globalIndex - 1].end < span.start;
+    uint32_t cursor = hasBaseGap ? globalSpans[globalIndex - 1].end : span.start;
+    for (; gapIndex < ownedGaps.size() && ownedGaps[gapIndex].end <= span.start; gapIndex++) {
+      const auto& gap = ownedGaps[gapIndex];
+      if (hasBaseGap) {
+        const uint32_t whitespaceEnd = std::min(gap.start, span.start);
+        if (cursor < whitespaceEnd) {
+          AppendGapWhitespace(sourceText, cursor, whitespaceEnd, &text);
+        }
+      }
+      text.append(sourceText.data() + gap.start, gap.end - gap.start);
+      cursor = std::max(cursor, gap.end);
+    }
+    if (hasBaseGap && cursor < span.start) {
+      AppendGapWhitespace(sourceText, cursor, span.start, &text);
+    }
+    text.append(sourceText.data() + span.start, span.end - span.start);
+    for (; gapIndex < ownedGaps.size(); gapIndex++) {
+      const auto& gap = ownedGaps[gapIndex];
+      text.append(sourceText.data() + gap.start, gap.end - gap.start);
+    }
+  }
+  if (text.empty() || text.size() > std::numeric_limits<uint32_t>::max() ||
+      !IsValidUTF8Text(text)) {
+    return false;
+  }
+  std::vector<uint32_t> offsets = {};
+  offsets.reserve(subsetCount);
+  for (const auto& span : spans) {
+    size_t uniqueIndex = 0;
+    if (!FindSourceSpanIndex(uniqueSpans, span.start, &uniqueIndex) ||
+        uniqueSpans[uniqueIndex].end != span.end) {
+      return false;
+    }
+    offsets.push_back(spanOffsets[uniqueIndex]);
+  }
+  bool nonDecreasing = true;
+  bool nonIncreasing = true;
+  uint32_t minOffset = std::numeric_limits<uint32_t>::max();
+  for (size_t i = 0; i < offsets.size(); i++) {
+    const auto offset = offsets[i];
+    if (offset >= text.size() || IsUTF8ContinuationByte(text, offset)) {
+      return false;
+    }
+    if (offset < minOffset) {
+      minOffset = offset;
+    }
+    if (i > 0) {
+      if (offset < offsets[i - 1]) {
+        nonDecreasing = false;
+      } else if (offset > offsets[i - 1]) {
+        nonIncreasing = false;
+      }
+    }
+  }
+  if (minOffset != 0 || (!nonDecreasing && !nonIncreasing)) {
+    return false;
+  }
+  if (clusterText != nullptr) {
+    *clusterText = std::move(text);
+  }
+  if (clusterOffsets != nullptr) {
+    *clusterOffsets = std::move(offsets);
+  }
+  return true;
+}
+
+bool BuildLayoutGlyphRunClusterText(const std::string& sourceText,
+                                    const std::vector<TextLayoutSourceSpan>& allGlyphSpans,
+                                    const TextLayoutGlyphRun& run,
+                                    const std::vector<size_t>* glyphIndices,
+                                    std::string* clusterText,
+                                    std::vector<uint32_t>* clusterOffsets) {
+  LayoutGlyphSourceIndex sourceIndex = {};
+  if (!sourceIndex.prepare(sourceText, allGlyphSpans)) {
+    if (clusterText != nullptr) {
+      clusterText->clear();
+    }
+    if (clusterOffsets != nullptr) {
+      clusterOffsets->clear();
+    }
+    return false;
+  }
+  return BuildLayoutGlyphRunClusterText(sourceIndex, run, glyphIndices, clusterText,
+                                        clusterOffsets);
+}
+
+static std::vector<TextLayoutSourceSpan> NormalizeGapSpans(
+    std::string_view sourceText, const std::vector<TextLayoutSourceSpan>& gapSpans) {
+  std::vector<TextLayoutSourceSpan> validSpans = {};
+  for (const auto& span : gapSpans) {
+    if (IsValidLayoutSourceSpan(sourceText, span)) {
+      validSpans.push_back(span);
+    }
+  }
+  std::sort(validSpans.begin(), validSpans.end(), CompareSourceSpans);
+  std::vector<TextLayoutSourceSpan> result = {};
+  result.reserve(validSpans.size());
+  for (const auto& span : validSpans) {
+    if (!result.empty() && span.start < result.back().end) {
+      continue;
+    }
+    result.push_back(span);
+  }
+  return result;
+}
+
+static bool HasLineBreakInRange(const std::string& sourceText, uint32_t start, uint32_t end) {
+  const uint32_t sourceSize = ClampByteOffset(sourceText.size(), sourceText.size());
+  if (start >= end || start >= sourceSize) {
+    return false;
+  }
+  end = std::min(end, sourceSize);
+  for (uint32_t offset = start; offset < end; offset++) {
+    if (sourceText[offset] == '\n') {
+      return true;
+    }
+  }
+  return false;
+}
+
+static uint32_t FindLineLimit(const std::string& sourceText, uint32_t start) {
+  const uint32_t sourceSize = ClampByteOffset(sourceText.size(), sourceText.size());
+  for (uint32_t offset = std::min(start, sourceSize); offset < sourceSize; offset++) {
+    if (sourceText[offset] == '\n') {
+      return offset;
+    }
+  }
+  return sourceSize;
+}
+
+static bool HasHiddenGlyphInRange(const std::vector<TextLayoutSourceSpan>& hiddenSpans,
+                                  uint32_t start, uint32_t end) {
+  if (start >= end) {
+    return false;
+  }
+  for (const auto& span : hiddenSpans) {
+    if (span.start >= start && span.start < end) {
+      return true;
+    }
+    if (span.end > span.start && span.start < end && span.end > start) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void AssignLayoutGlyphRunGapSpans(const std::string& sourceText,
+                                         const std::vector<TextLayoutSourceSpan>& globalSpans,
+                                         const std::vector<TextLayoutSourceSpan>& missingGlyphSpans,
+                                         const std::vector<TextLayoutSourceSpan>& hiddenGlyphSpans,
+                                         std::vector<TextLayoutGlyphRun>* runs) {
+  if (runs == nullptr || runs->empty() || missingGlyphSpans.empty() || globalSpans.empty()) {
+    return;
+  }
+  const uint32_t sourceSize = ClampByteOffset(sourceText.size(), sourceText.size());
+  for (size_t i = 1; i < globalSpans.size(); i++) {
+    if (globalSpans[i].start < globalSpans[i - 1].end) {
+      return;
+    }
+  }
+  std::vector<int> spanOwners(globalSpans.size(), -1);
+  bool spansConsistent = true;
+  for (size_t runIndex = 0; runIndex < runs->size() && spansConsistent; runIndex++) {
+    const auto& run = (*runs)[runIndex];
+    const size_t glyphCount = run.glyphs.size();
+    if (run.clusterStarts.size() != glyphCount || run.clusterEnds.size() != glyphCount) {
+      continue;
+    }
+    std::vector<TextLayoutSourceSpan> runGlyphSpans = {};
+    runGlyphSpans.reserve(glyphCount);
+    for (size_t i = 0; i < glyphCount; i++) {
+      runGlyphSpans.push_back({run.clusterStarts[i], run.clusterEnds[i]});
+    }
+    auto uniqueRunSpans = NormalizeSourceSpans(runGlyphSpans, sourceSize);
+    for (const auto& span : uniqueRunSpans) {
+      size_t globalIndex = 0;
+      if (!FindSourceSpanIndex(globalSpans, span.start, &globalIndex) ||
+          globalSpans[globalIndex].end != span.end) {
+        spansConsistent = false;
+        break;
+      }
+      if (spanOwners[globalIndex] == -1) {
+        spanOwners[globalIndex] = static_cast<int>(runIndex);
+      } else if (spanOwners[globalIndex] != static_cast<int>(runIndex)) {
+        spanOwners[globalIndex] = -2;
+      }
+    }
+  }
+  if (!spansConsistent) {
+    return;
+  }
+  auto gaps = NormalizeGapSpans(sourceText, missingGlyphSpans);
+  for (const auto& gap : gaps) {
+    const size_t nextIndex = FindFirstSpanEndingAfter(globalSpans, gap.start);
+    if (nextIndex < globalSpans.size() && globalSpans[nextIndex].start < gap.end) {
+      continue;
+    }
+    const bool hasPrevious = nextIndex > 0;
+    const bool hasNext = nextIndex < globalSpans.size();
+    if (!hasPrevious && !hasNext) {
+      continue;
+    }
+    size_t ownerIndex = 0;
+    if (hasPrevious && hasNext) {
+      if (spanOwners[nextIndex - 1] < 0 || spanOwners[nextIndex] < 0) {
+        continue;
+      }
+      ownerIndex = nextIndex;
+    } else if (hasNext) {
+      if (HasLineBreakInRange(sourceText, gap.end, globalSpans[nextIndex].start)) {
+        continue;
+      }
+      if (spanOwners[nextIndex] < 0) {
+        continue;
+      }
+      ownerIndex = nextIndex;
+    } else {
+      const auto& previousSpan = globalSpans[nextIndex - 1];
+      if (HasLineBreakInRange(sourceText, previousSpan.end, gap.start) ||
+          HasLineBreakInRange(sourceText, gap.start, gap.end)) {
+        continue;
+      }
+      const uint32_t lineLimit = FindLineLimit(sourceText, gap.end);
+      if (HasHiddenGlyphInRange(hiddenGlyphSpans, previousSpan.end, lineLimit)) {
+        continue;
+      }
+      if (spanOwners[nextIndex - 1] < 0) {
+        continue;
+      }
+      ownerIndex = nextIndex - 1;
+    }
+    const int ownerRunIndex = spanOwners[ownerIndex];
+    if (ownerRunIndex < 0) {
+      continue;
+    }
+    (*runs)[static_cast<size_t>(ownerRunIndex)].gapSpans.push_back(gap);
+  }
+  for (auto& run : *runs) {
+    if (!run.gapSpans.empty()) {
+      std::sort(run.gapSpans.begin(), run.gapSpans.end(), CompareSourceSpans);
+    }
+  }
+}
+
 // Build context that maintains state during text layout
 class TextLayoutContext {
  public:
@@ -122,6 +673,7 @@ class TextLayoutContext {
     float letterSpacing = 0;
     Text* sourceText = nullptr;
     uint32_t cluster = 0;
+    uint32_t clusterEnd = 0;
     float xOffset = 0;
     float yOffset = 0;
     uint8_t bidiLevel = 0;
@@ -161,6 +713,7 @@ class TextLayoutContext {
     Text* text = nullptr;
     float totalWidth = 0;
     std::vector<GlyphInfo> allGlyphs = {};
+    std::vector<TextLayoutSourceSpan> missingGlyphSpans = {};
     bool paragraphRTL = false;
   };
 
@@ -327,6 +880,7 @@ class TextLayoutContext {
           directionResolved = true;
         }
       }
+      missingGlyphSpans_[text] = std::move(info.missingGlyphSpans);
       for (auto& g : info.allGlyphs) {
         if (g.unichar != '\n') {
           g.xPosition += totalWidth;
@@ -437,7 +991,10 @@ class TextLayoutContext {
 
     for (auto& seg : segments) {
       if (seg.isNewline) {
-        info.allGlyphs.push_back(CreateNewlineGlyph(text, metricsFont));
+        auto newlineGlyph = CreateNewlineGlyph(text, metricsFont);
+        newlineGlyph.cluster = ClampByteOffset(seg.start, content.size());
+        newlineGlyph.clusterEnd = ClampByteOffset(seg.start + seg.length, content.size());
+        info.allGlyphs.push_back(newlineGlyph);
         currentX = 0;
         currentTypeface = nullptr;
         continue;
@@ -445,6 +1002,8 @@ class TextLayoutContext {
 
       if (seg.isTab) {
         auto tabGlyph = CreateTabGlyph(text, metricsFont, tabWidth, currentX);
+        tabGlyph.cluster = ClampByteOffset(seg.start, content.size());
+        tabGlyph.clusterEnd = ClampByteOffset(seg.start + seg.length, content.size());
         currentX += tabGlyph.advance;
         info.allGlyphs.push_back(std::move(tabGlyph));
         currentTypeface = nullptr;
@@ -465,8 +1024,16 @@ class TextLayoutContext {
         std::sort(shapedGlyphs.begin(), shapedGlyphs.end(), CompareByCluster);
       }
 
-      for (auto& sg : shapedGlyphs) {
+      for (size_t glyphIndex = 0; glyphIndex < shapedGlyphs.size(); glyphIndex++) {
+        auto& sg = shapedGlyphs[glyphIndex];
+        TextLayoutSourceSpan clusterSpan = {};
+        const bool hasClusterSpan =
+            ResolveShapedGlyphClusterSpan(content, seg.start, seg.length, sg, &clusterSpan);
         if (sg.glyphID == 0) {
+          // Missing glyphs stay out of layout geometry; trustworthy HarfBuzz ranges feed gapSpans.
+          if (hasClusterSpan) {
+            info.missingGlyphSpans.push_back(clusterSpan);
+          }
           continue;
         }
 
@@ -496,7 +1063,11 @@ class TextLayoutContext {
         gi.fontLineHeight =
             std::max(0.0f, fabsf(metrics.ascent) + metrics.descent + metrics.leading);
         gi.sourceText = text;
-        gi.cluster = static_cast<uint32_t>(seg.start) + sg.cluster;
+        uint32_t clusterStart = ClampByteOffset(
+            seg.start + std::min<size_t>(static_cast<size_t>(sg.cluster), seg.length),
+            content.size());
+        gi.cluster = hasClusterSpan ? clusterSpan.start : clusterStart;
+        gi.clusterEnd = hasClusterSpan ? clusterSpan.end : 0;
         gi.xOffset = sg.xOffset;
         gi.yOffset = sg.yOffset;
         gi.letterSpacing = effectiveLetterSpacing;
@@ -770,21 +1341,68 @@ class TextLayoutContext {
     }
   }
 
+  template <typename GlyphType>
+  static void AppendRunGlyphSource(TextLayoutGlyphRun* run, const GlyphType& glyph) {
+    run->clusterStarts.push_back(glyph.clusterStart);
+    run->clusterEnds.push_back(glyph.clusterEnd);
+  }
+
+  // Glyphs dropped by overflow clipping can hide content after the last visible glyph.
+  void RecordHiddenGlyphs(const std::vector<GlyphInfo>& glyphs) {
+    for (const auto& glyph : glyphs) {
+      if (glyph.sourceText == nullptr || glyph.unichar == '\n' || glyph.unichar == '\t') {
+        continue;
+      }
+      hiddenGlyphSpans_[glyph.sourceText].push_back({glyph.cluster, glyph.clusterEnd});
+    }
+  }
+
+  static bool CanExtendHorizontalRun(const PositionedGlyph& previous, const PositionedGlyph& next,
+                                     uint8_t bidiLevel) {
+    if ((bidiLevel & 1) != 0) {
+      return next.clusterStart <= previous.clusterStart;
+    }
+    return next.clusterStart >= previous.clusterStart;
+  }
+
   // Build TextLayoutGlyphRun lists from positioned glyph data, grouping consecutive same-font
-  // glyphs into runs. This produces the canonical layout output format used by FontEmbedder and
-  // GlyphRunRenderer.
-  static void BuildLayoutGlyphRuns(TextLayoutResult& result) {
-    // Horizontal glyphs: group by (sourceText, font) runs.
+  // glyphs into runs. Horizontal runs break at bidi direction or monotonic-order boundaries so
+  // each run's visual glyph order matches one source direction without reordering glyphs.
+  void BuildLayoutGlyphRuns(TextLayoutResult& result) {
+    std::unordered_map<Text*, LayoutGlyphSourceIndex> sourceIndices = {};
+    {
+      std::unordered_map<Text*, std::vector<TextLayoutSourceSpan>> globalSpanAccumulator = {};
+      for (const auto& [text, glyphs] : result.horizontalGlyphs) {
+        if (!glyphs.empty()) {
+          AppendGlyphSourceSpans(glyphs, &globalSpanAccumulator[text]);
+        }
+      }
+      for (const auto& [text, glyphs] : result.verticalGlyphs) {
+        if (!glyphs.empty()) {
+          AppendGlyphSourceSpans(glyphs, &globalSpanAccumulator[text]);
+        }
+      }
+      for (auto& [text, spans] : globalSpanAccumulator) {
+        sourceIndices[text].prepare(glyphContent(text), spans);
+      }
+    }
+    // Horizontal glyphs: group by (sourceText, font, direction) runs.
     for (auto& [text, glyphs] : result.horizontalGlyphs) {
       if (glyphs.empty()) {
         continue;
       }
       auto& runs = result.layoutGlyphRuns[text];
+      const std::string& content = glyphContent(text);
+      auto& sourceIndex = sourceIndices[text];
+      std::vector<TextLayoutGlyphRun> builtRuns = {};
       size_t runStart = 0;
       while (runStart < glyphs.size()) {
         auto& runFont = glyphs[runStart].font;
+        const uint8_t runBidiLevel = glyphs[runStart].bidiLevel;
         size_t runEnd = runStart + 1;
-        while (runEnd < glyphs.size() && glyphs[runEnd].font == runFont) {
+        while (runEnd < glyphs.size() && glyphs[runEnd].font == runFont &&
+               glyphs[runEnd].bidiLevel == runBidiLevel &&
+               CanExtendHorizontalRun(glyphs[runEnd - 1], glyphs[runEnd], runBidiLevel)) {
           runEnd++;
         }
         TextLayoutGlyphRun run = {};
@@ -792,12 +1410,29 @@ class TextLayoutContext {
         size_t count = runEnd - runStart;
         run.glyphs.reserve(count);
         run.positions.reserve(count);
+        run.clusterStarts.reserve(count);
+        run.clusterEnds.reserve(count);
         for (size_t i = runStart; i < runEnd; i++) {
           run.glyphs.push_back(glyphs[i].glyphID);
           run.positions.push_back(tgfx::Point::Make(glyphs[i].x, glyphs[i].y));
+          AppendRunGlyphSource(&run, glyphs[i]);
         }
-        runs.push_back(std::move(run));
+        builtRuns.push_back(std::move(run));
         runStart = runEnd;
+      }
+      auto missingIt = missingGlyphSpans_.find(text);
+      if (missingIt != missingGlyphSpans_.end()) {
+        const std::vector<TextLayoutSourceSpan> emptyHiddenSpans = {};
+        auto hiddenIt = hiddenGlyphSpans_.find(text);
+        const auto& hiddenSpans =
+            hiddenIt != hiddenGlyphSpans_.end() ? hiddenIt->second : emptyHiddenSpans;
+        AssignLayoutGlyphRunGapSpans(content, sourceIndex.getGlobalSpans(), missingIt->second,
+                                     hiddenSpans, &builtRuns);
+      }
+      for (auto& run : builtRuns) {
+        BuildLayoutGlyphRunClusterText(sourceIndex, run, nullptr, &run.clusterText,
+                                       &run.clusterOffsets);
+        runs.push_back(std::move(run));
       }
     }
     // Vertical glyphs: group by (sourceText, font, useRSXform) runs.
@@ -806,6 +1441,9 @@ class TextLayoutContext {
         continue;
       }
       auto& runs = result.layoutGlyphRuns[text];
+      const std::string& content = glyphContent(text);
+      auto& sourceIndex = sourceIndices[text];
+      std::vector<TextLayoutGlyphRun> builtRuns = {};
       size_t runStart = 0;
       while (runStart < glyphs.size()) {
         auto& runFont = glyphs[runStart].font;
@@ -820,11 +1458,14 @@ class TextLayoutContext {
         size_t count = runEnd - runStart;
         run.glyphs.reserve(count);
         run.positions.reserve(count);
+        run.clusterStarts.reserve(count);
+        run.clusterEnds.reserve(count);
         if (runUseRSXform) {
           run.xforms.reserve(count);
         }
         for (size_t i = runStart; i < runEnd; i++) {
           run.glyphs.push_back(glyphs[i].glyphID);
+          AppendRunGlyphSource(&run, glyphs[i]);
           if (runUseRSXform) {
             run.positions.push_back(tgfx::Point::Make(glyphs[i].xform.tx, glyphs[i].xform.ty));
             run.xforms.push_back(glyphs[i].xform);
@@ -832,8 +1473,22 @@ class TextLayoutContext {
             run.positions.push_back(glyphs[i].position);
           }
         }
-        runs.push_back(std::move(run));
+        builtRuns.push_back(std::move(run));
         runStart = runEnd;
+      }
+      auto missingIt = missingGlyphSpans_.find(text);
+      if (missingIt != missingGlyphSpans_.end()) {
+        const std::vector<TextLayoutSourceSpan> emptyHiddenSpans = {};
+        auto hiddenIt = hiddenGlyphSpans_.find(text);
+        const auto& hiddenSpans =
+            hiddenIt != hiddenGlyphSpans_.end() ? hiddenIt->second : emptyHiddenSpans;
+        AssignLayoutGlyphRunGapSpans(content, sourceIndex.getGlobalSpans(), missingIt->second,
+                                     hiddenSpans, &builtRuns);
+      }
+      for (auto& run : builtRuns) {
+        BuildLayoutGlyphRunClusterText(sourceIndex, run, nullptr, &run.clusterText,
+                                       &run.clusterOffsets);
+        runs.push_back(std::move(run));
       }
     }
   }
@@ -1048,6 +1703,9 @@ class TextLayoutContext {
       if (overflowHidden && !std::isnan(params.boxHeight)) {
         float lineBottom = baselineY + line.maxDescent;
         if (lineBottom > boxBottom) {
+          for (size_t hiddenLineIdx = lineIdx; hiddenLineIdx < lines.size(); hiddenLineIdx++) {
+            RecordHiddenGlyphs(lines[hiddenLineIdx].glyphs);
+          }
           break;
         }
       }
@@ -1142,6 +1800,9 @@ class TextLayoutContext {
         pg.font = g.font;
         pg.x = g.xPosition + xOffset + justifyOffset + g.xOffset;
         pg.y = baselineY - g.yOffset;
+        pg.clusterStart = g.cluster;
+        pg.clusterEnd = g.clusterEnd;
+        pg.bidiLevel = g.bidiLevel;
         result.horizontalGlyphs[g.sourceText].push_back(pg);
         // Update per-Text linebox bounds in layout coordinate system. Uses the squashed advance
         // so the bounds agree with the line width the TextBox was measured with.
@@ -1482,6 +2143,11 @@ class TextLayoutContext {
 
       // Skip columns that overflow beyond the left edge of the box.
       if (overflowHidden && !std::isnan(params.boxWidth) && columnX < boxLeft) {
+        for (size_t hiddenColIdx = colIdx; hiddenColIdx < columns.size(); hiddenColIdx++) {
+          for (const auto& vg : columns[hiddenColIdx].glyphs) {
+            RecordHiddenGlyphs(vg.glyphs);
+          }
+        }
         break;
       }
 
@@ -1536,12 +2202,14 @@ class TextLayoutContext {
           continue;
         }
 
+        auto& g = vg.glyphs.front();
+        VerticalPositionedGlyph vpg = {};
+        vpg.glyphID = g.glyphID;
+        vpg.font = g.font;
+        vpg.clusterStart = g.cluster;
+        vpg.clusterEnd = g.clusterEnd;
         if (vg.orientation == VerticalOrientation::Rotated) {
           // Single rotated glyph: rotate 90 degrees CW using RSXform (scos=0, ssin=1).
-          auto& g = vg.glyphs.front();
-          VerticalPositionedGlyph vpg = {};
-          vpg.glyphID = g.glyphID;
-          vpg.font = g.font;
           vpg.useRSXform = true;
           float absAscent = fabsf(g.ascent);
           float tx = columnCenterX - (absAscent - g.descent) / 2;
@@ -1551,10 +2219,6 @@ class TextLayoutContext {
         } else {
           // With HarfBuzz vert shaping, use getVerticalOffset() for all upright glyphs.
           // If the font has vert/vrt2 features, HarfBuzz already substituted the glyph.
-          auto& g = vg.glyphs.front();
-          VerticalPositionedGlyph vpg = {};
-          vpg.glyphID = g.glyphID;
-          vpg.font = g.font;
           vpg.useRSXform = false;
           auto offset = g.font.getVerticalOffset(g.glyphID);
           float glyphX = columnCenterX + offset.x;
@@ -1605,6 +2269,8 @@ class TextLayoutContext {
 
   LayoutContext* layoutContext_ = nullptr;
   std::unordered_map<Text*, std::string> glyphContent_ = {};
+  std::unordered_map<Text*, std::vector<TextLayoutSourceSpan>> missingGlyphSpans_ = {};
+  std::unordered_map<Text*, std::vector<TextLayoutSourceSpan>> hiddenGlyphSpans_ = {};
 };
 
 Rect TextLayoutResult::getTextBounds(Text* text) const {

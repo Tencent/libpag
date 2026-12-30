@@ -92,6 +92,7 @@
 #include "tgfx/core/Image.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Path.h"
+#include "tgfx/core/Shape.h"
 #include "tgfx/core/TextBlob.h"
 #include "tgfx/core/TextBlobBuilder.h"
 #include "tgfx/layers/Layer.h"
@@ -636,14 +637,17 @@ struct PathRuntimeTarget : RuntimeTarget {
   }
 };
 
-// Runtime target for a Text's tgfx::Text. Text-shaping channels (text / fontFamily / fontStyle /
+// Runtime target for a Text's bound object (tgfx::Text, or tgfx::ShapePath for decorative text
+// excluded from the PDF text layer). Text-shaping channels (text / fontFamily / fontStyle /
 // fontSize / letterSpacing / fauxBold / fauxItalic) are intercepted and forwarded to the shared
 // TextHolder, which records the change and reshapes once per draw. The x / y position channels
-// fall through to the base writer table (WriteTextX / WriteTextY) and mutate the tgfx::Text
-// directly, so position animation stays lightweight and independent of reshaping.
+// fall through to the base writer table (WriteTextX / WriteTextY or WriteShapePathX /
+// WriteShapePathY) and mutate the bound object directly, so position animation stays lightweight
+// and independent of reshaping.
 struct TextRuntimeTarget : RuntimeTarget {
   std::shared_ptr<TextHolder> holder = nullptr;
   Text* node = nullptr;
+  std::shared_ptr<tgfx::ShapePath> shapePath = nullptr;
 
   static bool IsShapingChannel(const std::string& channel) {
     return channel == "text" || channel == "fontFamily" || channel == "fontStyle" ||
@@ -702,6 +706,19 @@ class LayerBuilderContext {
 
   void setDocument(const PAGXDocument* document) {
     _document = document;
+    _mappingTable = nullptr;
+    _mappingTableBuilt = false;
+  }
+
+  GlyphRunMappingTable* GetMappingTable() {
+    // Built lazily so refreshes that reuse existing TextBlobs skip the document scan.
+    if (!_mappingTableBuilt) {
+      _mappingTableBuilt = true;
+      if (_document != nullptr) {
+        _mappingTable = GlyphRunRenderer::BuildMappingTable(*_document);
+      }
+    }
+    return _mappingTable.get();
   }
 
   // Builds a single Composition's subtree, exposed for PAGComposition runtime slots that need
@@ -1093,7 +1110,7 @@ class LayerBuilderContext {
   }
 
   std::shared_ptr<tgfx::Layer> build(const PAGXDocument& document) {
-    _document = &document;
+    setDocument(&document);
     // Build layer tree.
     auto rootLayer = tgfx::Layer::Make();
     // Apply canvas clipping: the root layer clips to the canvas dimensions.
@@ -1265,12 +1282,12 @@ class LayerBuilderContext {
   // Generate TextBlob for a Text node using GlyphRunRenderer with the given inverse matrix.
   // For standalone Text (not inside TextBox), inverseMatrix is Identity.
   // For TextBox children, inverseMatrix cancels the cumulative Group transforms.
-  static void PrepareTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
+  void PrepareTextBlob(Text* text, const tgfx::Matrix& inverseMatrix) {
     if (!text->glyphData->layoutRuns.empty()) {
       text->glyphData->textBlob =
           GlyphRunRenderer::BuildTextBlobFromLayoutRuns(text->glyphData->layoutRuns, inverseMatrix);
     } else if (!text->glyphRuns.empty()) {
-      GlyphRunRenderer::BuildTextBlob(text, inverseMatrix);
+      GlyphRunRenderer::BuildTextBlob(text, inverseMatrix, GetMappingTable());
     }
   }
 
@@ -1295,6 +1312,20 @@ class LayerBuilderContext {
     }
   }
 
+  // Mixes a string vector item by item (count plus each item's length and bytes); hashing the
+  // vector buffer directly would depend on std::string object layout.
+  static void FnvMixStringVector(uint64_t* h, const std::vector<std::string>& vec) {
+    size_t count = vec.size();
+    FnvMix(h, &count, sizeof(count));
+    for (const auto& item : vec) {
+      size_t length = item.size();
+      FnvMix(h, &length, sizeof(length));
+      if (length > 0) {
+        FnvMix(h, item.data(), length);
+      }
+    }
+  }
+
   // Fingerprint over every input GlyphRunRenderer::BuildTextBlob consumes. When BuildTextBlob is
   // changed to read a new field, that field MUST be mixed in here — otherwise the cache may serve
   // stale glyphs.
@@ -1313,7 +1344,8 @@ class LayerBuilderContext {
     // 3. GlyphRun count
     size_t runCount = text->glyphRuns.size();
     FnvMix(&h, &runCount, sizeof(runCount));
-    // 4. Per-run geometry.
+    // 4. Per-run geometry and in-memory cluster/Unicode metadata. Fields not serialized to XML
+    // default to empty or false, so identical legacy runs still produce matching fingerprints.
     for (const auto* run : text->glyphRuns) {
       if (!run) {
         uint8_t nullMarker = 0;
@@ -1332,6 +1364,9 @@ class LayerBuilderContext {
       FnvMixVector(&h, run->rotations);
       FnvMixVector(&h, run->skews);
       FnvMixVector(&h, run->anchors);
+      FnvMixVector(&h, run->clusterText);
+      FnvMixVector(&h, run->clusterOffsets);
+      FnvMixStringVector(&h, run->glyphUnicodeSequences);
     }
     return h;
   }
@@ -1887,9 +1922,65 @@ class LayerBuilderContext {
     return true;
   }
 
-  std::shared_ptr<tgfx::Text> convertText(Text* node) {
+  static void WriteShapePathX(void* object, const KeyValue& value, float mix) {
+    auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    auto* shapePath = static_cast<tgfx::ShapePath*>(object);
+    auto pos = shapePath->position();
+    pos.x = MixFloat(pos.x, *v, mix);
+    shapePath->setPosition(pos);
+  }
+
+  static void WriteShapePathY(void* object, const KeyValue& value, float mix) {
+    auto* v = std::get_if<float>(&value);
+    if (v == nullptr) {
+      return;
+    }
+    auto* shapePath = static_cast<tgfx::ShapePath*>(object);
+    auto pos = shapePath->position();
+    pos.y = MixFloat(pos.y, *v, mix);
+    shapePath->setPosition(pos);
+  }
+
+  static bool ReadShapePathX(const void* object, KeyValue* out) {
+    *out = KeyValue{static_cast<const tgfx::ShapePath*>(object)->position().x};
+    return true;
+  }
+
+  static bool ReadShapePathY(const void* object, KeyValue* out) {
+    *out = KeyValue{static_cast<const tgfx::ShapePath*>(object)->position().y};
+    return true;
+  }
+
+  std::shared_ptr<tgfx::VectorElement> convertText(Text* node) {
     prepareTextBlobCached(node, tgfx::Matrix::I());
     auto textBlob = node->glyphData->textBlob;
+    if (!node->emitPdfText) {
+      // Decorative text renders as a ShapePath so it stays out of the PDF text layer, but still
+      // installs a TextRuntimeTarget so runtime text-shaping edits rebuild its path through the
+      // TextHolder.
+      auto shapePath = tgfx::ShapePath::Make();
+      shapePath->setPosition(ToTGFX(node->renderPosition()));
+      if (textBlob != nullptr) {
+        auto shape = tgfx::Shape::MakeFrom(textBlob);
+        if (shape != nullptr) {
+          shapePath->setPath(shape->getPath());
+        }
+      }
+      auto* target = static_cast<TextRuntimeTarget*>(
+          _result.binding.setTarget(node, std::unique_ptr<RuntimeTarget>(new TextRuntimeTarget())));
+      target->setObject(shapePath);
+      target->node = node;
+      target->shapePath = shapePath;
+      target->setWriter("x", WriteShapePathX);
+      target->setReader("x", ReadShapePathX);
+      target->setWriter("y", WriteShapePathY);
+      target->setReader("y", ReadShapePathY);
+      wireTextRuntime(node, target);
+      return shapePath;
+    }
     if (textBlob == nullptr) {
       return nullptr;
     }
@@ -3468,11 +3559,13 @@ class LayerBuilderContext {
   // Maps pagx Image node pointers to their tgfx::Image wrappers. The cache only lives for one
   // build, so its raw pointer keys are valid for that build's document snapshot.
   const PAGXDocument* _document = nullptr;
+  std::shared_ptr<GlyphRunMappingTable> _mappingTable = nullptr;
+  bool _mappingTableBuilt = false;
   std::unordered_map<const Image*, std::shared_ptr<tgfx::Image>> _imageCache = {};
   // TextBlob fingerprint cache. Keyed by FNV-1a 64-bit hash over every BuildTextBlob input.
   // glyphSum acts as a secondary check guarding against the (vanishingly rare) hash collision.
-  // Sharing the same TextBlob shared_ptr across many Text nodes is what reclaims the bulk of
-  // the per-Text glyph-path memory cost we observed at 0% reuse before the cache was added.
+  // Sharing the same TextBlob shared_ptr across many Text nodes is what reclaims the bulk of the
+  // per-Text glyph-path memory cost we observed at 0% reuse before the cache was added.
   struct TextBlobCacheEntry {
     size_t glyphSum = 0;
     std::shared_ptr<tgfx::TextBlob> textBlob;
@@ -3541,12 +3634,14 @@ class RuntimeLayerBuilderContext : public LayerBuilderContext {
         inverse = it->second;
       }
       textBoxContext->holder->addEntry(node, target, MakeGlyphParams(node), inverse,
-                                       textBoxContext->paddingLeft, textBoxContext->paddingTop);
+                                       textBoxContext->paddingLeft, textBoxContext->paddingTop,
+                                       target->shapePath);
       target->holder = textBoxContext->holder;
     } else {
       // Standalone Text: its own holder, identity matrix, no padding.
       auto holder = std::make_shared<TextHolder>(MakeStandaloneParams(node));
-      holder->addEntry(node, target, MakeGlyphParams(node), tgfx::Matrix::I(), 0.0f, 0.0f);
+      holder->addEntry(node, target, MakeGlyphParams(node), tgfx::Matrix::I(), 0.0f, 0.0f,
+                       target->shapePath);
       _result.binding.registerTextHolder(holder);
       target->holder = holder;
     }
