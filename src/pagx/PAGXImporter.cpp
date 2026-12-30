@@ -533,6 +533,7 @@ static Layer* ParseLayer(const DOMNode* node, PAGXDocument* doc) {
   layer->layout = GET_ENUM(node, "layout", "none", doc, LayoutMode);
   layer->gap = GetFloatAttribute(node, "gap", Default<Layer>().gap, doc);
   layer->wrap = GetBoolAttribute(node, "wrap", Default<Layer>().wrap, doc);
+  layer->lineArrangement = GET_ENUM(node, "lineArrangement", "start", doc, LineArrangement);
   layer->lineGap = Default<Layer>().lineGap;
   auto* lineGapStr = node->findAttribute("lineGap");
   if (lineGapStr != nullptr && !lineGapStr->empty()) {

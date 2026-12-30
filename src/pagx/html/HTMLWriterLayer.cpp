@@ -47,6 +47,7 @@
 #include "pagx/types/MergePathMode.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/StringParser.h"
+#include "pagx/utils/WrapLayout.h"
 
 namespace pagx {
 
@@ -1966,7 +1967,16 @@ void HTMLWriter::emitFlexContainerStyle(std::string& style, const Layer* layer, 
   bool isSpace = layer->arrangement == Arrangement::SpaceBetween ||
                  layer->arrangement == Arrangement::SpaceEvenly ||
                  layer->arrangement == Arrangement::SpaceAround;
-  if (!isSpace && layer->gap > 0) {
+  if (layer->wrap) {
+    style += ";flex-wrap:wrap;align-content:";
+    style +=
+        layer->lineArrangement == LineArrangement::SpaceBetween ? "space-between" : "flex-start";
+    bool horizontal = layer->layout == LayoutMode::Horizontal;
+    float lineGap = EffectiveLineGap(*layer);
+    float itemGap = std::max(0.0f, layer->gap);
+    style += ";gap:" + CssFloatToString(horizontal ? lineGap : itemGap) + "px " +
+             CssFloatToString(horizontal ? itemGap : lineGap) + "px";
+  } else if (!isSpace && layer->gap > 0) {
     style += ";gap:" + CssFloatToString(layer->gap) + "px";
   }
   if (!layer->padding.isZero()) {

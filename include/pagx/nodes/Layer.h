@@ -33,6 +33,7 @@
 #include "pagx/types/Arrangement.h"
 #include "pagx/types/BlendMode.h"
 #include "pagx/types/LayoutMode.h"
+#include "pagx/types/LineArrangement.h"
 #include "pagx/types/MaskType.h"
 #include "pagx/types/Matrix.h"
 #include "pagx/types/Matrix3D.h"
@@ -333,12 +334,19 @@ class Layer : public Node, public LayoutNode {
   bool wrap = false;
 
   /**
+   * How wrapped lines share cross-axis space. SpaceBetween replaces the effective line gap with
+   * the non-negative remaining space divided among adjacent lines. Ignored without wrapping.
+   * This is a static layout input, neither animatable nor data-bindable.
+   */
+  LineArrangement lineArrangement = LineArrangement::Start;
+
+  /**
    * The spacing between adjacent wrapped lines (or columns) along the cross axis. When NaN (the
    * default), the effective line gap follows `max(0, gap)` and is computed during layout. An
    * explicit finite non-negative value (including 0 and a value equal to `gap`) is a fixed line
    * gap and is preserved even when wrapping is off. The spacing is counted once between adjacent
-   * lines only, never on an empty flow or after the last line. Only takes effect when `wrap` is true
-   * and `layout` is Horizontal or Vertical. Neither animatable nor data-bindable.
+   * lines only, never on an empty flow or after the last line. Only takes effect when wrapping
+   * with LineArrangement::Start. Neither animatable nor data-bindable.
    */
   float lineGap = NAN;
 

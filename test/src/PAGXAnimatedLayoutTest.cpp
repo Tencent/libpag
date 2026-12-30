@@ -3145,8 +3145,11 @@ PAGX_TEST(PAGXAnimatedLayoutTest, WrapChannelsRejectedByRuntimeBinding) {
   auto* binding = h.scene->mutableBinding();
   EXPECT_FALSE(binding->apply(h.flow, "wrap", pagx::KeyValue(false), 1.0f));
   EXPECT_FALSE(binding->apply(h.flow, "lineGap", pagx::KeyValue(40.0f), 1.0f));
+  EXPECT_FALSE(
+      binding->apply(h.flow, "lineArrangement", pagx::KeyValue(std::string("spaceBetween")), 1.0f));
   pagx::KeyValue out;
   EXPECT_FALSE(binding->read(h.flow, "lineGap", &out));
+  EXPECT_FALSE(binding->read(h.flow, "lineArrangement", &out));
   EXPECT_TRUE(h.flow->wrap);
   EXPECT_FLOAT_EQ(h.flow->lineGap, 14.0f);
 }
@@ -3206,6 +3209,174 @@ class PlaybackWrapCountingLayer : public pagx::Layer {
 };
 
 }  // namespace
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapPerpendicularNestedHeightAndClip) {
+  const std::string xml = R"(
+    <pagx width="160" height="120">
+      <Layer layout="horizontal" width="120" wrap="true" clipToBounds="true">
+        <Layer layout="horizontal" width="100" wrap="true">
+          <Layer id="flow" layout="vertical" width="80" wrap="true" alignment="start">
+            <Layer id="A" width="30" height="40">
+              <Rectangle width="100%" height="100%"/><Fill color="#FF0000"/>
+            </Layer>
+            <Layer id="B" width="30" height="40">
+              <Rectangle width="100%" height="100%"/><Fill color="#00FF00"/>
+            </Layer>
+          </Layer>
+        </Layer>
+      </Layer>
+      <Animations>
+        <Animation id="resize" duration="60" frameRate="30" loop="once">
+          <Object target="A"><Channel name="height" type="float">
+            <Key time="0" value="40" interpolation="linear"/>
+            <Key time="30" value="60" interpolation="linear"/>
+            <Key time="60" value="40"/>
+          </Channel></Object>
+        </Animation>
+      </Animations>
+    </pagx>)";
+  auto wrapped = MakeWrapSceneHandles(xml);
+  auto control = MakeWrapSceneHandles(ReplaceWrapOnce(
+      xml, R"(layout="vertical" width="80" wrap="true")", R"(layout="vertical" width="80")"));
+  ASSERT_TRUE(wrapped.timeline && control.timeline);
+  for (int f = 0; f <= 60; ++f) {
+    auto actual =
+        DrawSceneAt(wrapped.scene, wrapped.timeline, WrapTimeUs(f), wrapped.surface, 160, 120);
+    auto ref =
+        DrawSceneAt(control.scene, control.timeline, WrapTimeUs(f), control.surface, 160, 120);
+    ASSERT_EQ(actual.size(), 160u * 120u * 4u);
+    ASSERT_EQ(ref.size(), actual.size());
+    EXPECT_EQ(MeasureWrapDiff(actual, ref, 160, 120).diffPixels, 0) << "frame " << f;
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapWideExactFitAndRealOverflow) {
+  auto h = MakeWrapSceneHandles(R"(
+    <pagx width="3840" height="120">
+      <Layer id="flow" layout="horizontal" width="3840" wrap="true" gap="12" lineGap="14">
+        <Layer id="A" width="1271.8" height="52"/>
+        <Layer width="1272.8" height="52"/>
+        <Layer id="C" width="1270.4" height="52">
+          <Rectangle width="100%" height="100%"/><Fill color="#00FF00"/>
+        </Layer>
+      </Layer>
+      <Animations>
+        <Animation id="resize" duration="60" frameRate="30" loop="once">
+          <Object target="A"><Channel name="width" type="float">
+            <Key time="0" value="1271.8" interpolation="linear"/>
+            <Key time="30" value="1272.8" interpolation="linear"/>
+            <Key time="60" value="1272.801"/>
+          </Channel></Object>
+        </Animation>
+      </Animations>
+    </pagx>)");
+  ASSERT_TRUE(h.timeline && h.flow && h.c);
+  auto* binding = h.scene->mutableBinding();
+  auto flow = binding->get<tgfx::Layer>(h.flow);
+  auto c = binding->get<tgfx::Layer>(h.c);
+  ASSERT_TRUE(flow && c);
+  for (int frame : {0, 30, 60, 30, 0}) {
+    auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(frame), h.surface, 3840, 120);
+    ASSERT_EQ(pixels.size(), 3840u * 120u * 4u);
+    auto matrix = c->getRelativeMatrix(flow.get());
+    EXPECT_FLOAT_EQ(matrix.getTranslateY(), frame == 60 ? 66 : 0) << frame;
+    EXPECT_FLOAT_EQ(matrix.getTranslateX(), frame == 60 ? 0 : (frame == 30 ? 2570 : 2569)) << frame;
+  }
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapLineArrangementTracksContainerHeight) {
+  const std::string xml = R"(
+    <pagx width="320" height="300">
+      <Layer id="flow" layout="horizontal" wrap="true" lineArrangement="spaceBetween"
+             width="284" height="220" padding="16" gap="12" lineGap="14" clipToBounds="true">
+        <Rectangle width="100%" height="100%"/><Fill color="#EEEEEE"/>
+        <Layer id="A" width="150" height="52">
+          <Rectangle width="100%" height="100%"/><Fill color="#FF0000"/>
+        </Layer>
+        <Layer id="B" width="150" height="52">
+          <Rectangle width="100%" height="100%"/><Fill color="#00FF00"/>
+        </Layer>
+      </Layer>
+      <Animations>
+        <Animation id="resize" duration="60" frameRate="30" loop="once">
+          <Object target="flow">
+            <Channel name="height" type="float">
+              <Key time="0" value="220" interpolation="linear"/>
+              <Key time="30" value="260" interpolation="linear"/>
+              <Key time="60" value="220"/>
+            </Channel>
+          </Object>
+        </Animation>
+      </Animations>
+    </pagx>)";
+  auto h = MakeWrapSceneHandles(xml);
+  // Each child occupies its own row, so a vertical stack provides an independent pixel reference.
+  auto control = MakeWrapSceneHandles(
+      ReplaceWrapOnce(xml, R"(layout="horizontal" wrap="true" lineArrangement="spaceBetween")",
+                      R"(layout="vertical" arrangement="spaceBetween")"));
+  ASSERT_TRUE(h.timeline && h.flow && h.b && control.timeline);
+  auto binding = h.scene->mutableBinding();
+  auto flow = binding->get<tgfx::Layer>(h.flow);
+  auto b = binding->get<tgfx::Layer>(h.b);
+  ASSERT_TRUE(flow && b);
+  auto check = [&](int f) {
+    auto actual = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(f), h.surface, 320, 300);
+    auto ref =
+        DrawSceneAt(control.scene, control.timeline, WrapTimeUs(f), control.surface, 320, 300);
+    ASSERT_EQ(actual.size(), 320u * 300u * 4u);
+    ASSERT_EQ(ref.size(), actual.size());
+    auto diff = MeasureWrapDiff(actual, ref, 320, 300);
+    EXPECT_EQ(diff.diffPixels, 0) << "frame " << f << " " << WrapDiffMessage(diff);
+    if (f % 30 == 0) {
+      EXPECT_FLOAT_EQ(b->getRelativeMatrix(flow.get()).getTranslateY(), f == 30 ? 192 : 152);
+    }
+  };
+  for (int f = 0; f <= 60; f++) {
+    check(f);
+  }
+  for (int f : {30, 0, 60, 15, 0}) {
+    check(f);
+  }
+  EXPECT_FLOAT_EQ(h.flow->height, 220);
+  EXPECT_FLOAT_EQ(h.flow->lineGap, 14);
+}
+
+PAGX_TEST(PAGXAnimatedLayoutTest, WrapLineArrangementRecomputesWhenRowCountChanges) {
+  auto h = MakeWrapSceneHandles(R"(
+    <pagx width="260" height="240">
+      <Layer id="flow" layout="horizontal" wrap="true" lineArrangement="spaceBetween"
+             width="220" height="220" padding="10" gap="10">
+        <Layer id="A" width="60" height="20"/>
+        <Layer id="B" width="60" height="20"/>
+        <Layer id="C" width="60" height="20">
+          <Rectangle width="100%" height="100%"/><Fill color="#00FF00"/>
+        </Layer>
+      </Layer>
+      <Animations>
+        <Animation id="resize" duration="60" frameRate="30" loop="once">
+          <Object target="flow">
+            <Channel name="width" type="float">
+              <Key time="0" value="220" interpolation="linear"/>
+              <Key time="30" value="160" interpolation="linear"/>
+              <Key time="60" value="100"/>
+            </Channel>
+          </Object>
+        </Animation>
+      </Animations>
+    </pagx>)");
+  ASSERT_TRUE(h.timeline && h.flow && h.b && h.c);
+  auto* binding = h.scene->mutableBinding();
+  auto flow = binding->get<tgfx::Layer>(h.flow);
+  auto b = binding->get<tgfx::Layer>(h.b);
+  auto c = binding->get<tgfx::Layer>(h.c);
+  ASSERT_TRUE(flow && b && c);
+  for (int frame : {0, 30, 60, 30, 0}) {
+    auto pixels = DrawSceneAt(h.scene, h.timeline, WrapTimeUs(frame), h.surface, 260, 240);
+    ASSERT_EQ(pixels.size(), 260u * 240u * 4u);
+    EXPECT_FLOAT_EQ(b->getRelativeMatrix(flow.get()).getTranslateY(), frame == 60 ? 100 : 10);
+    EXPECT_FLOAT_EQ(c->getRelativeMatrix(flow.get()).getTranslateY(), frame == 0 ? 10 : 190);
+  }
+}
 
 PAGX_TEST(PAGXAnimatedLayoutTest, WrapPercentCrossHeightMotionMatchesUnwrapped) {
   const std::string percentXml = R"PAGX(

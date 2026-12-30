@@ -1031,6 +1031,14 @@
     <xs:attribute name="layout" type="LayoutModeType" default="none"/>
     <xs:attribute name="gap" type="xs:decimal" default="0"/>
     <xs:attribute name="wrap" type="BoolType" default="false"/>
+    <xs:attribute name="lineArrangement" default="start">
+      <xs:simpleType>
+        <xs:restriction base="xs:string">
+          <xs:enumeration value="start"/>
+          <xs:enumeration value="spaceBetween"/>
+        </xs:restriction>
+      </xs:simpleType>
+    </xs:attribute>
     <xs:attribute name="lineGap">
       <xs:simpleType>
         <xs:restriction base="xs:decimal">

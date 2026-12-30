@@ -640,7 +640,8 @@ PAGX 文档采用层级结构组织内容：
 | `layout` | LayoutMode | none | 子图层容器布局模式 |
 | `gap` | float | 0 | 相邻子 Layer 沿主轴方向的间距 |
 | `wrap` | bool | false | 子 Layer 放不下的情况下是否换行排列。仅在 `layout="horizontal"`（向下换行）或 `layout="vertical"`（向右换列）时生效。静态布局输入：不可作为动画目标，不支持数据绑定 |
-| `lineGap` | float（非负） | -（跟随 `max(0, gap)`） | 相邻两行或两列之间的交叉轴间距。缺省时动态跟随 `max(0, gap)`；显式指定非负有限值（包括 `0` 以及恰好等于 `gap` 的值）则为固定行距，即使 `wrap` 为 false 也原样保留。只在相邻行/列之间计一次（空流或最后一行之后不计）。静态布局输入：不可作为动画目标，不支持数据绑定 |
+| `lineArrangement` | `start` / `spaceBetween` | `start` | 换行后的行组或列组沿交叉轴的排列。`start` 使用有效行距，`spaceBetween` 在相邻行或列之间均分剩余空间。仅在启用换行的布局中生效，不支持动画和数据绑定 |
+| `lineGap` | float（非负） | -（跟随 `max(0, gap)`） | `lineArrangement="start"` 时相邻两行或两列之间的交叉轴间距。缺省时动态跟随 `max(0, gap)`；显式指定非负有限值（包括 `0` 以及恰好等于 `gap` 的值）则为固定行距，即使 `wrap` 为 false 也原样保留。只在相邻行/列之间计一次（空流或最后一行之后不计）。静态布局输入：不可作为动画目标，不支持数据绑定 |
 | `flex` | float | 0 | 主轴弹性权重。子元素无显式主轴尺寸时：`flex=0`（默认）使用内容测量尺寸；`flex>0` 按权重按比例分配剩余空间。设置了显式 `width`/`height` 时忽略此属性 |
 | `padding` | float 或 "t,r,b,l" | 0 | 内缩布局内容区域和所有内容（VectorElements 和子 Layers）的约束参考系。支持单值（四边均匀）、两值（垂直,水平）、四值（上,右,下,左），与 CSS shorthand 一致 |
 | `alignment` | Alignment | stretch | 交叉轴对齐方式 |
@@ -707,11 +708,13 @@ PAGX 文档采用层级结构组织内容：
 
 对内容测量的容器（未显式设置 `width`/`height`），padding 会加到测量值上，例如一个包裹 100×50 Rectangle 且 `padding="20"` 的 Group 测量尺寸为 140×90。
 
-`gap`、`alignment`、`arrangement`、`wrap` 和 `lineGap` 仍然需要 `layout` 才能生效。
+`gap`、`alignment`、`arrangement`、`wrap`、`lineGap` 和 `lineArrangement` 仍然需要 `layout` 才能生效。
 
 当容器为 `horizontal` 或 `vertical` 且 `wrap` 为 `true` 时，参与布局的子 Layer（`includeInLayout="true"`；`visible="false"` 仍占位）按可用主轴长度（去除首尾 `padding` 后，下限为 0）做单次线性扫描分行。主轴有真实约束（容器固定尺寸或父级已分配的目标尺寸）时以该内主轴长度作为分行上限；主轴为内容自适应（HUG）且尚未获得外部主轴约束时不以临时首选宽/高作为上限，保持单行，待父级分配后再分行。仅当当前非空行满足 `当前行已占主轴尺寸之和 + 当前行已有间距之和 + 本项主轴尺寸 > 分行上限` 时才在本项前换行：恰好相等留在原行，换行后首项不加前置 `gap`，超宽首项单独成行且不产生空行。分行累加使用双精度并保持统一累加顺序，边界比较使用与浮点表示误差相称的窄容差（不按整数像素取整，也不使用像素级大容差）。分行只看布局尺寸，忽略子层绘制用的 `x`/`y` 偏移、旋转、缩放和阴影。分行过程保留小数尺寸；显式百分比主轴尺寸以当前内主轴为基准按 `ceil` 计算，最终定位沿用 `round`。
 
-每行独立处理主轴 `arrangement` 和行内交叉轴 `alignment`，行组从交叉轴起点（`padding` 内缩处）堆叠。`alignment="stretch"` 把无显式交叉尺寸的子项拉伸到本行高度。交叉轴百分比的解析基准按交叉轴是否已定区分：容器交叉轴固定或由父级分配时，先按最终内交叉尺寸解析百分比，再统计各行行高与起点；容器交叉轴为 HUG 时，先以自然行交叉总和加行距与 `contents` 内交叉下限的较大值作为一次参考内交叉尺寸解析百分比（不做反向迭代），再按子项实际交叉尺寸重新确定各行行高和每行起点。显式交叉尺寸及已解析的百分比交叉尺寸参与行高计算，下一行起点使用上一行确定后的行高。横排自适应高度为上下 `padding` 加各行交叉尺寸之和，再加 `(行数 - 1) × 有效行距`（无行时不计行距项），并保留 `contents` 和 `composition` 的测量下限；竖排交换两轴。固定交叉轴保持原尺寸，各行仍按实际行高堆叠，超出固定交叉尺寸时沿用原有裁剪规则。`wrap="false"`（默认）保持原单行行为完全不变；未开启换行时显式 `lineGap` 仅保留编辑意图。
+每行独立处理主轴 `arrangement` 和行内交叉轴 `alignment`，默认行组从交叉轴起点（`padding` 内缩处）堆叠。`alignment="stretch"` 把无显式交叉尺寸的子项拉伸到本行高度。交叉轴百分比的解析基准按交叉轴是否已定区分：容器交叉轴固定或由父级分配时，先按最终内交叉尺寸解析百分比，再统计各行行高与起点；容器交叉轴为 HUG 时，先以自然行交叉总和加行距与 `contents` 内交叉下限的较大值作为一次参考内交叉尺寸解析百分比（不做反向迭代），再按子项实际交叉尺寸重新确定各行行高和每行起点。显式交叉尺寸及已解析的百分比交叉尺寸参与行高计算，下一行起点使用上一行确定后的行高。横排自适应高度为上下 `padding` 加各行交叉尺寸之和，再加 `(行数 - 1) × 有效行距`（无行时不计行距项），并保留 `contents` 和 `composition` 的测量下限；竖排交换两轴。固定交叉轴保持原尺寸，各行仍按实际行高堆叠，超出固定交叉尺寸时沿用原有裁剪规则。`wrap="false"`（默认）保持原单行行为完全不变；未开启换行时显式 `lineGap` 仅保留编辑意图。
+
+当 `lineArrangement="spaceBetween"` 时，保留 `lineGap` 的作者值，测量和定位均忽略固定行距。交叉轴自适应时，先按各行实际高度之和、内边距和内容下限确定高度。排版时，若有 N ≥ 2 行，行间距为 `max(0, (内交叉尺寸 − 各行高度之和) / (N − 1))`。首行从交叉轴起点开始，单行和空流不分配额外空间。竖排按列宽和可用内宽计算。尺寸或行数变化时重新分配，行内 `arrangement` 和 `alignment` 独立生效。
 
 `visible="false"` 的子 Layer 不会渲染，但如果 `includeInLayout` 为 `true`（默认值），仍然参与布局计算。若需将不可见的子 Layer 排除出布局流，需显式设置 `includeInLayout="false"`。
 
@@ -902,11 +905,11 @@ left=L, right=R:  position.x = L, width = W - L - R
 
 ### 4.4 与动画的关系
 
-静态布局设置（`layout`、`wrap`、`lineGap`、`gap`、`padding`、`alignment`、`arrangement`、`flex`、`includeInLayout`，以及约束属性 `left`、`right`、`top`、`bottom`、`centerX`、`centerY`）是编排输入，不是逐帧视觉通道。布局在首次渲染前求解并写入布局位置与尺寸；当 `Layer.width` 或 `Layer.height` 动画输入变化时，同一共享求解器会针对每个播放实例重新求解，不修改文档的作者字段与静态布局结果。
+静态布局设置（`layout`、`wrap`、`lineGap`、`lineArrangement`、`gap`、`padding`、`alignment`、`arrangement`、`flex`、`includeInLayout`，以及约束属性 `left`、`right`、`top`、`bottom`、`centerX`、`centerY`）是编排输入，不是逐帧视觉通道。布局在首次渲染前求解并写入布局位置与尺寸；当 `Layer.width` 或 `Layer.height` 动画输入变化时，同一共享求解器会针对每个播放实例重新求解，不修改文档的作者字段与静态布局结果。
 
-因此，静态布局设置不支持动画。动画作用于布局结果之上叠加视觉变化，例如 `transform`、`alpha` 等属性可设置关键帧，作用于布局结果而不触发重新布局。`wrap` 和 `lineGap` 不能通过 `<Channel>` 关键帧或 `<DataBind>` 驱动；换行排版本身也不会引入行节点、布局关键帧或烘焙的兄弟位移轨。
+因此，静态布局设置不支持动画。动画作用于布局结果之上叠加视觉变化，例如 `transform`、`alpha` 等属性可设置关键帧，作用于布局结果而不触发重新布局。`wrap`、`lineGap` 和 `lineArrangement` 不能通过 `<Channel>` 关键帧或 `<DataBind>` 驱动；换行排版本身也不会引入行节点、布局关键帧或烘焙的兄弟位移轨。
 
-`Layer.width` 与 `Layer.height` 是两个由动画驱动的布局输入。动画写入只改变播放实例在该轴上的有效尺寸，不修改文档的作者字段与静态布局结果。有效尺寸先与当前有效值混合，非有限采样被忽略，并在共享布局求解前钳制为非负数。约束、百分比、Flex、HUG、对齐、padding、`wrap` 分行与 `lineGap`、文本换行、派生裁剪、命中与边界查询均使用同一次求解结果。只有有限非负的绝对作者尺寸可直接驱动；百分比轴、HUG 轴与双边约束轴不可直接驱动，但仍可被动响应（包括子项主轴尺寸改变可用空间时 `wrap` 容器被动重新分行，以及 HUG 祖先容器交叉轴尺寸及其背景的同步更新）。含动画的文档不能声明 `targetLayer` / `outputBounds`（见 §3）。
+`Layer.width` 与 `Layer.height` 是两个由动画驱动的布局输入。动画写入只改变播放实例在该轴上的有效尺寸，不修改文档的作者字段与静态布局结果。有效尺寸先与当前有效值混合，非有限采样被忽略，并在共享布局求解前钳制为非负数。约束、百分比、Flex、HUG、对齐、padding、`wrap` 分行、`lineGap` 和 `lineArrangement`、文本换行、派生裁剪、命中与边界查询均使用同一次求解结果。只有有限非负的绝对作者尺寸可直接驱动；百分比轴、HUG 轴与双边约束轴不可直接驱动，但仍可被动响应（包括子项主轴尺寸改变可用空间时 `wrap` 容器被动重新分行，以及 HUG 祖先容器交叉轴尺寸及其背景的同步更新）。含动画的文档不能声明 `targetLayer` / `outputBounds`（见 §3）。
 
 布局引擎在计算完成后，将所有 Layer 的位置（`x`、`y`）四舍五入到最近的整数像素，内容测量的尺寸向上取整到整数像素，避免亚像素渲染带来的模糊和约束边界处的内容裁剪。
 
@@ -1030,7 +1033,7 @@ Layer 的子元素按类型自动归类为五个集合：
 | `import` | string | - | 待导入的外部文件路径（见 §7） |
 | `importFormat` | string | - | 强制指定导入格式（见 §7） |
 
-**布局和约束属性**：`width`、`height`、`layout`、`wrap`、`lineGap`、`gap`、`padding`、`alignment`、`arrangement`、`flex`、`includeInLayout`、`left`、`right`、`top`、`bottom`、`centerX`、`centerY` —— 定义、默认值和用法见 §4。其中 `wrap` 和 `lineGap` 是静态容器设置：既不能用 `<Channel>` 做动画，也不能用 `<DataBind>` 绑定。
+**布局和约束属性**：`width`、`height`、`layout`、`wrap`、`lineGap`、`lineArrangement`、`gap`、`padding`、`alignment`、`arrangement`、`flex`、`includeInLayout`、`left`、`right`、`top`、`bottom`、`centerX`、`centerY` —— 定义、默认值和用法见 §4。其中 `wrap`、`lineGap` 和 `lineArrangement` 是静态容器设置：既不能用 `<Channel>` 做动画，也不能用 `<DataBind>` 绑定。
 
 **groupOpacity**：当值为 `true`（默认）时，所有图层内容先合成到离屏缓冲区，再将 `alpha` 整体应用到缓冲区，使整个图层呈现均匀的透明效果。当值为 `false` 时，图层的 `alpha` 独立应用到每个子元素，重叠的半透明子元素在交叉处可能显得更深。
 
@@ -2793,7 +2796,7 @@ PAGX 状态机为需要根据运行时外部输入来控制时间线行为的场
 
 如果同一属性同时通过数据绑定（`DataBind`）和动画来控制，数据绑定的值优先于动画。您可以利用这一点实现状态覆盖，例如用布尔型 ViewModel 属性来关闭正在播放的动画。
 
-动画作用于布局计算之后的视觉效果，但 `Layer.width` 与 `Layer.height` 例外：它们在共享布局求解前驱动播放实例的有效尺寸输入。其他布局属性（`layout`、`wrap`、`lineGap`、`gap`、`padding`、`arrangement`、`alignment` 等）在布局阶段确定，不能作为动画目标（其中 `wrap` 和 `lineGap` 也不支持数据绑定）。`Layer.width` / `Layer.height` 不支持数据绑定，相关 `DataBind` 会被跳过；如需通过数据绑定动态改变形状尺寸，应绑定 `Rectangle.size.width` 等几何通道。
+动画作用于布局计算之后的视觉效果，但 `Layer.width` 与 `Layer.height` 例外：它们在共享布局求解前驱动播放实例的有效尺寸输入。其他布局属性（`layout`、`wrap`、`lineGap`、`lineArrangement`、`gap`、`padding`、`arrangement`、`alignment` 等）在布局阶段确定，不能作为动画目标（其中 `wrap`、`lineGap` 和 `lineArrangement` 也不支持数据绑定）。`Layer.width` / `Layer.height` 不支持数据绑定，相关 `DataBind` 会被跳过；如需通过数据绑定动态改变形状尺寸，应绑定 `Rectangle.size.width` 等几何通道。
 
 ### 8.5 示例
 
@@ -2990,7 +2993,7 @@ ViewModel 是属性的模式定义，包含名称、类型、默认值和可选�
 
 ### 9.7 与动画的关系
 
-当同一通道同时被 DataBind 和动画驱动时，若落在同一帧上，动画会被覆盖，建议不要共同修改。动画作用于布局结果之上，但 `Layer.width` / `Layer.height` 是仅用于动画的有效尺寸输入（不支持数据绑定）。其他布局属性（`layout`、`wrap`、`lineGap`、`gap`、`padding` 等）不能作为动画目标。
+当同一通道同时被 DataBind 和动画驱动时，若落在同一帧上，动画会被覆盖，建议不要共同修改。动画作用于布局结果之上，但 `Layer.width` / `Layer.height` 是仅用于动画的有效尺寸输入（不支持数据绑定）。其他布局属性（`layout`、`wrap`、`lineGap`、`lineArrangement`、`gap`、`padding` 等）不能作为动画目标。
 
 ### 9.8 示例
 

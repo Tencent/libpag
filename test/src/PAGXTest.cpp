@@ -3177,6 +3177,34 @@ PAGX_TEST(PAGXTest, LayoutWrapDefaultsNotExported) {
   EXPECT_TRUE(std::isnan(flow2->lineGap));
 }
 
+PAGX_TEST(PAGXTest, LayoutWrapLineArrangementRoundTrip) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(
+    <pagx width="120" height="100">
+      <Layer layout="horizontal" lineArrangement="spaceBetween" lineGap="15"/>
+    </pagx>)");
+  ASSERT_TRUE(doc && doc->errors.empty());
+  ASSERT_EQ(doc->layers.size(), 1u);
+  auto* layer = doc->layers.front();
+  EXPECT_FALSE(layer->wrap);
+  EXPECT_EQ(layer->lineArrangement, pagx::LineArrangement::SpaceBetween);
+  auto xml = pagx::PAGXExporter::ToXML(*doc);
+  EXPECT_NE(xml.find("lineArrangement=\"spaceBetween\""), std::string::npos);
+  auto reloaded = pagx::PAGXImporter::FromXML(xml);
+  ASSERT_TRUE(reloaded && reloaded->errors.empty());
+  EXPECT_EQ(reloaded->layers.front()->lineArrangement, pagx::LineArrangement::SpaceBetween);
+  EXPECT_FLOAT_EQ(reloaded->layers.front()->lineGap, 15.0f);
+  EXPECT_TRUE(pagx::RequiresLayout(pagx::NodeType::Layer, "lineArrangement"));
+  EXPECT_FALSE(pagx::IsAnimatableChannel(pagx::NodeType::Layer, "lineArrangement"));
+  EXPECT_FALSE(pagx::SetNodeChannelFromString(layer, "lineArrangement", "invalid"));
+  EXPECT_EQ(layer->lineArrangement, pagx::LineArrangement::SpaceBetween);
+  EXPECT_TRUE(pagx::SetNodeChannelFromString(layer, "lineArrangement", "start"));
+  EXPECT_EQ(pagx::PAGXExporter::ToXML(*doc).find("lineArrangement="), std::string::npos);
+  auto bad = pagx::PAGXImporter::FromXML(
+      R"(<pagx width="10" height="10"><Layer lineArrangement="invalid"/></pagx>)");
+  ASSERT_TRUE(bad && !bad->errors.empty());
+  EXPECT_EQ(bad->layers.front()->lineArrangement, pagx::LineArrangement::Start);
+}
+
 PAGX_TEST(PAGXTest, LayoutWrapRoundTrip) {
   const char* minimalXml = R"PAGX(<pagx width="320" height="180">
     <Layer id="flow" width="284" layout="horizontal" wrap="true"
@@ -3673,6 +3701,131 @@ PAGX_TEST(PAGXTest, LayoutWrapVerticalMirrorAndWrapOff) {
   noLayoutDoc->applyLayout();
   ExpectLayerBox(static_cast<pagx::Layer*>(noLayoutDoc->findNode("c1")), 30, 20, 50, 40);
   ExpectLayerBox(static_cast<pagx::Layer*>(noLayoutDoc->findNode("c2")), 10, 60, 60, 20);
+}
+
+PAGX_TEST(PAGXTest, LayoutWrapDistributeLinesAcrossAvailableSpace) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(
+    <pagx width="400" height="360">
+      <Layer layout="horizontal" width="284" height="220" wrap="true" padding="16"
+             gap="12" lineGap="14" lineArrangement="spaceBetween" alignment="center">
+        <Layer width="81" height="52"/><Layer width="96" height="52"/>
+        <Layer width="52" height="52"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_TRUE(doc && doc->errors.empty());
+  auto* flow = doc->layers.front();
+  auto* a = flow->children[0];
+  auto* b = flow->children[1];
+  auto* c = flow->children[2];
+  doc->applyLayout();
+  ExpectLayerBox(b, 109, 16, 96, 52);
+  ExpectLayerBox(c, 16, 152, 52, 52);
+  flow->height = 260;
+  doc->applyLayout();
+  ExpectLayerBox(c, 16, 192, 52, 52);
+  flow->width = 148;
+  flow->arrangement = pagx::Arrangement::Center;
+  b->height = 32;
+  doc->applyLayout();
+  ExpectLayerBox(a, 34, 16, 81, 52);
+  ExpectLayerBox(b, 26, 114, 96, 32);
+  ExpectLayerBox(c, 48, 192, 52, 52);
+  flow->height = 100;
+  doc->applyLayout();
+  ExpectLayerBox(b, 26, 68, 96, 32);
+  ExpectLayerBox(c, 48, 100, 52, 52);
+  flow->height = NAN;
+  doc->applyLayout();
+  EXPECT_FLOAT_EQ(flow->layoutHeight, 168);
+  EXPECT_FLOAT_EQ(flow->lineGap, 14);
+  flow->lineArrangement = pagx::LineArrangement::Start;
+  doc->applyLayout();
+  EXPECT_FLOAT_EQ(flow->layoutHeight, 196);
+  flow->lineArrangement = pagx::LineArrangement::SpaceBetween;
+  flow->height = 260;
+  flow->width = 300;
+  doc->applyLayout();
+  EXPECT_FLOAT_EQ(c->layoutBounds().y, 16);
+  for (auto* item : flow->children) {
+    item->includeInLayout = false;
+  }
+  flow->height = NAN;
+  doc->applyLayout();
+  EXPECT_FLOAT_EQ(flow->layoutHeight, 32);
+}
+
+PAGX_TEST(PAGXTest, LayoutWrapDistributeColumnsAndUnwrappedControl) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(
+    <pagx width="400" height="360">
+      <Layer layout="vertical" width="220" height="284" wrap="true" padding="16"
+             gap="12" lineArrangement="spaceBetween">
+        <Layer width="52" height="81"/><Layer width="52" height="96"/>
+        <Layer width="52" height="52"/>
+      </Layer>
+    </pagx>)");
+  ASSERT_TRUE(doc && doc->errors.empty());
+  auto* flow = doc->layers.front();
+  doc->applyLayout();
+  ExpectLayerBox(flow->children[2], 152, 16, 52, 52);
+  flow->wrap = false;
+  doc->applyLayout();
+  ExpectLayerBox(flow->children[2], 16, 217, 52, 52);
+}
+
+PAGX_TEST(PAGXTest, LayoutWrapPerpendicularNestedAxes) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(
+    <pagx width="320" height="320">
+      <Layer layout="horizontal" wrap="true" width="150" clipToBounds="true">
+        <Layer layout="vertical" wrap="true" width="80" alignment="start">
+          <Layer width="30" height="40"/><Layer width="30" height="40"/>
+        </Layer>
+        <Layer width="40" height="50%"/>
+      </Layer>
+      <Layer layout="vertical" wrap="true" height="120">
+        <Layer layout="horizontal" wrap="true" height="80">
+          <Layer width="40" height="30"/><Layer width="40" height="30"/>
+        </Layer>
+      </Layer>
+    </pagx>)");
+  ASSERT_TRUE(doc && doc->errors.empty());
+  doc->applyLayout();
+  auto* row = doc->layers[0];
+  auto* column = doc->layers[1];
+  EXPECT_FLOAT_EQ(row->layoutHeight, 80);
+  ExpectLayerBox(row->children[0]->children[1], 0, 40, 30, 40);
+  ExpectLayerBox(row->children[1], 80, 0, 40, 40);
+  EXPECT_FLOAT_EQ(column->layoutWidth, 80);
+  ExpectLayerBox(column->children[0]->children[1], 40, 0, 40, 30);
+  row->alignment = pagx::Alignment::Center;
+  doc->applyLayout();
+  ExpectLayerBox(row->children[1], 80, 20, 40, 40);
+}
+
+PAGX_TEST(PAGXTest, LayoutWrapWideExactBoundary) {
+  for (bool horizontal : {true, false}) {
+    auto doc = pagx::PAGXDocument::Make(4000, 4000);
+    auto* flow = doc->makeNode<pagx::Layer>();
+    doc->layers.push_back(flow);
+    flow->layout = horizontal ? pagx::LayoutMode::Horizontal : pagx::LayoutMode::Vertical;
+    flow->wrap = true;
+    flow->gap = 12;
+    flow->lineGap = 14;
+    for (float size : {1272.8f, 1272.8f, 1270.4f}) {
+      auto* child = doc->makeNode<pagx::Layer>();
+      child->width = horizontal ? size : 52;
+      child->height = horizontal ? 52 : size;
+      flow->children.push_back(child);
+    }
+    for (float limit : {3840.001f, 3840.0f, 3839.999f}) {
+      (horizontal ? flow->width : flow->height) = limit;
+      doc->applyLayout();
+      bool overflow = limit < 3840.0f;
+      auto box = flow->children.back()->layoutBounds();
+      EXPECT_FLOAT_EQ(horizontal ? box.x : box.y, overflow ? 0 : 2570);
+      EXPECT_FLOAT_EQ(horizontal ? box.y : box.x, overflow ? 66 : 0);
+      EXPECT_FLOAT_EQ(horizontal ? flow->layoutHeight : flow->layoutWidth, overflow ? 118 : 52);
+    }
+  }
 }
 
 PAGX_TEST(PAGXTest, LayoutWrapFractionalBoundaryAndOversize) {

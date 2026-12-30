@@ -635,6 +635,7 @@ static std::vector<ChannelDef> BuildLayerFields() {
       FIELD_ENUM(Layer, "layout", layout, Layout, LayoutMode),
       FIELD_FLOAT(Layer, "gap", gap, Layout),
       FIELD_BOOL(Layer, "wrap", wrap, Layout),
+      FIELD_ENUM(Layer, "lineArrangement", lineArrangement, Layout, LineArrangement),
       FIELD_LINE_GAP(Layer, "lineGap", lineGap, Layout),
       FIELD_FLOAT(Layer, "flex", flex, Layout),
       FIELD_ENUM(Layer, "alignment", alignment, Layout, Alignment),

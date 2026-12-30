@@ -473,7 +473,8 @@ void WritePaddingAttr(std::ostream& os, const Padding& padding) {
 
 void WriteLayoutAttrs(std::ostream& os, LayoutMode layout, float gap, float flex,
                       const Padding& padding, Alignment alignment, Arrangement arrangement,
-                      bool includeInLayout, bool clipToBounds, bool wrap, float lineGap) {
+                      bool includeInLayout, bool clipToBounds, bool wrap, float lineGap,
+                      LineArrangement lineArrangement) {
   auto* layoutName = LayoutModeName(layout);
   if (layoutName != nullptr) {
     os << " layout=\"" << layoutName << "\"";
@@ -486,6 +487,9 @@ void WriteLayoutAttrs(std::ostream& os, LayoutMode layout, float gap, float flex
   }
   if (!std::isnan(lineGap)) {
     os << " lineGap=\"" << FloatToString(lineGap) << "\"";
+  }
+  if (lineArrangement == LineArrangement::SpaceBetween) {
+    os << " lineArrangement=\"spaceBetween\"";
   }
   if (flex != 0) {
     os << " flex=\"" << static_cast<int>(flex) << "\"";

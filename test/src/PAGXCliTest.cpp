@@ -2666,7 +2666,7 @@ CLI_TEST(PAGXCliTest, Layout_WrapAttrsPreserveZeroAndDecimal) {
   std::string xml =
       "<pagx width=\"600\" height=\"200\">"
       "<Layer id=\"w0\" width=\"284\" layout=\"horizontal\" wrap=\"true\" gap=\"12.5\" "
-      "lineGap=\"0\">"
+      "lineGap=\"0\" lineArrangement=\"spaceBetween\">"
       "<Layer width=\"40\" height=\"20\"/></Layer>"
       "<Layer id=\"w1\" x=\"300\" width=\"284\" layout=\"vertical\" wrap=\"true\" lineGap=\"14.5\">"
       "<Layer width=\"40\" height=\"20\"/></Layer>"
@@ -2684,6 +2684,7 @@ CLI_TEST(PAGXCliTest, Layout_WrapAttrsPreserveZeroAndDecimal) {
   EXPECT_NE(out.find("wrap=\"true\""), std::string::npos) << out;
   EXPECT_NE(out.find("lineGap=\"0\""), std::string::npos) << out;
   EXPECT_NE(out.find("lineGap=\"14.5\""), std::string::npos) << out;
+  EXPECT_NE(out.find("lineArrangement=\"spaceBetween\""), std::string::npos);
   EXPECT_NE(out.find("gap=\"12.5\""), std::string::npos) << out;
 
   std::istringstream stream(out);
@@ -2704,6 +2705,7 @@ CLI_TEST(PAGXCliTest, Layout_WrapAttrsPreserveZeroAndDecimal) {
   EXPECT_NE(formatted.find("wrap=\"true\""), std::string::npos);
   EXPECT_NE(formatted.find("lineGap=\"0\""), std::string::npos);
   EXPECT_NE(formatted.find("lineGap=\"14.5\""), std::string::npos);
+  EXPECT_NE(formatted.find("lineArrangement=\"spaceBetween\""), std::string::npos);
 }
 
 CLI_TEST(PAGXCliTest, Layout_WrapOverflowAndIneffectiveVerify) {
@@ -2732,10 +2734,11 @@ CLI_TEST(PAGXCliTest, Layout_WrapOverflowAndIneffectiveVerify) {
   // wrap=true and explicit lineGap=0 without layout get ineffective-attribute hints.
   std::string noLayout =
       "<pagx width=\"320\" height=\"180\"><Layer id=\"flow\" width=\"284\" height=\"100\" "
-      "wrap=\"true\" lineGap=\"0\"/></pagx>";
+      "wrap=\"true\" lineGap=\"0\" lineArrangement=\"spaceBetween\"/></pagx>";
   EXPECT_EQ(RunWrapVerifyXml(noLayout, "verify_wrap_nolayout.pagx", &err), 1);
   EXPECT_NE(err.find("wrap has no effect without layout"), std::string::npos) << err;
   EXPECT_NE(err.find("lineGap has no effect without layout"), std::string::npos) << err;
+  EXPECT_NE(err.find("lineArrangement has no effect without layout"), std::string::npos) << err;
 
   // Explicit lineGap with wrap=false on a layout container is intentional and produces no hint.
   std::string wrapOff =

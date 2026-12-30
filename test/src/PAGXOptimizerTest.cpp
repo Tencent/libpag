@@ -2594,6 +2594,24 @@ CLI_TEST(PAGXOptimizerTest, WrapAbsorbAnonymousFillingChildBlocked) {
   ExpectWrapFieldsUnchanged(intentChild, false, 0.0f);
 }
 
+CLI_TEST(PAGXOptimizerTest, WrapLineArrangementPreservedWhenInactive) {
+  auto doc = PAGXDocument::Make(200, 200);
+  auto* parent = AddTopLayer(doc.get());
+  parent->width = 100;
+  parent->height = 100;
+  auto* child = doc->makeNode<Layer>();
+  child->width = 100;
+  child->height = 100;
+  child->lineArrangement = pagx::LineArrangement::SpaceBetween;
+  AddRectFill(doc.get(), child, 100, 100);
+  parent->children.push_back(child);
+  auto options = OnlyRuleOptions();
+  options.collapseSingleChildLayers = true;
+  OptimizeWithOptions(doc.get(), options);
+  ASSERT_EQ(parent->children.size(), 1u);
+  EXPECT_EQ(parent->children.front()->lineArrangement, pagx::LineArrangement::SpaceBetween);
+}
+
 CLI_TEST(PAGXOptimizerTest, WrapShellDropAndShellCheckProtected) {
   auto controlDoc = PAGXDocument::Make(200, 200);
   auto* controlShell = AddTopLayer(controlDoc.get());

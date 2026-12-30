@@ -28,6 +28,7 @@
 #include "pagx/types/Arrangement.h"
 #include "pagx/types/LayoutMode.h"
 #include "pagx/types/Rect.h"
+#include "pagx/utils/WrapLayout.h"
 
 namespace pagx {
 
@@ -106,13 +107,6 @@ static float ComputeExplicitCrossSize(LayoutContext* context, bool horizontal, c
   return EffectiveWidth(context, child);
 }
 
-static float EffectiveLineGap(const Layer& layer) {
-  if (std::isfinite(layer.lineGap) && layer.lineGap >= 0.0f) {
-    return layer.lineGap;
-  }
-  return std::max(0.0f, layer.gap);
-}
-
 static float PreferredMainSize(LayoutContext* context, bool horizontal, const Layer* layer) {
   const auto& result = ReadResult(context, *layer);
   float value = horizontal ? result.preferredWidth : result.preferredHeight;
@@ -123,49 +117,6 @@ static float PreferredCrossSize(LayoutContext* context, bool horizontal, const L
   const auto& result = ReadResult(context, *layer);
   float value = horizontal ? result.preferredHeight : result.preferredWidth;
   return std::isfinite(value) ? value : 0.0f;
-}
-
-struct WrapLine {
-  size_t start = 0;
-  size_t count = 0;
-  float mainSize = 0;
-  float crossSize = 0;
-};
-
-// Narrow tolerance sized for float32 representation error on fractional item sizes: large enough
-// to absorb ~2e-6 drift on sums like 18.7 * 3 + 31.9 + 4 * 3, and 10x smaller than a 0.001 overflow.
-static constexpr double WRAP_MAIN_EPSILON = 1e-4;
-
-// Greedy single-scan partition over item main sizes. start/count address the item arrays passed to
-// the caller (indices into the participating child list). A non-finite mainLimit means unbounded
-// main axis and keeps everything on a single line. Items and gaps are summed in double in one fixed
-// order so measurement and placement never disagree on an exact fit.
-static std::vector<WrapLine> PartitionWrapLines(const std::vector<float>& itemMains, float gap,
-                                                float mainLimit) {
-  std::vector<WrapLine> lines;
-  bool hasLimit = std::isfinite(mainLimit);
-  double usedItemsMain = 0.0;
-  size_t lineItemCount = 0;
-  for (size_t i = 0; i < itemMains.size(); i++) {
-    double itemMain = std::isfinite(itemMains[i]) ? static_cast<double>(itemMains[i]) : 0.0;
-    double nextMain =
-        usedItemsMain + static_cast<double>(gap) * static_cast<double>(lineItemCount) + itemMain;
-    bool startNewLine = lines.empty() ||
-                        (hasLimit && nextMain > static_cast<double>(mainLimit) + WRAP_MAIN_EPSILON);
-    if (startNewLine) {
-      WrapLine line = {};
-      line.start = i;
-      line.count = 1;
-      lines.push_back(line);
-      usedItemsMain = itemMain;
-      lineItemCount = 1;
-    } else {
-      lines.back().count += 1;
-      usedItemsMain += itemMain;
-      lineItemCount += 1;
-    }
-  }
-  return lines;
 }
 
 static void PrepareWrapMainSizes(LayoutContext* context, bool horizontal, const Layer* container,
@@ -230,6 +181,24 @@ static void DistributeWrapFlexForLines(const Layer* container, const std::vector
   }
 }
 
+static float EstimateWrapNaturalCross(LayoutContext* context, const Layer* layer, float targetMain);
+
+static float EstimateWrapChildCross(LayoutContext* context, const Layer* parent, const Layer* child,
+                                    float childMain) {
+  bool horizontal = parent->layout == LayoutMode::Horizontal;
+  float cross = horizontal ? EffectiveHeight(context, child) : EffectiveWidth(context, child);
+  if (!std::isnan(cross)) {
+    return cross;
+  }
+  float percent = horizontal ? child->percentHeight : child->percentWidth;
+  // Only parallel axes share a main constraint. In a perpendicular child the parent's cross
+  // dimension is the child's unbounded main axis, already measured as a single line.
+  if (std::isnan(percent) && child->wrap && child->layout == parent->layout) {
+    return EstimateWrapNaturalCross(context, child, childMain);
+  }
+  return PreferredCrossSize(context, horizontal, child);
+}
+
 // Pure read-only estimate of a wrapped container's HUG cross size at a given target main size.
 // Never calls setLayoutSize and never writes LayoutResult entries, and caches results per
 // (layer, targetMain) separately from the final-geometry layoutTargets memo so probing a nested
@@ -292,20 +261,8 @@ static float EstimateWrapNaturalCross(LayoutContext* context, const Layer* layer
     for (size_t p = 0; p < indices.size(); p++) {
       size_t idx = indices[p];
       const auto* child = layer->children[idx];
-      float absCross =
-          horizontal ? EffectiveHeight(context, child) : EffectiveWidth(context, child);
-      bool hasPercentCross =
-          horizontal ? !std::isnan(child->percentHeight) : !std::isnan(child->percentWidth);
-      if (!std::isnan(absCross)) {
-        naturalCross[idx] = absCross;
-      } else if (hasPercentCross) {
-        naturalCross[idx] = PreferredCrossSize(context, horizontal, child);
-      } else if (child->wrap && child->layout != LayoutMode::None) {
-        float childMainForEstimate = isFlexChild[idx] ? childMainSizes[idx] : explicitMains[idx];
-        naturalCross[idx] = EstimateWrapNaturalCross(context, child, childMainForEstimate);
-      } else {
-        naturalCross[idx] = PreferredCrossSize(context, horizontal, child);
-      }
+      float main = isFlexChild[idx] ? childMainSizes[idx] : explicitMains[idx];
+      naturalCross[idx] = EstimateWrapChildCross(context, layer, child, main);
     }
 
     float effectiveLineGapValue = EffectiveLineGap(*layer);
@@ -1105,19 +1062,8 @@ void Layer::performWrapContainerLayout(LayoutContext* context) {
   for (size_t p = 0; p < indices.size(); p++) {
     size_t idx = indices[p];
     auto* child = children[idx];
-    float absCross = horizontal ? EffectiveHeight(context, child) : EffectiveWidth(context, child);
-    bool hasPercentCross =
-        horizontal ? !std::isnan(child->percentHeight) : !std::isnan(child->percentWidth);
-    if (!std::isnan(absCross)) {
-      naturalCross[idx] = absCross;
-    } else if (hasPercentCross) {
-      naturalCross[idx] = PreferredCrossSize(context, horizontal, child);
-    } else if (child->wrap && child->layout != LayoutMode::None) {
-      float childMainForEstimate = isFlexChild[idx] ? childMainSizes[idx] : explicitMains[idx];
-      naturalCross[idx] = EstimateWrapNaturalCross(context, child, childMainForEstimate);
-    } else {
-      naturalCross[idx] = PreferredCrossSize(context, horizontal, child);
-    }
+    float main = isFlexChild[idx] ? childMainSizes[idx] : explicitMains[idx];
+    naturalCross[idx] = EstimateWrapChildCross(context, this, child, main);
   }
 
   // Fixed or parent-allocated cross resolves percentages directly against its inner size. A HUG
@@ -1210,8 +1156,16 @@ void Layer::performWrapContainerLayout(LayoutContext* context) {
   bool isSpaceArrangement = arrangement == Arrangement::SpaceBetween ||
                             arrangement == Arrangement::SpaceEvenly ||
                             arrangement == Arrangement::SpaceAround;
+  // Keep the natural extent for HUG refinement. Only positioning uses the spare cross space.
+  double distributedGap = 0.0;
+  if (lineArrangement == LineArrangement::SpaceBetween && lines.size() > 1) {
+    distributedGap = std::max(0.0, static_cast<double>(innerCross) - totalLinesCrossD) /
+                     static_cast<double>(lines.size() - 1);
+  }
   float crossOffset = paddingCrossStart;
-  for (const auto& line : lines) {
+  for (size_t lineIndex = 0; lineIndex < lines.size(); ++lineIndex) {
+    const auto& line = lines[lineIndex];
+    float lineStart = crossOffset + static_cast<float>(distributedGap * lineIndex);
     size_t visibleCount = line.count;
     float mainOffset = paddingMainStart;
     float extraGap = 0.0f;
@@ -1254,7 +1208,7 @@ void Layer::performWrapContainerLayout(LayoutContext* context) {
       size_t idx = indices[p];
       float childMain = childMainSizes[idx];
       float childCross = childCrossSizes[idx];
-      float crossPos = crossOffset;
+      float crossPos = lineStart;
       switch (this->alignment) {
         case Alignment::Start:
           break;

@@ -84,6 +84,7 @@
 #include "pagx/utils/Base64.h"
 #include "pagx/utils/ExporterUtils.h"
 #include "pagx/utils/ImageMime.h"
+#include "pagx/utils/WrapLayout.h"
 #include "pagx_xsd.h"
 #include "tgfx/core/ImageCodec.h"
 #include "tgfx/core/Pixmap.h"
@@ -1435,6 +1436,12 @@ static void DetectIneffectiveLayoutAttrs(const Layer* layer, bool parentHasLayou
                     "wrap has no effect without layout. "
                     "Fix: add layout=\"horizontal\" or layout=\"vertical\", or remove wrap");
     }
+    if (layer->lineArrangement != LineArrangement::Start) {
+      AddDiagnostic(
+          diagnostics, layer->sourceLine,
+          "lineArrangement has no effect without layout. "
+          "Fix: add layout=\"horizontal\" or layout=\"vertical\", or remove lineArrangement");
+    }
     if (!std::isnan(layer->lineGap)) {
       AddDiagnostic(diagnostics, layer->sourceLine,
                     "lineGap has no effect without layout. "
@@ -2598,29 +2605,11 @@ static void DetectContainerOverflow(const Layer* parentLayer,
         itemMains.push_back(std::isfinite(measured) ? measured : 0.0f);
       }
     }
-    std::vector<std::pair<size_t, size_t>> lines;
-    double usedItemsMain = 0.0;
-    size_t lineItemCount = 0;
-    double safeAvailableMain = static_cast<double>(std::max(0.0f, availableMain));
-    static constexpr double WRAP_MAIN_EPSILON = 1e-4;
-    for (size_t i = 0; i < itemMains.size(); i++) {
-      double itemMain = std::isfinite(itemMains[i]) ? static_cast<double>(itemMains[i]) : 0.0;
-      double nextMain =
-          usedItemsMain + static_cast<double>(parentLayer->gap) * lineItemCount + itemMain;
-      if (lines.empty() || nextMain > safeAvailableMain + WRAP_MAIN_EPSILON) {
-        lines.emplace_back(i, 1);
-        usedItemsMain = itemMain;
-        lineItemCount = 1;
-      } else {
-        lines.back().second += 1;
-        usedItemsMain += itemMain;
-        lineItemCount += 1;
-      }
-    }
+    auto lines = PartitionWrapLines(itemMains, parentLayer->gap, std::max(0.0f, availableMain));
     static constexpr float WRAP_TOLERANCE = 0.5f;
-    for (const auto& lineRange : lines) {
-      size_t start = lineRange.first;
-      size_t count = lineRange.second;
+    for (const auto& line : lines) {
+      size_t start = line.start;
+      size_t count = line.count;
       double lineSum = 0.0;
       for (size_t k = 0; k < count; k++) {
         lineSum += itemMains[start + k];

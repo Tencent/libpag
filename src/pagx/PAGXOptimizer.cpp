@@ -1432,7 +1432,9 @@ bool CanAbsorbFillingChild(const Layer* parent, const Layer* child,
   if (UsesOwnGeometryMask(parent)) {
     return false;  // glass masks with the parent's own geometry, which absorbing would grow
   }
-  if (parent->wrap || !std::isnan(parent->lineGap) || child->wrap || !std::isnan(child->lineGap)) {
+  if (parent->wrap || !std::isnan(parent->lineGap) ||
+      parent->lineArrangement != LineArrangement::Start || child->wrap ||
+      !std::isnan(child->lineGap) || child->lineArrangement != LineArrangement::Start) {
     return false;
   }
   if (!child->children.empty()) {
@@ -1499,6 +1501,7 @@ void AbsorbFillingChild(Layer* parent, Layer* child) {
   parent->layout = LayoutMode::None;
   parent->gap = 0.0f;
   parent->wrap = false;
+  parent->lineArrangement = LineArrangement::Start;
   parent->lineGap = NAN;
   parent->alignment = Alignment::Stretch;
   parent->arrangement = Arrangement::Start;

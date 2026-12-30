@@ -2336,10 +2336,7 @@ class LayerBuilderContext {
     if (it != _scaledPathCache.end()) {
       return it->second;
     }
-    auto path = ToTGFX(*pathData);
-    if (scale != 1.0f) {
-      path.transform(tgfx::Matrix::MakeScale(scale));
-    }
+    auto path = BuildScaledPath(pathData, scale);
     _scaledPathCache[key] = path;
     return path;
   }
@@ -2348,7 +2345,7 @@ class LayerBuilderContext {
     auto shapePath = tgfx::ShapePath::Make();
     float initialScale = node->renderScale(static_cast<const LayoutResult&>(*node));
     if (node->data != nullptr) {
-      shapePath->setPath(BuildScaledPath(node->data, initialScale));
+      shapePath->setPath(getScaledPath(node->data, initialScale));
     }
     shapePath->setReversed(node->reversed);
     // Install a point-channel target so an animated CSS clip-path (contour mask) can morph this
