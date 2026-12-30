@@ -36,15 +36,14 @@ class HTMLStaticImageRenderer {
   // Rasterizes a rounded rectangle (or 0-corner rectangle) filled with the given DiamondGradient.
   // `left/top/width/height` describe the rectangle in its enclosing layer's coordinate space;
   // the gradient's center/matrix are assumed to be in that same space. `radii` holds the
-  // per-corner radii in [top-left, top-right, bottom-right, bottom-left] order. `rasterScale`
-  // controls the output PNG's pixel density relative to CSS pixels (usually 2.0 for @2x output).
+  // per-corner radii in [top-left, top-right, bottom-right, bottom-left] order and `smoothness`
+  // is the shared corner smoothness in [0, 1]. `rasterScale` controls the output PNG's pixel
+  // density relative to CSS pixels (usually 2.0 for @2x output).
   // Returns the encoded PNG bytes on success; nullptr on any failure (no GL, surface creation,
   // encode).
-  static std::shared_ptr<tgfx::Data> RenderDiamondToPng(float left, float top, float width,
-                                                        float height,
-                                                        const std::array<float, 4>& radii,
-                                                        const DiamondGradient* gradient,
-                                                        float rasterScale);
+  static std::shared_ptr<tgfx::Data> RenderDiamondToPng(
+      float left, float top, float width, float height, const std::array<float, 4>& radii,
+      float smoothness, const DiamondGradient* gradient, float rasterScale);
 
   // Rasterizes an ellipse filled with the given DiamondGradient. Same coordinate conventions as
   // RenderDiamondToPng.
@@ -56,11 +55,9 @@ class HTMLStaticImageRenderer {
   // Rasterizes a rounded rectangle (or 0-corner rectangle) filled with the given ImagePattern.
   // Useful when tileMode is Repeat/Mirror (CSS background-image handles Decal adequately but
   // cannot reproduce Mirror, and its Repeat semantics differ from tgfx's matrix-based tiling).
-  static std::shared_ptr<tgfx::Data> RenderImagePatternToPng(float left, float top, float width,
-                                                             float height,
-                                                             const std::array<float, 4>& radii,
-                                                             const ImagePattern* pattern,
-                                                             float rasterScale);
+  static std::shared_ptr<tgfx::Data> RenderImagePatternToPng(
+      float left, float top, float width, float height, const std::array<float, 4>& radii,
+      float smoothness, const ImagePattern* pattern, float rasterScale);
 
   // Rasterizes an ellipse filled with the given ImagePattern.
   static std::shared_ptr<tgfx::Data> RenderImagePatternEllipseToPng(float left, float top,
