@@ -3,6 +3,7 @@ import '../utils/polyfills';
 import './babel';
 import { binding } from './binding';
 import * as types from '../types';
+import { createPAGInitError, isWasmFeatureSupported, UNSUPPORTED_WASM_MESSAGE } from '../utils/wasm-compat';
 import { WebAssemblyQueue } from '../utils/queue';
 import createPAG from '../wasm/libpag';
 import { clearDirectory } from './file-utils';
@@ -18,8 +19,11 @@ export interface moduleOption {
 /**
  * Initialize pag webassembly module.
  */
-const PAGInit = (moduleOption: moduleOption = {}): Promise<types.PAG> =>
-  createPAG(moduleOption)
+const PAGInit = (moduleOption: moduleOption = {}): Promise<types.PAG> => {
+  if (!isWasmFeatureSupported()) {
+    return Promise.reject(new Error(UNSUPPORTED_WASM_MESSAGE));
+  }
+  return createPAG(moduleOption)
     .then((module: types.PAG) => {
       binding(module);
       module.webAssemblyQueue = new WebAssemblyQueue();
@@ -29,8 +33,9 @@ const PAGInit = (moduleOption: moduleOption = {}): Promise<types.PAG> =>
     })
     .catch((error: any) => {
       console.error(error);
-      throw new Error('PAGInit fail! Please check .wasm file path valid.');
+      throw createPAGInitError(error);
     });
+};
 
 const clearCache = () => {
   return clearDirectory(MP4_CACHE_PATH);
