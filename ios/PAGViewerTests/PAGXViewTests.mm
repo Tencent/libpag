@@ -1437,6 +1437,42 @@ PAGXTheme* ThemeForTraits(UITraitCollection* traits) {
   }
 }
 
+// The default timeline follows the real time between display link ticks rather than the frame
+// duration the link reports, because a ProMotion display can report the duration of a faster
+// refresh rate than the one the link actually ticks at. The reported duration is shrunk here, so a
+// clock built on it would take many times the length of the timeline to reach the end.
+- (void)testTimelineFollowsTimeBetweenTicks {
+  constexpr NSTimeInterval onceDuration = 0.5;
+  [PAGXRenderTarget testSetDisplayLinkDuration:onceDuration / 300];
+  PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
+  view.contentScaleFactor = 1;
+  view.spec = [self onceSpec];
+  XCTestExpectation* firstFrame = [self expectationWithDescription:@"first frame"];
+  view.onFirstFrame = ^{
+    [firstFrame fulfill];
+  };
+  __block NSDate* endedAt = nil;
+  view.onPlaybackEnd = ^{
+    endedAt = [NSDate date];
+  };
+  @try {
+    [self.hostView addSubview:view];
+    [self waitForExpectations:@[ firstFrame ] timeout:10];
+    NSDate* startedAt = [NSDate date];
+    NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:onceDuration * 8];
+    while (endedAt == nil && deadline.timeIntervalSinceNow > 0) {
+      [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    XCTAssertNotNil(endedAt, @"The timeline did not reach its end in real time.");
+    if (endedAt != nil) {
+      XCTAssertLessThan([endedAt timeIntervalSinceDate:startedAt], onceDuration * 3,
+                        @"The timeline ran slower than real time.");
+    }
+  } @finally {
+    [PAGXRenderTarget testSetDisplayLinkDuration:0];
+  }
+}
+
 - (void)testAutoPlayOff {
   PAGXView* view = [[PAGXView alloc] initWithFrame:CGRectMake(0, 0, MotionWidth, MotionHeight)];
   view.contentScaleFactor = 1;

@@ -325,6 +325,50 @@ final class PAGXSwiftUIViewTests: XCTestCase {
         XCTAssertLessThan(first, 0.1, "The timeline skipped the opening after the first frame.")
     }
 
+    /// The default timeline follows the real time between display link ticks rather than the frame
+    /// duration the link reports, because a ProMotion display can report the duration of a faster
+    /// refresh rate than the one the link actually ticks at. The reported duration is shrunk here,
+    /// so a clock built on it would take many times the length of the timeline to reach the end.
+    func testTimelineFollowsTimeBetweenTicks() {
+        var firstFrames = 0
+        var endedAt: Date?
+        var errors: [String] = []
+        let state = PAGXPlaybackState(onPlaybackEnd: { endedAt = Date() })
+        let root = PAGXView(Self.onceSpec(),
+                            onFirstFrame: { firstFrames += 1 },
+                            onError: { code, message in
+                                errors.append(String(code) + ":" + message)
+                            })
+            .playback(state)
+            .frame(width: OnceWidth, height: OnceHeight)
+        Self.setDisplayLinkDuration(OnceDuration / 300)
+        defer { Self.setDisplayLinkDuration(0) }
+        _ = hostInWindow(root, frame: CGRect(x: 0, y: 0, width: OnceWidth, height: OnceHeight))
+        awaitFirstFrame(firstFrames: { firstFrames }, errorText: { errors.joined(separator: ",") })
+        let startedAt = Date()
+        let deadline = Date(timeIntervalSinceNow: OnceDuration * 8)
+        while endedAt == nil && Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+        guard let ended = endedAt else {
+            return XCTFail("The timeline did not reach its end in real time.")
+        }
+        XCTAssertLessThan(ended.timeIntervalSince(startedAt), OnceDuration * 3,
+                          "The timeline ran slower than real time.")
+    }
+
+    /// The display link duration override lives on the render target, which the framework does not
+    /// export, so it is reached through the Objective-C runtime.
+    private static func setDisplayLinkDuration(_ duration: TimeInterval) {
+        typealias Setter = @convention(c) (AnyClass, Selector, TimeInterval) -> Void
+        let selector = NSSelectorFromString("testSetDisplayLinkDuration:")
+        guard let targetClass = NSClassFromString("PAGXRenderTarget"),
+              let method = class_getClassMethod(targetClass, selector) else {
+            return XCTFail("The render target has no display link duration override.")
+        }
+        unsafeBitCast(method_getImplementation(method), to: Setter.self)(targetClass, selector, duration)
+    }
+
     // MARK: - Samples
 
     /// The repository root, derived from the path of this file.

@@ -42,6 +42,7 @@
 
 static std::atomic<bool> testForceTargetCreationFailure{false};
 static std::atomic<int64_t> testFirstFrameDelayMs{0};
+static std::atomic<int64_t> testDisplayLinkDurationUs{0};
 
 #ifdef TGFX_USE_METAL
 #include "platform/cocoa/pagx/MetalLayerDrawable.h"
@@ -185,6 +186,10 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   BOOL _firstFrameDelivered;
   double _firstFrameProgress;
   double _firstAdvanceProgress;
+  BOOL _advancedSinceFirstFrame;
+  // The timestamp of the previous display link tick, or 0 when the link has just started. Only
+  // touched on the main thread.
+  CFTimeInterval _lastTickTimestamp;
   // Whether the view that owns this target is visible. A target that is not visible neither
   // advances nor draws, and a memory warning releases its window surface and keeps its scene. The
   // flag is written as soon as the view reports it, so frames that are already queued on the render
@@ -451,6 +456,7 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     self->_firstFrameDelivered = NO;
     self->_firstFrameProgress = -1;
     self->_firstAdvanceProgress = -1;
+    self->_advancedSinceFirstFrame = NO;
     [self drawIfNeeded];
     if (self->_playing) {
       [self startDisplayLink];
@@ -799,6 +805,11 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
   testFirstFrameDelayMs.store(milliseconds > 0 ? milliseconds : 0);
 }
 
++ (void)testSetDisplayLinkDuration:(NSTimeInterval)seconds {
+  auto microseconds = static_cast<int64_t>(seconds * 1000000.0);
+  testDisplayLinkDurationUs.store(microseconds > 0 ? microseconds : 0);
+}
+
 + (NSTimeInterval)testFirstFrameDelay {
   return static_cast<NSTimeInterval>(testFirstFrameDelayMs.load()) / 1000.0;
 }
@@ -960,6 +971,7 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
 
 - (void)handleDisplayLink:(CADisplayLink*)link {
   if (pagx::PAGXRuntime::Get().isBackgrounded()) {
+    _lastTickTimestamp = 0;
     return;
   }
   // A render-queue task that saw the target playing can start the link after the host paused it,
@@ -969,7 +981,19 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     [self stopDisplayLink];
     return;
   }
-  auto delta = static_cast<int64_t>(link.duration * 1000000.0);
+  auto frameDuration = static_cast<int64_t>(link.duration * 1000000.0);
+  auto testDuration = testDisplayLinkDurationUs.load();
+  if (testDuration > 0) {
+    frameDuration = testDuration;
+  }
+  // The timeline follows the real time between ticks rather than link.duration: on a ProMotion
+  // display the link can report the duration of a faster refresh rate than the one it actually
+  // ticks at (1/120 s while it ticks at 60 Hz right after launch), which would play at half speed.
+  auto delta = frameDuration;
+  if (_lastTickTimestamp > 0 && link.timestamp > _lastTickTimestamp) {
+    delta = static_cast<int64_t>((link.timestamp - _lastTickTimestamp) * 1000000.0);
+  }
+  _lastTickTimestamp = link.timestamp;
   dispatch_async(pagx::PAGXRuntime::Get().renderQueue(), ^{
     if (pagx::PAGXRuntime::Get().isBackgrounded() || !self->_visible) {
       return;
@@ -978,13 +1002,22 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     // frame has been drawn do not advance the timeline.
     if (self->_advances && self->_scene != nullptr && self->_surface != nullptr &&
         self->_firstFrameDelivered) {
+      // The first advance after the first frame is at most one frame interval, so the time the
+      // first draw took is not counted as animation time.
+      auto advance = delta;
+      if (!self->_advancedSinceFirstFrame) {
+        self->_advancedSinceFirstFrame = YES;
+        if (advance > frameDuration) {
+          advance = frameDuration;
+        }
+      }
       // PAGScene::advanceAndApply() only drives the animations that play automatically inside
       // compositions; the top-level default timeline has to be advanced by its host. It runs first
       // because the scene derives its time-locked mounts from the default timeline's clock.
       auto scaled =
-          static_cast<int64_t>(static_cast<double>(delta) * self->_scene->timeStretchRate());
+          static_cast<int64_t>(static_cast<double>(advance) * self->_scene->timeStretchRate());
       auto ended = self->_playback.advanceTimeline(self->_scene, scaled);
-      self->_scene->advanceAndApply(delta);
+      self->_scene->advanceAndApply(advance);
       if (self->_firstAdvanceProgress < 0) {
         self->_firstAdvanceProgress = TimelineProgress(self->_scene);
       }
@@ -1023,9 +1056,13 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     return;
   }
   if (_displayLink != nil) {
-    _displayLink.paused = NO;
+    if (_displayLink.paused) {
+      _lastTickTimestamp = 0;
+      _displayLink.paused = NO;
+    }
     return;
   }
+  _lastTickTimestamp = 0;
   _displayLinkProxy = [[PAGXDisplayLinkProxy alloc] init];
   _displayLinkProxy.target = self;
   _displayLink = [CADisplayLink displayLinkWithTarget:_displayLinkProxy
@@ -1041,8 +1078,10 @@ NSArray<PAGXRenderTarget*>* AllTargetsSnapshot() {
     [_displayLink invalidate];
     _displayLink = nil;
     _displayLinkProxy = nil;
+    _lastTickTimestamp = 0;
   } else {
     dispatch_async(dispatch_get_main_queue(), ^{
+      self->_lastTickTimestamp = 0;
       [self->_displayLink invalidate];
       self->_displayLink = nil;
       self->_displayLinkProxy = nil;

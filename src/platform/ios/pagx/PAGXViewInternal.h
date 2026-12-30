@@ -119,6 +119,12 @@ NS_ASSUME_NONNULL_BEGIN
  */
 + (void)testSetForceTargetCreationFailure:(BOOL)force;
 
+/**
+ * Makes every display link report the given frame duration from now on (0 = the duration the link
+ * reports), so that a test can check that the default timeline does not advance by it.
+ */
++ (void)testSetDisplayLinkDuration:(NSTimeInterval)seconds;
+
 @end
 
 /**
