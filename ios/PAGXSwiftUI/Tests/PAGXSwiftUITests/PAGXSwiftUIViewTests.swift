@@ -38,6 +38,10 @@ private let MoverEndX = 315
 private let MoverRowY = 100
 private let Mover: UInt32 = 0xFFFF3B30
 private let White: UInt32 = 0xFFFFFFFF
+// values.pag paints red, green and blue squares along its top row and a square filled with a blue
+// image pattern below the red one, each 40 by 40.
+private let ValuesSize: CGFloat = 160
+private let Blue: UInt32 = 0xFF0000FF
 
 /// Holds the value the test writes into the component, so that changing it recomposes the view.
 private final class BrandModel: ObservableObject {
@@ -357,6 +361,37 @@ final class PAGXSwiftUIViewTests: XCTestCase {
                           "The timeline ran slower than real time.")
     }
 
+    /// A snapshot of an asset that fills a shape with an image pattern renders in a test bundle
+    /// without a host app, where the simulator GPU cannot read the render target while drawing.
+    func testSnapshotWithImagePattern() {
+        var firstFrames = 0
+        var errors: [String] = []
+        let root = PAGXView(Self.valuesSpec(),
+                            onFirstFrame: { firstFrames += 1 },
+                            onError: { code, message in
+                                errors.append(String(code) + ":" + message)
+                            })
+            .frame(width: ValuesSize, height: ValuesSize)
+        let controller = hostInWindow(root, frame: CGRect(x: 0, y: 0, width: ValuesSize, height: ValuesSize))
+        awaitFirstFrame(firstFrames: { firstFrames }, errorText: { errors.joined(separator: ",") })
+        guard let island = Self.findIsland(in: controller.view) else {
+            return XCTFail("The hosted view has no island.")
+        }
+        let snapshot = island.snapshotFull(false)
+        guard let width = snapshot.cgImage?.width, let pixels = Self.rgba(from: snapshot) else {
+            return XCTFail("The snapshot has no pixels.")
+        }
+        let scale = Int((CGFloat(width) / ValuesSize).rounded())
+        XCTAssertEqual(Self.color(of: pixels, x: 20 * scale, y: 20 * scale, width: width), Red,
+                       "The color square is wrong.")
+        XCTAssertEqual(Self.color(of: pixels, x: 60 * scale, y: 20 * scale, width: width), Green,
+                       "The alpha square is wrong.")
+        XCTAssertEqual(Self.color(of: pixels, x: 100 * scale, y: 20 * scale, width: width), Blue,
+                       "The visible square is wrong.")
+        XCTAssertEqual(Self.color(of: pixels, x: 20 * scale, y: 60 * scale, width: width), Blue,
+                       "The image pattern square is wrong.")
+    }
+
     /// The display link duration override lives on the render target, which the framework does not
     /// export, so it is reached through the Objective-C runtime.
     private static func setDisplayLinkDuration(_ duration: TimeInterval) {
@@ -392,6 +427,23 @@ final class PAGXSwiftUIViewTests: XCTestCase {
                         bundle: bundle,
                         fallback: [slice],
                         size: CGSize(width: ThemeWidth, height: ThemeHeight),
+                        scroll: .disabled,
+                        requires: [],
+                        hotspots: [],
+                        slots: [],
+                        themeFields: [:])
+    }
+
+    private static func valuesSpec() -> PAGXSpec {
+        let bundle = Bundle(path: repositoryPath("resources/pagx/pagxview"))
+        XCTAssertNotNil(bundle)
+        let slice = PAGXFallbackSlice(resource: "values.png",
+                                      rect: CGRect(x: 0, y: 0, width: ValuesSize, height: ValuesSize))
+        return PAGXSpec(asset: "values.pag",
+                        subdirectory: nil,
+                        bundle: bundle,
+                        fallback: [slice],
+                        size: CGSize(width: ValuesSize, height: ValuesSize),
                         scroll: .disabled,
                         requires: [],
                         hotspots: [],
@@ -562,14 +614,18 @@ final class PAGXSwiftUIViewTests: XCTestCase {
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
             return nil
         }
-        context.translateBy(x: 0, y: CGFloat(height))
-        context.scaleBy(x: 1, y: -1)
+        // A bitmap context stores its top row first, so drawing the image unflipped already gives a
+        // top-left origin.
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
         return bytes
     }
 
     private static func color(of pixels: [UInt8], at point: Int, width: Int) -> UInt32 {
-        let index = (point * width + point) * 4
+        return color(of: pixels, x: point, y: point, width: width)
+    }
+
+    private static func color(of pixels: [UInt8], x: Int, y: Int, width: Int) -> UInt32 {
+        let index = (y * width + x) * 4
         guard index + 3 < pixels.count else {
             return 0
         }
