@@ -41,9 +41,9 @@ class PAGAudioReader : public QThread {
   std::shared_ptr<PAGAudioSample> readNextSample();
 
   Q_SIGNAL void sendData(std::shared_ptr<PAGAudioSample>);
-  Q_SIGNAL void audioTimeChanged(int64_t time);
+  Q_SIGNAL void audioTimeChanged(int64_t time, quint64 generation);
 
-  Q_SLOT void onPAGProgressChanged(int64_t progress);
+  Q_SLOT void onPAGProgressChanged(int64_t progress, quint64 generation);
   Q_SLOT void onSetIsPlaying(bool isPlaying);
   Q_SLOT void onSetComposition(std::shared_ptr<PAGComposition> newComposition);
 
@@ -67,6 +67,7 @@ class PAGAudioReader : public QThread {
   int64_t lastTime = 0;
   int64_t lastSampleTime = INT64_MAX;
   int64_t currentProgress = 0;
+  quint64 currentGeneration = 0;
   std::shared_ptr<AudioReader> audioReader = nullptr;
   std::shared_ptr<PAGAudioRender> audioRender = nullptr;
   std::shared_ptr<PAGComposition> composition = nullptr;
