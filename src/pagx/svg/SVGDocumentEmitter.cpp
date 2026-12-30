@@ -3738,7 +3738,8 @@ struct SVGDocumentEmitter::SharedVectorCopyCountHost {
   std::shared_ptr<PAGXDocument>* storage = nullptr;
   size_t totalGeometries = 0;
   size_t totalStyles = 0;
-  size_t totalBindings = 0;
+  size_t maxCopyBindings = 0;
+  size_t maxCopyStyles = 0;
   size_t totalPoints = 0;
   bool unsupported = false;
   bool failed = false;
@@ -3770,6 +3771,7 @@ struct SVGDocumentEmitter::SharedVectorCopyCountHost {
     }
     totalGeometries += geometries.size();
     totalStyles += styles.size();
+    size_t copyBindings = 0;
     for (const auto& style : styles) {
       const auto styleIt = builder->elementsById.find(style.styleId);
       if (styleIt == builder->elementsById.end() || styleIt->second == nullptr) {
@@ -3781,16 +3783,15 @@ struct SVGDocumentEmitter::SharedVectorCopyCountHost {
         unsupported = true;
         return false;
       }
-      const float styleOpacity = style.opacity * (copy.hasRepeat ? copy.copyAlpha : 1.0f);
+      const float styleOpacity = copy.mapOpacity(style.opacity);
       if (!std::isfinite(styleOpacity)) {
         unsupported = true;
         return false;
       }
-      if (style.bindings.size() > std::numeric_limits<size_t>::max() - totalBindings) {
+      if (!SharedVectorCheckedAdd(copyBindings, style.bindings.size(), &copyBindings)) {
         failed = true;
         return false;
       }
-      totalBindings += style.bindings.size();
       const bool strokeStyle = styleType == NodeType::Stroke &&
                                static_cast<const Stroke*>(styleIt->second)->width > 0.0f;
       for (const auto& binding : style.bindings) {
@@ -3799,8 +3800,7 @@ struct SVGDocumentEmitter::SharedVectorCopyCountHost {
           unsupported = true;
           return false;
         }
-        if (copy.hasRepeat && !SharedVectorIsFiniteVectorMatrix(tgfx::vector::ComposeMatrix(
-                                  copy.copyMatrix, binding.finalMatrix))) {
+        if (copy.hasRepeat && !SharedVectorIsFiniteVectorMatrix(copy.mapMatrix(binding.finalMatrix))) {
           unsupported = true;
           return false;
         }
@@ -3903,12 +3903,15 @@ struct SVGDocumentEmitter::SharedVectorCopyCountHost {
         convertedPathCache->emplace(std::move(recipeKey), cache);
       }
     }
+    maxCopyBindings = std::max(maxCopyBindings, copyBindings);
+    maxCopyStyles = std::max(maxCopyStyles, styles.size());
     return true;
   }
 };
 
 struct SVGDocumentEmitter::SharedVectorCopyEmitHost {
   SVGDocumentEmitter* emitter = nullptr;
+  size_t maxCopyBindings = 0;
   const SharedVectorScopeBuilder* builder = nullptr;
   const std::unordered_map<uint64_t, size_t>* baseInstanceIndices = nullptr;
   const std::map<SharedVectorRecipeKey, SharedVectorPathCache>* convertedPathCache = nullptr;
@@ -3929,6 +3932,7 @@ struct SVGDocumentEmitter::SharedVectorCopyEmitHost {
       return false;
     }
     std::vector<AccumulatedGeometry> accumulator = {};
+    accumulator.reserve(maxCopyBindings);
     std::vector<PendingOutput> pendingOutputs = {};
     pendingOutputs.reserve(styles.size());
     for (const auto& style : styles) {
@@ -3946,7 +3950,7 @@ struct SVGDocumentEmitter::SharedVectorCopyEmitHost {
         failed = true;
         return false;
       }
-      const float styleOpacity = style.opacity * (copy.hasRepeat ? copy.copyAlpha : 1.0f);
+      const float styleOpacity = copy.mapOpacity(style.opacity);
       if (!std::isfinite(styleOpacity)) {
         failed = true;
         return false;
@@ -3965,10 +3969,7 @@ struct SVGDocumentEmitter::SharedVectorCopyEmitHost {
           return false;
         }
         const auto& record = recordIt->second;
-        tgfx::vector::Matrix finalMatrix = binding.finalMatrix;
-        if (copy.hasRepeat) {
-          finalMatrix = tgfx::vector::ComposeMatrix(copy.copyMatrix, finalMatrix);
-        }
+        const auto finalMatrix = copy.mapMatrix(binding.finalMatrix);
         if (!SharedVectorIsFiniteVectorMatrix(finalMatrix) ||
             !SharedVectorIsFiniteVectorMatrix(binding.bindingMatrix)) {
           failed = true;
@@ -4186,9 +4187,11 @@ bool SVGDocumentEmitter::writeSharedVectorScope(XMLBuilder& out,
     size_t accumulatorBytes = 0;
     size_t pendingBytes = 0;
     size_t workingBytes = 0;
-    if (!SharedVectorCheckedMul(countHost.totalBindings, sizeof(AccumulatedGeometry),
+    // These buffers are rebuilt and released for each copy. Generated output and geometry points
+    // are still charged across all copies.
+    if (!SharedVectorCheckedMul(countHost.maxCopyBindings, sizeof(AccumulatedGeometry),
                                 &accumulatorBytes) ||
-        !SharedVectorCheckedMul(countHost.totalStyles, sizeof(PendingOutput), &pendingBytes) ||
+        !SharedVectorCheckedMul(countHost.maxCopyStyles, sizeof(PendingOutput), &pendingBytes) ||
         !SharedVectorCheckedAdd(accumulatorBytes, pendingBytes, &workingBytes)) {
       reportSharedVectorScopeFailure();
       return true;
@@ -4213,6 +4216,7 @@ bool SVGDocumentEmitter::writeSharedVectorScope(XMLBuilder& out,
   XMLBuilder staged(true, _indentSpaces, 0, 4096, xmlBudget);
   SharedVectorCopyEmitHost emitHost = {};
   emitHost.emitter = this;
+  emitHost.maxCopyBindings = countHost.maxCopyBindings;
   emitHost.builder = &builder;
   emitHost.baseInstanceIndices = &baseInstanceIndices;
   emitHost.convertedPathCache = &convertedPathCache;
