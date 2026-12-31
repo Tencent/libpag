@@ -26,8 +26,11 @@
 #include "pagx/PAGXExporter.h"
 #include "pagx/PAGXImporter.h"
 #include "pagx/html/d2c/D2CConverter.h"
+#include "pagx/nodes/BackgroundBlurStyle.h"
+#include "pagx/nodes/ColorStop.h"
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Fill.h"
+#include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/nodes/TextBox.h"
@@ -886,6 +889,74 @@ CLI_TEST(PAGXHTMLD2CTest, DashedLineUsesAVectorInsideItsZeroHeightSlot) {
   auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
                                            pagx::HTMLOutputMode::FullDocument, options);
   EXPECT_NE(html.substr(0, html.find("</style>")).find("height:0.5px"), std::string::npos);
+}
+
+CLI_TEST(PAGXHTMLD2CTest, BoundedScalePropagatesOpaquePaintIntoFixedGroups) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="1000" height="300">
+    <Layer id="board" data-node-type="15" width="1000" height="300" layout="horizontal">
+      <Layer id="behind" layout="horizontal" x="40" includeInLayout="false" width="100" height="90">
+        <Rectangle size="100,90" position="50,45"/><Fill color="#334455"/>
+        <Layer id="inside" includeInLayout="false" x="16" y="8"><Rectangle size="16,16" position="8,8"/>
+          <Fill color="#FF0000"/></Layer>
+        <Layer id="edge" includeInLayout="false" x="8" y="40"><Rectangle size="12,12" position="6,6"/>
+          <Fill color="#00FF00"/></Layer>
+        <Layer id="outside" includeInLayout="false" x="80" y="30"><Rectangle size="10,10" position="5,5"/>
+          <Fill color="#123456"/></Layer>
+        <Layer id="bound" includeInLayout="false" x="34" y="12"><Rectangle size="10,10" position="5,5"/>
+          <Fill color="#334455" data-css-color="var(--dynamic)"/></Layer>
+        <Layer id="button" includeInLayout="false" x="36" y="32" data-action="open"><Rectangle size="10,10"
+          position="5,5"/><Fill color="#555555"/></Layer>
+      </Layer>
+      <Layer id="front" width="64" height="64" x="48" includeInLayout="false">
+        <Rectangle id="cover" size="64,64" position="32,32"/>
+        <Fill><LinearGradient startPoint="0,0" endPoint="1,1">
+          <ColorStop offset="0" color="#778899"/><ColorStop id="stop" offset="1" color="#000000"/>
+        </LinearGradient></Fill>
+      </Layer>
+    </Layer></pagx>)xml");
+  ASSERT_TRUE(doc);
+  auto request = pagx::HTMLExportRequest::D2C();
+  auto check = [&](float scale, bool removed) {
+    // Each case edits the authoring fields. HTML export reuses an already resolved layout.
+    doc->applyLayout();
+    pagx::HTMLD2CReport report;
+    auto html = pagx::HTMLExporter::ToHTML(*doc, ProjectPath::Absolute("test/out/CullInsets"),
+        pagx::HTMLOutputMode::Fragment, request, {scale}, &report, nullptr);
+    auto split = html.find("<template data-pagx-source-map");
+    ASSERT_NE(split, std::string::npos);
+    auto live = html.substr(0, split);
+    EXPECT_EQ(report.occluded, removed ? 1u : 0u);
+    EXPECT_EQ(live.find("data-node-id=\"inside\"") == std::string::npos, removed);
+    EXPECT_EQ(html.find("data-pagx-omitted=\"covered\"", split) != std::string::npos, removed);
+    for (auto id : {"edge", "outside", "bound", "button", "behind", "front"})
+      EXPECT_NE(live.find(std::string("data-node-id=\"") + id + "\""), std::string::npos) << id;
+  };
+  check(0, false);
+  check(0.24f, false);
+  check(0.25f, true);
+  auto* inside = doc->findNode<pagx::Layer>("inside");
+  ASSERT_TRUE(inside);
+  inside->includeInLayout = true;
+  check(1, false);
+  inside->includeInLayout = false;
+  auto* cover = doc->findNode<pagx::Rectangle>("cover");
+  ASSERT_TRUE(cover);
+  cover->size.width = 8;
+  check(1, false);
+  cover->size.width = 64;
+  check(1, true);
+  auto* stop = doc->findNode<pagx::ColorStop>("stop");
+  ASSERT_TRUE(stop);
+  stop->customData["css-color"] = "var(--cover)";
+  check(1, false);
+  stop->customData.clear();
+  stop->color.alpha = 0.5f;
+  check(1, false);
+  stop->color.alpha = 1;
+  auto* front = doc->findNode<pagx::Layer>("front");
+  ASSERT_TRUE(front);
+  front->styles.push_back(doc->makeNode<pagx::BackgroundBlurStyle>());
+  check(1, false);
 }
 
 CLI_TEST(PAGXHTMLD2CTest, TextStrokeOverlayDoesNotDuplicateEditableSpans) {

@@ -331,8 +331,7 @@ void Converter::cull(const Layer* root) {
     bool flowParent = l && (l->layout != LayoutMode::None || !Metadata(l, "stack-mode").empty());
     for (size_t j = 1; j < children.size(); ++j) {
       auto* upper = children[j];
-      if (!visible(upper) || backdrop(upper) || maskContents.count(upper) ||
-          (flowParent && FlowItem(upper))) continue;
+      if (!visible(upper) || maskContents.count(upper) || (flowParent && FlowItem(upper))) continue;
       const auto m = placement(upper);
       // Flex may reproduce a design placement in the browser instead of the stored transform.
       if (design && m != BuildLayerMatrix(upper)) continue;
@@ -347,6 +346,13 @@ void Converter::cull(const Layer* root) {
         clip = {0, 0, l->width, l->height};
       bool clipped = clip.width > 0 && clip.height > 0;
       bool coversViewport = clipped && Contains(area, clip);
+      // Even a fully opaque background is not a barrier to descendants sampling the backdrop.
+      if (backdrop(upper)) {
+        if (coversViewport && !upper->children.empty())
+          coverageNotes.push_back("kept preceding layers under " + upper->id +
+                                  " (backdrop sampling or blend)");
+        continue;
+      }
       for (size_t i = j; i > 0; --i) {
         auto* lower = children[i - 1];
         if (!visible(lower)) continue;
@@ -354,6 +360,15 @@ void Converter::cull(const Layer* root) {
         if (lower == root || HasInteraction(lower) || sourceParents.at(lower) == lower ||
             maskContents.count(lower) || lower->hasConstraints() || (flowParent && FlowItem(lower)))
           continue;
+        const bool boundedPair = options.fit != HTMLD2CFit::None && minimumScale > 0 &&
+                                 grid != PixelGrid::UnknownScale && i == j &&
+                                 !lower->composition && !upper->composition && !HasInteraction(upper) &&
+                                 !lower->mask && !upper->mask;
+        // The whole group may extend outside the cover. Defer its individual paints to the
+        // final CSS tree, where we can check their positions without changing layout inference.
+        if (boundedPair && !lower->children.empty()) {
+          candidates.emplace(lower, CoverageCandidate{upper, std::nullopt});
+        }
         auto extent = coversViewport ? std::optional<Rect>(clip) : painted(lower);
         if (!extent) continue;
         auto box = *extent;
@@ -366,10 +381,7 @@ void Converter::cull(const Layer* root) {
         if (options.fit == HTMLD2CFit::None && Covers(area, box, grid)) {
           marks.insert(lower);
         } else if (!marks.count(lower) && retained.emplace(lower, coverageNotes.size()).second) {
-          if (options.fit != HTMLD2CFit::None && minimumScale > 0 && grid != PixelGrid::UnknownScale &&
-              i == j && lower->children.empty() && upper->children.empty() &&
-              !lower->composition && !upper->composition && Cover(lower) &&
-              !HasInteraction(upper) && !lower->mask && !upper->mask) {
+          if (boundedPair && lower->children.empty() && Cover(lower)) {
             candidates.emplace(lower, CoverageCandidate{upper, coverageNotes.size()});
           }
           std::string reason = options.fit != HTMLD2CFit::None ? "responsive fit"
@@ -405,51 +417,88 @@ void Converter::cull(const Layer* root) {
   occluded = std::move(marks);
 }
 
-// Validate the actual CSS boxes after layout, folding and semantic annotation. Restrict this
-// optimization to adjacent, independent solid rectangles sharing one raster transform. Removing
-// a layer before inference can change the layout, even when the layer paints no visible pixels.
+// Only follow fixed CSS translations. A wrapper can have visible paint of its own even if
+// some descendants are covered. Never drop the wrapper or a slot that participates in flow.
 void Converter::cullScaled(D2CNode& parent) {
   if (!parent.instances.empty() || !parent.transform.empty() || !parent.blend.empty() ||
-      parent.paint.count("filter") || parent.paint.count("backdrop-filter"))
+      parent.paint.count("filter") || parent.paint.count("backdrop-filter") || parent.boundedColumn)
     return;
-  auto solid = [](const D2CNode& n) {
+  auto fixed = [](const D2CNode& n) {
     const auto& r = n.box;
-    return n.source && n.kind == Kind::Shape && !n.flow && !n.staticAnchor && !n.backgroundLayer &&
-           !n.partialLayerPaint && n.instances.empty() && !n.componentSource &&
-           n.component.empty() && !n.inkBounds && n.transform.empty() && n.blend.empty() &&
-           n.opacity == 1 && !n.clip && n.paint.size() == 1 && n.paint.count("background") &&
-           n.paint.at("background").find('#') == 0 && r.width >= 1 && r.height >= 1 &&
-           PixelAligned(r.x) && PixelAligned(r.y) && PixelAligned(r.width) &&
-           PixelAligned(r.height);
+    if (n.layout && (n.inferred || std::any_of(n.children.begin(), n.children.end(),
+                                               [](const auto& child) {
+                                                 return child.flow || child.staticAnchor;
+                                               })))
+      return false;
+    return n.source && !n.flow && !n.staticAnchor && !n.backgroundLayer && !n.partialLayerPaint &&
+           n.instances.empty() && !n.componentSource && n.component.empty() && !n.inkBounds &&
+           n.transform.empty() && n.blend.empty() && !n.semanticContext && n.tag.empty() &&
+           !n.source->mask && !n.source->composition && !n.source->hasConstraints() &&
+           !HasInteraction(n.source) && !HasLayer3DTransform(n.source) &&
+           n.source->filters.empty() && n.source->styles.empty() &&
+           n.widthType == Sizing::Fixed && n.heightType == Sizing::Fixed &&
+           r.width >= 1 && r.height >= 1 && PixelAligned(r.x) && PixelAligned(r.y) &&
+           PixelAligned(r.width) && PixelAligned(r.height);
+  };
+  // Cover checks the actual source, including all gradient stops and theme bindings. Check
+  // the emitted style separately: no rounded corners, outlines, masks or split paint phases.
+  auto rectangle = [&](const D2CNode& n) {
+    if (n.opacity != 1 || n.paint.size() != 1 || !n.paint.count("background") ||
+        n.paint.at("background").empty())
+      return false;
+    // An explicit layer size may be larger than its painted rectangle.
+    auto cover = Cover(n.source);
+    return cover && *cover == localBounds(n.source) && cover->width == n.box.width &&
+           cover->height == n.box.height;
+  };
+  auto removeCovered = [&](std::vector<D2CNode>& nodes) {
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
+                               [&](const auto& n) { return n.source && occluded.count(n.source); }),
+                nodes.end());
   };
   auto& nodes = parent.children;
   for (auto& child : nodes)
     if (!child.children.empty()) cullScaled(child);
   for (size_t i = 1; i < nodes.size(); ++i) {
-    const auto& lower = nodes[i - 1];
+    auto& lower = nodes[i - 1];
     const auto& upper = nodes[i];
     auto it = candidates.find(lower.source);
     if (it == candidates.end() || it->second.upper != upper.source ||
-        lower.sourceParent != upper.sourceParent || !solid(lower) || !solid(upper))
+        lower.sourceParent != upper.sourceParent || !fixed(upper) || !rectangle(upper) ||
+        (upper.kind != Kind::Shape && upper.kind != Kind::Box))
       continue;
-    const auto& a = lower.box;
-    const auto& b = upper.box;
-    auto inset = std::min({a.x - b.x, a.y - b.y, Right(b) - Right(a), Bottom(b) - Bottom(a)});
-    // Reserve one pixel for fractional edge coverage and one for compositing the scaled page.
-    // A high device scale cannot improve the pre-composite design grid.
-    if (inset * static_cast<double>(std::min(1.f, minimumScale)) < 2) {
-      coverageNotes[it->second.note] +=
-          " insufficient raster margin at scale " + Number(minimumScale, 6);
-      continue;
-    }
-    occluded.insert(lower.source);
-    coverageNotes[it->second.note] = "covered " + lower.sourceId + " under " + upper.sourceId +
-                                     " (inset " + Number(inset) + ", minimum raster scale " +
-                                     Number(minimumScale, 6) + ")";
+    const auto& note = it->second.note;
+    auto visit = [&](auto& self, D2CNode& n, Rect cover) -> void {
+      if (!fixed(n)) return;
+      const auto& a = n.box;
+      if (n.kind == Kind::Box) {
+        if (!n.paint.empty() && !rectangle(n)) return;
+        cover.x -= a.x;
+        cover.y -= a.y;
+        // Never mark a shared definition or an instance-expanded paint by source pointer.
+        for (auto& child : n.children)
+          if (child.sourceParent == n.source) self(self, child, cover);
+        removeCovered(n.children);
+        return;
+      }
+      if (n.kind != Kind::Shape || !n.source->children.empty() || !rectangle(n)) return;
+      auto inset = std::min({a.x - cover.x, a.y - cover.y, Right(cover) - Right(a),
+                             Bottom(cover) - Bottom(a)});
+      // Leave one pixel for fractional edge coverage and another for compositing the scaled page.
+      if (inset * static_cast<double>(std::min(1.f, minimumScale)) < 2) {
+        if (note)
+          coverageNotes[*note] += " insufficient raster margin at scale " + Number(minimumScale, 6);
+        return;
+      }
+      occluded.insert(n.source);
+      auto message = "covered " + n.sourceId + " under " + upper.sourceId + " (inset " +
+                     Number(inset) + ", minimum raster scale " + Number(minimumScale, 6) + ")";
+      if (note) coverageNotes[*note] = std::move(message);
+      else coverageNotes.push_back(std::move(message));
+    };
+    visit(visit, lower, upper.box);
   }
-  nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
-                             [&](const auto& n) { return n.source && occluded.count(n.source); }),
-              nodes.end());
+  removeCovered(nodes);
 }
 
 // A real design layer can also be named __clip. Only an anonymous viewport with a sibling

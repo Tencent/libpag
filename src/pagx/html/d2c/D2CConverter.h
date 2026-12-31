@@ -115,7 +115,7 @@ class Converter {
   float minimumScale = 0;
   struct CoverageCandidate {
     const Layer* upper = nullptr;
-    size_t note = 0;
+    std::optional<size_t> note = {};
   };
   std::unordered_map<const Layer*, CoverageCandidate> candidates = {};
   bool design = false;
