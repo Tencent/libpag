@@ -601,6 +601,55 @@ CLI_TEST(PAGXHTMLD2CTest, MissingWebFallbackUsesEachPaintAndPreservesDeclaration
             std::string::npos);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, SmoothedStrokeUsesTheHuggingHostOutline) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="240" height="120">
+    <Layer data-node-type="15" width="240" height="120" layout="vertical" alignment="start">
+      <Layer id="cta" height="32" data-cocraft-width-size-type="hug">
+        <Path data-size="82,32" data-corner-smoothing="1" data-corner-radius="8"
+          data="M0 16C0 8.49 -0.0234 4.71 2.34 2.34C4.71 -0.0234 8.49 0 16 0H66
+          C73.51 0 77.29 -0.0234 79.66 2.34C82.0234 4.71 82 8.49 82 16
+          C82 23.51 82.0234 27.29 79.66 29.66C77.29 32.0234 73.51 32 66 32H16
+          C8.49 32 4.71 32.0234 2.34 29.66C-0.0234 27.29 0 23.51 0 16Z"/>
+        <Stroke color="#DEDEDE" align="inside"/>
+        <Layer name="__layout" layout="horizontal" padding="0,20" alignment="center"
+               arrangement="center" left="0" right="0" top="0" bottom="0">
+          <Layer width="42" height="22"><Text text="Action"/></Layer>
+        </Layer>
+      </Layer>
+      <Layer width="82" height="32">
+        <Path data-size="82,32" data-corner-radius="8" data-corner-smoothing="1"
+              data="M0 16L41 0L82 16L41 32Z"/>
+        <Stroke color="#DEDEDE" align="inside"/><Layer><Text text="Diamond"/></Layer>
+      </Layer>
+      <Layer width="96" height="32">
+        <Path data-size="82,32" data-corner-radius="8"
+              data="M0 8Q0 0 8 0H74Q82 0 82 8V24Q82 32 74 32H8Q0 32 0 24Z"/>
+        <Stroke color="#DEDEDE" align="inside"/><Layer><Text text="Inset"/></Layer>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 3u);
+  const auto& button = page.children.front();
+  ASSERT_TRUE(button.layout);
+  EXPECT_EQ(button.layout->padding.left, 20);
+  EXPECT_EQ(button.widthType, Sizing::Hug);
+  EXPECT_FALSE(button.clip);
+  ASSERT_TRUE(button.paint.count("border-radius"));
+  EXPECT_EQ(button.paint.at("border-radius"), "8px");
+  EXPECT_EQ(button.paint.at("box-shadow"), "inset 0 0 0 1px #DEDEDE");
+  EXPECT_FALSE(button.paint.count("background"));
+  EXPECT_FALSE(page.children[1].paint.count("border-radius"));
+  EXPECT_FALSE(page.children[2].paint.count("border-radius"));
+  EXPECT_NE(std::find(report.diagnostics.begin(), report.diagnostics.end(),
+                      "smoothed corners approximated by border-radius: cta"),
+            report.diagnostics.end());
+}
+
 CLI_TEST(PAGXHTMLD2CTest, TextStrokeOverlayDoesNotDuplicateEditableSpans) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="240" height="60">
     <Layer><Group><Text text="One"/><Fill color="#FF0000"/></Group>

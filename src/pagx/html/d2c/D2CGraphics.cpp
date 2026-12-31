@@ -105,11 +105,67 @@ std::optional<std::string> RoundRect(const Path* path, float w, float h) {
   return Radii(radii, std::min(w, h) / 2);
 }
 
-std::string MetadataRadius(const Node* node, float w, float h, bool covers) {
-  auto numbers = ParseFloatList(Metadata(node, "size"));
-  if (numbers.size() != 2 || !(numbers[0] > 0 && numbers[1] > 0)) return {};
-  bool same = std::abs(numbers[0] - w) <= 1.5 && std::abs(numbers[1] - h) <= 1.5;
-  if (!same && !(covers && numbers[0] >= w - 0.5f && numbers[1] >= h - 0.5f)) return {};
+// Fallback geometry for stars and polygons can carry the same size and corner
+// metadata. Require a single perimeter with straight sides and corner-local
+// curves. Smoothed corners can use several cubics and overshoot a side slightly.
+bool CornerContour(const Path* path, float w, float h, const std::array<float, 4>& radii,
+                   float smoothing) {
+  if (!path->data || path->renderScale() != 1) return false;
+  const auto& verbs = path->data->verbs();
+  const auto& pts = path->data->points();
+  if (pts.empty() || verbs.size() < 4 || verbs.size() > 18 ||
+      verbs.front() != PathVerb::Move || verbs.back() != PathVerb::Close)
+    return false;
+  const auto origin = path->renderPosition();
+  const float tol = 0.01f + std::min(w, h) * 0.003f;
+  if (std::abs(origin.x) > tol || std::abs(origin.y) > tol) return false;
+  const Point corners[] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
+  auto onSide = [tol](float a, float b, float end) {
+    return (std::abs(a) <= tol && std::abs(b) <= tol) ||
+           (std::abs(a - end) <= tol && std::abs(b - end) <= tol);
+  };
+  std::array<bool, 4> rounded = {};
+  float dx = 0, dy = 0;
+  size_t next = 1;
+  for (size_t i = 1; i < verbs.size(); ++i) {
+    const auto verb = verbs[i];
+    if (verb == PathVerb::Move || (verb == PathVerb::Close && i + 1 != verbs.size())) return false;
+    const size_t start = next - 1;
+    if (verb != PathVerb::Close)
+      next += verb == PathVerb::Cubic ? 3 : verb == PathVerb::Quad ? 2 : 1;
+    if (next > pts.size()) return false;
+    const auto a = pts[start];
+    const auto b = verb == PathVerb::Close ? pts.front() : pts[next - 1];
+    dx += std::abs(a.x - b.x);
+    dy += std::abs(a.y - b.y);
+    if (verb == PathVerb::Line || verb == PathVerb::Close) {
+      if (a != b && !onSide(a.x, b.x, w) && !onSide(a.y, b.y, h)) return false;
+      continue;
+    }
+    size_t c = 0;
+    for (; c < radii.size(); ++c) {
+      const auto span = radii[c] * (1 + smoothing) + tol;
+      if (radii[c] > 0 && std::all_of(pts.begin() + start, pts.begin() + next, [&](Point p) {
+            return p.x >= -tol && p.x <= w + tol && p.y >= -tol && p.y <= h + tol &&
+                   std::abs(p.x - corners[c].x) <= span && std::abs(p.y - corners[c].y) <= span;
+          }))
+        break;
+    }
+    if (c == radii.size()) return false;
+    rounded[c] = true;
+  }
+  for (size_t c = 0; c < radii.size(); ++c)
+    if (radii[c] > 0 && !rounded[c]) return false;
+  // The endpoints of a rounded rectangle traverse each axis twice.
+  return next == pts.size() && std::abs(dx - 2 * w) <= tol && std::abs(dy - 2 * h) <= tol;
+}
+
+std::string MetadataRadius(const Path* path, const Node* node, float w, float h) {
+  auto numbers = ParseFloatList(Metadata(path, "size"));
+  if (numbers.empty() && path != node) numbers = ParseFloatList(Metadata(node, "size"));
+  if (numbers.size() != 2 || !(numbers[0] > 0 && numbers[1] > 0) ||
+      std::abs(numbers[0] - w) > 1.5f || std::abs(numbers[1] - h) > 1.5f)
+    return {};
   auto value = ParseFloatList(Metadata(node, "corner-radius"));
   std::array<float, 4> radii;
   radii.fill(value.size() == 1 && std::isfinite(value[0]) ? value[0] : 0.f);
@@ -121,6 +177,10 @@ std::string MetadataRadius(const Node* node, float w, float h, bool covers) {
       ++i;
     }
   }
+  auto smoothing = ParseFloatList(Metadata(node, "corner-smoothing"));
+  if (!CornerContour(path, numbers[0], numbers[1], radii,
+                     smoothing.empty() ? 0 : std::clamp(smoothing.front(), 0.f, 1.f)))
+    return {};
   // CSS scales overlapping pairs together. A single corner can exceed half the short edge.
   return Radii(radii, std::min(numbers[0], numbers[1]));
 }
@@ -203,7 +263,7 @@ void GroupPaint(const Group* group, const Rect& box, HTMLD2CFrameReport* report,
       }
     }
     auto rounded = RoundRect(p, box.width, box.height);
-    auto corners = rounded ? *rounded : MetadataRadius(p, box.width, box.height, false);
+    auto corners = rounded ? *rounded : MetadataRadius(p, p, box.width, box.height);
     if (!rounded && corners.empty()) return;
     if (radius.empty()) radius = corners;
   } else if (geometry->nodeType() == NodeType::Rectangle && std::abs(rect->x) <= 1 &&
@@ -388,8 +448,16 @@ Style Converter::paint(const Layer* l, const Rect& box, bool shape) {
           if (Metadata(p, "corner-radius").empty() &&
               Metadata(p, "rectangle-corner-radii-independent").empty())
             owner = src;
-          radius =
-              MetadataRadius(owner, w, h, First<Fill>(src->contents, NodeType::Fill) != nullptr);
+          // localBounds can describe just the children of a hugging container.
+          // The resolved host includes layout padding and the layer's own path.
+          auto host = l->layoutBounds();
+          if (!std::isfinite(l->width) && host.width > 0) w = host.width;
+          if (!std::isfinite(l->height) && host.height > 0) h = host.height;
+          radius = MetadataRadius(p, owner, w, h);
+          auto smoothing = ParseFloatList(Metadata(owner, "corner-smoothing"));
+          if (!radius.empty() && !smoothing.empty() && smoothing.front() > 0 && diagnostics)
+            diagnostics->diagnostics.push_back("smoothed corners approximated by border-radius: " +
+                                                l->id);
         }
       }
     }
