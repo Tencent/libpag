@@ -601,6 +601,119 @@ CLI_TEST(PAGXHTMLD2CTest, MissingWebFallbackUsesEachPaintAndPreservesDeclaration
             std::string::npos);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, StackedRegionPlacesDisjointColumnsInPaintOrder) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="320" height="100">
+    <Layer data-node-type="15" width="320" height="100">
+      <Layer width="320" height="64">
+        <Rectangle position="160,32" size="320,64"/><Fill color="#FFFFFF"/>
+      </Layer>
+      <Layer id="button" x="280" width="40" height="64">
+        <Rectangle position="20,32" size="40,64"/><Fill color="#DDEEFF"/>
+      </Layer>
+      <Layer id="rule" y="63" width="320" height="1">
+        <Rectangle position="160,0.5" size="320,1"/><Fill color="#667788"/>
+      </Layer>
+      <Layer id="last" x="190" y="20" width="56" height="24"><Text text="Last"/></Layer>
+      <Layer id="label" x="98" y="20" width="42" height="24"><Text text="App"/></Layer>
+      <Layer id="line" x="164.578" y="21.2" width="1.2" height="21.6">
+        <Rectangle position="0.6,10.8" size="1.2,21.6"/><Fill color="#999999"/>
+      </Layer>
+      <Layer id="icon" x="66" y="20" width="24" height="24">
+        <Rectangle position="12,12" size="24,24"/><Fill color="#558899"/>
+      </Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  options.fit = pagx::HTMLD2CFit::None;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 1u);
+  ASSERT_EQ(page.children.front().children.size(), 1u);
+  auto& stack = page.children.front().children.front();
+  ASSERT_TRUE(stack.stacked);
+  ASSERT_EQ(stack.children.size(), 3u);
+  EXPECT_EQ(stack.children[0].sourceId, "button");
+  EXPECT_EQ(stack.children[1].sourceId, "rule");
+  auto& row = stack.children.back();
+  ASSERT_TRUE(!row.flow && row.passThrough && row.layout && row.layout->row);
+  EXPECT_EQ(row.box, pagx::Rect::MakeXYWH(66, 20, 180, 24));
+  ASSERT_EQ(row.children.size(), 4u);
+  ASSERT_EQ(row.layout->gridColumns.size(), 4u);
+  const char* ids[] = {"last", "label", "line", "icon"};
+  const size_t columns[] = {4, 2, 3, 1};
+  const float offsets[] = {190, 98, 164.58f, 66};
+  for (size_t i = 0; i < 4; ++i) {
+    auto& item = row.children[i];
+    EXPECT_TRUE(item.flow && !item.passThrough);
+    EXPECT_EQ(item.sourceId, ids[i]);
+    EXPECT_EQ(item.gridColumn, columns[i]);
+    float left = row.box.x + item.marginLeft;
+    for (size_t j = 0; j + 1 < columns[i]; ++j) left += row.layout->gridColumns[j];
+    EXPECT_NEAR(left, offsets[i], 0.001f);
+  }
+  EXPECT_NEAR(row.children[2].marginTop, 1.2f, 0.001f);
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                            pagx::HTMLOutputMode::FullDocument, options);
+  EXPECT_NE(html.find("grid-template-columns:minmax(24px,max-content) minmax(50px,max-content) "
+                      "minmax(25.78px,max-content) minmax(80.22px,max-content)"), std::string::npos);
+  EXPECT_NE(html.find("grid-column:4;grid-row:1"), std::string::npos);
+  EXPECT_NE(html.find("right:74px"), std::string::npos);
+  EXPECT_NE(html.find("pointer-events:auto"), std::string::npos);
+  EXPECT_NE(html.find("pointer-events:none"), std::string::npos);
+  EXPECT_LT(html.find(">Last<"), html.find(">App<"));
+}
+
+CLI_TEST(PAGXHTMLD2CTest, LocalColumnsRejectOverlapsAndSeparateScopes) {
+  D2CNode panel;
+  panel.box = {0, 0, 200, 64};
+  for (auto rect : {pagx::Rect{170, 0, 30, 64}, pagx::Rect{0, 63, 200, 1},
+                    pagx::Rect{90, 20, 40, 24}, pagx::Rect{30, 20, 40, 24}}) {
+    auto& item = panel.children.emplace_back();
+    item.kind = panel.children.size() <= 2 ? Kind::Shape : Kind::Text;
+    item.box = rect;
+  }
+  pagx::HTMLD2CFrameReport report;
+  auto unchanged = [&](D2CNode copy) {
+    auto count = copy.children.size();
+    Flowify(copy, false, report);
+    ASSERT_EQ(copy.children.size(), count);
+    EXPECT_FALSE(copy.children[2].layout || copy.children[3].layout);
+  };
+  auto overlap = panel;
+  overlap.children.back().box.x = 50.01f;
+  unchanged(overlap);
+  auto covered = panel;
+  auto& overlay = covered.children.emplace_back();
+  overlay.kind = Kind::Box;
+  overlay.box = {28, 18, 110, 28};
+  unchanged(covered);
+  for (auto x : {69.f, 89.f}) {
+    auto middle = panel;
+    auto& line = middle.children.emplace_back();
+    line.kind = Kind::Shape;
+    line.box = {x, 22, 2, 20};
+    unchanged(middle);
+  }
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="200" height="64">
+    <Layer id="leaf" data-stack-positioning="absolute"/><Layer id="other"/></pagx>)");
+  ASSERT_TRUE(doc);
+  auto* leaf = doc->findNode<pagx::Layer>("leaf");
+  auto* other = doc->findNode<pagx::Layer>("other");
+  ASSERT_TRUE(leaf && other);
+  panel.children.back().source = leaf;
+  unchanged(panel);
+  leaf->customData.clear();
+  leaf->mask = other;
+  unchanged(panel);
+  leaf->mask = nullptr;
+  panel.children.back().instances.push_back(other);
+  unchanged(panel);
+  panel.children.back().instances.clear();
+  panel.children.back().sourceParent = other;
+  unchanged(panel);
+}
 CLI_TEST(PAGXHTMLD2CTest, DividerInkKeepsTheFlowSlotAndStrokeOffset) {
   auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="528" height="120">
     <Resources>

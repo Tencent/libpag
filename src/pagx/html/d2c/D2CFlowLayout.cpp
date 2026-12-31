@@ -20,6 +20,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <map>
 #include <numeric>
 #include <regex>
 #include "pagx/html/d2c/D2CConverter.h"
@@ -195,21 +197,22 @@ bool InputField(D2CNode& w, Nodes& nodes) {
     return false;
   for (auto& k : nodes)
     if (k.kind != Kind::Text && k.kind != Kind::Placeholder && k.kind != Kind::Shape) return false;
-  std::stable_sort(nodes.begin(), nodes.end(), [](auto& a, auto& b) { return a.box.x < b.box.x; });
-  auto& ph = nodes.back();
+  // A rejected field may become a stacked region. Keep its paint order intact.
+  auto columns = Split(nodes, true);
+  if (columns.size() != nodes.size()) return false;
+  auto& ph = nodes[columns.back().front()];
   static const std::regex placeholder(
       R"(^\s*(enter|input|type |search|select|choose|please|e\.g\.|请输入|请选择|输入|搜索|选择))",
       std::regex::icase);
   if (ph.kind != Kind::Text || ph.multiline || !std::regex_search(ph.plainText(), placeholder))
     return false;
-  for (size_t i = 1; i < nodes.size(); ++i)
-    if (nodes[i].box.x < Right(nodes[i - 1].box) - 0.5f) return false;
   auto& l = w.layout.emplace();
   l.row = true;
   l.align = Alignment::Center;
-  float prev = nodes.front().box.x;
+  float prev = nodes[columns.front().front()].box.x;
   l.padding.left = l.padding.right = prev;
-  for (auto& k : nodes) {
+  for (const auto& column : columns) {
+    auto& k = nodes[column.front()];
     ToFlow(k);
     k.alignSelf.reset();
     k.marginTop = 0;
@@ -224,9 +227,11 @@ bool InputField(D2CNode& w, Nodes& nodes) {
   w.tag = "label";
   w.role = "field";
   w.semanticContext = true;
-  w.children = std::move(nodes);
+  for (const auto& column : columns)
+    w.children.push_back(std::move(nodes[column.front()]));
   return true;
 }
+void GroupLocalRun(D2CNode& n);
 D2CNode Region(Nodes nodes) {
   D2CNode w;
   w.name = "__band";
@@ -262,6 +267,7 @@ D2CNode Region(Nodes nodes) {
   if (!bg) {
     w.stacked = true;
     w.children = std::move(nodes);
+    GroupLocalRun(w);
     return w;
   }
   auto at = bg - nodes.data();
@@ -341,13 +347,19 @@ struct Run {
   size_t count = 0;
   bool row = false;
   Rect box = {};
+  // Original indices in visual order, only for rows whose paint order differs.
+  std::vector<size_t> columns = {};
+  bool anchorRight = false;
 };
 
 bool LocalItem(const D2CNode& n, const Rect& viewport) {
-  if (n.partialLayerPaint || n.flow || !n.children.empty() || !n.transform.empty() || n.inkBounds ||
-      n.box.isEmpty() || !Contains(viewport, n.box) || n.paint.count("filter") ||
+  auto* l = n.source;
+  if (n.partialLayerPaint || n.backgroundLayer || n.flow || n.staticAnchor || !n.children.empty() ||
+      !n.transform.empty() || n.inkBounds || n.clip || !n.blend.empty() || n.box.isEmpty() ||
+      !Contains(viewport, n.box) || n.paint.count("filter") || n.paint.count("backdrop-filter") ||
       n.paint.count("box-shadow") || n.paint.count("outline") ||
-      (n.source && Metadata(n.source, "stack-positioning") == "absolute"))
+      (l && (!FlowItem(l) || l->mask || l->preserve3D || HasLayer3DTransform(l) ||
+             !Translation(BuildLayerMatrix(l)) || !l->styles.empty() || !l->filters.empty())))
     return false;
   return n.kind == Kind::Placeholder || n.kind == Kind::Shape ||
          (n.kind == Kind::Text && !n.centeredText && !n.multiline && !n.wrap && n.maxLines == 0);
@@ -369,15 +381,28 @@ Run FindRun(const Nodes& nodes, const Rect& viewport, bool row) {
     auto crossEnd = [row](const Rect& r) { return row ? Bottom(r) : Right(r); };
     float low = crossStart(box), high = crossEnd(box);
     bool text = nodes[i].kind == Kind::Text;
+    std::map<float, size_t> columns;
+    if (row) columns.emplace(box.x, i);
+    bool reordered = false;
     size_t end = i + 1;
     for (; end < nodes.size() && LocalItem(nodes[end], viewport) &&
            nodes[end].sourceParent == nodes[i].sourceParent &&
            nodes[end].instances == nodes[i].instances;
          ++end) {
       const auto& next = nodes[end].box;
-      if (mainStart(next) < mainEnd(box) ||
-          std::max(low, crossStart(next)) >= std::min(high, crossEnd(next)))
-        break;
+      if (std::max(low, crossStart(next)) >= std::min(high, crossEnd(next))) break;
+      if (mainStart(next) < mainEnd(box)) {
+        if (!row) break;
+        // A column may fit in a gap. Check both neighbors before extending the run.
+        auto after = columns.lower_bound(next.x);
+        if ((after != columns.end() && Right(next) > after->first) ||
+            (after != columns.begin() && Right(nodes[std::prev(after)->second].box) > next.x))
+          break;
+        reordered = true;
+      }
+      // Extremely small extents may round away at large coordinates. Never map
+      // two source items to one visual column.
+      if (row && !columns.emplace(next.x, end).second) break;
       low = std::max(low, crossStart(next));
       high = std::min(high, crossEnd(next));
       box = Rect::MakeLTRB(std::min(box.x, next.x), std::min(box.y, next.y),
@@ -386,18 +411,33 @@ Run FindRun(const Nodes& nodes, const Rect& viewport, bool row) {
     }
     if (text && end - i >= 2 && end - i > best.count) {
       bool isolated = true;
+      float left = box.x, right = viewport.width - Right(box);
       for (size_t j = 0; j < nodes.size() && isolated; ++j) {
         if (j >= i && j < end) continue;
         auto& other = nodes[j];
         // A transformed sibling can stay out of flow without blocking a disjoint run.
         // Only use a projection when its painted extent is known.
         const auto& r = other.transformedBounds ? *other.transformedBounds : other.box;
-        const bool disjoint = Right(r) <= box.x || Right(box) <= r.x || Bottom(r) <= box.y ||
-                              Bottom(box) <= r.y;
-        isolated = !other.inkBounds && (other.transform.empty() ? disjoint || Contains(r, box)
-                                                                  : disjoint && other.transformedBounds);
+        if (other.inkBounds || (!other.transform.empty() && !other.transformedBounds)) {
+          isolated = false;
+          break;
+        }
+        if (Bottom(r) <= box.y || Bottom(box) <= r.y) continue;
+        if (Right(r) <= box.x) left = std::min(left, box.x - Right(r));
+        else if (Right(box) <= r.x)
+          right = std::min(right, r.x - Right(box));
+        else
+          isolated = other.transform.empty() && Contains(r, box) &&
+                     (!reordered || j < i || (other.partialLayerPaint && other.passThrough));
       }
-      if (isolated) best = {i, end - i, row, box};
+      if (isolated) {
+        best = {i, end - i, row, box};
+        if (reordered) {
+          // Leave the larger free interval available for edits to the labels.
+          best.anchorRight = left > right;
+          for (const auto& column : columns) best.columns.push_back(column.second);
+        }
+      }
     }
     i = end;
   }
@@ -417,15 +457,20 @@ D2CNode MakeRun(Nodes& nodes, const Run& run, Sizing size) {
   // Use the same serialized design coordinates as position:absolute. Reserve a text run's
   // measured advance separately from its editable ink so a shorter fallback font moves no peers.
   auto css = [](float v) { return static_cast<float>(std::round(100.0 * v) / 100.0); };
-  for (size_t j = run.first; j < run.first + run.count; ++j) {
-    auto item = std::move(nodes[j]);
+  for (size_t j = 0; j < run.count; ++j) {
+    auto& item = nodes[run.columns.empty() ? run.first + j : run.columns[j]];
     group.flowText |= item.kind == Kind::Text || item.flowText;
     ToFlow(item);
     item.box.x = css(item.box.x) - css(group.box.x);
     item.box.y = css(item.box.y) - css(group.box.y);
     auto pos = run.row ? item.box.x : item.box.y;
     auto extent = run.row ? item.box.width : item.box.height;
-    if (size == Sizing::Hug && item.kind == Kind::Text && j + 1 < run.first + run.count) {
+    if (!run.columns.empty()) {
+      // The measured advance includes the leading gap. Grid can reserve it directly,
+      // without extra wrappers around editable text or changing the DOM order.
+      group.layout->gridColumns.push_back(pos + css(extent) - cursor);
+      item.gridColumn = j + 1;
+    } else if (size == Sizing::Hug && item.kind == Kind::Text && j + 1 < run.count) {
       D2CNode cell;
       cell.tag = "div";
       cell.passThrough = cell.inferred = cell.flow = cell.flowText = true;
@@ -440,8 +485,10 @@ D2CNode MakeRun(Nodes& nodes, const Run& run, Sizing size) {
     item.marginLeft = item.box.x - (run.row ? cursor : 0);
     item.marginTop = item.box.y - (run.row ? 0 : cursor);
     cursor = pos + css(extent);
-    group.children.push_back(std::move(item));
   }
+  auto first = nodes.begin() + static_cast<ptrdiff_t>(run.first);
+  group.children.insert(group.children.end(), std::make_move_iterator(first),
+                        std::make_move_iterator(first + static_cast<ptrdiff_t>(run.count)));
   return group;
 }
 
@@ -570,6 +617,8 @@ void GroupLocalRun(D2CNode& n) {
   if (column.count > run.count) run = column;
   if (!run.count) return;
   auto group = MakeRun(n.children, run, Sizing::Hug);
+  if (run.anchorRight && n.widthType == Sizing::Fixed)
+    group.layout->gridRightInset = n.box.width - Right(run.box);
   auto at = n.children.begin() + static_cast<ptrdiff_t>(run.first);
   *at = std::move(group);
   n.children.erase(at + 1, at + static_cast<ptrdiff_t>(run.count));

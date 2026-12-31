@@ -71,7 +71,10 @@ Style SizeStyle(const D2CNode& n, bool parentRow, bool parentStretch) {
       if (std::abs(n.box.x) >= 0.005) css["margin-left"] = Pixels(n.box.x);
     } else {
       css["position"] = "absolute";
-      css["left"] = Pixels(n.box.x);
+      if (n.layout && n.layout->gridRightInset)
+        css["right"] = Pixels(*n.layout->gridRightInset);
+      else
+        css["left"] = Pixels(n.box.x);
       css["top"] = Pixels(n.box.y);
     }
     if (n.widthType != Sizing::Hug) css["width"] = Pixels(n.box.width);
@@ -98,9 +101,9 @@ Style SizeStyle(const D2CNode& n, bool parentRow, bool parentStretch) {
     axis("width", n.widthType, n.box.width, parentRow);
     axis("height", n.heightType, n.box.height, !parentRow);
     if (n.alignSelf) css["align-self"] = Align(*n.alignSelf);
-    if (n.gridRow) {
-      css["grid-column"] = "1";
-      css["grid-row"] = std::to_string(n.gridRow);
+    if (n.gridRow || n.gridColumn) {
+      css["grid-column"] = n.gridColumn ? std::to_string(n.gridColumn) : "1";
+      css["grid-row"] = n.gridRow ? std::to_string(n.gridRow) : "1";
     }
     if (std::abs(n.marginTop) >= 0.005) css["margin-top"] = Pixels(n.marginTop);
     if (std::abs(n.marginLeft) >= 0.005) css["margin-left"] = Pixels(n.marginLeft);
@@ -108,14 +111,15 @@ Style SizeStyle(const D2CNode& n, bool parentRow, bool parentStretch) {
   return css;
 }
 void LayoutCSS(Style& css, const Layout& l) {
-  if (!l.gridRows.empty()) {
+  if (!l.gridRows.empty() || !l.gridColumns.empty()) {
     css["display"] = "grid";
-    css["grid-template-columns"] = "100%";
     css["place-items"] = "start";
-    auto& tracks = css["grid-template-rows"];
-    for (auto height : l.gridRows) {
+    const bool row = !l.gridColumns.empty();
+    if (!row) css["grid-template-columns"] = "100%";
+    auto& tracks = css[row ? "grid-template-columns" : "grid-template-rows"];
+    for (auto extent : row ? l.gridColumns : l.gridRows) {
       if (!tracks.empty()) tracks += " ";
-      tracks += Pixels(height);
+      tracks += row ? "minmax(" + Pixels(extent) + ",max-content)" : Pixels(extent);
     }
     return;
   }
