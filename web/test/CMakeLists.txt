@@ -72,7 +72,7 @@ file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS ${ROOT}/test/src/*.*)
 list(FILTER TEST_SOURCES EXCLUDE REGEX "\\.mm$")
 # The web build uses WebTestRunner.cpp as its entry point.
 list(FILTER TEST_SOURCES EXCLUDE REGEX "TestMain\\.cpp$")
-# Native CMake compiles atlas isolation only into Metal and D3D12 targets.
+# Native CMake compiles atlas isolation only into Metal, D3D12 and desktop OpenGL targets.
 list(FILTER TEST_SOURCES EXCLUDE REGEX "(AtlasTestSupport|PAGAtlasTest)\\.cpp$")
 # Phase-1 exclusions (see README.md "Excluded on the web"):
 list(FILTER TEST_SOURCES EXCLUDE REGEX "MultiThreadCase\\.cpp$")            # pthreads
