@@ -2478,8 +2478,20 @@ class PAG_API File {
   std::vector<ImageBytes*> images;
   std::vector<Composition*> compositions;
 
+  /**
+   * The indices of the editable images, ranging from 0 to numImages - 1. A null pointer means the
+   * list is unset, and Codec::Encode() treats it as all images editable in ascending order. An empty
+   * list means no image is editable.
+   */
   std::vector<int>* editableImages = nullptr;
+
+  /**
+   * The indices of the editable texts, ranging from 0 to numTexts - 1. A null pointer means the
+   * list is unset, and Codec::Encode() treats it as all texts editable in ascending order. An empty
+   * list means no text is editable.
+   */
   std::vector<int>* editableTexts = nullptr;
+
   std::vector<PAGScaleMode>* imageScaleModes = nullptr;
 
   RTTR_REGISTER_FUNCTION_AS_PROPERTY("duration", duration)

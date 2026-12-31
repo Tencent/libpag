@@ -763,6 +763,88 @@ PAG_TEST(PAGFileTest, EditableIndicesCodec) {
   CheckEditableIndicesCodec(file);
   *file->editableTexts = {1};
   CheckEditableIndicesCodec(file);
+  *file->editableImages = {1, 0};
+  *file->editableTexts = {0, 1};
+  CheckEditableIndicesCodec(file);
+  *file->editableImages = {0, 1};
+  *file->editableTexts = {1, 0};
+  CheckEditableIndicesCodec(file);
+}
+
+static void CheckUnsetEditableIndicesCodec(const std::shared_ptr<File>& file,
+                                           const std::vector<int>& expectedImages,
+                                           const std::vector<int>& expectedTexts) {
+  auto byteData = Codec::Encode(file);
+  ASSERT_NE(byteData, nullptr);
+  auto decodedFile = Codec::Decode(byteData->data(), static_cast<uint32_t>(byteData->length()), "");
+  ASSERT_NE(decodedFile, nullptr);
+  EXPECT_EQ(*decodedFile->editableImages, expectedImages);
+  EXPECT_EQ(*decodedFile->editableTexts, expectedTexts);
+}
+
+/**
+ * 用例描述: 可编辑图层索引未设置（空指针）与显式设置为空列表的编解码测试
+ */
+PAG_TEST(PAGFileTest, UnsetEditableIndicesCodec) {
+  auto pagFile = LoadPAGFile("resources/apitest/test.pag");
+  ASSERT_NE(pagFile, nullptr);
+  auto file = pagFile->getFile();
+  ASSERT_EQ(file->numImages(), 2);
+  ASSERT_EQ(file->numTexts(), 2);
+
+  delete file->editableTexts;
+  file->editableTexts = nullptr;
+  *file->editableImages = {1};
+  CheckUnsetEditableIndicesCodec(file, {1}, {0, 1});
+  *file->editableImages = {};
+  CheckUnsetEditableIndicesCodec(file, {}, {0, 1});
+
+  delete file->editableImages;
+  file->editableImages = nullptr;
+  CheckUnsetEditableIndicesCodec(file, {0, 1}, {0, 1});
+
+  file->editableTexts = new std::vector<int>({1});
+  CheckUnsetEditableIndicesCodec(file, {0, 1}, {1});
+  *file->editableTexts = {};
+  CheckUnsetEditableIndicesCodec(file, {0, 1}, {});
+}
+
+/**
+ * 用例描述: 可编辑图片的默认缩放模式编解码测试
+ */
+PAG_TEST_PRIVATE(PAGFileTest, ImageScaleModesCodec) {
+  // clang-format off
+  PAG_PRIVATE_ACCESS(
+    auto pagFile = LoadPAGFile("resources/apitest/test.pag");
+    ASSERT_NE(pagFile, nullptr);
+    auto file = pagFile->getFile();
+    ASSERT_EQ(file->numImages(), 2);
+    ASSERT_EQ(file->numTexts(), 2);
+    const std::vector<PAGScaleMode> scaleModes = {PAGScaleMode::Zoom, PAGScaleMode::Stretch};
+    delete file->imageScaleModes;
+    file->imageScaleModes = new std::vector<PAGScaleMode>(scaleModes);
+    const std::vector<std::vector<int>> imageLists = {{0, 1}, {1, 0}};
+    const std::vector<std::vector<int>> textLists = {{0, 1}, {1}, {}};
+    for (const auto& images : imageLists) {
+      for (const auto& texts : textLists) {
+        *file->editableImages = images;
+        *file->editableTexts = texts;
+        auto byteData = Codec::Encode(file);
+        ASSERT_NE(byteData, nullptr);
+        auto decodedFile = PAGFile::Load(byteData->data(), byteData->length());
+        ASSERT_NE(decodedFile, nullptr);
+        for (size_t i = 0; i < images.size(); i++) {
+          auto layers = decodedFile->getLayersByEditableIndex(images[i], LayerType::Image);
+          ASSERT_FALSE(layers.empty());
+          auto imageLayer = std::static_pointer_cast<PAGImageLayer>(layers.front());
+          EXPECT_EQ(imageLayer->getDefaultScaleMode(), scaleModes[i])
+              << "image " << images[i] << " of " << testing::PrintToString(images)
+              << " with texts " << testing::PrintToString(texts);
+        }
+      }
+    }
+  )
+  // clang-format on
 }
 
 }  // namespace pag
