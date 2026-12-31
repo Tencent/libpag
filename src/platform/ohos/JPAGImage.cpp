@@ -49,12 +49,32 @@ static napi_value FromBytes(napi_env env, napi_callback_info info) {
   ;
 }
 
+static std::shared_ptr<tgfx::Image> MakePixelMapImage(napi_env env, napi_value pixelMap) {
+  // A PAGImage is a snapshot. Editable PixelMaps must not change it after creation.
+  napi_value editable = nullptr;
+  bool isEditable = true;
+  if (napi_get_named_property(env, pixelMap, "isEditable", &editable) == napi_ok &&
+      napi_get_value_bool(env, editable, &isEditable) == napi_ok && !isEditable) {
+    auto buffer = tgfx::OHOSPixelMap::AcquireHardwareBuffer(env, pixelMap);
+    if (buffer != nullptr) {
+      auto image = tgfx::Image::MakeFrom(buffer);
+      tgfx::HardwareBufferRelease(buffer);
+      if (image != nullptr) {
+        return image;
+      }
+    }
+  }
+  return tgfx::Image::MakeFrom(tgfx::OHOSPixelMap::CopyBitmap(env, pixelMap));
+}
+
 static napi_value FromPixelMap(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value args[1] = {nullptr};
   napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-  auto bitmap = tgfx::OHOSPixelMap::CopyBitmap(env, args[0]);
-  auto image = tgfx::Image::MakeFrom(bitmap);
+  if (argc == 0 || args[0] == nullptr) {
+    return nullptr;
+  }
+  auto image = MakePixelMapImage(env, args[0]);
   if (image == nullptr) {
     return nullptr;
   }
