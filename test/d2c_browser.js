@@ -335,6 +335,40 @@ async function themedPaint(browser, cli, out) {
   }
 }
 
+async function editablePaintLayers(browser, cli, out) {
+  const src = path.join(out, 'paint-layers.pagx'), dst = path.join(out, 'paint-layers.html');
+  fs.writeFileSync(src, `<pagx width="320" height="120">
+    <Layer id="board" data-node-type="15" width="320" height="120" layout="vertical" gap="8">
+      <Layer id="text" width="240" height="32">
+        <Group><Text text="Editable" fontSize="20"/><Fill color="#FFFFFF"/>
+          <Fill color="#EC7101"/></Group>
+        <Group><Text text="Ink" fontSize="20"/><Fill color="#FF0000"/>
+          <Fill color="#0000FF" data-css-color="var(--ink, var(--alternate))"/></Group>
+      </Layer>
+    </Layer></pagx>`);
+  execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', 'none',
+    '--input', src, '--output', dst]);
+  const page = await openPage(browser, dst, 320);
+  try {
+    const result = await page.evaluate(() => {
+      const find = id => document.querySelector('.page [data-node-id="' + id + '"]');
+      const label = find('text'), span = label.querySelector('span');
+      const before = getComputedStyle(span).backgroundImage;
+      label.style.setProperty('--alternate', 'rgba(1, 2, 3, 0.5)');
+      const after = getComputedStyle(span);
+      return { text: label.textContent, color: getComputedStyle(label).color, before,
+        background: after.backgroundImage, clip: after.backgroundClip, ink: after.color };
+    });
+    assert.equal(result.text, 'EditableInk');
+    assert.equal(result.color, 'rgb(236, 113, 1)');
+    assert(result.before.includes('rgb(0, 0, 255)'));
+    assert(result.background.includes('rgba(1, 2, 3, 0.5)'));
+    assert(result.background.includes('rgb(255, 0, 0)'));
+    assert.equal(result.ink, 'rgba(0, 0, 0, 0)');
+    assert.equal(result.clip, 'text');
+  } finally { await page.close(); }
+}
+
 async function visibilityLayout(browser, cli, out) {
   const src = path.join(out, 'visibility.pagx'), dst = path.join(out, 'visibility.html');
   fs.writeFileSync(src, `<pagx width="320" height="160"><Layer id="stack" width="240" height="64"
@@ -854,6 +888,7 @@ async function responsive(browser, args) {
   assert(out, 'responsive PAGX_CLI FRAGMENT_PAIR OUTPUT_DIR');
   fs.mkdirSync(out, { recursive: true });
   await themedPaint(browser, cli, out);
+  await editablePaintLayers(browser, cli, out);
   await visibilityLayout(browser, cli, out);
   await visibilityPixels(browser, cli, out);
   await scaledCoverage(browser, cli, out);

@@ -27,15 +27,21 @@
 #include "pagx/nodes/DropShadowStyle.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/GlyphRun.h"
-#include "pagx/nodes/Text.h"
+#include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Stroke.h"
+#include "pagx/nodes/Text.h"
 
 namespace pagx::d2c {
 namespace {
 struct TextInput {
   const Text* text;
-  const Fill* fill;
-  const Stroke* stroke;
+  TextRun run = {};
+};
+
+struct TextPaint {
+  const Element* element;
+  float alpha;
+  bool strokeOverlay = false;
 };
 
 // A positive max-lines alone is common in older files, even for unbounded paragraphs.
@@ -90,18 +96,105 @@ void ApplyTextMetadata(const Text* text, TextRun& run, const std::string& id,
     report.diagnostics.push_back("unknown data-text-decoration on " + id);
 }
 
-void Collect(const std::vector<Element*>& elements, const Fill* inherited,
-             const Stroke* inheritedStroke, std::vector<TextInput>& out) {
-  auto* fill = First<Fill>(elements, NodeType::Fill);
-  if (!fill) fill = inherited;
-  auto* stroke = First<Stroke>(elements, NodeType::Stroke);
-  if (!stroke) stroke = inheritedStroke;
-  for (auto* e : elements) {
-    if (e->nodeType() == NodeType::Text) out.push_back({static_cast<const Text*>(e), fill, stroke});
-    else if (e->nodeType() == NodeType::Group || e->nodeType() == NodeType::TextBox)
-      Collect(static_cast<const Group*>(e)->elements, fill, stroke, out);
+// Paints are collected back-to-front in the renderer. Walking the elements in reverse gives
+// CSS background order and lets us stop at a known opaque fill without copying entire stacks.
+void ApplyPaints(const std::vector<TextPaint>& paints, TextInput& input, const Rect& box,
+                 const std::string& id, HTMLD2CFrameReport& report) {
+  auto& run = input.run;
+  std::string background, blends;
+  bool opaque = false, hasFill = false, hasBlend = false;
+  for (auto phase : {LayerPlacement::Foreground, LayerPlacement::Background}) {
+    for (const auto& paint : paints) {
+      if (paint.element->nodeType() == NodeType::Stroke) {
+        if (paint.strokeOverlay && Metadata(input.text, "emoji") == "true") continue;
+        auto* stroke = static_cast<const Stroke*>(paint.element);
+        if (stroke->placement != phase || stroke->width <= 0 || paint.alpha <= 0) continue;
+        auto color = FirstColor(stroke, stroke->color, paint.alpha);
+        if (color.empty()) continue;
+        if (run.decoration.count("-webkit-text-stroke")) {
+          report.diagnostics.push_back("multiple text strokes, using the top stroke: " + id);
+          continue;
+        }
+        run.decoration["-webkit-text-stroke"] = Pixels(stroke->width) + " " + color;
+        if (!background.empty()) run.decoration["paint-order"] = "stroke fill";
+        continue;
+      }
+      auto* fill = static_cast<const Fill*>(paint.element);
+      if (fill->placement != phase || opaque) continue;
+      hasFill = true;
+      if (paint.alpha <= 0) continue;
+      auto value = PaintValue(fill, fill->color, paint.alpha, box, &report);
+      if (value.empty()) {
+        if (fill->color && fill->color->nodeType() != NodeType::SolidColor)
+          report.diagnostics.push_back("unsupported editable text fill: " + id);
+        continue;
+      }
+      auto binding = ColorBinding::Read(fill, fill->color);
+      bool gradient = value.find("gradient(") != std::string::npos;
+      if (background.empty() && !gradient) {
+        if (binding)
+          std::tie(run.colorProperty, run.color) = binding.cssProperty("color", paint.alpha);
+        else
+          run.color = value;
+      } else {
+        run.decoration["background-clip"] = "text";
+        run.decoration["-webkit-background-clip"] = "text";
+      }
+      if (!background.empty()) {
+        background += ", ";
+        blends += ", ";
+      }
+      auto* blend = BlendModeToMixBlendMode(fill->blendMode);
+      hasBlend |= fill->blendMode != BlendMode::Normal;
+      blends += blend ? blend : "normal";
+      background += gradient ? value : "linear-gradient(" + value + ", " + value + ")";
+      opaque = !binding && paint.alpha == 1 && fill->blendMode == BlendMode::Normal &&
+               fill->color && fill->color->nodeType() == NodeType::SolidColor &&
+               static_cast<const SolidColor*>(fill->color)->color.alpha == 1;
+    }
   }
+  if (run.decoration.count("background-clip")) {
+    run.colorProperty = "color";
+    run.color = "transparent";
+    run.decoration["background"] = std::move(background);
+    if (hasBlend) run.decoration["background-blend-mode"] = std::move(blends);
+  } else if (hasFill && background.empty()) {
+    run.color = "transparent";
+  }
+  if (hasBlend && !opaque) report.diagnostics.push_back("text blend depends on backdrop: " + id);
 }
+
+// A painter captures preceding geometries in its own group. Its alpha is multiplied by the
+// groups containing the painter, never by groups enclosing only the captured geometry.
+void Collect(const std::vector<Element*>& elements, float alpha, std::vector<TextPaint>& paints,
+             std::vector<TextInput>& out, const Rect& box, const std::string& id,
+             HTMLD2CFrameReport& report) {
+  const auto start = paints.size();
+  for (auto it = elements.rbegin(); it != elements.rend(); ++it) {
+    auto* e = *it;
+    if (e->nodeType() == NodeType::Text) {
+      out.push_back({static_cast<const Text*>(e)});
+      ApplyPaints(paints, out.back(), box, id, report);
+    } else if (e->nodeType() == NodeType::Fill) {
+      paints.push_back({e, alpha * static_cast<const Fill*>(e)->alpha});
+    } else if (e->nodeType() == NodeType::Stroke) {
+      paints.push_back({e, alpha * static_cast<const Stroke*>(e)->alpha});
+    } else if (e->nodeType() == NodeType::Group || e->nodeType() == NodeType::TextBox) {
+      auto* group = static_cast<const Group*>(e);
+      if (Metadata(group, "text-stroke-overlay") == "true") {
+        // Ardot duplicates the glyphs solely for the final stroke pass. Keep its painters in
+        // scope for the original spans and never emit a second copy of the editable text.
+        for (auto p = group->elements.rbegin(); p != group->elements.rend(); ++p)
+          if ((*p)->nodeType() == NodeType::Stroke)
+            paints.push_back({*p, alpha * group->alpha * static_cast<const Stroke*>(*p)->alpha, true});
+      } else {
+        Collect(group->elements, alpha * group->alpha, paints, out, box, id, report);
+      }
+    }
+  }
+  paints.resize(start);
+}
+
 size_t Codepoints(const std::string& value) {
   return std::count_if(value.begin(), value.end(),
                        [](unsigned char c) { return (c & 0xC0) != 0x80; });
@@ -148,14 +241,6 @@ bool RestoreLines(const std::vector<TextInput>& texts, std::vector<TextRun>& run
 }  // namespace
 
 bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
-  std::vector<TextInput> texts;
-  Collect(l->contents, nullptr, nullptr, texts);
-  auto* tb = First<TextBox>(l->contents, NodeType::TextBox);
-  if (texts.empty()) {
-    if (!tb && Metadata(l, "node-type") != "13") return false;
-    n.runs.emplace_back();
-  }
-  n.maxLines = LineLimit(tb, l, *diagnostics);
   // The text background is painted before positioning in its parent.
   auto paintBox = localBounds(l);
   auto paintSize = [](float local, float measured) {
@@ -164,9 +249,18 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
   };
   paintBox.width = paintSize(paintBox.width, n.box.width);
   paintBox.height = paintSize(paintBox.height, n.box.height);
+  std::vector<TextInput> texts;
+  std::vector<TextPaint> paints;
+  Collect(l->contents, 1, paints, texts, paintBox, l->id, *diagnostics);
+  std::reverse(texts.begin(), texts.end());
+  auto* tb = First<TextBox>(l->contents, NodeType::TextBox);
+  if (texts.empty()) {
+    if (!tb && Metadata(l, "node-type") != "13") return false;
+    n.runs.emplace_back();
+  }
+  n.maxLines = LineLimit(tb, l, *diagnostics);
   std::set<std::string> baselines;
-  for (auto [t, f, stroke] : texts) {
-    TextRun r;
+  for (auto& [t, r] : texts) {
     r.text = t->text;
     r.family = t->fontFamily;
     r.size = t->fontSize;
@@ -176,23 +270,6 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
     if (props.italic || t->fauxItalic) r.decoration["font-style"] = "italic";
     else if (props.oblique)
       r.decoration["font-style"] = "oblique";
-    if (f) {
-      auto color = FirstColor(f, f->color, f->alpha);
-      if (!color.empty()) r.color = color;
-      if (auto binding = ColorBinding::Read(f, f->color))
-        std::tie(r.colorProperty, r.color) = binding.cssProperty("color", f->alpha);
-      auto paintValue = PaintValue(f, f->color, f->alpha, paintBox, diagnostics);
-      if (paintValue.find("gradient(") != std::string::npos) {
-        r.decoration["background"] = paintValue;
-        r.decoration["background-clip"] = "text";
-        r.decoration["-webkit-background-clip"] = "text";
-        r.decoration["color"] = "transparent";
-      }
-    }
-    if (stroke && stroke->width > 0 && stroke->alpha > 0) {
-      auto color = FirstColor(stroke, stroke->color, stroke->alpha);
-      if (!color.empty()) r.decoration["-webkit-text-stroke"] = Pixels(stroke->width) + " " + color;
-    }
     ApplyTextMetadata(t, r, l->id, *diagnostics);
     for (auto* g : t->glyphRuns) baselines.insert(Number(g->y, 1));
     n.runs.push_back(std::move(r));
@@ -221,7 +298,11 @@ bool Converter::textNode(D2CNode& n, const Layer* l, float parentWidth) {
   n.textStyle = {{"font-size", Pixels(r.size)}, {r.colorProperty, r.color}};
   for (auto& kv : r.decoration) {
     // Descendants cannot cancel a text decoration painted by their ancestor.
-    if (kv.first == "text-decoration" && n.runs.size() > 1) continue;
+    // A clipped background on the paragraph would also paint through transparent sibling spans.
+    if (n.runs.size() > 1 && (kv.first == "text-decoration" || kv.first == "background" ||
+                              kv.first == "background-clip" || kv.first == "-webkit-background-clip" ||
+                              kv.first == "background-blend-mode"))
+      continue;
     n.textStyle[kv.first] = kv.second;
   }
   if (r.weight != 400) n.textStyle["font-weight"] = std::to_string(r.weight);

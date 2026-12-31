@@ -502,6 +502,70 @@ CLI_TEST(PAGXHTMLD2CTest, NamedBoardAndSiblingBoardsKeepIndependentSources) {
   }
 }
 
+CLI_TEST(PAGXHTMLD2CTest, TextPaintersOnlyCapturePrecedingGeometryInScope) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="420" height="200">
+    <Layer id="opaque"><Group><Text text="Editable"/><Fill color="#FFFFFF"/>
+      <Fill color="#EC7101"/><Fill color="#000000" alpha="0"/>
+      <Stroke width="2" placement="foreground" color="#AA5544"/></Group></Layer>
+    <Layer id="mixed" y="50"><TextBox width="300"><Text text="First"/>
+      <Fill color="#FF0000"/><Group><Text text="B"/></Group>
+      <Fill alpha="0.5" color="#0000FF"/></TextBox></Layer>
+    <Layer id="nested" y="100"><Group alpha="0.5"><Text text="Left"/>
+      <Fill color="#00FF00"/></Group><Group><Text text="Right"/><Fill color="#CC0000"/></Group>
+      <Fill color="#112233" data-css-color="var(--ink)"/></Layer>
+    <Layer id="phases" y="150"><Text text="Front"/>
+      <Fill color="#123456" placement="foreground"/><Fill color="#556677"/></Layer>
+    </pagx>)xml");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 4u);
+  const auto& opaque = page.children[0];
+  EXPECT_EQ(opaque.textStyle.at("color"), "#EC7101");
+  EXPECT_EQ(opaque.textStyle.at("-webkit-text-stroke"), "2px #AA5544");
+  EXPECT_FALSE(opaque.textStyle.count("background"));
+  const auto& mixed = page.children[1];
+  ASSERT_EQ(mixed.runs.size(), 2u);
+  EXPECT_FALSE(mixed.textStyle.count("background"));
+  ASSERT_TRUE(mixed.runs[0].decoration.count("background"));
+  const auto& bg = mixed.runs[0].decoration.at("background");
+  EXPECT_LT(bg.find("rgba(0,0,255,0.5)"), bg.find("#FF0000"));
+  EXPECT_NE(bg.find("#FF0000"), std::string::npos);
+  EXPECT_EQ(mixed.runs[1].color, "rgba(0,0,255,0.5)");
+  EXPECT_FALSE(mixed.runs[1].decoration.count("background"));
+  const auto& nested = page.children[2].runs;
+  ASSERT_EQ(nested.size(), 2u);
+  for (size_t i = 0; i < 2; i++) {
+    ASSERT_TRUE(nested[i].decoration.count("background"));
+    const auto& paint = nested[i].decoration.at("background");
+    EXPECT_NE(paint.find("var(--ink, #112233)"), std::string::npos);
+    EXPECT_NE(paint.find(i ? "#CC0000" : "rgba(0,255,0,0.5)"), std::string::npos);
+    EXPECT_EQ(paint.find(i ? "rgba(0,255,0,0.5)" : "#CC0000"), std::string::npos);
+  }
+  EXPECT_EQ(page.children[3].textStyle.at("color"), "#123456");
+}
+
+CLI_TEST(PAGXHTMLD2CTest, TextGradientLayersKeepOneEditableCopy) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="300" height="60">
+    <Layer width="200" height="40"><Text text="SingleCopy"/><Fill color="#AB1234"/>
+      <Fill alpha="0.5"><LinearGradient startPoint="0,0" endPoint="1,0">
+        <ColorStop offset="0" color="#0000FF"/><ColorStop offset="1" color="#00FF00"/>
+      </LinearGradient></Fill></Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                           pagx::HTMLOutputMode::FullDocument);
+  auto live = html.substr(0, html.find("<template"));
+  EXPECT_NE(live.find("background-clip:text"), std::string::npos);
+  EXPECT_NE(live.find("rgba(0,0,255,0.5)"), std::string::npos);
+  EXPECT_NE(live.find("#AB1234"), std::string::npos);
+  auto start = live.find(">SingleCopy<");
+  ASSERT_NE(start, std::string::npos);
+  EXPECT_EQ(live.find(">SingleCopy<", start + 1), std::string::npos);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, MissingWebFallbackUsesEachPaintAndPreservesDeclarations) {
   auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="400" height="100">
     <Layer><Rectangle size="20,20" position="10,10"/>
@@ -535,6 +599,28 @@ CLI_TEST(PAGXHTMLD2CTest, MissingWebFallbackUsesEachPaintAndPreservesDeclaration
   EXPECT_EQ(live.find("--surface:"), std::string::npos);
   EXPECT_NE(pagx::PAGXExporter::ToXML(*doc).find("var(--theme, var(--surface))"),
             std::string::npos);
+}
+
+CLI_TEST(PAGXHTMLD2CTest, TextStrokeOverlayDoesNotDuplicateEditableSpans) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="240" height="60">
+    <Layer><Group><Text text="One"/><Fill color="#FF0000"/></Group>
+      <Group><Text text="🌟" data-emoji="true"/><Fill color="#FFFFFF"/></Group>
+      <Group><Text text="Two"/><Fill color="#0000FF"/></Group>
+      <Group data-text-stroke-overlay="true"><Text text="One"/><Text text="Two"/>
+        <Stroke width="1" color="#345678"/></Group></Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 1u);
+  const auto& label = page.children.front();
+  EXPECT_EQ(label.plainText(), "One🌟Two");
+  ASSERT_EQ(label.runs.size(), 3u);
+  EXPECT_EQ(label.runs[0].decoration.at("-webkit-text-stroke"), "1px #345678");
+  EXPECT_FALSE(label.runs[1].decoration.count("-webkit-text-stroke"));
+  EXPECT_EQ(label.runs[2].decoration.at("-webkit-text-stroke"), "1px #345678");
 }
 
 CLI_TEST(PAGXHTMLD2CTest, BoundPaintSurvivesRoundTripAndStyleOptimization) {

@@ -151,8 +151,8 @@ std::string Emitter::runHTML(const D2CNode& n) {
     if (r.size != base.size) s["font-size"] = Pixels(r.size);
     if (r.weight != base.weight) s["font-weight"] = std::to_string(r.weight);
     if (r.spacing != base.spacing) s["letter-spacing"] = Pixels(r.spacing);
-    if ((r.color != base.color || r.colorProperty != base.colorProperty) &&
-        !r.decoration.count("background")) s[r.colorProperty] = r.color;
+    if (r.color != base.color || r.colorProperty != base.colorProperty)
+      s[r.colorProperty] = r.color;
     if (r.family != base.family && !r.family.empty()) {
       auto f = font(r);
       if (!f.empty()) s["font-family"] = f;
