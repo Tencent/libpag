@@ -225,8 +225,9 @@ void Emitter::emit(const D2CNode& n, const D2CNode& parent, bool relative, bool 
     ink["position"] = "absolute";
     ink["left"] = Pixels(r.x);
     ink["top"] = Pixels(r.y);
-    ink["width"] = Pixels(std::max(1.f, r.width));
-    ink["height"] = Pixels(std::max(1.f, r.height));
+    ink["width"] = n.inkSpan == InkSpan::Width ? "100%" : Pixels(r.width);
+    ink["height"] = n.inkSpan == InkSpan::Height ? "100%" : Pixels(r.height);
+    ink["pointer-events"] = "none";
     name += " " + classFor("ink", ink, true);
   }
   if (!n.component.empty()) {

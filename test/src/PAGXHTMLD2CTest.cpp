@@ -601,6 +601,97 @@ CLI_TEST(PAGXHTMLD2CTest, MissingWebFallbackUsesEachPaintAndPreservesDeclaration
             std::string::npos);
 }
 
+CLI_TEST(PAGXHTMLD2CTest, DividerInkKeepsTheFlowSlotAndStrokeOffset) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="528" height="120">
+    <Resources>
+      <PathData id="rule" data="M0 -0.5L528 -0.5"/>
+      <Composition id="line" width="0" height="0"><Layer>
+        <Path data="@rule"/><Stroke color="#EBEBEB" data-css-color="var(--rule, #EBEBEB)"/>
+      </Layer></Composition>
+    </Resources>
+    <Layer data-node-type="15" width="528" height="120" layout="vertical" gap="8">
+      <Layer width="42" height="20"><Text text="Before"/></Layer>
+      <Layer composition="@line" width="528" height="0" data-cocraft-width-size-type="fill"/>
+      <Layer composition="@line" width="528" height="0" data-stack-child-align-self="stretch"/>
+      <Layer width="42" height="20"><Text text="After"/></Layer>
+      <Layer width="0" height="23"><Path data="M0 23V0" position="0.5,0"/>
+        <Stroke width="0.5" color="#113355"/></Layer>
+      <Layer width="50" height="0.5"><Path data="M3 0.25H41"/>
+        <Stroke width="0.5" color="#113355"/></Layer>
+    </Layer></pagx>)xml");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  options.fit = pagx::HTMLD2CFit::None;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 6u);
+  ASSERT_TRUE(page.layout);
+  EXPECT_EQ(page.layout->gap, 8);
+  for (auto i : {1, 2}) {
+    const auto& rule = page.children[i];
+    EXPECT_TRUE(rule.flow);
+    EXPECT_EQ(rule.box.height, 0);
+    ASSERT_TRUE(rule.inkBounds);
+    EXPECT_EQ(*rule.inkBounds, (pagx::Rect{0, -1, 528, 1}));
+    EXPECT_EQ(rule.inkSpan, InkSpan::Width);
+    EXPECT_EQ(rule.paint.at("background"), "var(--rule, #EBEBEB)");
+  }
+  const auto& vertical = page.children[4];
+  EXPECT_EQ(vertical.box.width, 0);
+  ASSERT_TRUE(vertical.inkBounds);
+  EXPECT_EQ(*vertical.inkBounds, (pagx::Rect{0.25f, 0, 0.5f, 23}));
+  EXPECT_EQ(vertical.inkSpan, InkSpan::Height);
+  EXPECT_EQ(vertical.paint.at("clip-path"), "inset(0)");
+  EXPECT_TRUE(vertical.paint.count("border-image"));
+  const auto& inset = page.children[5];
+  EXPECT_EQ(inset.box.height, 0.5f);
+  ASSERT_TRUE(inset.inkBounds);
+  EXPECT_EQ(*inset.inkBounds, (pagx::Rect{3, 0, 38, 0.5f}));
+  EXPECT_EQ(inset.inkSpan, InkSpan::None);
+  EXPECT_EQ(inset.paint.at("clip-path"), "inset(0)");
+  EXPECT_TRUE(inset.paint.count("border-image"));
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                           pagx::HTMLOutputMode::FullDocument, options);
+  auto css = html.substr(0, html.find("</style>"));
+  EXPECT_NE(css.find("align-self:stretch;height:0;position:relative"), std::string::npos);
+  EXPECT_NE(css.find("::before{background:var(--rule, #EBEBEB)"), std::string::npos);
+  EXPECT_NE(css.find("pointer-events:none;position:absolute;top:-1px;width:100%"),
+            std::string::npos);
+  EXPECT_NE(css.find("height:100%;left:0.25px"), std::string::npos);
+  EXPECT_NE(css.find("width:0.5px"), std::string::npos);
+  EXPECT_NE(css.find("height:0.5px;left:3px"), std::string::npos);
+}
+
+CLI_TEST(PAGXHTMLD2CTest, ThinShapesDoNotBecomeSimpleDividers) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer data-node-type="15" width="100" height="100" layout="vertical">
+      <Layer width="60" height="1"><Rectangle size="60,1"/><Fill color="#123456"/></Layer>
+      <Layer width="60" height="1"><Path data="M0 0L60 1"/><Stroke color="#123456"/></Layer>
+      <Layer width="60" height="1"><Path data="M0 0.5H60"/>
+        <Stroke color="#123456" dashes="4,4"/></Layer>
+      <Layer width="60" height="1"><Path data="M0 0.5H60"/>
+        <Stroke color="#123456" cap="round"/></Layer>
+      <Layer width="60" height="1"><Path data="M0 0.5H60"/>
+        <Stroke color="#123456"/><Stroke color="#ABCDEF" width="0.5"/></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  options.svgIcons = true;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 5u);
+  EXPECT_EQ(page.children.front().paint.at("background"), "#123456");
+  for (const auto& item : page.children) {
+    EXPECT_FALSE(item.inkBounds);
+    EXPECT_EQ(item.box.height, 1);
+  }
+  for (size_t i = 1; i < page.children.size(); ++i) EXPECT_TRUE(page.children[i].svg);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, SmoothedStrokeUsesTheHuggingHostOutline) {
   auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="240" height="120">
     <Layer data-node-type="15" width="240" height="120" layout="vertical" alignment="start">
@@ -648,6 +739,40 @@ CLI_TEST(PAGXHTMLD2CTest, SmoothedStrokeUsesTheHuggingHostOutline) {
   EXPECT_NE(std::find(report.diagnostics.begin(), report.diagnostics.end(),
                       "smoothed corners approximated by border-radius: cta"),
             report.diagnostics.end());
+}
+
+CLI_TEST(PAGXHTMLD2CTest, DashedLineUsesAVectorInsideItsZeroHeightSlot) {
+  auto doc = pagx::PAGXImporter::FromXML(R"(<pagx width="100" height="100">
+    <Layer data-node-type="15" width="100" height="100" layout="vertical" gap="8">
+      <Layer width="60" height="0"><Path data="M0 -0.5H60"/>
+        <Stroke color="#123456" dashes="4,4"/></Layer>
+      <Layer width="60" height="0.5"><Path data="M0 0.25H60"/>
+        <Stroke color="#123456" width="0.5" cap="round"/></Layer>
+    </Layer></pagx>)");
+  ASSERT_TRUE(doc);
+  doc->applyLayout();
+  pagx::HTMLD2COptions options;
+  options.svgIcons = true;
+  options.fit = pagx::HTMLD2CFit::None;
+  Converter converter(*doc, options);
+  pagx::HTMLD2CFrameReport report;
+  auto page = converter.buildPage(converter.frames(nullptr).front(), report);
+  ASSERT_EQ(page.children.size(), 2u);
+  const auto& slot = page.children.front();
+  EXPECT_TRUE(slot.flow);
+  EXPECT_EQ(slot.box.height, 0);
+  ASSERT_EQ(slot.children.size(), 1u);
+  const auto& drawing = slot.children.front();
+  ASSERT_TRUE(drawing.svg);
+  EXPECT_FALSE(drawing.flow);
+  EXPECT_EQ(drawing.box, (pagx::Rect{0, 0, 60, 1}));
+  EXPECT_EQ(drawing.svg->bounds, drawing.box);
+  EXPECT_NE(drawing.svg->body.find("stroke-dasharray"), std::string::npos);
+  ASSERT_TRUE(page.children.back().svg);
+  EXPECT_EQ(page.children.back().box.height, 0.5f);
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                           pagx::HTMLOutputMode::FullDocument, options);
+  EXPECT_NE(html.substr(0, html.find("</style>")).find("height:0.5px"), std::string::npos);
 }
 
 CLI_TEST(PAGXHTMLD2CTest, TextStrokeOverlayDoesNotDuplicateEditableSpans) {

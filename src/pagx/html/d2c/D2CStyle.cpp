@@ -238,11 +238,12 @@ Style Emitter::nodeStyle(const D2CNode& n, bool parentRow, bool image, bool pare
            {"height", "100%"}};
   else if (leaf || (n.kind == Kind::Box && !n.layout)) {
     if (!n.flow || !(parentRow ? css.count("flex") : stretch))
-      css.try_emplace("width", Pixels(leaf ? std::max(1.f, n.box.width) : n.box.width));
-    if (!flexHeight)
-      css.try_emplace("height", Pixels(leaf ? std::max(1.f, n.box.height) : n.box.height));
-    if (leaf && n.box.width < 1 && css.count("width")) css["width"] = "1px";
-    if (leaf && n.box.height < 1 && css.count("height")) css["height"] = "1px";
+      css.try_emplace("width", Pixels(n.box.width));
+    if (!flexHeight) css.try_emplace("height", Pixels(n.box.height));
+    if (leaf && !n.inkBounds && (!n.svg || n.box.isEmpty())) {
+      if (n.box.width < 1 && css.count("width")) css["width"] = "1px";
+      if (n.box.height < 1 && css.count("height")) css["height"] = "1px";
+    }
   }
   if (n.kind == Kind::Text || n.kind == Kind::Input) {
     if (n.fixedHeight && !flexHeight) {

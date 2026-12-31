@@ -345,6 +345,9 @@ async function editablePaintLayers(browser, cli, out) {
         <Group><Text text="Ink" fontSize="20"/><Fill color="#FF0000"/>
           <Fill color="#0000FF" data-css-color="var(--ink, var(--alternate))"/></Group>
       </Layer>
+      <Layer id="line" width="240" height="0"><Path data="M0 -0.5H240"/>
+        <Stroke color="#112233" data-css-color="var(--rule)"/></Layer>
+      <Layer id="after" width="120" height="16"><Text text="After"/></Layer>
     </Layer></pagx>`);
   execFileSync(cli, ['export', '--html-profile', 'd2c', '--html-fit', 'none',
     '--input', src, '--output', dst]);
@@ -352,12 +355,15 @@ async function editablePaintLayers(browser, cli, out) {
   try {
     const result = await page.evaluate(() => {
       const find = id => document.querySelector('.page [data-node-id="' + id + '"]');
-      const label = find('text'), span = label.querySelector('span');
+      const label = find('text'), span = label.querySelector('span'), line = find('line');
       const before = getComputedStyle(span).backgroundImage;
       label.style.setProperty('--alternate', 'rgba(1, 2, 3, 0.5)');
       const after = getComputedStyle(span);
+      const stroke = getComputedStyle(line, '::before');
       return { text: label.textContent, color: getComputedStyle(label).color, before,
-        background: after.backgroundImage, clip: after.backgroundClip, ink: after.color };
+        background: after.backgroundImage, clip: after.backgroundClip, ink: after.color,
+        line: [line.offsetHeight, stroke.top, stroke.height, stroke.backgroundColor],
+        gap: find('after').getBoundingClientRect().top - line.getBoundingClientRect().top };
     });
     assert.equal(result.text, 'EditableInk');
     assert.equal(result.color, 'rgb(236, 113, 1)');
@@ -366,6 +372,8 @@ async function editablePaintLayers(browser, cli, out) {
     assert(result.background.includes('rgb(255, 0, 0)'));
     assert.equal(result.ink, 'rgba(0, 0, 0, 0)');
     assert.equal(result.clip, 'text');
+    assert.deepEqual(result.line, [0, '-1px', '1px', 'rgb(17, 34, 51)']);
+    assert.equal(result.gap, 8);
   } finally { await page.close(); }
 }
 

@@ -25,6 +25,7 @@
 #include "pagx/nodes/Composition.h"
 #include "pagx/nodes/Fill.h"
 #include "pagx/nodes/ImagePattern.h"
+#include "pagx/nodes/Path.h"
 #include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/Stroke.h"
 #include "pagx/nodes/Text.h"
@@ -122,6 +123,66 @@ bool SimpleShape(const Layer* l) {
       return false;
   }
   return hasGeometry;
+}
+
+// A single butt-capped segment has rectangular ink. Its centerline can be
+// offset even when the layer has zero height or width. Preserve both facts.
+bool SetLineInk(Converter& converter, D2CNode& node, const Layer* layer, const Rect& slot) {
+  auto* src = PaintSource(layer);
+  if (src->contents.size() != 2 || src->contents[0]->nodeType() != NodeType::Path ||
+      src->contents[1]->nodeType() != NodeType::Stroke)
+    return false;
+  if (layer->composition &&
+      (layer->composition->layers.size() != 1 || src == layer || src->composition ||
+       !converter.visible(src) || src->alpha != 1 || src->blendMode != BlendMode::Normal ||
+       HasInteraction(src) || !converter.placement(src).isIdentity()))
+    return false;
+  for (auto* l : {layer, src})
+    if (!l->children.empty() || l->mask || l->hasScrollRect || l->clipToBounds ||
+        !l->styles.empty() || !l->filters.empty() || HasLayer3DTransform(l))
+      return false;
+  auto* path = static_cast<const Path*>(src->contents[0]);
+  auto* stroke = static_cast<const Stroke*>(src->contents[1]);
+  if (!path->data || path->data->verbs().size() != 2 ||
+      path->data->verbs()[0] != PathVerb::Move || path->data->verbs()[1] != PathVerb::Line ||
+      stroke->align != StrokeAlign::Center || stroke->cap != LineCap::Butt ||
+      !stroke->dashes.empty() || stroke->blendMode != BlendMode::Normal ||
+      !(stroke->width > 0) || !std::isfinite(stroke->width) ||
+      (stroke->color && stroke->color->nodeType() != NodeType::SolidColor))
+    return false;
+  auto ink = path->layoutBounds();
+  const bool horizontal = ink.width > 0 && ink.height == 0;
+  if (!horizontal && !(ink.height > 0 && ink.width == 0)) return false;
+  auto color = FirstColor(stroke, stroke->color, stroke->alpha);
+  if (color.empty()) return false;
+  // Absolute nodes include the local bounds origin in their own position.
+  // In flow the flex item starts at the layer origin instead.
+  if (!node.flow) {
+    ink.x -= slot.x;
+    ink.y -= slot.y;
+  }
+  if (horizontal) {
+    ink.y -= stroke->width / 2;
+    ink.height = stroke->width;
+    if (ink.x == 0 && ink.width == slot.width) node.inkSpan = InkSpan::Width;
+  } else {
+    ink.x -= stroke->width / 2;
+    ink.width = stroke->width;
+    if (ink.y == 0 && ink.height == slot.height) node.inkSpan = InkSpan::Height;
+  }
+  node.kind = Kind::Shape;
+  node.inkBounds = ink;
+  // Browsers snap solid backgrounds to whole CSS pixels before device scaling.
+  // Extend only the paint with border-image-outset, then clip to the fractional
+  // stroke. Padding would also extend the scroll area of an ancestor.
+  auto start = horizontal ? ink.y : ink.x;
+  if (start != std::floor(start) || stroke->width != std::floor(stroke->width)) {
+    node.paint["color"] = std::move(color);
+    node.paint["border-image"] = "linear-gradient(currentColor,currentColor) 0 fill / 0 / 1px";
+    node.paint["clip-path"] = "inset(0)";
+  } else
+    node.paint["background"] = std::move(color);
+  return true;
 }
 
 // Two box shadows overlap at a fractional edge. A single SVG stroke keeps the
@@ -399,6 +460,7 @@ bool Converter::graphic(D2CNode& n, const Layer* l, const Stats& counts, Point o
       return true;
     }
     if (!paintsPixels(l)) return false;
+    n.inkBounds.reset();
     n.kind = Kind::Placeholder;
     n.largeImage = std::max(n.box.width, n.box.height) > options.iconMax;
   } else {
@@ -648,7 +710,7 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
   }
   // Unmeasured flow artwork can overflow its slot. A measured drawing must not change
   // the flex basis or move following text. The vector already contains any sibling mask.
-  if (flow && node.flow && node.svg && !node.box.isEmpty() && parentBounds(l).isEmpty()) {
+  if (flow && node.flow && node.svg && parentBounds(l).isEmpty()) {
     D2CNode slot;
     slot.box = parentBounds(l);
     slot.box.x += offset.x;
@@ -658,6 +720,11 @@ void Converter::build(std::vector<D2CNode>& out, const Layer* l, bool flow, Poin
     node.flow = false;
     node.box.x -= slot.box.x;
     node.box.y -= slot.box.y;
+    // Even an explicitly zero-sized stroke needs a positive SVG viewport.
+    // Match the viewBox to it so the browser does not center the path half
+    // a pixel away from its authored coordinates. Only the slot enters flex.
+    if (node.box.width <= 0) node.box.width = node.svg->bounds.width = 1;
+    if (node.box.height <= 0) node.box.height = node.svg->bounds.height = 1;
     slot.children.push_back(std::move(node));
     node = std::move(slot);
   }
@@ -709,6 +776,11 @@ void Converter::buildLayer(std::vector<D2CNode>& out, const Layer* l, bool flow,
       n.textStyle["transform"] = n.transform;
       n.textStyle["transform-origin"] = "0 0";
     }
+    out.push_back(std::move(n));
+    return;
+  }
+  if (Translation(m) && (!l->composition || (design && staticLayout)) &&
+      SetLineInk(*this, n, l, r)) {
     out.push_back(std::move(n));
     return;
   }

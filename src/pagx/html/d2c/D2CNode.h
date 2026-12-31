@@ -33,6 +33,7 @@ namespace d2c {
 using Style = std::map<std::string, std::string>;
 enum class Kind { Box, Text, Input, Shape, Placeholder, Slot };
 enum class Sizing { Fixed, Hug, Fill };
+enum class InkSpan { None, Width, Height };
 
 struct Layout {
   bool row = false;
@@ -75,8 +76,10 @@ struct D2CNode {
   std::string componentName = {};
   std::optional<Point> pageOffset = {};
   Rect box = {};
-  // Unmeasured design paths can paint outside the slot consumed by flex layout.
+  // Local ink can extend beyond the layout slot. A full-length rule follows one
+  // dimension of the slot as it grows, without stretching the stroke thickness.
   std::optional<Rect> inkBounds = {};
+  InkSpan inkSpan = InkSpan::None;
   std::optional<Rect> transformedBounds = {};
   Sizing widthType = Sizing::Fixed;
   Sizing heightType = Sizing::Fixed;

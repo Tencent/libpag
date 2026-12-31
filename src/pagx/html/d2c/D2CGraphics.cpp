@@ -419,7 +419,6 @@ Style Converter::paint(const Layer* l, const Rect& box, bool shape) {
   std::string shadows, edges, radius, clip;
   std::vector<std::string> backgrounds;
   auto w = box.width, h = box.height;
-  bool line = shape && std::min(w, h) <= 2;
   auto* geo = FirstGeometry(src);
   const auto hasStroke = std::any_of(src->contents.begin(), src->contents.end(), [](auto* e) {
     return e->nodeType() == NodeType::Stroke && static_cast<const Stroke*>(e)->width > 0;
@@ -429,7 +428,7 @@ Style Converter::paint(const Layer* l, const Rect& box, bool shape) {
     else if (geo->nodeType() == NodeType::Rectangle) {
       auto r = static_cast<const Rectangle*>(geo)->roundness;
       if (r > 0) radius = Pixels(std::min({r, w / 2, h / 2}));
-    } else if (!line) {
+    } else {
       auto* p = static_cast<const Path*>(geo);
       auto round = RoundRect(p, w, h);
       if (round) radius = *round;
@@ -486,8 +485,7 @@ Style Converter::paint(const Layer* l, const Rect& box, bool shape) {
       auto* s = static_cast<const Stroke*>(*it);
       auto color = FirstColor(s, s->color, s->alpha);
       if (color.empty() || s->width <= 0) continue;
-      if (line) css.emplace("background", color);
-      else if (!s->dashes.empty() && !css.count("outline")) {
+      if (!s->dashes.empty() && !css.count("outline")) {
         css["outline"] = Pixels(s->width) + " dashed " + color;
         css["outline-offset"] = Pixels(s->align == StrokeAlign::Outside  ? 0
                                        : s->align == StrokeAlign::Center ? -s->width / 2
