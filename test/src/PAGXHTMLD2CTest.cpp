@@ -502,6 +502,41 @@ CLI_TEST(PAGXHTMLD2CTest, NamedBoardAndSiblingBoardsKeepIndependentSources) {
   }
 }
 
+CLI_TEST(PAGXHTMLD2CTest, MissingWebFallbackUsesEachPaintAndPreservesDeclarations) {
+  auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="400" height="100">
+    <Layer><Rectangle size="20,20" position="10,10"/>
+      <Fill color="#FFFFFF" data-css-color="var(--surface)"/></Layer>
+    <Layer x="40"><Text text="Nested"/><Fill><SolidColor color="#123456"
+      data-css-color="color :  var(--theme, var(--surface));"/></Fill></Layer>
+    <Layer x="140"><Text text="Tint"/><Fill alpha="0.5" color="#445566"
+      data-css-color="var(--surface)"/></Layer>
+    <Layer x="220"><Path data="M0 0L20 0L10 20Z"/>
+      <Fill color="#456789" data-css-color="fill: var(--icon)"/>
+      <Stroke width="2" color="#112233" data-css-color="stroke: var(--outline)"/></Layer>
+    <Layer x="280"><Path data="M0 0L20 0L10 20Z"/>
+      <Fill><LinearGradient startPoint="0,0" endPoint="1,1">
+        <ColorStop offset="0" color="#778899" data-css-color="stop-color: var(--start)"/>
+        <ColorStop offset="1" color="#000000" data-css-color="var(--end, #ABCDEF)"/>
+      </LinearGradient></Fill>
+      <Stroke width="1" color="#152637"/></Layer>
+  </pagx>)xml");
+  ASSERT_TRUE(doc);
+  auto html = pagx::HTMLExporter::ToD2CHTML(*doc, ProjectPath::Absolute("test/out/D2CAssets"),
+                                            pagx::HTMLOutputMode::FullDocument);
+  auto live = html.substr(0, html.find("<template"));
+  EXPECT_NE(live.find("var(--surface, #FFFFFF)"), std::string::npos);
+  EXPECT_NE(live.find("color :  var(--theme, var(--surface, #123456))"), std::string::npos);
+  EXPECT_NE(live.find("color-mix(in srgb, var(--surface, #445566) 50%, transparent)"),
+            std::string::npos);
+  EXPECT_NE(live.find("fill: var(--icon, #456789)"), std::string::npos);
+  EXPECT_NE(live.find("stroke: var(--outline, #112233)"), std::string::npos);
+  EXPECT_NE(live.find("stop-color: var(--start, #778899)"), std::string::npos);
+  EXPECT_NE(live.find("var(--end, #ABCDEF)"), std::string::npos);
+  EXPECT_EQ(live.find("--surface:"), std::string::npos);
+  EXPECT_NE(pagx::PAGXExporter::ToXML(*doc).find("var(--theme, var(--surface))"),
+            std::string::npos);
+}
+
 CLI_TEST(PAGXHTMLD2CTest, BoundPaintSurvivesRoundTripAndStyleOptimization) {
   auto doc = pagx::PAGXImporter::FromXML(R"xml(<pagx width="220" height="80">
     <Layer><Text text="Brand"/><Fill><SolidColor color="#334455" data-css-color="color :  var(--c1, var(--brand-2px, #ABCDEF))"/></Fill></Layer>

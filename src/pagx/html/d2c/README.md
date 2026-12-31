@@ -258,6 +258,8 @@ Ardot 的 `RenderWithData` 在 Fill、Stroke 或渐变色标上写入 `data-css-
 
 D2C 按画笔、共享颜色源的优先级读取 `data-css-color`，渐变色标可单独绑定。支持 `var(--name)`、带颜色或嵌套变量的 fallback，以及单条 `color`、`background-color`、`fill`、`stroke` 或 `stop-color` 声明。例如文本画笔的 `data-css-color="color: var(--brand, #334455)"` 在样式表中输出 `color: var(--brand, #334455)`。独立画笔透明度与变量解析后的颜色透明度相乘。依赖主题的 SVG 在实例中定义渐变，修改某一实例上的变量只影响该实例。
 
+当变量链没有显式回退时，导出器在最后一个变量处补入当前画笔或色标的解析色。比如填充色为 `#FFFFFF` 时，`var(--a, var(--b))` 输出为 `var(--a, var(--b, #FFFFFF))`。同名变量在不同画笔上可有不同的回退色，外部主题仍可覆盖。
+
 ### 可见性和布局（#4905）
 
 隐藏层和总层透明度为零的层在可见 DOM 中省略，正透明度保留。被引用的蒙版只参与蒙版绘制。参与显式 Flex 容器的省略层保留匿名、不可交互的布局项，使用该层的已测尺寸、权重和交叉轴约束，父容器继续处理间距与内边距。脱离布局的省略层无需占位。若设计元数据标记 auto 而 PAGX 显式指定 includeInLayout=false，省略层按原生布局排除。模板中的源定义通过 `data-pagx-omitted` 区分 hidden、zero-opacity、mask、covered。

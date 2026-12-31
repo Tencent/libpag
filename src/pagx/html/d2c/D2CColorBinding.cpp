@@ -92,7 +92,7 @@ bool IsVariable(std::string_view value, unsigned depth = 0) {
   return IsColorFallback(fallback) || IsVariable(fallback, depth + 1);
 }
 
-ColorBinding ParseBinding(const std::string& raw) {
+ColorBinding ParseBinding(const std::string& raw, const Color* color) {
   auto text = TrimSpace(raw);
   if (text.size() > 4096) return {};
   auto colon = text.find(':');
@@ -108,7 +108,18 @@ ColorBinding ParseBinding(const std::string& raw) {
     value = TrimSpace(text.substr(colon + 1));
   }
   if (!IsVariable(value)) return {};
-  return {std::string(value), std::string(declaration), std::string(name)};
+  ColorBinding binding{std::string(value), std::string(declaration), std::string(name)};
+  // A validated chain ends in either a bare variable or an authored color fallback.
+  // SVG and CSS can emit the full declaration, so keep both forms in sync.
+  auto inner = value.rfind("var(");
+  if (color && value.find(',', inner) == std::string_view::npos) {
+    auto end = value.find(')', inner);
+    auto fallback = ", " + ColorToRGBA(*color);
+    binding.expression.insert(end, fallback);
+    if (!declaration.empty())
+      binding.declaration.insert(declaration.find("var(") + end, fallback);
+  }
+  return binding;
 }
 
 const Color* ResolvedColor(const Node* node) {
@@ -169,19 +180,7 @@ ColorBinding NamedBinding(const Node* node, ColorBinding binding) {
 
 ColorBinding LegacyBinding(const Node* node, const Color& color) {
   const auto& web = Metadata(node, "color-var-web");
-  if (auto binding = ParseBinding(web)) {
-    // The validated expression is a chain of var() calls ending in an optional color.
-    // Supply the resolved color only when the innermost call has no fallback of its own.
-    auto inner = binding.expression.rfind("var(");
-    auto end = binding.expression.find(')', inner);
-    if (binding.expression.find(',', inner) > end) {
-      auto fallback = ", " + ColorToRGBA(color);
-      binding.expression.insert(end, fallback);
-      if (!binding.declaration.empty())
-        binding.declaration.insert(binding.declaration.find("var(") + end, fallback);
-    }
-    return binding;
-  }
+  if (auto binding = ParseBinding(web, &color)) return binding;
   auto name = VariableName(Metadata(node, "color-var-name"));
   if (name.empty()) return {};
   return NamedBinding(node, {"var(--" + name + ", " + ColorToRGBA(color) + ")", {}, {}});
@@ -192,15 +191,16 @@ ColorBinding LegacyBinding(const Node* node, const Color& color) {
 ColorBinding ColorBinding::Read(const Node* owner, const Node* source) {
   for (auto* node : {owner, source}) {
     if (!node || node->customData.empty()) continue;
+    auto* color = ResolvedColor(source ? source : node);
     auto it = node->customData.find("css-color");
     if (it != node->customData.end()) {
-      if (auto binding = ParseBinding(it->second)) {
+      if (auto binding = ParseBinding(it->second, color)) {
         if (Metadata(node, "css-color-source") == "name")
           return NamedBinding(node, std::move(binding));
         return binding;
       }
     }
-    if (auto* color = ResolvedColor(source ? source : node)) {
+    if (color) {
       if (auto binding = LegacyBinding(node, *color)) return binding;
     }
   }
