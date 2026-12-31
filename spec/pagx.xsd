@@ -1066,6 +1066,7 @@
     <xs:attribute name="antiAlias" type="BoolType" default="true"/>
     <xs:attribute name="groupOpacity" type="BoolType" default="true"/>
     <xs:attribute name="passThroughBackground" type="BoolType" default="true"/>
+    <xs:attribute name="vmContext" type="xs:string" default=""/>
     <xs:attribute name="import" type="xs:string"/>
     <xs:attribute name="importFormat" type="xs:string"/>
   </xs:complexType>
@@ -1409,6 +1410,7 @@
   <xs:complexType name="TimelineAnimationType">
     <xs:attribute name="ref" type="IdRefType" use="required"/>
     <xs:attribute name="playing" type="BoolType" default="true"/>
+    <xs:attribute name="evaluationOffset" type="xs:integer" default="0"/>
   </xs:complexType>
 
   <xs:complexType name="TimelineStateMachineType">

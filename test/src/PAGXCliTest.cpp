@@ -1649,6 +1649,54 @@ CLI_TEST(PAGXCliTest, Verify_UnknownAttribute) {
   EXPECT_TRUE(output.find("attribute 'rotation' is not allowed") != std::string::npos);
 }
 
+CLI_TEST(PAGXCliTest, Verify_LayerVmContext) {
+  auto path = WriteTempRenderFile(
+      "verify_layer_vm_context.pagx",
+      "<pagx width=\"100\" height=\"100\">\n"
+      "  <Layer width=\"100\" height=\"100\" composition=\"@comp\" vmContext=\"$vm.slot\"/>\n"
+      "  <Resources>\n"
+      "    <Composition id=\"comp\" width=\"100\" height=\"100\">\n"
+      "      <Layer width=\"100\" height=\"100\">\n"
+      "        <Rectangle position=\"50,50\" size=\"100,100\"/>\n"
+      "        <Fill color=\"#FF0000\"/>\n"
+      "      </Layer>\n"
+      "    </Composition>\n"
+      "  </Resources>\n"
+      "</pagx>\n");
+  auto ret = CallRun(pagx::cli::RunVerify, {"verify", "--skip-render", "--skip-layout", path});
+  EXPECT_EQ(ret, 0);
+}
+
+CLI_TEST(PAGXCliTest, Verify_TimelineEvaluationOffset) {
+  auto path = WriteTempRenderFile(
+      "verify_timeline_evaluation_offset.pagx",
+      "<pagx width=\"100\" height=\"100\">\n"
+      "  <Layer width=\"100\" height=\"100\" composition=\"@comp\">\n"
+      "    <Timelines><Animation ref=\"@fade\" evaluationOffset=\"-30\"/></Timelines>\n"
+      "  </Layer>\n"
+      "  <Resources>\n"
+      "    <Composition id=\"comp\" width=\"100\" height=\"100\">\n"
+      "      <Layer id=\"box\" width=\"100\" height=\"100\">\n"
+      "        <Rectangle position=\"50,50\" size=\"100,100\"/>\n"
+      "        <Fill color=\"#FF0000\"/>\n"
+      "      </Layer>\n"
+      "    </Composition>\n"
+      "  </Resources>\n"
+      "  <Animations>\n"
+      "    <Animation id=\"fade\" duration=\"60\">\n"
+      "      <Object target=\"box\">\n"
+      "        <Channel name=\"alpha\" type=\"float\">\n"
+      "          <Key time=\"0\" value=\"0\"/>\n"
+      "          <Key time=\"60\" value=\"1\"/>\n"
+      "        </Channel>\n"
+      "      </Object>\n"
+      "    </Animation>\n"
+      "  </Animations>\n"
+      "</pagx>\n");
+  auto ret = CallRun(pagx::cli::RunVerify, {"verify", "--skip-render", "--skip-layout", path});
+  EXPECT_EQ(ret, 0);
+}
+
 CLI_TEST(PAGXCliTest, Verify_WarningKeepsSourceLine) {
   auto inputPath = TempDir() + "/VerifyWarningSourceLine.pagx";
   std::ofstream inputFile(inputPath);
