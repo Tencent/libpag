@@ -24,5 +24,11 @@ namespace pag {
 
 void ReadEditableIndices(DecodeStream* stream);
 
+/**
+ * Returns true if the decoder can rebuild both editable index lists of the file without the
+ * EditableIndices tag.
+ */
+bool HasDefaultEditableIndices(const File* file);
+
 TagCode WriteEditableIndices(EncodeStream* stream, const File* file);
 }  // namespace pag

@@ -39,26 +39,43 @@ void ReadEditableIndices(DecodeStream* stream) {
   }
 }
 
-TagCode WriteEditableIndices(EncodeStream* stream, const File* file) {
-  if (file->editableImages != nullptr &&
-      file->editableImages->size() != static_cast<size_t>(file->numImages())) {
-    stream->writeEncodedUint32(static_cast<uint32_t>(file->editableImages->size()));
-    for (int index : *file->editableImages) {
-      stream->writeEncodedInt32(index);
-    }
-  } else {
-    stream->writeEncodedUint32(0);
+static bool IsDefaultIndices(const std::vector<int>* indices, int count) {
+  if (indices == nullptr) {
+    return true;
   }
+  if (indices->size() != static_cast<size_t>(count)) {
+    return false;
+  }
+  for (int i = 0; i < count; i++) {
+    if (indices->at(i) != i) {
+      return false;
+    }
+  }
+  return true;
+}
 
-  if (file->editableTexts != nullptr &&
-      file->editableTexts->size() != static_cast<size_t>(file->numTexts())) {
-    stream->writeEncodedUint32(static_cast<uint32_t>(file->editableTexts->size()));
-    for (int index : *file->editableTexts) {
-      stream->writeEncodedInt32(index);
+static void WriteIndices(EncodeStream* stream, const std::vector<int>* indices, int count) {
+  if (indices == nullptr) {
+    stream->writeEncodedUint32(static_cast<uint32_t>(count));
+    for (int i = 0; i < count; i++) {
+      stream->writeEncodedInt32(i);
     }
-  } else {
-    stream->writeEncodedUint32(0);
+    return;
   }
+  stream->writeEncodedUint32(static_cast<uint32_t>(indices->size()));
+  for (int index : *indices) {
+    stream->writeEncodedInt32(index);
+  }
+}
+
+bool HasDefaultEditableIndices(const File* file) {
+  return IsDefaultIndices(file->editableImages, file->numImages()) &&
+         IsDefaultIndices(file->editableTexts, file->numTexts());
+}
+
+TagCode WriteEditableIndices(EncodeStream* stream, const File* file) {
+  WriteIndices(stream, file->editableImages, file->numImages());
+  WriteIndices(stream, file->editableTexts, file->numTexts());
   return TagCode::EditableIndices;
 }
 }  // namespace pag
