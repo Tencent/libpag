@@ -12,7 +12,7 @@
       },
       {
         "url": "https://github.com/wangwanjie/tgfx.git",
-        "commit": "c991ce231872d7829500611151e20306b4c7def0",
+        "commit": "6f6130931a092a1375668cc51b39e99508ce20f2",
         "dir": "third_party/tgfx"
       },
       {
