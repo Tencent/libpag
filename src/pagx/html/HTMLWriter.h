@@ -125,6 +125,8 @@ std::string GetPathSVGString(const Path* path);
 // Used for counter-clockwise stroke-clip paths that require inverted winding.
 std::string ReversePathDataToSVGString(const PathData& pathData);
 std::string RectToPathData(const Rectangle* r);
+std::string RectangleClipPath(const Rectangle* rect, float width, float height,
+                              const std::array<float, 4>& radii);
 std::string EllipseToPathData(const Ellipse* e);
 // Formats corner radii in [top-left, top-right, bottom-right, bottom-left] order as a CSS
 // border-radius value: a single "<r>px" when uniform, otherwise "<tl>px <tr>px <br>px <bl>px".
@@ -499,6 +501,10 @@ class HTMLWriterContext {
     // Rectangles whose per-corner radius channels drive their outline; their static tag must be a
     // <path> (a <rect> only supports uniform rx/ry) so the per-frame path data can be rewritten.
     std::unordered_set<const Node*> perCornerAnimatedShapes = {};
+    // Rectangles whose uniform roundness or any per-corner radius channel is animated. A smooth
+    // rectangle with any animated radius must also use a <path> host because CSS border-radius and
+    // SVG rx/ry cannot represent smooth corners at any frame.
+    std::unordered_set<const Node*> radiusAnimatedShapes = {};
     // Shape -> the matrix a flattened Group baked into its static path data. The frame rebuilds the
     // same path in the shape's own space, so it has to reapply the matrix the tag no longer carries.
     std::unordered_map<const Element*, Matrix> bakedShapeMatrices = {};
@@ -553,6 +559,11 @@ class HTMLWriterContext {
       bool isLayoutContainer = false;
       bool hasDashes = false;
       bool hasTrimWindow = false;
+      // The tag is the outline inside an outside-stroke <clipPath>. Its `d` is rebuilt per frame
+      // from the shape's geometry channels, surrounded by the animated padded bounds, so
+      // `strokeClipPad` is the fixed stroke padding that grows those bounds.
+      bool strokeClipOutside = false;
+      float strokeClipPad = 0.0f;
     };
     std::unordered_map<std::string, TagInfo> tagFacts = {};
 

@@ -190,6 +190,10 @@ struct BundleChannelSet {
   // route that rebuilds `d` has to reapply it: the tag keeps no `transform` of its own.
   bool hasShapeMatrix = false;
   Matrix shapeMatrix = {};
+  // Set for the <path> inside an outside-stroke <clipPath>: the frame prepends the animated padded
+  // bounds to the shape outline so the evenodd contour keeps clipping to the exterior.
+  bool strokeClipOutside = false;
+  float strokeClipPad = 0.0f;
   const Repeater* repeaterTarget = nullptr;
   int repeaterIndex = -1;
   // When a copy's scale is expressed through a registered variable raised to this copy's constant

@@ -51,6 +51,7 @@
 #include "pagx/nodes/Layer.h"
 #include "pagx/nodes/LayerFilter.h"
 #include "pagx/nodes/Path.h"
+#include "pagx/nodes/Rectangle.h"
 #include "pagx/nodes/SolidColor.h"
 #include "pagx/nodes/Text.h"
 #include "pagx/utils/FrameRate.h"
@@ -469,7 +470,11 @@ bool EmitStopsAndRule(CompileContext& c, const MountGroup& group, const DomTarge
                       const MixedLayoutCache* mixedLayout, MountGroupOutput& out,
                       bool& needsZeroOrigin, bool& movesExtent) {
   const auto* anim = group.animation;
-  if (element.tagName == "path") {
+  const bool smoothClip =
+      element.tagName == "div" && bundle.primaryHost != nullptr &&
+      bundle.primaryHost->nodeType() == NodeType::Rectangle &&
+      static_cast<const Rectangle*>(bundle.primaryHost)->resolvedSmoothness() > 0;
+  if (element.tagName == "path" || smoothClip) {
     PlanRectanglePathStops(bundle, ruleTiming, stopSet);
   }
   const bool gridSampled = stopSet.sampledStops;
@@ -560,6 +565,13 @@ bool CompileRuleForElement(CompileContext& c, const MountGroup& group,
   BundleChannelSet stopSet = ruleSet;
   if (!PrepareRuleChannels(c, bundle, element, ruleSet, alphaHost, stopSet)) {
     return false;
+  }
+  // An outside-stroke clip outline mirrors the painted shape's geometry, preceded by its padded
+  // bounds. The writer recorded which tags are those clip outlines when it emitted the <clipPath>.
+  auto tagFactsIt = c.ctx.animation.tagFacts.find(element.id);
+  if (tagFactsIt != c.ctx.animation.tagFacts.end() && tagFactsIt->second.strokeClipOutside) {
+    stopSet.strokeClipOutside = true;
+    stopSet.strokeClipPad = tagFactsIt->second.strokeClipPad;
   }
   if (TryPoseTrackRoute(c, group, bundle, element, stopSet, ruleTiming, singleRule)) {
     return true;
