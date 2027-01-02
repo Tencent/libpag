@@ -6,13 +6,13 @@
   "repos": {
     "common": [
       {
-        "url": "${PAG_GROUP}/vendor_tools.git",
-        "commit": "fdcd3c28c02c9d39aeef5aefede96645b8bc593b",
+        "url": "https://github.com/wangwanjie/vendor_tools.git",
+        "commit": "86fb3b574dc0ec4d4db1b2d795eb17e7c371c797",
         "dir": "third_party/vendor_tools"
       },
       {
-        "url": "${PAG_GROUP}/tgfx.git",
-        "commit": "f75cf53df5eaeacdccc20c53c5098425981861e8",
+        "url": "https://github.com/wangwanjie/tgfx.git",
+        "commit": "c991ce231872d7829500611151e20306b4c7def0",
         "dir": "third_party/tgfx"
       },
       {

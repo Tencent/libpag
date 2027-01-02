@@ -56,4 +56,37 @@ flags are needed. The simulator build therefore only works on Apple Silicon Macs
 PAGViewer demo target keeps its default deployment target — bump it to 15.0 in Xcode if you plan
 to run the demo with Metal on devices older than iOS 15.
 
+### Building for Mac Catalyst
+
+Use the following command to generate a Mac Catalyst project:
+
+```
+./gen_maccatalyst
+```
+
+Mac Catalyst has no OpenGL ES, so this project always uses the Metal backend and ignores
+`-DPAG_USE_OPENGL=ON`. It requires Mac Catalyst 15.0 (macOS 12) or later. Select the
+"My Mac (Mac Catalyst)" destination in XCode before running the demo. The project targets the native
+architecture by default. Pass `-a x64` or `-a arm64` to choose another one.
+
+To package an `xcframework` that contains the iOS, simulator and Mac Catalyst slices, run the
+following command in the root directory:
+
+```
+node build_pag -p ios --xcframework --maccatalyst
+```
+
+The Mac Catalyst slice uses Metal even if the iOS slices are built with OpenGL, so it exposes
+`[PAGSurface FromLayer:]` with a `CAMetalLayer` instead of a `CAEAGLLayer`.
+
+To run the Mac Catalyst tests:
+
+```
+cmake -G Ninja -B cmake-build-catalyst -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug \
+      -DPLATFORM=MAC_CATALYST_ARM64 \
+      -DCMAKE_TOOLCHAIN_FILE=third_party/vendor_tools/ios.toolchain.cmake
+cmake --build cmake-build-catalyst --target PAGCatalystTest
+./cmake-build-catalyst/PAGCatalystTest.app/Contents/MacOS/PAGCatalystTest
+```
+
 At last, launch XCode and open the ios/PAGViewer.xcworkspace. You'll be ready to go!

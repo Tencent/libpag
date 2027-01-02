@@ -49,4 +49,35 @@ Metal 后端要求 iOS 15 及以上版本，且仅支持 arm64 架构。选择 M
 无需额外参数。因此模拟器构建仅支持 Apple Silicon 设备。注意 PAGViewer demo target 仍保持其默认
 部署目标——如果需要在低于 iOS 15 的设备上用 Metal 运行该 demo，请在 Xcode 里手动将其提升到 15.0。
 
+### 构建 Mac Catalyst 版本
+
+使用以下命令生成 Mac Catalyst 工程：
+
+```
+./gen_maccatalyst
+```
+
+Mac Catalyst 没有 OpenGL ES，因此该工程始终使用 Metal 后端，并忽略 `-DPAG_USE_OPENGL=ON`。它要求
+Mac Catalyst 15.0（macOS 12）及以上版本。运行 demo 前请在 XCode 中选择 "My Mac (Mac Catalyst)"。
+工程默认使用本机架构，可以通过 `-a x64` 或 `-a arm64` 指定其他架构。
+
+如需打包同时包含 iOS、模拟器和 Mac Catalyst 的 `xcframework`，请在根目录运行：
+
+```
+node build_pag -p ios --xcframework --maccatalyst
+```
+
+即使 iOS 部分使用 OpenGL 构建，Mac Catalyst 部分也会使用 Metal，因此它的 `[PAGSurface FromLayer:]`
+接收 `CAMetalLayer`，iOS 部分则接收 `CAEAGLLayer`。
+
+运行 Mac Catalyst 测试：
+
+```
+cmake -G Ninja -B cmake-build-catalyst -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug \
+      -DPLATFORM=MAC_CATALYST_ARM64 \
+      -DCMAKE_TOOLCHAIN_FILE=third_party/vendor_tools/ios.toolchain.cmake
+cmake --build cmake-build-catalyst --target PAGCatalystTest
+./cmake-build-catalyst/PAGCatalystTest.app/Contents/MacOS/PAGCatalystTest
+```
+
 最后，启动 XCode 并打开 ios/PAGViewer.xcworkspace 即可。

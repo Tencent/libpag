@@ -55,6 +55,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 cmake_policy(SET CMP0063 NEW)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
+# The Mac Catalyst SDK ships no OpenGLES framework, so Metal is the only backend available there.
+# It is selected unconditionally, which allows one option set to build an xcframework whose iOS
+# slices use OpenGL and whose Catalyst slice uses Metal.
+if (MACCATALYST)
+    set(PAG_USE_OPENGL OFF)
+    set(PAG_USE_METAL ON)
+    # The full test suite depends on the CLI and its desktop-only vendors, so PAG_BUILD_TESTS builds
+    # only the Apple platform tests (PAGCatalystTest) here.
+    if (PAG_BUILD_TESTS)
+        set(PAG_BUILD_CATALYST_TESTS ON)
+        set(PAG_BUILD_TESTS OFF)
+        set(PAG_BUILD_SHARED OFF)
+    endif ()
+endif ()
+
 # Options for building libpag
 option(PAG_USE_OPENGL "Allow use of OpenGL as GPU backend" ON)
 option(PAG_USE_METAL "Use Metal as the GPU backend on Apple platforms" OFF)
@@ -1142,7 +1157,8 @@ if (PAG_BUILD_FRAMEWORK)
     set_source_files_properties(${PAG_PRIVACY_MANIFEST} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
     target_sources(pag PRIVATE ${PAG_PRIVACY_MANIFEST})
     if (NOT CMAKE_GENERATOR MATCHES "Xcode")
-        if (MACOS)
+        # Mac Catalyst frameworks use the same versioned bundle layout as macOS ones.
+        if (MACOS OR MACCATALYST)
             add_custom_command(TARGET pag POST_BUILD
                     WORKING_DIRECTORY "$<TARGET_FILE_DIR:pag>/../../"
                     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:pag>/Modules"
@@ -1255,6 +1271,35 @@ if (PAG_BUILD_CLI)
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
             USES_TERMINAL
             COMMENT "Running PPT visual-fidelity eval over PAGX corpora")
+endif ()
+
+if (PAG_BUILD_CATALYST_TESTS)
+    # googletest is compiled from source because its vendor configuration excludes the ios platform.
+    set(GOOGLE_TEST_DIR ${TGFX_DIR}/third_party/googletest/googletest)
+    add_executable(PAGCatalystTest
+            test/catalyst/PAGCatalystTest.mm
+            test/catalyst/TestMain.mm
+            test/src/PAGCocoaSurfaceTest.mm
+            test/src/PAGCocoaSurfaceHeaderTest.mm
+            test/src/PAGMetalSurfaceTest.mm
+            test/src/VTDecodeContextPoolTest.cpp
+            test/src/base/PAGTest.cpp
+            test/src/utils/AtlasTestSupport.cpp
+            test/src/utils/DevicePool.cpp
+            test/src/utils/ProjectPath.cpp
+            ${GOOGLE_TEST_DIR}/src/gtest-all.cc)
+    set_source_files_properties(test/src/PAGCocoaSurfaceTest.mm test/src/PAGCocoaSurfaceHeaderTest.mm
+            PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_source_files_properties(test/src/utils/AtlasTestSupport.cpp PROPERTIES
+            INCLUDE_DIRECTORIES "${TGFX_DIR}/src;${TGFX_DIR}/third_party/concurrentqueue")
+    target_include_directories(PAGCatalystTest PRIVATE ${PAG_INCLUDES} test/src
+            ${GOOGLE_TEST_DIR} ${GOOGLE_TEST_DIR}/include)
+    target_compile_definitions(PAGCatalystTest PRIVATE ${PAG_DEFINES} PAG_TEST_ACCESS_PRIVATE)
+    target_compile_options(PAGCatalystTest PRIVATE ${PAG_COMPILE_OPTIONS} -fno-access-control)
+    target_link_libraries(PAGCatalystTest pag ${PAG_SHARED_LIBS})
+    # UIApplicationMain requires a bundle identifier and a scene manifest.
+    set_target_properties(PAGCatalystTest PROPERTIES
+            MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/test/catalyst/Info.plist)
 endif ()
 
 if (PAG_BUILD_TESTS)

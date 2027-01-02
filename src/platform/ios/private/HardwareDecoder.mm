@@ -72,7 +72,14 @@ std::atomic<bool> appInactive{false};
 // dedicated NSOperationQueue (not the main thread), so they bypass the synchronous-observer
 // ordering that lets EAGLDevice::finish() acquire device.locker first and stall the main
 // thread before HardwareDecoder gets a chance to abort its in-progress VT decode.
+//
+// Mac Catalyst skips the observers: macOS never suspends the decoder, and an app resigns active as
+// soon as another app takes focus while its windows stay visible, so gating the decoder there would
+// freeze every video sequence that is still on screen.
 void RegisterAppLifecycleObserversOnce() {
+  if (TARGET_OS_MACCATALYST) {
+    return;
+  }
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     NSOperationQueue* queue = [[NSOperationQueue alloc] init];

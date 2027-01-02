@@ -117,6 +117,71 @@ jobs:
           name: ios_metal_build
           path: ios
 
+  ios_maccatalyst:
+    # Builds the demo and runs the platform tests on Mac Catalyst, which always uses Metal.
+    runs-on: macos-latest
+    steps:
+      - name: Check Out Repo
+        uses: actions/checkout@v4
+
+      - name: Get Third-Party Cache
+        id: third-party-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            third_party
+          key: third-party-ios-maccatalyst-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}
+          restore-keys: |
+            third-party-ios-maccatalyst-
+            third-party-ios-metal-
+
+      - uses: tecolicom/actions-use-homebrew-tools@v1
+        with:
+          tools: ninja yasm
+
+      - name: Install Build Tools
+        run: |
+          chmod +x install_tools.sh
+          ./install_tools.sh
+        shell: bash
+
+      - name: Run depsync
+        run: |
+          npm install depsync@1.4.6 -g
+          depsync
+        shell: bash
+
+      - name: Build Mac Catalyst
+        run: |
+          mkdir -p third_party/tgfx/out/cache
+          cd ios
+          node gen_maccatalyst -a arm64
+          xcodebuild -workspace PAGViewer.xcworkspace -scheme PAGViewer -configuration Release -destination 'generic/platform=macOS,variant=Mac Catalyst' ARCHS=arm64 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
+
+      - name: Run Mac Catalyst Tests
+        timeout-minutes: 30
+        run: |
+          cmake -G Ninja -B build-maccatalyst -DPAG_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug \
+                -DPLATFORM=MAC_CATALYST_ARM64 \
+                -DCMAKE_TOOLCHAIN_FILE=third_party/vendor_tools/ios.toolchain.cmake
+          cmake --build build-maccatalyst --target PAGCatalystTest
+          ./build-maccatalyst/PAGCatalystTest.app/Contents/MacOS/PAGCatalystTest
+
+      - name: Save Third-Party Cache
+        if: ${{ (github.event_name == 'push') && (steps.third-party-cache.outputs.cache-hit != 'true') }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            third_party
+          key: third-party-ios-maccatalyst-${{ hashFiles('DEPS') }}-${{ hashFiles('vendor.json') }}
+
+      - name: Job Failed
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios_maccatalyst_build
+          path: ios
+
   android:
     runs-on: ubuntu-latest
     steps:

@@ -56,6 +56,7 @@ PAG 方案目前已经接入了腾讯系几乎所有主流应用以及外部几�
 ## 系统要求
 
 - iOS 15.0 版本及以上
+- Mac Catalyst 15.0 版本及以上（仅支持 Metal）
 - Android 5.0 版本及以上
 - HarmonyOS Next 5.0.0(12) 版本及以上
 - macOS 12.0 版本及以上
