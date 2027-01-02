@@ -22,9 +22,6 @@
 #import <libpag/PAGImageView.h>
 #import <libpag/PAGDiskCache.h>
 
-#define SCREEN_WIDTH       [UIScreen mainScreen].bounds.size.width
-#define SCREEN_HEIGHT      [UIScreen mainScreen].bounds.size.height
-
 @interface ViewController ()
 @property (nonatomic, weak) IBOutlet BackgroundView* bgView;
 @property (nonatomic, strong) UIButton* firstButton;
@@ -69,10 +66,7 @@
     [super viewDidLoad];
     self.view.tintColor = [UIColor colorWithRed:0.00 green:0.35 blue:0.85 alpha:1.00];
     
-    CGFloat safeDistanceBottom = [self getSafeDistanceBottom];
-    CGFloat buttonHeight = 50;
     self.firstButton = [[UIButton alloc] init];
-    self.firstButton.frame = CGRectMake(0, SCREEN_HEIGHT- safeDistanceBottom - buttonHeight, SCREEN_WIDTH / 2 , buttonHeight);
     [self.firstButton setTitle:@"PAGView" forState:UIControlStateNormal];
     self.firstButton.layer.cornerRadius = 20;
     self.firstButton.layer.masksToBounds = YES;
@@ -82,7 +76,6 @@
     [self.view addSubview:self.firstButton];
     
     self.secondButton = [[UIButton alloc] init];
-    self.secondButton.frame = CGRectMake(SCREEN_WIDTH / 2, SCREEN_HEIGHT- safeDistanceBottom - buttonHeight, SCREEN_WIDTH / 2 , buttonHeight);
     [self.secondButton setTitle:@"PAGImageView" forState:UIControlStateNormal];
     self.secondButton.layer.cornerRadius = 20;
     self.secondButton.layer.masksToBounds = YES;
@@ -92,6 +85,34 @@
     [self.secondButton addTarget:self action:@selector(secondButtonClicked) forControlEvents:UIControlEventTouchUpInside];
     
     [self addPAGViewAndPlay];
+}
+
+// Lays out the subviews from the actual view size, because a Mac Catalyst or iPad window can be
+// smaller than the screen and resized at any time.
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGSize size = self.view.bounds.size;
+    CGFloat buttonHeight = 50;
+    CGFloat buttonTop = size.height - self.view.safeAreaInsets.bottom - buttonHeight;
+    self.firstButton.frame = CGRectMake(0, buttonTop, size.width / 2, buttonHeight);
+    self.secondButton.frame = CGRectMake(size.width / 2, buttonTop, size.width / 2, buttonHeight);
+    self.pagView.frame = self.view.bounds;
+    [self layoutPAGImageViews];
+}
+
+- (void)layoutPAGImageViews {
+    if (self.pagImageViewGroup == nil) {
+        return;
+    }
+    self.pagImageViewGroup.frame = self.view.bounds;
+    CGSize size = self.view.bounds.size;
+    CGFloat startY = 100;
+    CGFloat itemSize = MIN(size.width / 4, MAX((CGRectGetMinY(self.firstButton.frame) - startY) / 5, 1));
+    NSUInteger index = 0;
+    for (UIView* itemView in self.pagImageViewGroup.subviews) {
+        itemView.frame = CGRectMake(itemSize * (index % 4), itemSize * (index / 4) + startY, itemSize, itemSize);
+        index++;
+    }
 }
 
 - (void)addPAGViewAndPlay {
@@ -115,7 +136,7 @@
         [self.view addSubview:self.pagView];
         [self bringButtonsToFront];
         
-        self.pagView.frame = self.view.frame;
+        self.pagView.frame = self.view.bounds;
         [self.pagView setComposition:pagFile];
         [self.pagView setRepeatCount:-1];
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(pagViewClicked)];
@@ -128,37 +149,21 @@
 - (void)addPAGImageViewsAndPlay {
     if (self.pagImageViewGroup == nil) {
         self.pagImageViewGroup = [[UIView alloc] init];
-        self.pagImageViewGroup.frame = self.view.frame;
         [self.view addSubview:self.pagImageViewGroup ];
-        float startY = 100;
-        float itemWidth = SCREEN_WIDTH / 4;
-        float itemHeight = itemWidth;
         for (int i = 0; i < 20; i++) {
-            PAGImageView* pagImageView = [[PAGImageView alloc] initWithFrame:CGRectMake(itemWidth * (i % 4), (i / 4) * itemHeight + startY, itemWidth, itemHeight)];
+            PAGImageView* pagImageView = [[PAGImageView alloc] init];
             NSString* path = [[NSBundle mainBundle] pathForResource:[NSString stringWithFormat:@"%d", i] ofType:@"pag" inDirectory:@"list"];
             [pagImageView setPath:path];
             [self.pagImageViewGroup addSubview:pagImageView];
             [pagImageView setRepeatCount:-1];
             [pagImageView play];
         }
+        [self layoutPAGImageViews];
         [self.view addSubview:self.pagImageViewGroup];
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(pagImageViewClicked)];
         [self.pagImageViewGroup addGestureRecognizer:tap];
         [self bringButtonsToFront];
     }
-}
-
-- (CGFloat)getSafeDistanceBottom {
-    if (@available(iOS 13.0, *)) {
-        NSSet *set = [UIApplication sharedApplication].connectedScenes;
-        UIWindowScene *windowScene = [set anyObject];
-        UIWindow *window = windowScene.windows.firstObject;
-        return window.safeAreaInsets.bottom;
-    } else if (@available(iOS 11.0, *)) {
-        UIWindow *window = [UIApplication sharedApplication].windows.firstObject;
-        return window.safeAreaInsets.bottom;
-    }
-    return 0;
 }
 
 - (void)pagViewClicked{

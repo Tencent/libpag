@@ -67,6 +67,7 @@ required for features like video templates.
 ## System Requirements
 
 - iOS 15.0+
+- Mac Catalyst 15.0+ (Metal only)
 - Android 5.0+
 - HarmonyOS Next 5.0.0(12)+
 - macOS 12.0+
