@@ -107,8 +107,8 @@ PAG_TEST(PAGCatalystTest, HardwareDecoderRendersVideo) {
 }
 
 /**
- * Verifies that video sequences keep decoding after the app resigns active, which happens on macOS
- * whenever another app takes focus while the windows of this app are still visible.
+ * Verifies that video sequences keep decoding offscreen after the app resigns active, which happens
+ * on macOS when the app is hidden or its window is minimized.
  */
 PAG_TEST(PAGCatalystTest, VideoKeepsDecodingWhileInactive) {
   @autoreleasepool {

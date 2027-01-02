@@ -73,9 +73,10 @@ std::atomic<bool> appInactive{false};
 // ordering that lets EAGLDevice::finish() acquire device.locker first and stall the main
 // thread before HardwareDecoder gets a chance to abort its in-progress VT decode.
 //
-// Mac Catalyst skips the observers: macOS never suspends the decoder, and an app resigns active as
-// soon as another app takes focus while its windows stay visible, so gating the decoder there would
-// freeze every video sequence that is still on screen.
+// Mac Catalyst skips the observers: the notifications are posted when the app is hidden or its
+// window is minimized, but macOS keeps the app running and the decoder available. Gating the
+// decoder there would only break offscreen rendering, such as exporting frames, until the window is
+// shown again.
 void RegisterAppLifecycleObserversOnce() {
   if (TARGET_OS_MACCATALYST) {
     return;
